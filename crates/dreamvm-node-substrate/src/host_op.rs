@@ -2684,6 +2684,10 @@ pub enum HostOp {
 
 #[derive(Debug)]
 pub enum ResidentHostOp {
+    /// Prompt the exact resident owner's existing native receive service.
+    #[doc(hidden)]
+    Service,
+
     /// Wake the exact original native-child call after its sole result receiver is filled.
     /// The result and its cleanup claim stay in the original scheduler task.
     #[doc(hidden)]
@@ -2940,6 +2944,9 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            Self::Service => {
+                panic!("resident service wake requires its exact resident generation")
+            }
             #[cfg(feature = "beam")]
             Self::NativeChildReady { .. } => {
                 panic!("native child wake requires its original task purpose")
@@ -3100,6 +3107,7 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            Self::Service => {}
             #[cfg(feature = "beam")]
             Self::NativeChildReady { .. } => {}
             #[cfg(feature = "beam")]
@@ -3279,8 +3287,11 @@ impl core::fmt::Debug for ResidentHostOpRejected {
 impl ResidentHostEffects {
     /// Prompt service of the resident's existing request endpoint.
     #[doc(hidden)]
-    pub fn wake_scheduler(&self) {
-        self.sender.wake_scheduler();
+    pub fn wake_scheduler(&self) -> bool {
+        // Preserve the same original PID and generation as semantic effects.
+        // A scheduler-wide notification alone cannot identify which resident's
+        // receive intent, cancellation or deadline changed.
+        self.send_recovering(ResidentHostOp::Service).is_ok()
     }
 
     /// Retains the admitted effect lane's original allocation context.

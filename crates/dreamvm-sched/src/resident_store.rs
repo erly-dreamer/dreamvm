@@ -5471,7 +5471,7 @@ impl ResidentStore {
 
     /// Select native signal service from the actual stopped resident state.
     /// This fresh read grants no body or route authority to the later drain.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", test))]
     pub(crate) fn native_signal_service_pending(
         &self,
         pid: &Pid,
@@ -6854,7 +6854,6 @@ impl ResidentStore {
     }
 
     /// Coalesce one allocation-complete resident-service retry nomination.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn nominate_pending_service(
         &mut self,
         pid: &Pid,
@@ -7107,7 +7106,6 @@ impl ResidentStore {
     }
 
     /// Observe the exact FIFO front without withdrawing its retry authority.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_service_front(&self) -> Option<PendingResidentServiceObservation> {
         let address = self.first_local_pending(&self.pending_service)?;
         self.prevalidate_address(address)
@@ -7124,7 +7122,6 @@ impl ResidentStore {
     }
 
     /// Earliest absolute resident-service retry deadline.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_service_earliest_deadline(&self) -> Option<u64> {
         self.pending_service
             .order
@@ -7148,7 +7145,6 @@ impl ResidentStore {
     }
 
     /// Re-arm and rotate the still-indexed resident-service front.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn renew_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -7180,7 +7176,6 @@ impl ResidentStore {
     }
 
     /// Retire one successfully completed resident-service front.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,

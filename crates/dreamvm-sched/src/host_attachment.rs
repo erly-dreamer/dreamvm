@@ -2087,17 +2087,47 @@ impl HostAttachmentStore {
     /// again in the same pass. A later pass first publishes the retained event
     /// through `settle`; only a successful settlement permits a subsequent
     /// pass to enter user code.
+    pub(crate) fn drive_selected_pid_with(
+        &mut self,
+        pid: &Pid,
+        service: impl for<'host> FnMut(
+            &Pid,
+            SelectedHostServiceWork<'host>,
+        ) -> SelectedHostServiceOutcome,
+        observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>, bool) {
+        Self::drive_selected_entries_with(self.entry_for_pid_mut(pid).into_iter(), service, observe)
+    }
+
+    #[cfg(test)]
     pub(crate) fn drive_selected_with(
         &mut self,
+        service: impl for<'host> FnMut(
+            &Pid,
+            SelectedHostServiceWork<'host>,
+        ) -> SelectedHostServiceOutcome,
+        observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>) {
+        let (progressed, exits, _) =
+            Self::drive_selected_entries_with(self.entries.values_mut(), service, observe);
+        (progressed, exits)
+    }
+
+    fn drive_selected_entries_with<'entry>(
+        entries: impl Iterator<Item = &'entry mut HostAttachmentEntry>,
         mut service: impl for<'host> FnMut(
             &Pid,
             SelectedHostServiceWork<'host>,
         ) -> SelectedHostServiceOutcome,
         mut observe: impl FnMut(&'static str, u32, Duration),
-    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>) {
+    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>, bool) {
         let mut progressed = false;
         let mut fatal_exits = Vec::new();
-        for entry in self.entries.values_mut() {
+        let mut retry = false;
+        for entry in entries {
+            if matches!(entry.phase, HostAttachmentPhase::ActiveGated { .. }) {
+                retry = true;
+            }
             let HostAttachmentPhase::Active(host) = &mut entry.phase else {
                 continue;
             };
@@ -2115,12 +2145,16 @@ impl HostAttachmentStore {
                             fatal_exits.push((host_pid, SelectedHostDriveExit::OwnerExitReady));
                         }
                     }
-                    Err(trace) => entry.pending_receive_trace = Some(trace),
+                    Err(trace) => {
+                        entry.pending_receive_trace = Some(trace);
+                        retry = true;
+                    }
                 }
                 continue;
             }
             #[cfg(feature = "beam")]
             if entry.pending_send.is_some() {
+                retry = true;
                 continue;
             }
             dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
@@ -2132,6 +2166,7 @@ impl HostAttachmentStore {
             };
             dreamvm_resources::async_bif::clear_current_pid();
             let Some(outcome) = outcome else {
+                retry = true;
                 continue;
             };
             let DriveOutcome {
@@ -2156,9 +2191,12 @@ impl HostAttachmentStore {
                     assert!(receive_trace.is_none());
                     progressed = true;
                 }
-                SelectedRustProcessDriveStop::MailboxEmpty
-                | SelectedRustProcessDriveStop::Retry(_) => {
+                SelectedRustProcessDriveStop::MailboxEmpty => {
                     assert!(receive_trace.is_none());
+                }
+                SelectedRustProcessDriveStop::Retry(_) => {
+                    assert!(receive_trace.is_none());
+                    retry = true;
                 }
                 SelectedRustProcessDriveStop::Fatal(reason) => {
                     assert!(receive_trace.is_none());
@@ -2166,7 +2204,7 @@ impl HostAttachmentStore {
                 }
             }
         }
-        (progressed, fatal_exits)
+        (progressed, fatal_exits, retry)
     }
 
     #[cfg(test)]

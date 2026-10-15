@@ -1962,7 +1962,7 @@ impl Scheduler {
                 continue;
             }
             let mut trace_progress = false;
-            let completed = match self
+            let mut completed = match self
                 .kernel
                 .drain_selected_resident_staging_with_tracer_context(
                     &pid,
@@ -2059,6 +2059,26 @@ impl Scheduler {
                     }
                 }
             };
+
+            if completed
+                && matches!(
+                    self.kernel.resident_execution_kind(&pid),
+                    Some(crate::resident_store::ResidentExecutionKind::RustHost)
+                )
+            {
+                let started = std::time::Instant::now();
+                let ledger = &mut self.drive_ledger;
+                let (progressed, fatal_exits, retry) = self.kernel.drive_rust_host_with(
+                    &pid,
+                    |kind, messages, elapsed| ledger.record_driver(kind, messages, elapsed),
+                );
+                ledger.record_pass(started.elapsed());
+                for (pid, reason) in fatal_exits {
+                    self.terminate_process_immediately(&pid, reason);
+                }
+                trace_progress |= progressed;
+                completed = !progressed && !retry;
+            }
 
             if completed {
                 let _ = self.kernel.complete_pending_resident_service(&observed);
@@ -3482,28 +3502,6 @@ impl Scheduler {
         }
     }
 
-    /// Convert pending signals for installed native hosts into messages or exits.
-    ///
-    /// A native `RustProcess` runs no bytecode, so nothing drives its signal
-    /// queue on its own: without this, a monitor `DOWN` (a supervised child's
-    /// crash) or a linked `EXIT` delivered to a supervised host would sit in its
-    /// signal queue forever and never reach `handle_message`. This mirrors the
-    /// per-signal handling the interpreter's `LoopRec` drain performs: a `Down`
-    /// becomes the OTP
-    /// `{'DOWN', Ref, process, Object, Reason}` message (gated on the monitor
-    /// still being live), a trapped `Exit` becomes `{'EXIT', From, Reason}` (or
-    /// kills a non-trapping host), and `Monitor` / `Link` bookkeeping signals are
-    /// folded in. Runs immediately before [`Self::drive_rust_hosts`] so the
-    /// resulting messages are flushed through `handle_message` the same slot.
-    pub(super) fn drain_rust_host_signals(&mut self) {
-        if self.kernel.rust_hosts_is_empty() {
-            return;
-        }
-        for pid in self.kernel.rust_host_signal_service_pids() {
-            self.drain_native_process_signals(&pid);
-        }
-    }
-
     /// Fold queued signals into the mailbox of a native process that has no
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
@@ -3582,8 +3580,6 @@ impl Scheduler {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
-        self.drain_rust_host_signals();
-
         let message_candidates = if pending_work_defaults.pending_messages().is_some() {
             self.kernel.rust_host_pids()
         } else if queue_checks_armed {
@@ -3617,25 +3613,14 @@ impl Scheduler {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
-        let pass_start = std::time::Instant::now();
         let ledger = &mut self.drive_ledger;
-
-        let (_progressed, fatal_exits) = self.kernel.drive_rust_hosts_with(
-            Some(&mut self.io.port_table),
-            |kind, messages, elapsed| {
-                ledger.record_driver(kind, messages, elapsed);
-            },
-        );
+        self.kernel.advance_selected_rust_host_operations(Some(&mut self.io.port_table));
 
         let _service_progressed =
             self.kernel
                 .drive_file_device_service_with(|kind, messages, elapsed| {
                     ledger.record_driver(kind, messages, elapsed);
                 });
-        ledger.record_pass(pass_start.elapsed());
-        for (pid, reason) in fatal_exits {
-            self.terminate_process_immediately(&pid, reason);
-        }
     }
 
     /// Drive the installed native hosts once for the diagnostic drive-pass bench.
@@ -3645,6 +3630,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn drive_rust_hosts_for_bench(&mut self) {
         self.drive_rust_hosts();
+        self.drain_pending_resident_services();
     }
 
     fn finish_claimed_owner_child_close(
@@ -7683,6 +7669,10 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::Service => {
+                        self.kernel.accept_native_service_wake(&subject, generation);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
                         resume_ip,
                         port,

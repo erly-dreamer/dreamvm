@@ -466,6 +466,14 @@ struct NativeMailboxState {
     request: Option<NativeReceiveRequest>,
     closed: bool,
     scope_waker: Option<std::task::Waker>,
+    owner_prompt: Option<NativeOwnerPrompt>,
+}
+
+/// The actual outstanding owner prompt, acknowledged only by endpoint service.
+/// Its private receiver is inspected with `try_recv`, never polled or awaited.
+struct NativeOwnerPrompt {
+    ack: ProcessEffectAck,
+    receive: tokio::sync::oneshot::Receiver<Result<ProcessEffectOutcome, ProcessEffectError>>,
 }
 
 struct NativeReceiveRequest {
@@ -504,11 +512,39 @@ impl Drop for NativeReceiveGuard {
         // Owned delivery retirement and arbitrary resource destructors run
         // outside the endpoint lock. Owner service cancels source preparation.
         retire_native_home_value(retired);
-        self.effects.wake_scheduler();
+        self.mailbox.prompt_owner(&self.effects);
     }
 }
 
 impl NativeMailbox {
+    fn prompt_owner(&self, effects: &RuntimeHostEffects) {
+        let (retired, accepted) = {
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
+            if state.closed {
+                return;
+            }
+            if let Some(prompt) = state.owner_prompt.as_mut()
+                && matches!(
+                    prompt.receive.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            {
+                return;
+            }
+            let (ack, receive) = ProcessEffectAck::channel();
+            let retired = state
+                .owner_prompt
+                .replace(NativeOwnerPrompt { ack, receive });
+            // Publish while holding the endpoint lock: owner entry cannot
+            // acknowledge this receipt before its prompt has been enqueued.
+            (retired, effects.wake_scheduler())
+        };
+        retire_native_home_value(retired);
+        if !accepted {
+            self.close();
+        }
+    }
+
     pub(crate) fn ensure_live(&self) -> Result<(), ProcessEffectError> {
         if self.state.lock().expect("native context poisoned").closed {
             return Err(ProcessEffectError::ProcessGone);
@@ -523,7 +559,7 @@ impl NativeMailbox {
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
         let (_guard, deadline) = self.begin_receive(effects, timeout, probe)?;
-        effects.wake_scheduler();
+        self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
         let mut timer =
@@ -532,7 +568,7 @@ impl NativeMailbox {
             if let Some(sleep) = timer.as_mut()
                 && sleep.as_mut().poll(context).is_ready()
             {
-                effects.wake_scheduler();
+                self.prompt_owner(effects);
                 timer = None;
             }
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
@@ -648,7 +684,7 @@ impl NativeMailbox {
         let (_guard, mut deadline) = self.begin_receive(effects, timeout, probe)?;
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
-        effects.wake_scheduler();
+        self.prompt_owner(effects);
         loop {
             {
                 let mut state = self.state.lock().expect("native receive endpoint poisoned");
@@ -673,7 +709,7 @@ impl NativeMailbox {
                 }
                 // Only the resident owner chooses timeout. Prompt it once,
                 // then wait for its answer or closure without polling.
-                effects.wake_scheduler();
+                self.prompt_owner(effects);
                 deadline = None;
             }
             std::thread::park();
@@ -751,15 +787,16 @@ impl NativeMailbox {
     }
 
     pub(crate) fn close(&self) {
-        let (receive, scope) = {
+        let (receive, scope, prompt) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
             let receive = state
                 .request
                 .as_mut()
                 .and_then(|request| request.waker.take());
-            (receive, state.scope_waker.take())
+            (receive, state.scope_waker.take(), state.owner_prompt.take())
         };
+        retire_native_home_value(prompt);
         for waker in [receive, scope].into_iter().flatten() {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake()));
             if let Err(incident) = outcome {
@@ -804,6 +841,12 @@ impl RustProcess for TaskBridge {
             .state
             .lock()
             .expect("native receive endpoint poisoned");
+        if let Some(prompt) = state.owner_prompt.as_ref() {
+            // Complete before inspecting current intent. The private receiver
+            // has no registered waker, so this cannot run user code under the
+            // endpoint lock. A subsequent producer must publish a fresh prompt.
+            prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
+        }
         let generation = state.request.as_ref().map(|request| request.generation);
         if preparing.is_some() && *preparing != generation {
             drop(state);
@@ -1238,6 +1281,62 @@ mod async_effect_cancellation_tests {
             _registry: registry,
             _table: table,
         }
+    }
+
+    #[test]
+    fn native_owner_prompt_coalesces_cancellation_and_rearm_until_service() {
+        let test = test_context("coalesced-native-prompts@host");
+        let RuntimeHostEffects::Trusted(sender) = &test.ctx.host_op_tx else {
+            unreachable!("the unit fixture exposes its original effect channel")
+        };
+        let effects = RuntimeHostEffects::resident(
+            dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                sender.clone(),
+                test.ctx.pid.clone(),
+            )
+            .unwrap(),
+        );
+        let mailbox = &test.ctx.mailbox;
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..1024 {
+            let mut receive = Box::pin(mailbox.receive(&effects, None, false));
+            assert!(receive.as_mut().poll(&mut context).is_pending());
+            drop(receive);
+        }
+        let HostOp::Resident {
+            subject,
+            op: dreamvm_node_substrate::ResidentHostOp::Service,
+            ..
+        } = test.host_ops.try_recv().expect("one outstanding prompt")
+        else {
+            panic!("an endpoint prompt preserves its exact resident wrapper")
+        };
+        assert_eq!(subject, test.ctx.pid);
+        assert!(test.host_ops.try_recv().is_err());
+
+        // Nomination alone does not acknowledge the endpoint receipt. Model
+        // the actual owner's mutex-protected entry, before it inspects intent.
+        mailbox
+            .state
+            .lock()
+            .unwrap()
+            .owner_prompt
+            .as_ref()
+            .unwrap()
+            .ack
+            .complete(Ok(ProcessEffectOutcome::Done));
+        let mut receive = Box::pin(mailbox.receive(&effects, None, false));
+        assert!(receive.as_mut().poll(&mut context).is_pending());
+        drop(receive);
+        assert!(matches!(
+            test.host_ops.try_recv(),
+            Ok(HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::Service,
+                ..
+            })
+        ));
+        assert!(test.host_ops.try_recv().is_err());
+        mailbox.close();
     }
 
     #[cfg(feature = "beam")]
