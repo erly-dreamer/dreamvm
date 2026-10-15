@@ -677,6 +677,15 @@ table without merging the process capability pole into the stateless registry.
 These lexical rows are the only linked implementations of their MFAs; the
 former owning-Term callbacks and their raw-only unit test are removed.
 
+The real OTP `erlang:group_leader/2` wrapper uses selected
+`erts_internal:group_leader/2` for the current caller or an available peer owner
+with no preceding signals. A busy or sibling owner returns `false`; the wrapper
+calls the selected `/3` request and waits for its ordinary reference-correlated
+reply. The target owner applies the change before replying, including while
+user execution is suspended. An absent target in the `/3` path retains the
+prepared `badarg` reply. The public wrapper returns `true` only after the
+target mutation.
+
 Selected `erlang:whereis/1` observes the VM-local name registry through the
 heapless process capability and returns the exact registered PID or port
 identity, or `undefined` when the name is absent. A non-atom raises `badarg`.

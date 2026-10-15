@@ -1565,6 +1565,16 @@ The ordinary FIFO publisher qualifies the destination owner, retains the typed
 recipe through preparation and capacity retries, and contains retirement when
 ingress closes or the recipient disappears.
 
+Selected local group-leader changes use the target's existing resident owner.
+The fast path changes the current caller directly or a peer under an available,
+signal-free owner lease; otherwise the original OTP wrapper issues its
+reference-correlated request.
+The target's ordinary signal fold changes the leader before publishing the
+prepared reply. Suspended user execution does not block this protocol service,
+and target disappearance retains the prepared `badarg` result. The request
+and reply retain their original ingress and retirement owners; the caller does
+not treat publication alone as completed mutation.
+
 Selected direct link and unlink calls admit the complete caller terminal,
 process and port trace carriers, relationship seats, and local fallback or
 remote FIFO carriers before publishing the authored event. The private
