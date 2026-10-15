@@ -1865,3 +1865,99 @@ fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
         assert_eq!(states.load(Ordering::Relaxed), usize::from(return_state));
     }
 }
+
+struct InitCallFutureDrop(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for InitCallFutureDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+#[test]
+fn borrowed_init_call_cancellation_and_vm_close_retire_the_original_future() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for vm_close in [false, true] {
+        let mut runtime = Some(runtime());
+        let node = runtime.as_ref().unwrap().node().clone();
+        let target = node
+            .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+            .unwrap();
+        let sources = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(AtomicUsize::new(0));
+        let resumed = Arc::new(AtomicUsize::new(0));
+        let mut spawn = Box::pin(node.spawn_service(ServiceSpec::typed_async({
+            let target = target.pid().clone();
+            let sources = sources.clone();
+            let bodies = bodies.clone();
+            let resumed = resumed.clone();
+            move |context| {
+                let values = vec![];
+                let call = context.call(
+                    target.clone(),
+                    ScopePreparedRequest {
+                        values: &values,
+                        local: std::rc::Rc::new(()),
+                        thread: std::thread::current().id(),
+                        drops: sources.clone(),
+                    },
+                    TIMEOUT,
+                );
+                drop(values);
+                let body = InitCallFutureDrop(bodies.clone());
+                let resumed = resumed.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    let _body = body;
+                    let _ = call.await;
+                    resumed.fetch_add(1, Ordering::SeqCst);
+                    Relay { target, resumed: 0 }
+                })
+            }
+        })));
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            loop {
+                tokio::select! {
+                    result = &mut spawn => panic!("initialization published before waiting call: {result:?}"),
+                    pending = target.call(TargetPending, TIMEOUT) => {
+                        if pending.unwrap() == 1 { break; }
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "target never retained the original initializer alias");
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(sources.load(Ordering::SeqCst), 1);
+        assert_eq!(bodies.load(Ordering::SeqCst), 0);
+        if vm_close {
+            assert_eq!(
+                runtime.take().unwrap().shutdown(),
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            );
+            assert!(executor.block_on(spawn).is_err());
+        } else {
+            drop(spawn);
+        }
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while bodies.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original init call future did not retire"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(bodies.load(Ordering::SeqCst), 1);
+        assert_eq!(resumed.load(Ordering::SeqCst), 0);
+        if let Some(runtime) = runtime {
+            assert_eq!(target.call_blocking(Release, TIMEOUT).unwrap(), 1);
+            assert_eq!(target.call_blocking(TargetPending, TIMEOUT).unwrap(), 0);
+            assert_eq!(
+                runtime.shutdown(),
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            );
+        }
+    }
+}
