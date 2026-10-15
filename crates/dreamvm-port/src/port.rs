@@ -3240,7 +3240,7 @@ mod tests {
             messages.as_slice(),
             [PortMessage::DriverExit("ebadf")]
         ));
-        assert_eq!(signals.pending_messages.load(Ordering::Acquire), 0);
+        assert_eq!(port.pending_message_count(), 0);
         assert!(std::fs::read(&path).unwrap().is_empty());
         port.close_on_admitting_runtime();
         std::fs::remove_file(path).unwrap();

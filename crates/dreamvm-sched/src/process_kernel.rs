@@ -632,7 +632,7 @@ struct RunningSelectedPortControlBuild<'table> {
 
 #[cfg(feature = "beam")]
 enum RunningSelectedPortControlEffect<'table> {
-    Ip(dreamvm_port::PreparedTracerPortControl<'table>),
+    Tracer(dreamvm_port::PreparedTracerPortControl<'table>),
     Inet(dreamvm_port::PreparedInetPortControl<'table>),
 }
 
@@ -37706,7 +37706,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         reply.extend_from_slice(control.reply_bytes());
                         {
                             let binary = control.binary_reply();
-                            (reply, RunningSelectedPortControlEffect::Ip(control), binary)
+                            (reply, RunningSelectedPortControlEffect::Tracer(control), binary)
                         }
                     } else {
                         let control = port_table
@@ -52254,7 +52254,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     profiled = true;
                 }
                 profiled |= match control_effect {
-                    RunningSelectedPortControlEffect::Ip(control) => control.commit(),
+                    RunningSelectedPortControlEffect::Tracer(control) => control.commit(),
                     RunningSelectedPortControlEffect::Inet(control) => control.commit(),
                 };
                 if let Some(event) =

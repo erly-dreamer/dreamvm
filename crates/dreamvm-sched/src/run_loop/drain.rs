@@ -11253,12 +11253,7 @@ impl Scheduler {
         if let Some(home) = requested_home
             && self.kernel.state().scheduler_home() != Some(home)
         {
-            let Some((destination, notify)) = self
-                .io
-                .dist_inbox_routes
-                .as_ref()
-                .and_then(|routes| routes.get(home))
-            else {
+            let Some((destination, notify)) = self.io.dist_inbox_routes.as_ref().and_then(|routes| routes.get(home)) else {
                 return Err(event);
             };
             destination.try_push_one(event)?;
@@ -15526,9 +15521,7 @@ impl Scheduler {
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    registered.into(),
-                                    target,
-                                    msg,
+                                    registered.into(), target, msg,
                                 )
                             }
                             _ => {
@@ -15555,9 +15548,7 @@ impl Scheduler {
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    registered.into(),
-                                    target,
-                                    msg,
+                                    registered.into(), target, msg,
                                 )
                             }
                             _ => {
@@ -19034,20 +19025,10 @@ mod resident_locality_tests {
     }
 }
 
-#[cfg(all(
-    feature = "os-signal-bench",
-    target_os = "linux",
-    not(loom),
-    not(any(test, feature = "test-observability"))
-))]
+#[cfg(all(feature = "os-signal-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
 #[path = "os_signal_perf.rs"]
 pub(crate) mod signal_perf;
 
-#[cfg(all(
-    feature = "child-request-bench",
-    target_os = "linux",
-    not(loom),
-    not(any(test, feature = "test-observability"))
-))]
+#[cfg(all(feature = "child-request-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
 #[path = "child_request_perf.rs"]
 pub(crate) mod child_request_perf;

@@ -1845,7 +1845,7 @@ pub enum SelectedFlatPortCommandDriver {
     Os(Vec<PreparedOwnedPortCommand>),
     /// Original RAM driver input; decode follows RECEIVE.
     Ram,
-    /// Original IP tracer input; frame decode follows RECEIVE.
+    /// Original IP or file tracer input; framing follows RECEIVE.
     Tracer,
 }
 
@@ -1886,9 +1886,9 @@ enum PreparedTracerFrame {
     File(Vec<u8>),
 }
 
-/// Allocation-complete immediate IP tracer output callback.
+/// Allocation-complete immediate IP or file tracer output callback.
 #[doc(hidden)]
-#[must_use = "install the command return before committing the IP callback"]
+#[must_use = "install the command return before committing the tracer callback"]
 pub struct PreparedPortTracerCommand {
     port_id: u64,
     frame: PreparedTracerFrame,
@@ -1961,10 +1961,10 @@ impl PreparedPortTracerCommand {
     }
 }
 
-/// Read-only IP tracer control with its callback activity already reserved.
+/// Read-only linked tracer control with callback activity already reserved.
 ///
-/// The driver borrow keeps the exact live Port in place until the caller
-/// installs the binary reply and commits the immediate callback.
+/// The table borrow keeps the live driver in place until reply installation.
+/// IP `$p` returns a binary; file `$f` returns a byte list.
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver callback"]
 pub struct PreparedTracerPortControl<'table> {
@@ -1982,7 +1982,7 @@ impl PreparedTracerPortControl<'_> {
         self.profile_activity
     }
 
-    /// OTP's `<<0, ListenPort:16>>` reply for `$p`.
+    /// OTP's IP `$p` bytes `<<0, ListenPort:16>>`, or file `$f` byte `[0]`.
     #[must_use]
     pub fn reply_bytes(&self) -> &[u8] {
         &self.reply[..self.reply_len]
@@ -6481,10 +6481,10 @@ impl PortTable {
                 || self.classic_ports.contains_key(&id)))
     }
 
-    /// Prepare the IP tracer's `$p` callback without publishing profile edges.
+    /// Prepare an IP `$p` or file `$f` callback without publishing profile edges.
     ///
-    /// `Ok(None)` means this live local Port belongs to a different driver.
-    /// An IP tracer rejects every other operation with `badarg`.
+    /// `Ok(None)` means this Port belongs to a different driver. Each linked
+    /// tracer rejects operations outside its own callback with `badarg`.
     #[doc(hidden)]
     pub fn prepare_tracer_control(
         &mut self,
