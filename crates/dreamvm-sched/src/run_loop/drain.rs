@@ -3499,7 +3499,7 @@ impl Scheduler {
         if self.kernel.rust_hosts_is_empty() {
             return;
         }
-        for pid in self.kernel.rust_host_pids() {
+        for pid in self.kernel.rust_host_signal_service_pids() {
             self.drain_native_process_signals(&pid);
         }
     }

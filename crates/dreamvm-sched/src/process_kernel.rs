@@ -82240,6 +82240,21 @@ impl ProcessKernel {
             && self.file_device_service.is_none()
     }
 
+    /// Select only hosts whose original resident state owes signal service.
+    /// Later service still reacquires its ordinary exact resident authority.
+    #[cfg(feature = "beam")]
+    pub(crate) fn rust_host_signal_service_pids(&self) -> Vec<DreamPid> {
+        self.host_attachments
+            .pids()
+            .filter(|pid| {
+                self.residents
+                    .native_signal_service_pending(pid)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
         self.host_attachments
             .pids()
@@ -106811,6 +106826,51 @@ mod tests {
             kernel.split_resident_gc_owner(&pid),
             Err(TasklessGcBlock::RustHost)
         ));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn native_signal_cohort_skips_empty_hosts_and_reselects_real_work() {
+        struct Host;
+        impl dreamvm_rust_process::RustProcess for Host {
+            fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
+                Vec::new()
+            }
+        }
+        let mut kernel = claimed_kernel();
+        let pid = kernel
+            .admit_root_rust_host(
+                Host,
+                RootRustHostConfig::new(SpawnOpts::default(), "signal-cohort"),
+            )
+            .unwrap();
+        assert_eq!(kernel.rust_host_pids(), vec![pid.clone()]);
+        assert!(kernel.rust_host_signal_service_pids().is_empty());
+
+        // A later actual signal changes the authoritative Inbox, without a
+        // cached host work bit or membership transition.
+        let reference = kernel.services.mint_ref();
+        kernel
+            .with_resident_mut(&pid, |process| {
+                process.push_signal(Signal::Demonitor { ref_id: reference });
+            })
+            .unwrap();
+        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid.clone()]);
+        assert!(kernel.drain_native_process_signals(&pid));
+        assert!(kernel.rust_host_signal_service_pids().is_empty());
+
+        // Accepted system work can outlive its Inbox signal, including a GC
+        // deferred behind a prior collection. It must still select service.
+        stage_taskless_test_gc(&mut kernel, &pid, &pid, 73);
+        kernel
+            .with_resident_mut(&pid, |process| {
+                process.rare_mut().pending_system_gc[0].deferred_collection = true;
+                process.flags.gc_request = None;
+                assert!(!process.has_pending_signals());
+                assert!(!process.has_pending_system_gc());
+            })
+            .unwrap();
+        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid]);
     }
 
     #[test]

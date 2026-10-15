@@ -5469,6 +5469,31 @@ impl ResidentStore {
         .then(|| process.pid.clone()))
     }
 
+    /// Select native signal service from the actual stopped resident state.
+    /// This fresh read grants no body or route authority to the later drain.
+    #[cfg(feature = "beam")]
+    pub(crate) fn native_signal_service_pending(
+        &self,
+        pid: &Pid,
+    ) -> Result<bool, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(false);
+        };
+        let body = self.resident_body(address);
+        let process = &body.process;
+        if matches!(
+            process.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return Ok(false);
+        }
+        Ok(body.pending_relationship_trace.is_some()
+            || process.has_pending_signals()
+            || process.has_staged_arrival()
+            || process.has_deferred_message_builders()
+            || process.has_pending_selected_system_tasks())
+    }
+
     /// Read one resident in place.
     ///
     /// The lease is the sole MUTABLE resident authority (ADR 0043); a read

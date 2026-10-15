@@ -16998,6 +16998,41 @@ mod migration_tests {
         assert_eq!((state.accepted, state.observed), (2, 2));
         assert_eq!((state.signals, state.retained_len()), (0, 0));
         assert!(matches!(state.wake, ArrivalWakeState::Quiet(1)));
+        drop(state);
+
+        // An owner may observe this empty frontier and skip idle service.
+        // A later remote publisher must still post a fresh wake generation.
+        let late = domain.mint_pid(43, 0).expect("late fixture pid");
+        let producer = Arc::clone(&ingress);
+        let signal = late.clone();
+        let wake = std::thread::spawn(move || {
+            producer
+                .begin_prepared_resident_signal_commit(
+                    PreparedResidentSignalBatch::try_identity(link_signal(signal)).unwrap(),
+                )
+                .unwrap_or_else(|_| panic!("the quiet ingress remains open"))
+                .commit()
+                .expect("late publication rearms the quiet owner")
+        })
+        .join()
+        .expect("remote signal producer completes");
+        let notice = wake
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route),
+                PreparedArrivalOwnerClaimStorage::try_new().unwrap(),
+            )
+            .expect("the later exact route posts its wake");
+        let mut drain =
+            ArrivalIngress::begin_guarded_resident_drain(notice.into_owner_claim().unwrap());
+        let mut front = drain.claim_front().expect("late work remains owned");
+        assert!(matches!(front.take_rootless_identity_after_prevalidation(),
+            Signal::Link { from, .. } if from == late));
+        front.commit();
+        assert!(drain.claim_front().is_none());
+        let state = ingress.staged.lock().unwrap();
+        assert_eq!((state.accepted, state.observed), (3, 3));
+        assert!(matches!(state.wake, ArrivalWakeState::Quiet(2)));
     }
 
     #[test]

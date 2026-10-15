@@ -84,6 +84,14 @@ or execution authority. Each projection use must compare that snapshot with
 the original live execution loan's epoch; module and trace changes retain
 their ordinary invalidation path.
 
+Native signal service selects candidates from one fresh stopped-resident
+observation of actual Inbox signals, staged arrivals, accepted system tasks,
+deferred builders and retained relationship tracing. An empty observation
+retains no cache or authority; later work still uses the ordinary arrival wake
+and exact drain qualification. Mailbox drive, queue limits and GC retain their
+own cohorts. This avoids entering every signal consumer for an idle host
+without replacing their ordering, refusal or close checks.
+
 Resident address observation consumes one fresh canonical route lookup and
 checks its PID, directory generation, phase, home and resident epoch against
 the current seat. Later withdrawal and mutation still perform their own fresh
