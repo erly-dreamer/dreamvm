@@ -559,26 +559,19 @@ fn selected_writable_utf16_word(
     {
         return Ok(sizing.selected_atom_word(holder.owner.atom(*index).index()));
     }
-    let atom_index =
-        with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
-            Ok(term.resident_atom_index())
-        })?;
-    if let Some(index) = atom_index {
-        return Ok(sizing.selected_atom_word(index));
-    }
-    let role = with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
-        term.otp_utf_sizing_role()
-    })?;
-    Ok(match role {
-        OtpUtfSizingRole::Small(value) => sizing.selected_small_word(value),
-        OtpUtfSizingRole::Atom(_) => {
-            return Err(crate::WritableConstructionSettlementFailure::HeapInstall);
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        if let Some(index) = term.resident_atom_index() {
+            return Ok(Ok(sizing.selected_atom_word(index)));
         }
-        OtpUtfSizingRole::Nil => 0x3b,
-        OtpUtfSizingRole::InternalPid { id, serial } => sizing.selected_pid_data_word(id, serial),
-        OtpUtfSizingRole::InternalPort { id } => sizing.selected_port_data_word(id),
-        OtpUtfSizingRole::High => u64::MAX,
-    })
+        Ok(match term.otp_utf_sizing_role()? {
+            OtpUtfSizingRole::Small(value) => Ok(sizing.selected_small_word(value)),
+            OtpUtfSizingRole::Atom(_) => Err(crate::WritableConstructionSettlementFailure::HeapInstall),
+            OtpUtfSizingRole::Nil => Ok(0x3b),
+            OtpUtfSizingRole::InternalPid { id, serial } => Ok(sizing.selected_pid_data_word(id, serial)),
+            OtpUtfSizingRole::InternalPort { id } => Ok(sizing.selected_port_data_word(id)),
+            OtpUtfSizingRole::High => Ok(u64::MAX),
+        })
+    })?
 }
 
 fn selected_writable_failure(
