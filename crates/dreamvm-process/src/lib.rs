@@ -486,3 +486,19 @@ pub use scheduler_bindings::{
 
 #[doc(hidden)]
 pub use inbox::RetiredSelectedSystemTaskRequest;
+
+/// Run the owning standalone process-alias fixed-work workload.
+///
+/// This maintainer entry requires normal libraries without test observers.
+///
+/// # Panics
+///
+/// Panics on invalid workload inputs or a violated lifecycle/result contract.
+#[cfg(feature = "alias-owner-bench")]
+#[doc(hidden)]
+pub fn alias_owner_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("alias_owner timing requires ordinary libraries without test observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    table::alias_owner_perf::run();
+}

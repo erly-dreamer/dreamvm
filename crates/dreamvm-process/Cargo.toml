@@ -9,6 +9,8 @@ description = "BEAM process lifecycle, links, monitors, signals, and process tab
 [features]
 # Private matched owner-exit indexing experiment; no facade forwarding.
 process-owner-alias-index = []
+# Normal-library owning standalone alias workload, identical in both peers.
+alias-owner-bench = ["dep:core_affinity"]
 # Private marker-terminal search experiment, owned by the inbox candidate.
 signal-fold-floor = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
@@ -19,6 +21,7 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 test-observability = ["dreamvm-resources/test-observability"]
 
 [dependencies]
+core_affinity = { version = "0.8.3", optional = true }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
@@ -51,7 +54,6 @@ inventory = { workspace = true }
 loom = { workspace = true }
 
 [dev-dependencies]
-core_affinity = "0.8.3"
 serde = { workspace = true }
 toml = { workspace = true }
 criterion = { workspace = true }
@@ -73,6 +75,7 @@ harness = false
 [[bench]]
 name = "alias_owner"
 harness = false
+required-features = ["alias-owner-bench"]
 
 # The process layer forbids unsafe code in every composition.
 # Keep these entries in sync with `[workspace.lints.rust]`.

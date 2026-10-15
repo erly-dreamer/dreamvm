@@ -3,10 +3,14 @@
 `alias_owner` runs fixed standalone process-layer work against one actual VM
 PID directory and alias registry. It does not execute BEAM, run a scheduler
 exit pipeline, or measure application throughput. Each worker constructs and
-destroys its own `ProcessTable` on its pinned final thread. The existing sibling
-constructor shares the original VM directory; `set_alias_registry` shares the
-original registry. Pointer/domain assertions check that topology. A parent
-table retains the background residents and VM owners until all workers stop.
+destroys its own `ProcessTable` on its pinned final 16 MiB-stack thread. A private
+benchmark-only child module composes the original table fields with the existing
+`ProcessState` shared-directory/shared-lease constructor. It claims no new term
+domain or runtime ownership. `set_alias_registry` shares the original registry.
+Pointer/domain/lease assertions check that topology. A parent table alone retains
+the background residents and VM owners until all workers stop. The public
+convenience sibling-table constructor claims a fresh term owner and is therefore
+not used inside this already-established term domain.
 
 The fixed inputs are in `alias_owner_inputs.json`. `total` is aggregate across
 workers, not per worker. A four-worker row executes the same total work as its
@@ -24,9 +28,9 @@ one-worker peer. Environment inputs are:
 For example, a reduced semantic run can set `WORK=halt`, `CPUS=2`, `TOTAL=8`,
 `RETAINED=4096`, `PREFILL=65536`, and `TARGET_ALIASES=0`, with the variable prefix
 above. Build the normal-library bench with `cargo build -p dreamvm-process
---release --bench alias_owner`; add the direct Process feature
+--release --bench alias_owner --features alias-owner-bench`; add the direct Process feature
 `process-owner-alias-index` only to the candidate. There is no facade forwarding.
-The bench rejects `test-observability`; Cargo artifact receipts must independently
+The owning entry rejects library `cfg(test)` and `test-observability`; Cargo artifact receipts must independently
 prove the owning libraries are normal, optimized release libraries. The bench
 driver's own Cargo test classification is not a library-profile proof.
 

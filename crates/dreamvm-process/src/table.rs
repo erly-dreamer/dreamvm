@@ -108,6 +108,9 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::PortMonitorOut;
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
+
+#[cfg(all(feature = "alias-owner-bench", not(test), not(feature = "test-observability")))]
+pub(crate) mod alias_owner_perf;
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::{DirectoryGeneration, PublicationPhase, RouteEpoch, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
