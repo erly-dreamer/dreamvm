@@ -92,6 +92,24 @@ fn handle_info<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nat
     .expect("preserve handler state")
 }
 
+// OTP gen_event constructs {error, {'EXIT', {Reason, Stack}}}. Read the
+// callback's reason without copying or traversing its stack.
+fn is_caught_badarg(args: BifArgs<'_>) -> bool {
+    args.with_term_ref(0, |termination| {
+        let caught = termination.with_tuple_element(1, |caught| {
+            let exception = caught.with_tuple_element(1, |exception| {
+                let reason = exception.with_tuple_element(0, |reason| {
+                    matches!(reason.as_atom(), Ok(Some(atom)) if atom.as_str() == "badarg")
+                });
+                reason.ok().flatten() == Some(true)
+            });
+            exception.ok().flatten() == Some(true)
+        });
+        caught.ok().flatten() == Some(true)
+    })
+    .unwrap_or(false)
+}
+
 #[bif(arity = 2, wants_process = true)]
 fn terminate<'call>(
     pid: &Pid,
@@ -100,43 +118,7 @@ fn terminate<'call>(
     _: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     let normal = is_atom(args, 0, "normal");
-    let caught_badarg = args
-        .with_term_ref(0, |reason| {
-            let tag = reason
-                .with_tuple_element(0, |tag| tag.as_atom())
-                .ok()??
-                .ok()??;
-            if tag.as_str() != "error" {
-                return None;
-            }
-            reason
-                .with_tuple_element(1, |caught| {
-                    let exit = caught
-                        .with_tuple_element(0, |tag| tag.as_atom())
-                        .ok()??
-                        .ok()??;
-                    if exit.as_str() != "EXIT" {
-                        return None;
-                    }
-                    caught
-                        .with_tuple_element(1, |failure| {
-                            let badarg = failure
-                                .with_tuple_element(0, |tag| tag.as_atom())
-                                .ok()??
-                                .ok()??;
-                            Some(badarg.as_str() == "badarg")
-                        })
-                        .ok()
-                        .flatten()
-                        .flatten()
-                })
-                .ok()
-                .flatten()
-                .flatten()
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+    let caught_badarg = is_caught_badarg(args);
     if (!normal && !caught_badarg) || (caught_badarg && count(args, 1) != Some(0)) {
         return call.raise(ExceptionSpec::Badarg).expect("one terminal");
     }
