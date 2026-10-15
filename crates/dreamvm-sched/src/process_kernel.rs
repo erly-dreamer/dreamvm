@@ -106861,16 +106861,23 @@ mod tests {
 
         // Accepted system work can outlive its Inbox signal, including a GC
         // deferred behind a prior collection. It must still select service.
-        stage_taskless_test_gc(&mut kernel, &pid, &pid, 73);
+        let taskless = kernel.spawn_resident(SpawnOpts::default());
+        stage_taskless_test_gc(&mut kernel, &pid, &taskless, 73);
         kernel
-            .with_resident_mut(&pid, |process| {
+            .with_resident_mut(&taskless, |process| {
                 process.rare_mut().pending_system_gc[0].deferred_collection = true;
                 process.flags.gc_request = None;
                 assert!(!process.has_pending_signals());
                 assert!(!process.has_pending_system_gc());
             })
             .unwrap();
-        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid]);
+        assert!(
+            kernel
+                .residents
+                .native_signal_service_pending(&taskless)
+                .unwrap()
+        );
+        assert!(kernel.rust_host_signal_service_pids().is_empty());
     }
 
     #[test]
