@@ -162,10 +162,13 @@ pub(super) fn run() {
             let (command, control) = mpsc::channel();
             commands.push(command);
             let events = events.clone();
-            workers.push(scope.spawn(move || {
+            workers.push(std::thread::Builder::new()
+                .name(format!("buffer-write-{cpu}"))
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn_scoped(scope, move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(case, rounds / owners, cpu, events.clone(), control)));
                 match result { Ok(value) => value, Err(error) => { let _ = events.send(false); std::panic::resume_unwind(error) } }
-            }));
+            }).unwrap());
         }
         drop(events);
         for _ in &commands { assert!(phases.recv_timeout(DEADLINE).unwrap()); }
@@ -176,7 +179,9 @@ pub(super) fn run() {
     });
     let calls: usize = results.iter().map(|result| result.0).sum();
     let bytes: usize = results.iter().map(|result| result.1).sum();
-    println!("independent_vms={} case={case:?} rounds={rounds} results={results:?} work_digest={calls}:{bytes}:{results:?}", cpus.len());
+    let fingerprints = results.iter().map(|result| result.2.to_string()).collect::<Vec<_>>().join(":");
+    println!("independent_vms={} case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprints}",
+        cpus.len(), cfg!(feature = "prim-buffer-owned-chunks"), dreamvm_sched::BEAM_INTERP_STACK_SIZE);
 }
 
 }

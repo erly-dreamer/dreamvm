@@ -309,6 +309,14 @@ pub fn prim_buffer_write_benchmark_argument(
     scheduler: &Scheduler,
     plan: dreamvm_term::PreparedTermBuildPlan,
 ) -> dreamvm_term::OwnedTerm {
+    #[cfg(any(test, feature = "test-observability"))]
+    {
+        let _ = scheduler;
+        drop(plan);
+        panic!("buffer-write timing requires a normal library without optional observers");
+    }
+    #[cfg(not(any(test, feature = "test-observability")))]
+    {
     let environment = scheduler.arc_environment();
     let lease = environment.acquire_scheduler_term_lease().unwrap();
     let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
@@ -318,6 +326,7 @@ pub fn prim_buffer_write_benchmark_argument(
     ).unwrap();
     assert!(!incident);
     value
+    }
 }
 
 /// Run the private current-home sender capture comparison.
