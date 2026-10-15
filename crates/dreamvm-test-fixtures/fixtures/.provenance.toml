@@ -11,6 +11,7 @@ generated_at     = "2026-10-16T00:23:03Z"
 git_commit       = "defc084563886044b6ecf5489a641a921a217d02"
 
 [sources]
+compressed_loader = "2bba2239e6696ad23c0c75f4bb6e8f04d224398159e477474e82e3f491997b6f"
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
 application_get_env_probe = "d81717d840782b56e9f328c8eb1309728b2ad46bd0cdff405bf6b2ba53bf7cda"

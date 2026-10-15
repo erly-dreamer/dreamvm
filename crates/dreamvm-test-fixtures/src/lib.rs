@@ -56,6 +56,7 @@ static ERTS_INTERNAL_INTEGER_ORACLE_BEAM: &[u8] =
 static SELECTED_SPAWN_OPT_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_spawn_opt_oracle.beam");
 // Loader basename candidate order and uncommon-error logger terminals.
+static COMPRESSED_LOADER_BEAM: &[u8] = include_bytes!("../fixtures/compressed_loader.beam");
 static LOADER_CANDIDATE_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/loader_candidate_oracle.beam");
 static APPLICATION_GET_ENV_PROBE_BEAM: &[u8] =
@@ -2315,6 +2316,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
         "delete_reload_target" => DELETE_RELOAD_TARGET_BEAM,
         "delete_reload_target_v2" => DELETE_RELOAD_TARGET_V2_BEAM,
+        "compressed_loader" => COMPRESSED_LOADER_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
@@ -3120,6 +3122,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "exc_sweep",
         "exceptions",
         "export_table_gate",
+        "compressed_loader",
         "factorial",
         "factorial_no_type_opt",
         "fairness_balanced",

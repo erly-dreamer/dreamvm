@@ -830,6 +830,46 @@ mod tests {
         assert!(module.records[3].fields[0].default.is_none());
     }
 
+    // OTP 29.0.5 loads and executes this compiler-compressed fixture through
+    // code:load_binary/3 and code:load_abs/1, returning 120 on both paths.
+    // beam_lib:md5/1 reports the significant decoded chunks, not gzip bytes.
+    fn assert_compressed_fixture(module: ModuleRepr) {
+        assert_eq!(module.name.as_str(), "compressed_loader");
+        assert_eq!(
+            module.md5,
+            [
+                8, 127, 117, 115, 194, 15, 112, 126, 182, 145, 207, 51, 126, 15, 204, 0
+            ]
+        );
+        assert_eq!(
+            module.source_identity,
+            BeamSourceIdentity::RawBeam(RawBeamSha256::digest(
+                dreamvm_test_fixtures::fixture_bytes("compressed_loader")
+            ))
+        );
+        assert!(
+            module
+                .exports
+                .iter()
+                .any(|export| export.name.as_str() == "run" && export.arity == 0)
+        );
+    }
+
+    #[test]
+    fn compiler_compressed_beam_loads_from_bytes() {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("compressed_loader");
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        assert_compressed_fixture(parse_beam(bytes).expect("compiler gzip BEAM must load"));
+    }
+
+    #[test]
+    fn compiler_compressed_beam_loads_from_file() {
+        assert_compressed_fixture(
+            load_beam(dreamvm_test_fixtures::fixture_path("compressed_loader"))
+                .expect("compiler gzip BEAM file must load"),
+        );
+    }
+
     #[test]
     fn load_beam_via_filesystem_path_matches_parse_beam_bytes() {
         let path = dreamvm_test_fixtures::fixture_path("factorial");
