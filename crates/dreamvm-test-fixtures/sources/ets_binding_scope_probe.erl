@@ -13,7 +13,7 @@ run(Rounds, Rows, Retained, Collect)
     Keep = retain(Retained, []),
     Count = loop(Rounds, Table, Expected, Keep, Collect, 0),
     true = ets:delete(Table),
-    Retained = drain(Retained, 0),
+    Retained = drain(Retained, lists:reverse(Keep), 0),
     {Count, Rows, length(Keep)}.
 
 populate(_, 0, Acc) -> Acc;
@@ -40,11 +40,22 @@ loop(N, Table, Expected, Keep, Collect, Count) ->
     end,
     loop(N - 1, Table, Expected, Keep, Collect, Count + 1).
 
-drain(0, Count) -> Count;
-drain(N, Count) ->
+%% Keep was accumulated in ascending order; sends entered the mailbox in
+%% descending order. Compare every complete retained value after all collections.
+%% Catchall receive prevents selective receive from hiding a reordered message.
+drain(0, [], Count) ->
     receive
-        {retained, N, [N, Next]} when Next =:= N + 1 ->
-            drain(N - 1, Count + 1)
+        Extra -> error({unexpected_retained, Extra})
+    after 0 ->
+        Count
+    end;
+drain(N, [Expected | Rest], Count) ->
+    receive
+        Message ->
+            Expected = Message,
+            {retained, N, [N, Next]} = Expected,
+            true = Next =:= N + 1,
+            drain(N - 1, Rest, Count + 1)
     after 0 ->
         error({missing_retained, N})
     end.
