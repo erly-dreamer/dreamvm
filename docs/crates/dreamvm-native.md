@@ -500,3 +500,8 @@ The integrator owns representative population runs and externally sampled
 RSS/PSS. Public process memory statistics exclude Rust allocations and do not
 prove physical directory or allocator shrink. The example installs no CLI
 allocation provider, changes no policy, and adds no runtime observer.
+
+The native-processes-only example check proves the facade's conditional
+surface and Rust-only lifecycle. Workspace development dependencies can still
+unify lower BEAM features. External SDK consumer checks own qualification of
+the fully erased embedding dependency graph.
