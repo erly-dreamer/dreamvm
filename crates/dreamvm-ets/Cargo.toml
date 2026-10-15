@@ -7,6 +7,7 @@ license.workspace = true
 description = "Erlang Term Storage tables, match specifications, and ownership lifecycle for DREAM"
 
 [features]
+traversal-seat-first = []
 default = []
 # Private bounded physical-rank slot traversal; no facade forwarding.
 ordered-slot-rank = []

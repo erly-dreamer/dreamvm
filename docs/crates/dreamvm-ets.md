@@ -109,6 +109,16 @@ intervening insertion, removal or resize invalidated the seat. The original
 holder restores only a still valid path; stale coordinates and their retained
 whole-tree source retire after the resident lease. No second table or comparator-sorted index exists.
 
+The private direct `traversal-seat-first` comparator first borrows a qualified
+available path whose capacity covers the frozen root height. No fallible work
+follows that take. Cold, busy, undersized and stale cases retain the original
+outside-guard path reservation and subsequent generation/root/seat recheck;
+discarded buffers and their node owners retire after the publication loan.
+The original feature-off body remains unchanged. Extra branch, guard and
+requalification work requires normal-library measurement, including populated
+shared readers and fallback controls; the policy is not selected. It changes
+no table, source authority, public API or persistent traversal layout.
+
 `rename/2` changes the one current name in table metadata. The registry
 publishes a named-table index change under its existing directory locks,
 revalidating the exact table, original named locator, and caller write access.

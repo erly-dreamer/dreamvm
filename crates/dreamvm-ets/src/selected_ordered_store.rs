@@ -1010,6 +1010,7 @@ pub struct ResidentEtsOrderedTableSnapshot {
 }
 
 impl ResidentEtsOrderedTableSnapshot {
+    #[cfg(not(feature = "traversal-seat-first"))]
     fn traversal(
         &self,
         reuse: bool,
@@ -1039,6 +1040,77 @@ impl ResidentEtsOrderedTableSnapshot {
         if !reuse {
             traversal.nodes.clear();
         }
+        Ok(traversal)
+    }
+
+    #[cfg(feature = "traversal-seat-first")]
+    fn traversal(
+        &self,
+        reuse: bool,
+    ) -> Result<ResidentEtsOrderedTraversal, ResidentEtsOrderedRejection> {
+        let required = usize::from(height(&self.version.root));
+        if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
+            let nodes = {
+                let mut current = publication.write()
+                    .expect("selected ETS traversal publication poisoned");
+                if current.generation == self.generation
+                    && match (&current.version.root, &self.version.root) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && matches!(&current.traversal, ResidentEtsOrderedTraversalSeat::Available(nodes)
+                        if nodes.capacity() >= required)
+                {
+                    let ResidentEtsOrderedTraversalSeat::Available(nodes) = std::mem::replace(
+                        &mut current.traversal, ResidentEtsOrderedTraversalSeat::Borrowed,
+                    ) else { unreachable!("qualified available traversal seat") };
+                    Some(nodes)
+                } else { None }
+            };
+            if let Some(mut nodes) = nodes {
+                // Nothing fallible remains after taking the original buffer.
+                // Release cached node owners only after the publication loan.
+                if !reuse { nodes.clear(); }
+                return Ok(ResidentEtsOrderedTraversal {
+                    root: self.version.root.clone(), nodes,
+                    seat: Some((Arc::downgrade(&publication), self.generation)),
+                });
+            }
+        }
+
+        // Cold, busy, undersized and stale sources keep the original allocation
+        // before taking any seat. Recheck after the fallible reserve: another
+        // borrower or publication may have changed while no loan was held.
+        let mut traversal = with_ets_accounting(&self.accounting, || {
+            ResidentEtsOrderedTraversal::new(self.version.root.clone())
+        })?;
+        let mut displaced = None;
+        if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
+            let mut current = publication.write()
+                .expect("selected ETS traversal publication poisoned");
+            if current.generation == self.generation
+                && match (&current.version.root, &self.version.root) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && matches!(&current.traversal, ResidentEtsOrderedTraversalSeat::Available(_))
+            {
+                let ResidentEtsOrderedTraversalSeat::Available(mut nodes) = std::mem::replace(
+                    &mut current.traversal, ResidentEtsOrderedTraversalSeat::Borrowed,
+                ) else { unreachable!("qualified available traversal seat") };
+                if nodes.capacity() >= traversal.nodes.capacity() {
+                    std::mem::swap(&mut nodes, &mut traversal.nodes);
+                }
+                displaced = Some(nodes);
+                traversal.seat = Some((Arc::downgrade(&publication), self.generation));
+            }
+        }
+        // In particular, an undersized old path can retain Arc node sources.
+        // Neither those owners nor the discarded allocation retire under a loan.
+        drop(displaced);
+        if !reuse { traversal.nodes.clear(); }
         Ok(traversal)
     }
 
