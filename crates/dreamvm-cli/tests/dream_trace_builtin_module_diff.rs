@@ -192,10 +192,17 @@ main([Path]) ->
 
 #[test]
 fn nonwrapping_file_tracer_flush_and_close_preserve_exact_event() {
+    check_file_driver(
+        FILE_DRIVER,
+        &["file_flush=exact_event", "file_close=exact_readback"],
+    );
+}
+
+fn check_file_driver(driver: &str, expected: &[&str]) {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let script = support::executable_tempfile("trace-file", ".escript", FILE_DRIVER);
+    let script = support::executable_tempfile("trace-file", ".escript", driver);
     let work = support::tempdir("trace-file");
     for dream in [false, true] {
         let path = work.join(if dream { "dream.trace" } else { "otp.trace" });
@@ -220,10 +227,61 @@ fn nonwrapping_file_tracer_flush_and_close_preserve_exact_event() {
             String::from_utf8_lossy(&output.stderr),
         );
         assert!(output.status.success(), "dream={dream}: {text}");
-        assert_eq!(
-            probe_lines(&text),
-            ["file_flush=exact_event", "file_close=exact_readback"],
-            "dream={dream}: {text}",
-        );
+        assert_eq!(probe_lines(&text), expected, "dream={dream}: {text}",);
     }
+}
+
+const CROSS_OWNER_FILE_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-export([work/0, install/2, frames/2]).
+main([Path]) ->
+    process_flag(scheduler, 1),
+    1 = erlang:system_info(scheduler_id),
+    Owner = self(),
+    put(file_owner, Owner),
+    Worker = spawn_opt(?MODULE, install, [Owner, Path], [{scheduler, 2}]),
+    receive {armed, Worker} -> ok after 5000 -> error(trace_enable_timeout) end,
+    2 = work(),
+    once = get(file_body),
+    Owner = get(file_owner),
+    Owner = self(),
+    1 = erlang:system_info(scheduler_id),
+    Worker ! stop,
+    receive {stopped, Worker} -> ok after 5000 -> error(trace_stop_timeout) end,
+    io:format("file_cross_owner=original_pid_body_once~n"),
+    halt(0).
+install(Owner, Path) ->
+    2 = erlang:system_info(scheduler_id),
+    Port = (dbg:trace_port(file, Path))(),
+    {connected, Me} = erlang:port_info(Port, connected),
+    Me = self(),
+    1 = erlang:trace_pattern({?MODULE, work, 0},
+        [{'_', [], [{message, {{cp, {caller}}}}]}], [local]),
+    1 = erlang:trace(Owner, true,
+        [call, return_to, running, procs, garbage_collection, arity,
+         timestamp, set_on_spawn, {tracer, Port}]),
+    Owner ! {armed, self()},
+    receive stop -> ok after 5000 -> error(owner_timeout) end,
+    1 = erlang:trace(Owner, false, [all]),
+    [0] = port_control(Port, $f, []),
+    {ok, Bytes} = file:read_file(Path),
+    Events = frames(Bytes, []),
+    1 = length([ok || {trace_ts, Pid, call, {?MODULE, work, 0}, {cp, _}, _} <- Events,
+                     Pid =:= Owner]),
+    true = port_close(Port),
+    Owner ! {stopped, self()}.
+work() ->
+    undefined = put(file_body, once),
+    length([a,b]).
+frames(<<>>, Acc) -> lists:reverse(Acc);
+frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->
+    frames(Rest, [binary_to_term(Event) | Acc]).
+"#;
+
+#[test]
+fn file_tracer_at_another_scheduler_home_preserves_running_caller() {
+    check_file_driver(
+        CROSS_OWNER_FILE_DRIVER,
+        &["file_cross_owner=original_pid_body_once"],
+    );
 }
