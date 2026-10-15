@@ -206,7 +206,7 @@ impl SelectedBoundedHostOpSender {
         let permit = self.sender.reserve().await?;
         Ok(SelectedBoundedHostOpPermit {
             permit: Some(permit),
-            gate: self.gate.clone(),
+            gate: &self.gate,
         })
     }
 
@@ -289,7 +289,7 @@ impl SelectedBoundedHostOpSender {
                 Ok(permit) => {
                     return SelectedBoundedHostOpPermit {
                         permit: Some(permit),
-                        gate: self.gate.clone(),
+                        gate: &self.gate,
                     }
                     .send(op);
                 }
@@ -311,7 +311,7 @@ impl SelectedBoundedHostOpSender {
 #[doc(hidden)]
 pub struct SelectedBoundedHostOpPermit<'sender> {
     permit: Option<tokio::sync::mpsc::Permit<'sender, HostOp>>,
-    gate: SelectedIngressGate,
+    gate: &'sender SelectedIngressGate,
 }
 
 impl SelectedBoundedHostOpPermit<'_> {
