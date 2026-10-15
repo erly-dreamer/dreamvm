@@ -10,6 +10,8 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(all(test, feature = "pending-fifo-experiment"))]
+use std::collections::VecDeque as PendingOrder;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
@@ -17,6 +19,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
+#[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+use std::vec::Vec as PendingOrder;
 
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
 #[cfg(feature = "beam")]
@@ -2934,14 +2938,14 @@ pub(crate) enum PreparedResidentReconcile {
 
 #[derive(Default)]
 struct PendingResidentIndex {
-    order: Vec<ResidentAddress>,
+    order: PendingOrder<ResidentAddress>,
     members: HashSet<SlotId>,
 }
 
 impl PendingResidentIndex {
     fn assert_gc_field_contract(&self) {
         let Self { order, members } = self;
-        let _: &Vec<ResidentAddress> = order;
+        let _: &PendingOrder<ResidentAddress> = order;
         let _: &HashSet<SlotId> = members;
     }
 
@@ -2973,7 +2977,10 @@ impl PendingResidentIndex {
 
     fn insert_prepared(&mut self, address: ResidentAddress) {
         if self.members.insert(address.slot) {
+            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
             self.order.push(address);
+            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            self.order.push_back(address);
         }
     }
 
@@ -2988,24 +2995,40 @@ impl PendingResidentIndex {
             inserted,
             "a withdrawn pending front is absent from membership"
         );
-        self.order.push(address);
-        self.order.rotate_right(1);
+        #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+        {
+            self.order.push(address);
+            self.order.rotate_right(1);
+        }
+        #[cfg(all(test, feature = "pending-fifo-experiment"))]
+        self.order.push_front(address);
     }
 
     fn remove(&mut self, slot: SlotId) {
         if self.members.remove(&slot) {
+            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
             self.order.retain(|address| address.slot != slot);
+            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            if self
+                .order
+                .front()
+                .is_some_and(|address| address.slot == slot)
+            {
+                let _ = self.order.pop_front();
+            } else {
+                self.order.retain(|address| address.slot != slot);
+            }
         }
     }
 
-    fn take(&mut self) -> Vec<ResidentAddress> {
+    fn take(&mut self) -> PendingOrder<ResidentAddress> {
         self.members.clear();
         std::mem::take(&mut self.order)
     }
 
     /// Return original drain storage, retaining only canonical migration seats.
     /// Their pending memberships remain discoverable for source rollback.
-    fn restore_drained_storage(&mut self, drained: Vec<ResidentAddress>) {
+    fn restore_drained_storage(&mut self, drained: PendingOrder<ResidentAddress>) {
         assert!(
             self.order.is_empty() && self.members.is_empty(),
             "a pending drain restores its allocation before another publication"
@@ -3613,7 +3636,16 @@ impl ResidentStore {
                 .iter()
                 .position(|item| *item == address)
                 .expect("the selected local pending owner remains indexed");
+            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
             pending.order[index..].rotate_left(1);
+            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            {
+                let address = pending
+                    .order
+                    .remove(index)
+                    .expect("the selected local pending owner remains indexed");
+                pending.order.push_back(address);
+            }
         }
     }
 
@@ -6644,7 +6676,10 @@ impl ResidentStore {
         Ok(true)
     }
 
-    pub(crate) fn take_pending(&mut self, kind: PendingResidentKind) -> Vec<ResidentAddress> {
+    pub(crate) fn take_pending(
+        &mut self,
+        kind: PendingResidentKind,
+    ) -> PendingOrder<ResidentAddress> {
         self.pending_index_mut(kind).take()
     }
 
