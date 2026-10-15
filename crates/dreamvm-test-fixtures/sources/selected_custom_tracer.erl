@@ -132,8 +132,12 @@ process_domain_conflicts() ->
     catch error:Reason -> Reason
     end,
     {tracer, {Module, State}} = erts_internal:trace_info(Session, Retained, tracer),
-    %% The already installed compound State must not invoke the conflict path.
-    1 = erts_internal:trace(Session, existing_processes, true, [send, {tracer, Module, State}]),
+    %% Decode a separately owned equal graph. Its list must traverse retained
+    %% bounded comparison slices instead of reusing the installed State owner.
+    CopiedState = binary_to_term(term_to_binary(State)),
+    true = CopiedState =:= State,
+    1 = erts_internal:trace(Session, existing_processes, true,
+                            [send, {tracer, Module, CopiedState}]),
     {tracer, {Module, State}} = erts_internal:trace_info(Session, Retained, tracer),
     Before = erts_internal:trace(Session, existing_processes, false, [send]),
     Before = length(processes()),
