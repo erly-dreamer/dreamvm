@@ -97,7 +97,7 @@ impl Family for Introspection {
         fence.select_trace_info(Ok(ResidentTraceInfoSnapshot {
             flags: 7,
             tracer: None,
-            sessions: vec![(erly_symbols::Atom::new("perf_session"), Some(17))],
+            sessions: vec![(erly_symbols::Atom::known("perf_session"), Some(17))],
         }));
         if matches!(end, End::Complete) {
             black_box(fence).complete();
@@ -141,6 +141,7 @@ fn pin(cpu: usize) {
     let mut set = rustix::thread::CpuSet::new();
     set.set(cpu);
     rustix::thread::sched_setaffinity(None, &set).unwrap();
+    assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), set);
 }
 
 fn owner<F: Family>(
@@ -197,6 +198,13 @@ fn owner<F: Family>(
 }
 
 fn run<F: Family>(iterations: usize, end: End, threaded: bool, cpus: &[usize]) -> u64 {
+    assert!(iterations > 0);
+    assert!(!threaded || cpus.len().is_multiple_of(2));
+    let allowed = rustix::thread::sched_getaffinity(None).unwrap();
+    for (i, &cpu) in cpus.iter().enumerate() {
+        assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
+        assert!(!cpus[..i].contains(&cpu));
+    }
     let owners = cpus.len() / if threaded { 2 } else { 1 };
     assert!(owners > 0 && iterations.is_multiple_of(owners));
     let barrier = Barrier::new(owners);
