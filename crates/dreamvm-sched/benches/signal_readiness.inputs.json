@@ -1,0 +1,200 @@
+{
+  "schema": 1,
+  "crate": "dreamvm-sched",
+  "bench": "signal_readiness",
+  "scope": "whole command including setup, per-home synchronous prefix import/publication, real Scheduler work, checks and retirement",
+  "input_total_semantics": {
+    "ordinary": "aggregate completed arithmetic iterations, divided equally across homes",
+    "system": "aggregate completed arithmetic iterations plus one actual GC request/reply per home",
+    "kill": "configured aggregate target arithmetic input; target is killed before completion, not a claim of completed arithmetic work",
+    "idle": "aggregate empty Scheduler calls, divided equally across homes"
+  },
+  "semantic_smoke": "Keep ordinary/system/kill TOTAL unchanged to preserve >64 real ordinary/system slots per home. A separate reduced prefix is not the same fixed input.",
+  "rows": [
+    {
+      "name": "ordinary-prefix0-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "0",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "ordinary:0:4194304:1",
+      "prefix_per_home": 0,
+      "aggregate_prefix_messages": 0,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix0-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "0",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "ordinary:0:4194304:4",
+      "prefix_per_home": 0,
+      "aggregate_prefix_messages": 0,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix1-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "1",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "ordinary:1:4194304:1",
+      "prefix_per_home": 1,
+      "aggregate_prefix_messages": 1,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix1-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "1",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "ordinary:1:4194304:4",
+      "prefix_per_home": 1,
+      "aggregate_prefix_messages": 4,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix1024-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "ordinary:1024:4194304:1",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 1024,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix1024-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "ordinary:1024:4194304:4",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 4096,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix100000-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "100000",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "ordinary:100000:4194304:1",
+      "prefix_per_home": 100000,
+      "aggregate_prefix_messages": 100000,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "ordinary-prefix100000-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "ordinary",
+        "DREAM_SIGNAL_ITER_PREFIX": "100000",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "ordinary:100000:4194304:4",
+      "prefix_per_home": 100000,
+      "aggregate_prefix_messages": 400000,
+      "expected_completions_per_home": 1
+    },
+    {
+      "name": "system-prefix1024-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "system",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "system:1024:4194304:1",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 1024,
+      "expected_completions_per_home": 2
+    },
+    {
+      "name": "system-prefix1024-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "system",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "system:1024:4194304:4",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 4096,
+      "expected_completions_per_home": 2
+    },
+    {
+      "name": "kill-prefix1024-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "kill",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "kill:1024:4194304:1",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 1024,
+      "expected_completions_per_home": 2
+    },
+    {
+      "name": "kill-prefix1024-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "kill",
+        "DREAM_SIGNAL_ITER_PREFIX": "1024",
+        "DREAM_SIGNAL_ITER_TOTAL": "4194304",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "kill:1024:4194304:4",
+      "prefix_per_home": 1024,
+      "aggregate_prefix_messages": 4096,
+      "expected_completions_per_home": 2
+    },
+    {
+      "name": "idle-prefix0-homes1",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "idle",
+        "DREAM_SIGNAL_ITER_PREFIX": "0",
+        "DREAM_SIGNAL_ITER_TOTAL": "8192",
+        "DREAM_SIGNAL_ITER_CPUS": "2"
+      },
+      "expected_digest": "idle:0:8192:1",
+      "prefix_per_home": 0,
+      "aggregate_prefix_messages": 0,
+      "expected_completions_per_home": 0
+    },
+    {
+      "name": "idle-prefix0-homes4",
+      "env": {
+        "DREAM_SIGNAL_ITER_WORK": "idle",
+        "DREAM_SIGNAL_ITER_PREFIX": "0",
+        "DREAM_SIGNAL_ITER_TOTAL": "8192",
+        "DREAM_SIGNAL_ITER_CPUS": "2,3,4,5"
+      },
+      "expected_digest": "idle:0:8192:4",
+      "prefix_per_home": 0,
+      "aggregate_prefix_messages": 0,
+      "expected_completions_per_home": 0
+    }
+  ],
+  "features": [
+    "signal-readiness-bench"
+  ]
+}

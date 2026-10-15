@@ -112233,3 +112233,12 @@ pub(crate) mod bif0_dispatch_perf;
 ))]
 #[path = "process_kernel_crypto_aead_perf.rs"]
 pub(crate) mod crypto_aead_perf;
+
+#[cfg(all(
+    feature = "signal-readiness-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_signal_readiness_perf.rs"]
+pub(crate) mod signal_readiness_perf;

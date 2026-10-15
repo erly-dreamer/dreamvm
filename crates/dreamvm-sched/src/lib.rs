@@ -501,3 +501,16 @@ pub fn crypto_aead_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::crypto_aead_perf::run_from_env();
 }
+
+/// Run the private original-Scheduler signal readiness consumer.
+///
+/// # Panics
+/// Panics for invalid inputs or violated fixture, identity, or cleanup contracts.
+#[cfg(all(feature = "signal-readiness-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn signal_readiness_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("signal replay requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::signal_readiness_perf::run_from_env();
+}
