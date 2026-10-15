@@ -63884,9 +63884,8 @@ impl ProcessKernel {
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let purpose = pending.purpose();
-        let vm_registries = self.vm_registries.clone();
         let state = pending.into_state();
-        let (preflight, source_state) = match state {
+        let (preflight, source_state, vm_registries) = match state {
             PendingSelectedRustHostSendState::Build {
                 preflight,
                 owned,
@@ -63899,6 +63898,7 @@ impl ProcessKernel {
                     plan,
                     retirement_incident,
                 },
+                None,
             ),
             PendingSelectedRustHostSendState::Owned {
                 preflight,
@@ -63910,6 +63910,7 @@ impl ProcessKernel {
                     source,
                     retirement_incident,
                 },
+                None,
             ),
             PendingSelectedRustHostSendState::Detaching {
                 preflight,
@@ -63921,6 +63922,7 @@ impl ProcessKernel {
                     request,
                     retirement_incident,
                 },
+                self.vm_registries.clone(),
             ),
             other => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, other);
