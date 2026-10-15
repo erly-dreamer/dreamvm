@@ -1773,10 +1773,27 @@ fn thread_borrowed_call_preserves_first_terminal_and_independent_source_retireme
     assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
 }
 
+struct DiscardedInitState(Arc<std::sync::atomic::AtomicUsize>);
+impl dreamvm_host_runtime::TypedGenServer for DiscardedInitState {
+    type Calls = dreamvm_host_runtime::NoMessage;
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+impl Drop for DiscardedInitState {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("discarded completed initializer state");
+    }
+}
+
 #[test]
 fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for fault in [ScopeSourceFault::Encode, ScopeSourceFault::Drop] {
+    for (fault, return_state) in [
+        (ScopeSourceFault::Encode, false),
+        (ScopeSourceFault::Drop, false),
+        (ScopeSourceFault::Drop, true),
+    ] {
         let runtime = runtime();
         let target = runtime
             .node()
@@ -1785,6 +1802,7 @@ fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
         let destination_drops = Arc::new(AtomicUsize::new(0));
         let request_drops = Arc::new(AtomicUsize::new(0));
         let incidents = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(AtomicUsize::new(0));
         let error = runtime
             .node()
             .spawn_service_blocking(ServiceSpec::typed_async({
@@ -1792,6 +1810,7 @@ fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
                 let destination_drops = destination_drops.clone();
                 let request_drops = request_drops.clone();
                 let incidents = incidents.clone();
+                let states = states.clone();
                 move |context| {
                     let values = vec![20, 22];
                     let call = context.call(
@@ -1817,8 +1836,13 @@ fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call)))
                             .is_ok()
                     );
-                    Box::pin(async {
-                        Err::<Relay, _>("later factory rejection must not replace source cause")
+                    let states = states.clone();
+                    Box::pin(async move {
+                        if return_state {
+                            Ok(DiscardedInitState(states))
+                        } else {
+                            Err("later factory rejection must not replace source cause")
+                        }
                     })
                 }
             }))
@@ -1838,5 +1862,6 @@ fn init_call_preparation_preserves_original_source_cause_before_future_poll() {
             }
         );
         assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
+        assert_eq!(states.load(Ordering::Relaxed), usize::from(return_state));
     }
 }

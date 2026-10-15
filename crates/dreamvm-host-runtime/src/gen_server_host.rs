@@ -101,6 +101,27 @@ impl GenServerInbound {
         }
     }
 
+    async fn join_closed_terminal(&self) {
+        // Closed effects can precede their queued original exit hook. Observe
+        // that existing reason slot before choosing any factory disposition.
+        let mut lifecycle = self.cancel_rx.clone();
+        if self.mailbox.ensure_live().is_ok() {
+            return;
+        }
+        loop {
+            if !matches!(
+                *self.exit.lock().expect("service terminal slot poisoned"),
+                ServiceTerminal::Open
+            ) || *lifecycle.borrow()
+            {
+                return;
+            }
+            if lifecycle.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     async fn receive(
         &self,
         effects: &crate::RuntimeHostEffects,
@@ -1130,6 +1151,7 @@ where
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
         let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
         let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+        inbound.join_closed_terminal().await;
         if let Some(reason) = inbound.take_exit() {
             // The scheduler already selected the exact startup reason and
             // original hosted exit purpose. Join that cleanup, without
@@ -1203,8 +1225,10 @@ where
         result = initialization => result,
     };
     if init_cancelled(&cancel_rx) {
-        if let Ok(Err(reason)) = result {
-            reason.retire();
+        match result {
+            Ok(Ok(state)) => crate::process_tier::retire_native_home_value(state),
+            Ok(Err(reason)) => reason.retire(),
+            Err(incident) => crate::process_tier::retire_native_home_value(incident),
         }
         return None;
     }
@@ -1515,6 +1539,7 @@ where
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
         let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
         let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+        inbound.join_closed_terminal().await;
         if let Some(reason) = inbound.take_exit() {
             // The scheduler already selected the exact startup reason and
             // original hosted exit purpose. Join that cleanup, without

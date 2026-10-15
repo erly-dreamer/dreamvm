@@ -460,7 +460,11 @@ closes effects and selects the original orderly terminal. Driver settlement
 retains the state while independently retiring unpublished replies, actions,
 results and continuations. A closed inbound endpoint waits for the original
 reason slot through the existing lifecycle watch; orderly delivery wakes that
-watch without clearing an earlier untrappable cancellation.
+watch without clearing an earlier untrappable cancellation. Before readiness,
+a closed initialization endpoint joins that same hook before any later factory
+result can select a different failure or publish Ready. Cancellation contains
+completed factory-state and panic-payload retirement independently of the
+original selected cause.
 
 Process-owned typed `call` uses the same apply packet and owner restoration.
 The upper argument source encodes one proper `[Destination, Request, Timeout]`
