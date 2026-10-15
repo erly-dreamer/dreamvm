@@ -2068,10 +2068,11 @@ impl Scheduler {
             {
                 let started = std::time::Instant::now();
                 let ledger = &mut self.drive_ledger;
-                let (progressed, fatal_exits, retry) = self.kernel.drive_rust_host_with(
-                    &pid,
-                    |kind, messages, elapsed| ledger.record_driver(kind, messages, elapsed),
-                );
+                let (progressed, fatal_exits, retry) = self
+                    .kernel
+                    .drive_rust_host_with(&pid, |kind, messages, elapsed| {
+                        ledger.record_driver(kind, messages, elapsed)
+                    });
                 ledger.record_pass(started.elapsed());
                 for (pid, reason) in fatal_exits {
                     self.terminate_process_immediately(&pid, reason);
@@ -3614,7 +3615,8 @@ impl Scheduler {
             return;
         }
         let ledger = &mut self.drive_ledger;
-        self.kernel.advance_selected_rust_host_operations(Some(&mut self.io.port_table));
+        self.kernel
+            .advance_selected_rust_host_operations(Some(&mut self.io.port_table));
 
         let _service_progressed =
             self.kernel
