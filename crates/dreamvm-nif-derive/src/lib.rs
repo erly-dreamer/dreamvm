@@ -2027,45 +2027,32 @@ fn is_valid_module(s: &str) -> bool {
 }
 
 /// Parse isolated or process-owned imports and reject conflicting options.
-fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<(bool, bool)> {
-    let mut inline = false;
+fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
     let mut eval = false;
     let mut process = false;
     if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok((false, false)); // bare #[import] uses isolated evaluation
+        return Ok(false);
     }
     attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("inline") {
-            inline = true;
-            Ok(())
-        } else if meta.path.is_ident("eval") {
+        if meta.path.is_ident("eval") {
             eval = true;
             Ok(())
         } else if meta.path.is_ident("process") {
             process = true;
             Ok(())
+        } else if meta.path.is_ident("inline") {
+            Err(meta.error("inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation"))
         } else {
-            Err(meta.error(
-                "unknown `#[import]` option; expected `process` (the exclusive \
-                 process context), `eval`, or no option (isolated evaluation)",
-            ))
+            Err(meta.error("unknown `#[import]` option; expected `process`, `eval`, or no option"))
         }
     })?;
-    if inline && eval {
+    if process && eval {
         return Err(syn::Error::new_spanned(
             attr,
-            "`inline` and `eval` are mutually exclusive: `inline` runs the \
-             callee on the calling BEAM process, while `eval` uses a \
-             crash-isolated helper",
+            "`process` and `eval` are exclusive call modes",
         ));
     }
-    if process && (inline || eval) {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "`process` is an exclusive call mode; use it without `inline` or `eval`",
-        ));
-    }
-    Ok((inline, process))
+    Ok(process)
 }
 
 fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
@@ -2329,20 +2316,14 @@ fn expand_beam_module(
                 "duplicate `#[import]` attribute on one function",
             ));
         }
-        let (inline, process) = parse_import_attr(import_attr)?;
-        if inline {
-            return Err(syn::Error::new_spanned(
-                import_attr,
-                "inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation",
-            ));
-        }
+        let process = parse_import_attr(import_attr)?;
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
         let rust_fn_name = fn_name.unraw();
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
-        if !inline {
+        {
             for generated_name in [&blocking_fn_name]
                 .into_iter()
                 .chain((!process).then_some(&fiber_fn_name))
@@ -2420,7 +2401,6 @@ fn expand_beam_module(
                 module: #module_str,
                 function: #fn_str,
                 arity: #arity,
-                inline: #inline,
             }
         };
 

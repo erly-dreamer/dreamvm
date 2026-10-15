@@ -123,10 +123,12 @@ impl From<ConvError> for ImportError {
 // BeamImportRegistration + the inventory set
 // ---------------------------------------------------------------------------
 
-/// The compile-time registration of one import: `{module, function, arity,
-/// inline}`. The `#[import]` macro emits one as a private static (the generated
-/// wrapper references it) and submits a copy to the [`inventory`] set so boot / reload
-/// validation walks the whole registered surface with no init call.
+/// The compile-time MFA registration of one import.
+///
+/// The `#[import]` macro emits one private static referenced by its wrapper and
+/// submits a copy to [`inventory`]. Boot and reload validation walk the
+/// registered surface without an init call. Execution mode belongs to the
+/// generated wrapper and its exclusive context, not this target record.
 ///
 /// `module` / `function` are the atoms the BEAM side is addressed by, minted
 /// host-side (never from decoded input).
@@ -138,9 +140,6 @@ pub struct BeamImportRegistration {
     pub function: &'static str,
     /// The target arity.
     pub arity: u32,
-    /// Whether this import runs inline on the caller's reductions instead of
-    /// using a crash-isolated helper process.
-    pub inline: bool,
 }
 
 inventory::collect!(BeamImportRegistration);
@@ -185,6 +184,10 @@ impl PreparedProcessImport {
     }
 
     /// Move the original recipe into the existing endpoint exactly once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal move-only recipe custody is missing.
     pub fn into_recipe(mut self) -> crate::SelectedEncodeRecipeTransfer {
         self.0.take().expect("one original prepared process import")
     }
@@ -824,19 +827,16 @@ mod tests {
         module: "Elixir.Skutter.Rules",
         function: "corridor_policy",
         arity: 1,
-        inline: false,
     };
     const RULES_SPEED: BeamImportRegistration = BeamImportRegistration {
         module: "Elixir.Skutter.Rules",
         function: "speed_limit",
         arity: 1,
-        inline: true,
     };
     const ARITH_ADD: BeamImportRegistration = BeamImportRegistration {
         module: "arith",
         function: "add",
         arity: 2,
-        inline: false,
     };
 
     fn set() -> Vec<&'static BeamImportRegistration> {

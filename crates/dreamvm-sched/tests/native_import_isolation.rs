@@ -11,7 +11,7 @@ dreamvm_nif::inventory::submit! {
         module: "isolation_import_target",
         function: "required",
         arity: 1,
-        inline: false,
+
     }
 }
 

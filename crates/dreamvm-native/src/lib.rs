@@ -723,6 +723,8 @@ pub mod imports {
     //! # Examples
     //!
     //! ```no_run
+    //! # #[cfg(feature = "beam")]
+    //! # mod isolated {
     //! use std::time::Duration;
     //! use dreamvm_native::imports::{ImportError, beam_module};
     //! use dreamvm_native::process::Node;
@@ -736,6 +738,7 @@ pub mod imports {
     //! async fn list_length(node: &Node) -> Result<u64, ImportError> {
     //!     erlang::length(node, vec![10, 20, 30], Duration::from_secs(2)).await
     //! }
+    //! # }
     //! ```
     //!
     //! # Generated API
@@ -743,6 +746,7 @@ pub mod imports {
     //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
+    //! These Node adapters require the `beam` feature.
     //! `#[import(process)]` takes an exclusive Async or service initialization
     //! context and generates a `_blocking` sibling for Thread. It uses the
     //! original PID, mailbox and dictionary, without a timeout argument.

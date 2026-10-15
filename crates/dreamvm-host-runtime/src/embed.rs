@@ -1241,14 +1241,12 @@ mod tests {
                 module: "sample",
                 function: "zebra",
                 arity: 1,
-                inline: false,
             };
         static FIRST: dreamvm_nif::imports::BeamImportRegistration =
             dreamvm_nif::imports::BeamImportRegistration {
                 module: "sample",
                 function: "alpha",
                 arity: 2,
-                inline: false,
             };
 
         let targets = NativeImportTargets::from_registrations([&SECOND, &FIRST, &FIRST]);

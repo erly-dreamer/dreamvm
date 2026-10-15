@@ -931,35 +931,45 @@ mod tests {
         let vm = Vm::start_blocking(config()).unwrap();
         let (done, received) = std::sync::mpsc::channel();
         let asynchronous_done = done.clone();
-        let asynchronous = vm.node().spawn_process_blocking(ProcessSpec::async_task(
-            move |mut context| async move {
+        let asynchronous = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let values = vec![1_u64, 2, 3];
-                assert!(matches!(process_imports::length(&mut context, values).await,
-                    Err(sdk::imports::ImportError::Unavailable)));
+                assert!(matches!(
+                    process_imports::length(&mut context, values).await,
+                    Err(sdk::imports::ImportError::Unavailable)
+                ));
                 context.send(context.self_pid(), 17_u64).unwrap();
-                assert!(matches!(context.recv::<u64>().await, Some(Delivery::Info(17))));
+                assert!(matches!(
+                    context.recv::<u64>().await,
+                    Some(Delivery::Info(17))
+                ));
                 asynchronous_done.send(context.self_pid()).unwrap();
                 Ok(())
-            }
-        )).unwrap();
-        let threaded = vm.node().spawn_process_blocking(ProcessSpec::thread(
-            move |mut context| {
+            }))
+            .unwrap();
+        let threaded = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
                 let thread = std::thread::current().id();
-                assert!(matches!(process_imports::length_blocking(&mut context, vec![1, 2, 3]),
-                    Err(sdk::imports::ImportError::Unavailable)));
+                assert!(matches!(
+                    process_imports::length_blocking(&mut context, vec![1, 2, 3]),
+                    Err(sdk::imports::ImportError::Unavailable)
+                ));
                 context.send(context.self_pid(), 23_u64).unwrap();
                 assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(23))));
                 assert_eq!(std::thread::current().id(), thread);
                 done.send(context.self_pid()).unwrap();
                 Ok(())
-            }
-        )).unwrap();
-        let completed = [received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            received.recv_timeout(Duration::from_secs(5)).unwrap()];
+            }))
+            .unwrap();
+        let completed = [
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
         assert_ne!(asynchronous.pid(), threaded.pid());
         assert!(completed.contains(asynchronous.pid()));
         assert!(completed.contains(threaded.pid()));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
-
 }

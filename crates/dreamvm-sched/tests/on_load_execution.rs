@@ -42,7 +42,7 @@ dreamvm_nif::inventory::submit! {
         module: "on_load_ok",
         function: "required_by_native_import",
         arity: 0,
-        inline: false,
+
     }
 }
 

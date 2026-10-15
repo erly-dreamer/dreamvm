@@ -206,10 +206,24 @@ callbacks use the same process-owned apply rather than another hidden caller.
 
 ### Public activation
 
-Generated typed imports from a live process consume its exclusive context.
-Off-VM callers enter an explicit process scope or use labeled isolated eval.
+Explicit `#[import(process)]` wrappers consume exclusive Async, Thread and
+borrowed service-init contexts. They seal argument recipes before returning a
+future and use the existing caught apply endpoint. Off-VM callers enter an
+explicit process scope or use labeled isolated eval.
+
+Fiber's generated wrapper still uses isolated evaluation. Its remaining
+process-import adapter must seal under the Fiber identity domain and carry the
+same Prepared argument recipe through the existing cooperative Apply desire and
+result. The data-only argument vocabulary can move to the existing messaging
+layer with an unchanged substrate reexport, rather than adding another apply
+protocol. Serialized typed and raw callbacks already retain argument recipes in
+their owned Apply actions. Their generated adapter must end the borrowed
+callback after preparation, then decode and resume through that same state-aware
+action continuation with its original reply capability. It cannot retain a
+borrowed ServiceContext in an async future.
+
 API names remain activation choices; no existing public signature is advertised
-as same-pid until it is implemented.
+as same-pid until its complete consumer is implemented.
 
 Update examples, guides, references, generated wrappers, and rustdoc together.
 Preserve native-only builds, external consumers, and scoped ownership. Remove

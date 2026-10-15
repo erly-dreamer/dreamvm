@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -36,7 +35,6 @@ dreamvm_nif::inventory::submit! {
         module: "strict_reload_target",
         function: "required",
         arity: 0,
-        inline: false,
     }
 }
 
@@ -45,7 +43,6 @@ dreamvm_nif::inventory::submit! {
         module: "strict_ensure_target",
         function: "required",
         arity: 0,
-        inline: false,
     }
 }
 

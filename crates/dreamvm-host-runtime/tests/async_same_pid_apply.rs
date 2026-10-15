@@ -2940,6 +2940,16 @@ mod imported_dictionary {
     pub(super) fn read(key: Atom) -> Vec<u64>;
 }
 
+#[dreamvm_nif::beam_module("convergence_apply_exception")]
+mod imported_raise {
+    #[import(process)]
+    pub(super) fn raise_error();
+    #[import(process)]
+    pub(super) fn raise_exit();
+    #[import(process)]
+    pub(super) fn raise_throw();
+}
+
 #[test]
 fn generated_process_import_retains_compound_dictionary_and_mail_through_gc() {
     let runtime = runtime();
@@ -2968,6 +2978,33 @@ fn generated_process_import_retains_compound_dictionary_and_mail_through_gc() {
                     .unwrap(),
                 values
             );
+            for (raised, expected, reason) in [
+                (
+                    imported_raise::raise_error(&mut context).await,
+                    dreamvm_nif::ExceptionClass::Error,
+                    "boom",
+                ),
+                (
+                    imported_raise::raise_exit(&mut context).await,
+                    dreamvm_nif::ExceptionClass::Exit,
+                    "exited",
+                ),
+                (
+                    imported_raise::raise_throw(&mut context).await,
+                    dreamvm_nif::ExceptionClass::Throw,
+                    "thrown",
+                ),
+            ] {
+                let Err(dreamvm_nif::ImportError::Raised(exception)) = raised else {
+                    panic!("the declared target must retain its caught exception");
+                };
+                assert_eq!(exception.class, expected);
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(exception.reason).unwrap(),
+                    erly_etf::Term::Atom(atom(reason))
+                );
+            }
+
             assert!(matches!(context.recv::<(Atom, u64)>().await,
                 Some(dreamvm_messaging::Delivery::Info((tag, 7))) if tag == atom("unread_import")));
             done.send(original).unwrap();
