@@ -1,9 +1,10 @@
 # Application-impact execution order
 
-The frozen input snapshot contains 476 unresolved findings across
-23 reports: 274 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
+The frozen input snapshot contains 506 unresolved findings across
+26 reports: 274 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
 through F0085, eighteen xtask findings through F0018, and six new Rustler
-shim findings through F0006. The complete IDs,
+shim findings through F0006. Incoming file, inet and pg reports add 8, 19 and 3
+findings respectively. The complete IDs,
 titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 Git retains previous rankings. Later arrivals remain in the active goal and
@@ -26,26 +27,39 @@ warm between assignments; do not create a new worktree for each finding.
 | 1 | dreamvm-sched | Scheduling, messages, receives and runtime continuations |
 | 2 | dreamvm-interp | Calls, construction, receives, guards and ETS |
 | 3 | dreamvm-process | Signals, owned sends, mailboxes and relationships |
-| 4 | dreamvm-jit-cranelift | Admitted native entry/resume in the CLI composition |
-| 5 | dreamvm-bif-traits | Shared result construction and boundary adaptation |
-| 6 | rustler | Shared Rustler callback container encode/decode; serde is optional |
-| 7 | dreamvm-nif-derive | Generated typed SDK encode operations at runtime |
-| 8 | dreamvm-nif | Native container encoding and decoding |
-| 9 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
-| 10 | dreamvm-bif-lists | Ordinary list APIs and spine work |
-| 11 | dreamvm-persistent-term | Shared cache/config reads and mutation |
-| 12 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
-| 13 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
-| 14 | dreamvm-bif-zstd | Optional compression payloads |
-| 15 | dreamvm-bif-asn1 | Protocol/certificate encoding |
-| 16 | dreamvm-bif-os-mon | Periodic host sampling |
-| 17 | dreamvm-ir | Module preparation and loading |
-| 18 | dreamvm-native-statepoint | Native planning and proof consumers |
-| 19 | dreamvm-boot-image | Build/envelope work; production activation detached |
-| 20 | dreamvm-acceptance | Load-driver and harness overhead within measurements |
-| 21 | dreamvm-test | Test VM construction and toolchain path setup |
-| 22 | xtask | Maintainer compilation, oracle and integrity commands |
-| 23 | dreamvm-bif-macro | Attribute expansion during compilation |
+| 4 | dreamvm-bif-inet | Process exit with sockets, packet payloads and socket observations |
+| 5 | dreamvm-jit-cranelift | Admitted native entry/resume in the CLI composition |
+| 6 | dreamvm-bif-traits | Shared result construction and boundary adaptation |
+| 7 | rustler | Shared Rustler callback container encode/decode; serde is optional |
+| 8 | dreamvm-nif-derive | Generated typed SDK encode operations at runtime |
+| 9 | dreamvm-nif | Native container encoding and decoding |
+| 10 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
+| 11 | dreamvm-bif-lists | Ordinary list APIs and spine work |
+| 12 | dreamvm-bif-file | Raw file reads/writes, directory replies and path ownership |
+| 13 | dreamvm-persistent-term | Shared cache/config reads and mutation |
+| 14 | dreamvm-bif-pg | Process group results and membership notifications |
+| 15 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
+| 16 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
+| 17 | dreamvm-bif-zstd | Optional compression payloads |
+| 18 | dreamvm-bif-asn1 | Protocol/certificate encoding |
+| 19 | dreamvm-bif-os-mon | Periodic host sampling |
+| 20 | dreamvm-ir | Module preparation and loading |
+| 21 | dreamvm-native-statepoint | Native planning and proof consumers |
+| 22 | dreamvm-boot-image | Build/envelope work; production activation detached |
+| 23 | dreamvm-acceptance | Load-driver and harness overhead within measurements |
+| 24 | dreamvm-test | Test VM construction and toolchain path setup |
+| 25 | xtask | Maintainer compilation, oracle and integrity commands |
+| 26 | dreamvm-bif-macro | Attribute expansion during compilation |
+
+Cross-report dispatch also considers individual amplification: inet F0008 joins
+these leading scheduler candidates before cold scheduler work. Every process
+exit currently visits all modern sockets, even for an unrelated PID. Qualify
+controller and noncontroller requestor cleanup, FIFO promotion and ownership
+transfer before selecting any association index. Measure its admission,
+churn and memory costs alongside many-socket unrelated-process exits. A high
+source operation count is a reason to investigate, not a measured gain.
+File long-line scans and uncached read copying lead their report; PG retained
+result duplication leads its smaller service-specific queue.
 
 New slot sender capture F0293 leads: every BEAM drive captures the complete
 HostOpSender before dequeue, even when no host effect runs. A private borrowed

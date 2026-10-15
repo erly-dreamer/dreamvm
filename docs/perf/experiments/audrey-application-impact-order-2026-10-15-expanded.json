@@ -1,14 +1,14 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "ff5e382aa7fbd1756b268a431644359402107316",
+  "base_source": "55e7c37237edbcbbd41f7e9829c2f30c26e16238",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 476,
+  "pending_findings": 506,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "d1a1cf209745acdd4bda32831c9c4913cbd34847d2d9a4411c53ba491fb81622",
+      "input_sha256": "b76be38f8cd8f360d1e608101914e5a61ecb0b737a8b54c3b0cdf712d5a9031e",
       "findings": [
         {
           "id": "F-0293",
@@ -1413,7 +1413,7 @@
       "report_rank": 2,
       "crate": "dreamvm-interp",
       "report": "performance-and-efficiency-dreamvm-interp-findings.md",
-      "input_sha256": "8be164a538cae07402647c1243730366c69159244bf17eea78ae66d8da1dabbf",
+      "input_sha256": "f4c37ac521133164fa017d8e4bf7d9c0252918ac51f52d38ded22e8b6f9aac01",
       "findings": [
         {
           "id": "F-0029",
@@ -1970,6 +1970,91 @@
       ]
     },
     {
+      "crate": "dreamvm-bif-inet",
+      "report": "performance-and-efficiency-dreamvm-bif-inet-findings.md",
+      "input_sha256": "c1c0f635747846ef7441cf3f28acc3399f097b471f1bcbfd3e7971b9fa04233d",
+      "findings": [
+        {
+          "id": "F-0008",
+          "title": "Every process exit walks and locks every modern socket twice"
+        },
+        {
+          "id": "F-0001",
+          "title": "Passive binary receive builders copy byte vectors they already own"
+        },
+        {
+          "id": "F-0005",
+          "title": "Scalar socket observations clone the entire shared socket-handle bundle"
+        },
+        {
+          "id": "F-0017",
+          "title": "Soft-only and empty getopts queries read every kernel option"
+        },
+        {
+          "id": "F-0002",
+          "title": "IP tuple construction allocates a temporary vector for four or eight fields"
+        },
+        {
+          "id": "F-0016",
+          "title": "A sendmmsg batch allocates a separate iovec buffer for every message"
+        },
+        {
+          "id": "F-0011",
+          "title": "Binary-only modern receives allocate and copy source addresses that are discarded"
+        },
+        {
+          "id": "F-0010",
+          "title": "Completed sendmmsg results retain all projected payloads while only lengths are needed"
+        },
+        {
+          "id": "F-0019",
+          "title": "Four-byte kernel option reads allocate temporary vectors"
+        },
+        {
+          "id": "F-0003",
+          "title": "Canceling one Resource monitor scans every monitored socket to prune one row"
+        },
+        {
+          "id": "F-0013",
+          "title": "Resolver list builders stage all scalar handles in temporary vectors"
+        },
+        {
+          "id": "F-0004",
+          "title": "Relaxed IPv4 parsing allocates a digit vector for each tightly bounded field"
+        },
+        {
+          "id": "F-0009",
+          "title": "Sendfile result resume allocates a replacement box instead of reusing its own box"
+        },
+        {
+          "id": "F-0006",
+          "title": "Successful raw SETOPTS eagerly allocates an error atom it never uses"
+        },
+        {
+          "id": "F-0018",
+          "title": "Raw getopts preparation grows its buffer exactly one 64-byte slice at a time"
+        },
+        {
+          "id": "F-0012",
+          "title": "Interface grouping duplicates every name for a temporary lookup key"
+        },
+        {
+          "id": "F-0014",
+          "title": "Interface ioctl results copy through an intermediate IfReq vector"
+        },
+        {
+          "id": "F-0015",
+          "title": "Interface ioctl buffer growth performs a linear number of repeated syscalls"
+        },
+        {
+          "id": "F-0007",
+          "title": "Resolver configuration parsing allocates a token vector for each line"
+        }
+      ],
+      "ranking_notes": "Ordinary process-exit cleanup first: unrelated socket population multiplies every exiting process. Preserve controller and noncontroller cancellation; association maintenance requires populated/churn measurements. Then payload copies, shared metadata and requested option syscalls, per-packet/batch and scalar option work. Resolver/configuration/interface tooling follows. Prospective, unqualified order.",
+      "report_rank": 4
+    },
+    {
       "crate": "dreamvm-jit-cranelift",
       "report": "performance-and-efficiency-dreamvm-jit-cranelift-findings.md",
       "findings": [
@@ -1992,10 +2077,10 @@
       ],
       "ranking_notes": "CLI Cargo.toml includes the backend and src/lib.rs configures runtime_native_code_service_factory; facade embedding alone has no production backend edge. Prioritize admitted default native entry/resume head lookup and cold-entry scratch over default-off scoped term execution and artifact compilation. Frequency is actual admitted native work, not every interpreted instruction.",
       "input_sha256": "12a35ee23e5b9eef54b9b834f6e1190c0081e9e55119a82505c9969a242b010e",
-      "report_rank": 4
+      "report_rank": 5
     },
     {
-      "report_rank": 5,
+      "report_rank": 6,
       "crate": "dreamvm-bif-traits",
       "report": "performance-and-efficiency-dreamvm-bif-traits-findings.md",
       "input_sha256": "d8c70682445a53b44e7f3aa0e153003d395c9496bfb85f09515edf774d8db96f",
@@ -2031,7 +2116,7 @@
       ]
     },
     {
-      "report_rank": 6,
+      "report_rank": 7,
       "crate": "rustler",
       "report": "performance-and-efficiency-rustler-findings.md",
       "findings": [
@@ -2095,10 +2180,10 @@
       ],
       "ranking_notes": "Generated code executes on typed SDK encode calls despite living in a macro crate. Per-key allocation and map pair ordering scale with field count. Cache changes require measurement; preserve field encoding/side-effect and error order rather than assuming changed evaluation order is unobservable.",
       "input_sha256": "f202156df49b9789ae0da82e40f3612c62836ee92d08629c572b2674f5230e1e",
-      "report_rank": 7
+      "report_rank": 8
     },
     {
-      "report_rank": 8,
+      "report_rank": 9,
       "crate": "dreamvm-nif",
       "report": "performance-and-efficiency-dreamvm-nif-findings.md",
       "input_sha256": "67afbb7f14b8a041f12844e6edf166ed72b1c26c4790b4dbeb83c5470b4e0664",
@@ -2123,7 +2208,7 @@
       ]
     },
     {
-      "report_rank": 9,
+      "report_rank": 10,
       "crate": "dreamvm-bif-maps",
       "report": "performance-and-efficiency-dreamvm-bif-maps-findings.md",
       "input_sha256": "e84d775a5e25c3613b1a27bae6c6d00f6642b4f608f09ba281725346e134ce03",
@@ -2155,7 +2240,7 @@
       ]
     },
     {
-      "report_rank": 10,
+      "report_rank": 11,
       "crate": "dreamvm-bif-lists",
       "report": "performance-and-efficiency-dreamvm-bif-lists-findings.md",
       "input_sha256": "911226677bb0793792d7c9f2dbe7a89adac92d17e5236df78974a66cfdf4b683",
@@ -2179,7 +2264,48 @@
       ]
     },
     {
-      "report_rank": 11,
+      "crate": "dreamvm-bif-file",
+      "report": "performance-and-efficiency-dreamvm-bif-file-findings.md",
+      "input_sha256": "3e91dc23a29d195a9311ddd887571fb1b8d6e5e34553c0c9bbec18dafb9a6a4e",
+      "findings": [
+        {
+          "id": "F-0002",
+          "title": "Long-line reads repeatedly scan the entire accumulated prefix"
+        },
+        {
+          "id": "F-0006",
+          "title": "Ordinary uncached reads copy the complete read block into a second vector"
+        },
+        {
+          "id": "F-0001",
+          "title": "File replies allocate arbitrary-precision integers for every filename character"
+        },
+        {
+          "id": "F-0004",
+          "title": "Incremental binary collection and long-line accumulation request exact growth for every chunk"
+        },
+        {
+          "id": "F-0008",
+          "title": "Retained directory return plans clone containers solely to call a consuming builder"
+        },
+        {
+          "id": "F-0003",
+          "title": "Completed Unix paths copy their owned byte buffer into a new allocation"
+        },
+        {
+          "id": "F-0005",
+          "title": "Positioned request parsing clones its descriptor before every yielding slice"
+        },
+        {
+          "id": "F-0007",
+          "title": "The offload crossover benchmark charges a full input clone only to offloaded work"
+        }
+      ],
+      "ranking_notes": "Raw long-line scanning and read payload copies precede reply scalar/container preparation and incremental growth, followed by path/descriptor ownership and opt-in crossover methodology. Preserve cancellation, refusal, unsigned scalar and cached read-ahead behavior.",
+      "report_rank": 12
+    },
+    {
+      "report_rank": 13,
       "crate": "dreamvm-persistent-term",
       "report": "performance-and-efficiency-dreamvm-persistent-term-findings.md",
       "input_sha256": "1cf6fefa286d3fce67cb02964d46527fb6b00ed7551a2c49611c80b0d51b7864",
@@ -2203,7 +2329,28 @@
       ]
     },
     {
-      "report_rank": 12,
+      "crate": "dreamvm-bif-pg",
+      "report": "performance-and-efficiency-dreamvm-bif-pg-findings.md",
+      "input_sha256": "b449e61d19f39c28b5d906e6979ac85c563485ec3536ff1b9180d32df2cb03a9",
+      "findings": [
+        {
+          "id": "F-0003",
+          "title": "Published-result retries retain an obsolete ETF tree beside its compiled recipe"
+        },
+        {
+          "id": "F-0002",
+          "title": "Notification admission stages every received batch through a disposable vector"
+        },
+        {
+          "id": "F-0001",
+          "title": "Every ordinary PG result allocates an unused ok atom"
+        }
+      ],
+      "ranking_notes": "Retained result duplication across refusal precedes nonempty notification staging and bounded result atom allocation. Preserve single host-side execution and demonitor/FIFO authority.",
+      "report_rank": 14
+    },
+    {
+      "report_rank": 15,
       "crate": "dreamvm-bif-crypto",
       "report": "performance-and-efficiency-dreamvm-bif-crypto-findings.md",
       "input_sha256": "e7b4d8a5965ab7502aaf2929930235f1516b49af710ae5038f444e9ba2f29c1e",
@@ -2253,7 +2400,7 @@
       ]
     },
     {
-      "report_rank": 13,
+      "report_rank": 16,
       "crate": "dreamvm-bif-jiffy",
       "report": "performance-and-efficiency-dreamvm-bif-jiffy-findings.md",
       "input_sha256": "3b0036e3e61fddbc999a322575a78496de2d4a18c3da280e8844533abfcb36c6",
@@ -2297,7 +2444,7 @@
       ]
     },
     {
-      "report_rank": 14,
+      "report_rank": 17,
       "crate": "dreamvm-bif-zstd",
       "report": "performance-and-efficiency-dreamvm-bif-zstd-findings.md",
       "input_sha256": "5ddcace7e33aca0f1e355ab7d3979992a2f177ddff4f6249f952a1f4e7c542bc",
@@ -2317,7 +2464,7 @@
       ]
     },
     {
-      "report_rank": 15,
+      "report_rank": 18,
       "crate": "dreamvm-bif-asn1",
       "report": "performance-and-efficiency-dreamvm-bif-asn1-findings.md",
       "input_sha256": "bc5eab613b4add3480424dee00770977e8783ab2d03c385e081ba8158dc6f6e5",
@@ -2341,7 +2488,7 @@
       ]
     },
     {
-      "report_rank": 16,
+      "report_rank": 19,
       "crate": "dreamvm-bif-os-mon",
       "report": "performance-and-efficiency-dreamvm-bif-os-mon-findings.md",
       "input_sha256": "e3d0df76b0f89a638d310019ba966edf01c1d6dfa803298b44d9eab3b2b0b32c",
@@ -2371,7 +2518,7 @@
       ]
     },
     {
-      "report_rank": 17,
+      "report_rank": 20,
       "crate": "dreamvm-ir",
       "report": "performance-and-efficiency-dreamvm-ir-findings.md",
       "input_sha256": "d9d330125a5fabc80e14adafb12432bea81fa550afe5bec2044a31710abcf558",
@@ -2403,7 +2550,7 @@
       ]
     },
     {
-      "report_rank": 18,
+      "report_rank": 21,
       "crate": "dreamvm-native-statepoint",
       "report": "performance-and-efficiency-dreamvm-native-statepoint-findings.md",
       "input_sha256": "004ec5094aafb5094dd59e227b8ed2656e68995ef1a1e01ce23515fe86228abd",
@@ -2439,7 +2586,7 @@
       ]
     },
     {
-      "report_rank": 19,
+      "report_rank": 22,
       "crate": "dreamvm-boot-image",
       "report": "performance-and-efficiency-dreamvm-boot-image-findings.md",
       "input_sha256": "46d903121ccb9e480cfa8059599be6d44ce14c5e1adf0d06f0c121a79fe78390",
@@ -2469,7 +2616,7 @@
       ],
       "ranking_notes": "Per-frame TLS writes are load-driver/harness work included in benchmark latency, not work inside a running DREAM service. Test actual TLS record/flush behavior before treating two write calls as two transport operations.",
       "input_sha256": "7393ff44553b79b12f9659e892d736ee59303f7894d8fd3cf5d4800a1d3fdfd7",
-      "report_rank": 20
+      "report_rank": 23
     },
     {
       "crate": "dreamvm-test",
@@ -2482,7 +2629,7 @@
       ],
       "ranking_notes": "Test VM setup rescans toolchain library roots. Preserve separate invalid-OTP/invalid-Elixir diagnostics; a nonempty combined path alone does not prove both original roots valid.",
       "input_sha256": "12b9ada569c51634a8d9b8e3d35fcd12b8578b37ad2deccdfdf9c0d7a71989cc",
-      "report_rank": 21
+      "report_rank": 24
     },
     {
       "crate": "xtask",
@@ -2563,7 +2710,7 @@
       ],
       "ranking_notes": "Maintainer tools only. Repeated C/Erlang compiles and VM launches precede population-scaled archive/corpus work and small repeated reads/formatting. Batching must preserve fixture/scope isolation and error attribution; caching must track all toolchain/source inputs. No full sweep is authorized for this task.",
       "input_sha256": "a37171f92573456c765245a9960690acafdd3e61562a08450a75c336119f404c",
-      "report_rank": 22
+      "report_rank": 25
     },
     {
       "crate": "dreamvm-bif-macro",
@@ -2576,10 +2723,36 @@
       ],
       "ranking_notes": "Expansion-time repeated identifier formatting; no generated runtime cost is alleged. Cold but included.",
       "input_sha256": "32c87a0014b2fce2bed7f2ea8adee4a6e088cd4edd7396c5af8d4c834277b335",
-      "report_rank": 23
+      "report_rank": 26
     }
   ],
-  "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign.",
-  "previous_snapshot_sha256": "bc98cb1926dff20b445a2d6b41f94a0299178d7621cf52064ece5d8c4806884d",
-  "input_snapshot_captured_utc": "2026-10-15T09:16:27.806985+00:00"
+  "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign. Incoming file F0001\u2013F0008, inet F0001\u2013F0019 and pg F0001\u2013F0003 captured; numerical source-coordinate refreshes in existing scheduler/interpreter evidence preserve ID/title/order.",
+  "previous_snapshot_sha256": "ab93a61e171e15aa66d5d367c2e99924975388a2b2fc9762331eb4531da818a3",
+  "input_snapshot_captured_utc": "2026-10-15T10:12:51.100100+00:00",
+  "cross_report_dispatch": [
+    {
+      "crate": "dreamvm-sched",
+      "id": "F-0293"
+    },
+    {
+      "crate": "dreamvm-sched",
+      "id": "F-0274"
+    },
+    {
+      "crate": "dreamvm-sched",
+      "id": "F-0248"
+    },
+    {
+      "crate": "dreamvm-bif-inet",
+      "id": "F-0008"
+    },
+    {
+      "crate": "dreamvm-sched",
+      "id": "F-0292"
+    },
+    {
+      "crate": "dreamvm-sched",
+      "id": "F-0304"
+    }
+  ]
 }
