@@ -90,3 +90,17 @@ counts, requested bytes and simultaneous peaks. Functional private-source
 qualification includes original resource/refusal laws and the real pinned-OTP
 64/65-element/late-badarg differential; canonical-cutover validation is recorded
 separately from this measured pair.
+
+The canonical cutover removes both experimental feature gates and the old
+append producer/consumer. Its separate qualification passed all 393 owning
+library tests (14 existing ignored workloads), seven doctests, owning all-target
+Clippy, both actual scheduler Buffer/Query destination-refusal laws, and the
+required pinned-OTP buffer differential (one pass, zero skips). A fresh ordinary
+release build passed all eighteen reduced semantic replays, matching the
+measured candidate's exact environments and digests, including the shared-home
+receipts. No new performance comparison is inferred from those replays.
+Source/profile/fixture/runtime bindings and the selected ELF are preserved in
+`/home/dhedlund/dream-slot-4-disk/perf/prim-buffer-canonical-de6a41553-2026-10-15`;
+functional command logs are in the same target's `tmp/prim-buffer-canonical-controls`.
+The selected ELF SHA256 is
+`79eb1c20cf25dd662f824fbe5a88458d44c17d9c455b5c0fb0658eaeaf7d15bd`.
