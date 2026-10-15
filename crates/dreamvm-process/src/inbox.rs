@@ -14543,7 +14543,16 @@ impl Inbox {
     ) -> Result<Vec<SelectedQueuedExitRelationship>, std::collections::TryReserveError> {
         let count = self
             .signal_iter()
-            .filter(|signal| SelectedQueuedExitRelationship::from_signal(signal).is_some())
+            .filter(|signal| {
+                matches!(
+                    signal,
+                    Signal::Link { .. }
+                        | Signal::Unlink { .. }
+                        | Signal::UnlinkAck { .. }
+                        | Signal::Monitor { .. }
+                        | Signal::Demonitor { .. }
+                )
+            })
             .count();
         let mut prepared = Vec::new();
         prepared.try_reserve_exact(count)?;
@@ -14560,7 +14569,7 @@ impl Inbox {
     ) -> Result<Vec<SelectedQueuedExitSystemTask>, std::collections::TryReserveError> {
         let count = self
             .signal_iter()
-            .filter(|signal| SelectedQueuedExitSystemTask::from_signal(signal).is_some())
+            .filter(|signal| matches!(signal, Signal::SystemTask { .. }))
             .count();
         let mut prepared = Vec::new();
         prepared.try_reserve_exact(count)?;
