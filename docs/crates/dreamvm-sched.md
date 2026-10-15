@@ -102,11 +102,13 @@ continues to name the Fiber parent. Native-only composition returns typed
 Unavailable without loading BEAM support. The boot bank's existing storage
 cost remains separate unfinished work.
 
-System-monitor events borrow the current-home host-effect sender already
-captured by the original active resident drive. Emission activates the
-original ingress flag before enqueue. Ordinary slots construct no second
-sender for an event that may never occur; monitor policies and recipient
-selection retain their existing fresh checks.
+BEAM drive entry retains the exact PID-directory snapshot and borrows its
+home's host-effect wiring. A scope-local cell materializes the original checked
+sender only for an actual Port, ETS or monitor consumer. Subsequent consumers
+borrow that same sender; empty and computation-only drives construct none.
+No sender survives beyond its original scope unless an actual queued effect
+requires an owned capture. Monitor emission activates the original ingress
+flag before enqueue; policies and recipient selection retain their fresh checks.
 
 The private selected-native lease exposes the original VM code/policy epoch
 as a data snapshot for lexical scalar call projections. It grants no binding

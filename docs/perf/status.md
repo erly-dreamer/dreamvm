@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [scheduler host-sender capture](runs/sched-host-op-capture-2026-10-15.md)
+reduces ordinary empty-drive component CPU 75.880% with one owner and 64.927%
+with four sibling owners. Compute and real-effect CPU ranges overlap; no
+application-throughput improvement is established. The active scope grows
+56 bytes and ordinary ELF sections grow 4128 bytes. First actual use adds one
+directory Arc retain/release pair; process RSS ranges overlap.
+
 The [current-runtime campaign](runs/c1-c3-current-runtime-2026-10-09.md) and
 [broader campaign](runs/c1-c3-broader-runtime-2026-10-11.md) describe their frozen
 ordinary and experimental products. Their early large regressions are not
