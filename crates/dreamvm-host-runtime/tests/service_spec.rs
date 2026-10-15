@@ -180,11 +180,29 @@ fn assert_init_reason(error: SpawnError, expected: &InitReason) {
 }
 
 #[cfg(feature = "beam")]
+fn admit_service_startup_atoms(scheduler: &Scheduler) {
+    // Service admission installs proc_lib diagnostic metadata before running
+    // init. Leave the atom-cap refusal for the request or reply under test.
+    for name in [
+        "$ancestors",
+        "$initial_call",
+        "dreamvm_native",
+        "gen_server",
+    ] {
+        scheduler
+            .atom_table()
+            .intern(name)
+            .expect("admit service startup metadata before exhausting atom capacity");
+    }
+}
+
+#[cfg(feature = "beam")]
 #[test]
 fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
     const CAP: u32 = 5_000;
     let scheduler =
         Scheduler::new(AtomTable::new(CAP), BifTable::new()).expect("qualified test VM clock");
+    admit_service_startup_atoms(&scheduler);
     scheduler
         .atom_table()
         .intern("generation")
@@ -221,6 +239,7 @@ fn raw_unadmitted_request_atom_rejects_caller_without_stopping_service() {
     const CAP: u32 = 5_000;
     let scheduler =
         Scheduler::new(AtomTable::new(CAP), BifTable::new()).expect("qualified test VM clock");
+    admit_service_startup_atoms(&scheduler);
     let mut suffix = 0u32;
     while scheduler.atom_table().len() < CAP - 1 {
         scheduler
