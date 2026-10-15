@@ -106892,6 +106892,9 @@ mod tests {
             kernel.drain_selected_resident_staging(&pid, None),
             ResidentStagedDrainOutcome::IntrospectBoundary { .. }
         ));
+        // The staging boundary installs the boxed signal. Its selected
+        // system-service pass admits that signal into the cold request.
+        assert!(kernel.drain_native_process_signals_with_service(&pid, true, None, None, None));
         assert!(
             !kernel
                 .with_resident(&pid, dreamvm_process::Process::has_pending_signals)
