@@ -19,7 +19,7 @@ use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
 use crate::error::DisasmError;
-use crate::types::BeamType;
+use crate::types::{BeamType, TypeTable};
 
 /// One decoded BEAM operand.
 ///
@@ -204,7 +204,7 @@ pub(crate) struct Cursor<'a> {
     pos: usize,
     atoms: &'a [Atom],
     literals: &'a [Term],
-    types: &'a [BeamType],
+    types: TypeTable<'a>,
 }
 
 impl<'a> Cursor<'a> {
@@ -212,7 +212,7 @@ impl<'a> Cursor<'a> {
         bytes: &'a [u8],
         atoms: &'a [Atom],
         literals: &'a [Term],
-        types: &'a [BeamType],
+        types: TypeTable<'a>,
     ) -> Self {
         Cursor {
             bytes,
@@ -369,8 +369,7 @@ impl<'a> Cursor<'a> {
                 let type_index = narrow_u32(raw, "type-table index", start)?;
                 let typ = self
                     .types
-                    .get(type_index as usize)
-                    .cloned()
+                    .get(type_index)
                     .ok_or(DisasmError::TypeIndexOutOfRange { index: type_index })?;
                 Ok(Operand::TypedReg {
                     reg: Box::new(reg),
@@ -692,7 +691,7 @@ mod tests {
     use std::str::FromStr;
 
     fn cursor<'a>(bytes: &'a [u8], atoms: &'a [Atom], lits: &'a [Term]) -> Cursor<'a> {
-        Cursor::new(bytes, atoms, lits, &[])
+        Cursor::new(bytes, atoms, lits, TypeTable::Checked(&[]))
     }
 
     fn integer_type() -> BeamType {
@@ -984,7 +983,7 @@ mod tests {
         let b0 = 0b0101_0_111;
         let bytes = [b0, tag4(3, 0), tag4(0, 0)];
         let types = vec![integer_type()];
-        let mut c = Cursor::new(&bytes, &[], &[], &types);
+        let mut c = Cursor::new(&bytes, &[], &[], TypeTable::Checked(&types));
         assert_eq!(
             c.decode_operand().unwrap(),
             Operand::TypedReg {
@@ -1003,6 +1002,29 @@ mod tests {
         assert!(matches!(
             c.decode_operand(),
             Err(DisasmError::TypeIndexOutOfRange { index: 0 })
+        ));
+    }
+
+    #[test]
+    fn executable_type_fallback_preserves_raw_index_without_table_lookup() {
+        let bytes = [0b0101_0_111, tag4(3, 0), tag4(0, 15)];
+        let mut cursor = Cursor::new(&bytes, &[], &[], TypeTable::Any);
+        let Operand::TypedReg {
+            reg,
+            type_index,
+            typ,
+        } = cursor.decode_operand().expect("fallback typed register")
+        else {
+            panic!("typed register")
+        };
+        assert_eq!(*reg, Operand::XReg(0));
+        assert_eq!(type_index, 15);
+        assert_eq!(typ.kinds.len(), 13);
+        assert!(typ.numeric_range.is_none());
+        let mut checked = Cursor::new(&bytes, &[], &[], TypeTable::Checked(&[]));
+        assert!(matches!(
+            checked.decode_operand(),
+            Err(DisasmError::TypeIndexOutOfRange { index: 15 })
         ));
     }
 

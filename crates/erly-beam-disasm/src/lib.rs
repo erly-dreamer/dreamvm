@@ -62,6 +62,11 @@
 //!
 //! ## Main entry points
 //!
+//! Executable loaders use [`ParsedBeam::parse_executable`] and lend decoded
+//! sibling tables to [`disassemble_executable`]. It honors executable header,
+//! table and source-location semantics while the tooling API remains unchanged.
+//!
+
 //! - [`disassemble`] - decode a parsed module's `Code` chunk into a
 //!   [`Disassembly`].
 //! - [`Disassembly`] - the top-level result: the module atom, sub-header
@@ -108,7 +113,10 @@ mod operand;
 mod resolve;
 mod types;
 
-pub use decode::{Disassembly, Function, Instruction, SourceLocation, disassemble};
+pub use decode::{
+    Disassembly, ExecutableTables, Function, Instruction, SourceLocation, disassemble,
+    disassemble_executable,
+};
 pub use error::DisasmError;
 // `DisasmError::MalformedCompileInfo` carries a `TermDescription` in a
 // public field, so consumers pattern-matching the variant can name the
@@ -119,7 +127,7 @@ pub use error::DisasmError;
 // `Operand::Literal` carries `Term`, and `Disassembly::module` is an
 // `Atom`. `LiteralIndex` is defined by this crate because it names a
 // compact-term reference into the BEAM module's `LitT` table.
-pub use erly_beam_format::{BeamError, ParsedBeam};
+pub use erly_beam_format::{BeamError, Import, LineTable, ParsedBeam};
 pub use erly_etf::{BigInt, Term, TermDescription};
 pub use erly_symbols::Atom;
 pub use opcodes::Opcode;

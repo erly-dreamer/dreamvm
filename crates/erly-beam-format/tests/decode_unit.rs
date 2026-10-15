@@ -2130,3 +2130,85 @@ fn parse_encode_round_trip() {
         "encode() should reproduce the original bytes byte-for-byte"
     );
 }
+
+#[test]
+fn executable_index_selects_final_chunks_before_atom_decoding() {
+    let original = ParsedBeam::parse(include_bytes!("fixtures/otp29_md5_chunks.beam"))
+        .expect("real OTP fixture");
+    let mut chunks = original.to_chunks();
+    let atoms = chunks
+        .iter_mut()
+        .find(|chunk| &chunk.id == b"AtU8")
+        .expect("modern compiler atoms");
+    let selected_atoms = std::mem::replace(&mut atoms.data, vec![0]);
+    chunks.push(erly_beam_format::Chunk {
+        id: *b"AtU8",
+        data: selected_atoms,
+    });
+    chunks.push(erly_beam_format::Chunk {
+        id: *b"Atom",
+        data: b"ignored obsolete table".to_vec(),
+    });
+    chunks.retain(|chunk| &chunk.id != b"StrT");
+    let refs: Vec<_> = chunks
+        .iter()
+        .map(|chunk| (&chunk.id, chunk.data.as_slice()))
+        .collect();
+    let bytes = build_beam(&refs);
+    assert!(matches!(
+        ParsedBeam::parse(&bytes),
+        Err(BeamError::AtomTableMalformed)
+    ));
+    let executable =
+        ParsedBeam::parse_executable(&bytes).expect("final modern table and absent unused strings");
+    assert_eq!(executable.atoms(), original.atoms());
+    assert_eq!(executable.atom_encoding(), AtomEncoding::Utf8);
+    assert!(executable.chunk(b"Atom").is_none());
+    assert!(executable.chunk(b"StrT").is_none());
+    assert_eq!(executable.module_md5(), original.module_md5());
+}
+
+#[test]
+fn executable_empty_optional_chunks_override_earlier_payloads() {
+    let original = ParsedBeam::parse(include_bytes!("fixtures/otp29_md5_chunks.beam"))
+        .expect("real OTP fixture");
+    let mut chunks = original.to_chunks();
+    for id in [
+        *b"Attr", *b"CInf", *b"Line", *b"LocT", *b"FunT", *b"LitT", *b"Recs", *b"Type",
+    ] {
+        chunks.push(erly_beam_format::Chunk {
+            id,
+            data: Vec::new(),
+        });
+    }
+    let refs: Vec<_> = chunks
+        .iter()
+        .map(|chunk| (&chunk.id, chunk.data.as_slice()))
+        .collect();
+    let bytes = build_beam(&refs);
+    let tooling = ParsedBeam::parse(&bytes).expect("tooling index");
+    assert!(
+        tooling
+            .compile_info()
+            .expect("original compile info")
+            .is_ok()
+    );
+    let executable = ParsedBeam::parse_executable(&bytes).expect("executable index");
+    for id in [
+        b"Attr", b"CInf", b"Line", b"LocT", b"FunT", b"LitT", b"Recs", b"Type",
+    ] {
+        assert!(
+            executable.chunk(id).is_none(),
+            "empty selected chunk {id:?}"
+        );
+    }
+}
+
+#[test]
+fn executable_form_rejects_unsigned_high_bit_size() {
+    let mut bytes = minimal_valid_beam();
+    bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(
+        matches!(ParsedBeam::parse_executable(&bytes), Err(BeamError::BadFormSize { declared, .. }) if declared == u32::MAX as usize)
+    );
+}

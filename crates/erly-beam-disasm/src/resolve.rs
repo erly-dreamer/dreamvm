@@ -22,10 +22,9 @@ pub(crate) struct FunctionTable<'a> {
     pub(crate) strt: &'a [u8],
     pub(crate) lambdas: &'a [Lambda],
     pub(crate) lines: Option<&'a LineTable>,
-    /// The module's own source path, from the `CInf` chunk's `source`
-    /// key. Used to name [`LineFile::Source`] entries (wire index 0),
-    /// which the `Line` chunk itself cannot name. `None` when `CInf` is
-    /// absent or carries no `source`.
+    /// The implicit filename for [`LineFile::Source`] entries (wire index 0).
+    /// Tooling uses the CInf source projection or an empty string; executable
+    /// decoding uses ERTS's module name plus `.erl`.
     pub(crate) source: &'a Arc<str>,
     pub(crate) line_files: &'a [Arc<str>],
 }
@@ -291,8 +290,8 @@ fn upgrade_lambda(
 /// Resolve a `line` index against the `Line` table. Index 0 is the
 /// "no location" sentinel; otherwise `entries[index - 1]` gives the
 /// entry (mirroring `array:get(Index-1, Array)`). The entry's file is
-/// either the module's own source ([`LineFile::Source`], named via the
-/// `CInf` `source` we were handed) or a [`LineFile::Named`] index into
+/// either the implicit source ([`LineFile::Source`], the tooling CInf source
+/// or executable module name plus `.erl`) or a [`LineFile::Named`] index into
 /// the `Line` chunk's own `files`. If the source name is unavailable
 /// for a `Source` entry, the line number is still returned with an
 /// empty file string rather than dropping the location.

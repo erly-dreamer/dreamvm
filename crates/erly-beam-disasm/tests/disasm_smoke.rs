@@ -275,3 +275,171 @@ fn source_location_file_survives_non_ascii_codepoints() {
         .expect("fixture has line locations");
     assert_eq!(location.file.as_ref(), PATH);
 }
+
+fn executable_disassembly(
+    beam: &ParsedBeam,
+) -> Result<erly_beam_disasm::Disassembly, erly_beam_disasm::DisasmError> {
+    let imports = beam.imports().expect("selected imports");
+    let literals = beam
+        .literals()
+        .transpose()
+        .expect("selected literals")
+        .unwrap_or_default();
+    let lines = beam.lines().transpose().expect("selected lines");
+    erly_beam_disasm::disassemble_executable(
+        beam,
+        erly_beam_disasm::ExecutableTables {
+            imports: &imports,
+            literals: &literals,
+            lines: lines.as_ref(),
+        },
+    )
+}
+
+#[test]
+fn executable_metadata_and_header_are_separate_from_tooling() {
+    let original = ParsedBeam::parse(CORPUS_CORE).expect("real compiler fixture");
+    let expected = executable_disassembly(&original).expect("executable baseline");
+    let mut chunks = original.to_chunks();
+    chunks
+        .iter_mut()
+        .find(|chunk| &chunk.id == b"CInf")
+        .expect("compile metadata")
+        .data = b"\x83\x77\x08metadata".to_vec();
+    let bytes = erly_beam_format::encode_chunks(&chunks).expect("fixture metadata mutation");
+    let executable = ParsedBeam::parse_executable(&bytes).expect("executable index");
+    assert!(matches!(
+        disassemble(&executable),
+        Err(erly_beam_disasm::DisasmError::MalformedCompileInfo { .. })
+    ));
+    let decoded =
+        executable_disassembly(&executable).expect("arbitrary compile term is reflection data");
+    assert_eq!(decoded.functions, expected.functions);
+    assert!(
+        decoded
+            .functions
+            .iter()
+            .flat_map(|function| &function.instructions)
+            .filter_map(|instruction| instruction.location.as_ref())
+            .all(|location| location.file.as_ref() == "disasm_corpus_core.erl")
+    );
+    let mut chunks = original.to_chunks();
+    let code = &mut chunks
+        .iter_mut()
+        .find(|chunk| &chunk.id == b"Code")
+        .expect("compiler Code")
+        .data;
+    code[..4].copy_from_slice(&20_u32.to_be_bytes());
+    code.splice(20..20, [0; 4]);
+    let bytes = erly_beam_format::encode_chunks(&chunks).expect("extended real Code header");
+    let executable = ParsedBeam::parse_executable(&bytes).expect("executable index");
+    assert!(matches!(
+        disassemble(&executable),
+        Err(erly_beam_disasm::DisasmError::UnknownOpcode { num: 0, .. })
+    ));
+    assert_eq!(
+        executable_disassembly(&executable)
+            .expect("declared executable header")
+            .functions,
+        expected.functions
+    );
+    for size in [0_u32, 12, u32::MAX] {
+        let mut chunks = original.to_chunks();
+        chunks
+            .iter_mut()
+            .find(|chunk| &chunk.id == b"Code")
+            .expect("compiler Code")
+            .data[..4]
+            .copy_from_slice(&size.to_be_bytes());
+        let bytes = erly_beam_format::encode_chunks(&chunks).expect("invalid declared header");
+        let executable = ParsedBeam::parse_executable(&bytes).expect("structural index");
+        assert!(matches!(
+            executable_disassembly(&executable),
+            Err(erly_beam_disasm::DisasmError::InvalidCodeHeaderSize { .. })
+        ));
+    }
+}
+
+#[test]
+fn executable_ignored_types_do_not_relax_other_table_references() {
+    let original = ParsedBeam::parse(CORPUS_CORE).expect("real compiler fixture");
+    for version in [2_u32, 5] {
+        let mut chunks = original.to_chunks();
+        chunks.retain(|chunk| &chunk.id != b"Type");
+        chunks.push(erly_beam_format::Chunk {
+            id: *b"Type",
+            data: version.to_be_bytes().to_vec(),
+        });
+        let bytes = erly_beam_format::encode_chunks(&chunks).expect("ignored Type body");
+        let executable = ParsedBeam::parse_executable(&bytes).expect("structural index");
+        let decoded = executable_disassembly(&executable).expect("ignored types use any fallback");
+        assert_eq!(decoded.type_chunk_version, Some(version));
+        assert_eq!(
+            decoded.functions.len(),
+            disassemble(&original)
+                .expect("tooling baseline")
+                .functions
+                .len()
+        );
+        assert!(
+            disassemble(&executable).is_err(),
+            "tooling version validation stays strict"
+        );
+    }
+    let mut chunks = original.to_chunks();
+    chunks
+        .iter_mut()
+        .find(|chunk| &chunk.id == b"Type")
+        .expect("compiler Type")
+        .data = 4_u32.to_be_bytes().to_vec();
+    let bytes = erly_beam_format::encode_chunks(&chunks).expect("malformed supported Type");
+    let executable = ParsedBeam::parse_executable(&bytes).expect("structural index");
+    assert!(matches!(
+        executable_disassembly(&executable),
+        Err(erly_beam_disasm::DisasmError::MalformedTypeChunk { .. })
+    ));
+
+    for id in [*b"LitT", *b"FunT", *b"StrT", *b"ImpT"] {
+        let mut chunks = original.to_chunks();
+        let entry = chunks
+            .iter_mut()
+            .find(|chunk| chunk.id == id)
+            .expect("referenced compiler table");
+        entry.data = if &id == b"ImpT" {
+            0_u32.to_be_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        chunks
+            .iter_mut()
+            .find(|chunk| &chunk.id == b"Type")
+            .expect("compiler Type")
+            .data = 5_u32.to_be_bytes().to_vec();
+        let bytes = erly_beam_format::encode_chunks(&chunks).expect("missing referenced contents");
+        let executable = ParsedBeam::parse_executable(&bytes).expect("structural index");
+        let error = executable_disassembly(&executable)
+            .expect_err("ignored types cannot hide missing referenced tables");
+        assert!(
+            match &id {
+                b"LitT" => matches!(
+                    error,
+                    erly_beam_disasm::DisasmError::LiteralIndexOutOfRange { .. }
+                ),
+                b"FunT" => matches!(
+                    error,
+                    erly_beam_disasm::DisasmError::LambdaIndexOutOfRange { .. }
+                ),
+                b"StrT" => matches!(
+                    error,
+                    erly_beam_disasm::DisasmError::StringRangeOutOfRange { .. }
+                ),
+                b"ImpT" => matches!(
+                    error,
+                    erly_beam_disasm::DisasmError::ImportIndexOutOfRange { .. }
+                ),
+                _ => unreachable!(),
+            },
+            "unexpected reference refusal: {error:?}"
+        );
+    }
+}

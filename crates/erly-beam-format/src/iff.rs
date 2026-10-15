@@ -141,6 +141,81 @@ impl BeamChunk for Chunk {
     }
 }
 
+// The tooling and executable entries share the byte-level container walk.
+fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk<'_>>, BeamError> {
+    // --- 1. Header validation ------------------------------------------
+    if bytes.len() < 12 {
+        return Err(BeamError::Truncated {
+            offset: 0,
+            needed: 12 - bytes.len(),
+        });
+    }
+    if &bytes[0..4] != b"FOR1" || &bytes[8..12] != b"BEAM" {
+        return Err(BeamError::InvalidMagic);
+    }
+
+    // --- 2. Form size check --------------------------------------------
+    let declared = be_u32(bytes, 4) as usize;
+    // IFF convention: declared size covers everything after the FOR1+size
+    // pair (i.e. starting from the BEAM tag), so total form occupies
+    // bytes[0..8+declared].
+    let total_expected = 8usize.checked_add(declared).ok_or(BeamError::BadFormSize {
+        declared,
+        actual: bytes.len(),
+    })?;
+    if total_expected > bytes.len() {
+        return Err(BeamError::BadFormSize {
+            declared,
+            actual: bytes.len(),
+        });
+    }
+    // Trailing bytes past form end are silently ignored.
+    let form_end = total_expected;
+
+    // --- 3. Chunk walk -------------------------------------------------
+    let mut chunks: Vec<RawChunk<'_>> = Vec::new();
+    let mut pos = 12usize;
+
+    while pos < form_end {
+        let remaining = form_end - pos;
+        if remaining < 8 {
+            return Err(BeamError::Truncated {
+                offset: pos,
+                needed: 8 - remaining,
+            });
+        }
+
+        // Validate 4-byte ASCII chunk id.
+        let id: ChunkId = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        for &b in &id {
+            if !(b' '..=b'~').contains(&b) {
+                return Err(BeamError::NonAsciiChunkId { offset: pos });
+            }
+        }
+
+        let size = be_u32(bytes, pos + 4) as usize;
+        let data_start = pos + 8;
+
+        // Overflow-safe check that the chunk data fits inside the form.
+        // `actual` = bytes from data_start to form_end, i.e. how many
+        // bytes were actually available for the chunk payload. Matches
+        // OTP `beam_lib:chunk_too_big/4`'s `Len` field.
+        let data_end = chunk_data_end(id, pos, data_start, size, form_end)?;
+
+        chunks.push(RawChunk {
+            id,
+            data: &bytes[data_start..data_end],
+        });
+
+        // Advance past payload plus 4-byte alignment pad. Computing
+        // `pad` from `data_end`'s already-validated slot avoids
+        // naked arithmetic on the user-supplied `size`.
+        let pad = (4 - (size % 4)) % 4;
+        pos = data_end + pad;
+    }
+    Ok(chunks)
+}
+
 impl<'a> ParsedBeam<'a> {
     /// Parse a BEAM IFF form from raw bytes.
     ///
@@ -149,76 +224,7 @@ impl<'a> ParsedBeam<'a> {
     /// [`BeamError`] (bad magic, truncation, oversized chunks,
     /// atom-table corruption, missing mandatory chunks).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, BeamError> {
-        // --- 1. Header validation ------------------------------------------
-        if bytes.len() < 12 {
-            return Err(BeamError::Truncated {
-                offset: 0,
-                needed: 12 - bytes.len(),
-            });
-        }
-        if &bytes[0..4] != b"FOR1" || &bytes[8..12] != b"BEAM" {
-            return Err(BeamError::InvalidMagic);
-        }
-
-        // --- 2. Form size check --------------------------------------------
-        let declared = be_u32(bytes, 4) as usize;
-        // IFF convention: declared size covers everything after the FOR1+size
-        // pair (i.e. starting from the BEAM tag), so total form occupies
-        // bytes[0..8+declared].
-        let total_expected = 8usize.checked_add(declared).ok_or(BeamError::BadFormSize {
-            declared,
-            actual: bytes.len(),
-        })?;
-        if total_expected > bytes.len() {
-            return Err(BeamError::BadFormSize {
-                declared,
-                actual: bytes.len(),
-            });
-        }
-        // Trailing bytes past form end are silently ignored.
-        let form_end = total_expected;
-
-        // --- 3. Chunk walk -------------------------------------------------
-        let mut chunks: Vec<RawChunk<'a>> = Vec::new();
-        let mut pos = 12usize;
-
-        while pos < form_end {
-            let remaining = form_end - pos;
-            if remaining < 8 {
-                return Err(BeamError::Truncated {
-                    offset: pos,
-                    needed: 8 - remaining,
-                });
-            }
-
-            // Validate 4-byte ASCII chunk id.
-            let id: ChunkId = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-            for &b in &id {
-                if !(b' '..=b'~').contains(&b) {
-                    return Err(BeamError::NonAsciiChunkId { offset: pos });
-                }
-            }
-
-            let size = be_u32(bytes, pos + 4) as usize;
-            let data_start = pos + 8;
-
-            // Overflow-safe check that the chunk data fits inside the form.
-            // `actual` = bytes from data_start to form_end, i.e. how many
-            // bytes were actually available for the chunk payload. Matches
-            // OTP `beam_lib:chunk_too_big/4`'s `Len` field.
-            let data_end = chunk_data_end(id, pos, data_start, size, form_end)?;
-
-            chunks.push(RawChunk {
-                id,
-                data: &bytes[data_start..data_end],
-            });
-
-            // Advance past payload plus 4-byte alignment pad. Computing
-            // `pad` from `data_end`'s already-validated slot avoids
-            // naked arithmetic on the user-supplied `size`.
-            let pad = (4 - (size % 4)) % 4;
-            pos = data_end + pad;
-        }
+        let chunks = parse_chunks(bytes)?;
 
         // --- 4. Atom table decode ------------------------------------------
         let (atoms, atom_encoding) = decode_atom_table(&chunks)?;
@@ -231,6 +237,63 @@ impl<'a> ParsedBeam<'a> {
         }
 
         Ok(ParsedBeam {
+            chunks,
+            atoms,
+            atom_encoding,
+        })
+    }
+
+    /// Parse the chunk index used by executable admission.
+    ///
+    /// Selects final chunk occurrences before decoding atoms, treats empty
+    /// optional tables as absent, and permits an absent string table. A modern
+    /// atom table supersedes an obsolete table, including for module MD5.
+    /// Without modern atoms, [`Self::atom_encoding`] retains the obsolete-table
+    /// signal so the executable caller can reject it with its own error type.
+    ///
+    /// Unlike [`Self::parse`], this index is not a verbatim tooling image.
+    /// Chunk payloads still borrow the original bytes; no file is re-encoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BeamError`] for malformed IFF framing, signed executable FORM
+    /// lengths, missing required chunks, or a malformed selected atom table.
+    pub fn parse_executable(bytes: &'a [u8]) -> Result<Self, BeamError> {
+        if bytes.len() >= 8 {
+            let declared = be_u32(bytes, 4) as usize;
+            if !(4..=i32::MAX as usize).contains(&declared) {
+                return Err(BeamError::BadFormSize {
+                    declared,
+                    actual: bytes.len(),
+                });
+            }
+        }
+        let mut chunks = parse_chunks(bytes)?;
+        let mut seen = std::collections::HashSet::new();
+        chunks.reverse();
+        chunks.retain(|chunk| seen.insert(chunk.id));
+        chunks.reverse();
+        let modern = chunks.iter().any(|chunk| &chunk.id == b"AtU8");
+        chunks.retain(|chunk| {
+            if modern && &chunk.id == b"Atom" {
+                return false;
+            }
+            !chunk.data.is_empty()
+                || !matches!(
+                    &chunk.id,
+                    b"Attr" | b"CInf" | b"Line" | b"LocT" | b"FunT" | b"LitT" | b"Recs" | b"Type"
+                )
+        });
+        let (atoms, atom_encoding) = decode_atom_table(&chunks)?;
+        for required in [b"Code", b"ExpT", b"ImpT"] {
+            if !chunks
+                .iter()
+                .any(|chunk| &chunk.id == required && !chunk.data.is_empty())
+            {
+                return Err(BeamError::MandatoryChunkMissing { id: *required });
+            }
+        }
+        Ok(Self {
             chunks,
             atoms,
             atom_encoding,
@@ -250,7 +313,9 @@ impl<'a> ParsedBeam<'a> {
         }
     }
 
-    /// All chunks in their on-disk order. Order matters for the
+    /// Indexed chunks in their on-disk order. [`Self::parse_executable`]
+    /// includes only selected entries; [`Self::parse`] includes every chunk.
+    /// Order matters for the
     /// atom-table chunk, which must precede anything that
     /// references atoms by index.
     pub fn chunks(&self) -> &[RawChunk<'a>] {

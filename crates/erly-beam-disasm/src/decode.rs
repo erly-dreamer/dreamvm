@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use erly_beam_format::{BeamError, LineTable, ParsedBeam};
+use erly_beam_format::{BeamError, Import, LineTable, ParsedBeam};
 use erly_etf::{Term, decode_string, describe_term};
 use erly_symbols::Atom;
 
@@ -90,6 +90,37 @@ pub(crate) struct RawInstruction {
     pub(crate) args: Vec<Operand>,
 }
 
+/// Borrowed sibling tables decoded from the same executable chunk index.
+///
+/// Use [`ParsedBeam::parse_executable`] before decoding these tables. The
+/// caller retains their storage for this synchronous instruction decode.
+#[derive(Clone, Copy)]
+pub struct ExecutableTables<'a> {
+    /// The selected import table.
+    pub imports: &'a [Import],
+    /// The selected literal table, or an empty slice when absent.
+    pub literals: &'a [Term],
+    /// The selected supported line table, if present.
+    pub lines: Option<&'a LineTable>,
+}
+
+/// Decode instructions for executable admission using already decoded tables.
+///
+/// Shares the tooling instruction decoder while honoring the declared Code
+/// header and ERTS type-table fallback. Implicit line filenames use the module
+/// name plus `.erl`; compile metadata is not interpreted as a source path.
+///
+/// # Errors
+///
+/// Returns [`DisasmError`] for malformed headers, instruction bytes, supported
+/// type tables or referenced sibling-table indices.
+pub fn disassemble_executable(
+    beam: &ParsedBeam,
+    tables: ExecutableTables<'_>,
+) -> Result<Disassembly, DisasmError> {
+    disassemble_inner(beam, Some(tables))
+}
+
 /// Disassemble the `Code` chunk of an already-parsed module.
 ///
 /// Resolves operands against the module's atom / import / literal /
@@ -104,6 +135,13 @@ pub(crate) struct RawInstruction {
 /// opcode, a compact-term operand with an unsupported tag, or a table
 /// index that runs past the end of its chunk.
 pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
+    disassemble_inner(beam, None)
+}
+
+fn disassemble_inner(
+    beam: &ParsedBeam,
+    tables: Option<ExecutableTables<'_>>,
+) -> Result<Disassembly, DisasmError> {
     let code = beam
         .chunk(b"Code")
         .ok_or_else(|| {
@@ -128,39 +166,88 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
     let opcode_max = be_u32(code, 8);
     // Bytes 0..4 SubSize, 12..16 NumLabels, 16..20 NumFunctions are
     // skipped exactly as beam_disasm_code does (it binds them with `_`).
-    let stream = &code[20..];
+    let stream_start = if tables.is_some() {
+        let declared = be_u32(code, 0);
+        let end = usize::try_from(declared)
+            .ok()
+            .and_then(|size| size.checked_add(4));
+        match end {
+            Some(end) if declared >= 16 && declared <= i32::MAX as u32 && end <= code.len() => end,
+            _ => {
+                return Err(DisasmError::InvalidCodeHeaderSize {
+                    declared,
+                    available: code.len(),
+                });
+            }
+        }
+    } else {
+        20
+    };
+    let stream = &code[stream_start..];
 
     // --- Tables for the table-only resolutions ---------------------------
     let atoms = beam.atoms();
-    let literals = match beam.literals() {
-        Some(Ok(lits)) => lits,
-        Some(Err(e)) => return Err(DisasmError::chunk_decode("LitT", e)),
-        None => Vec::new(),
+    let owned_literals;
+    let literals = if let Some(tables) = &tables {
+        tables.literals
+    } else {
+        owned_literals = match beam.literals() {
+            Some(Ok(lits)) => lits,
+            Some(Err(error)) => return Err(DisasmError::chunk_decode("LitT", error)),
+            None => Vec::new(),
+        };
+        &owned_literals
     };
     let type_chunk = beam.chunk(b"Type").map(|c| c.data);
-    let type_table = types::decode_type_table(type_chunk)?;
     let type_chunk_version = types::type_chunk_version(type_chunk);
+    let owned_types;
+    let type_table = if tables.is_some() && !matches!(type_chunk_version, Some(3 | 4)) {
+        if type_chunk.is_some_and(|raw| raw.len() < 4) {
+            return Err(DisasmError::MalformedTypeChunk {
+                what: "version shorter than 4 bytes",
+            });
+        }
+        types::TypeTable::Any
+    } else {
+        owned_types = types::decode_type_table(type_chunk)?;
+        types::TypeTable::Checked(&owned_types)
+    };
 
     // --- Flat instruction decode -----------------------------------------
-    let raw = decode_stream(stream, atoms, &literals, &type_table)?;
+    let raw = decode_stream(stream, atoms, literals, type_table)?;
 
     // --- Function chunking -----------------------------------------------
     let chunks = chunk_functions(raw)?;
 
     // --- Resolve pass ----------------------------------------------------
     let module = module_atom(beam)?;
-    let imports = beam
-        .imports()
-        .map_err(|e| DisasmError::chunk_decode("ImpT", e))?;
+    let owned_imports;
+    let imports = if let Some(tables) = &tables {
+        tables.imports
+    } else {
+        owned_imports = beam
+            .imports()
+            .map_err(|error| DisasmError::chunk_decode("ImpT", error))?;
+        &owned_imports
+    };
     let strt = beam.chunk(b"StrT").map(|c| c.data).unwrap_or(&[]);
     let lambdas = resolve::decode_funt(beam, &module)?;
-    let lines: Option<LineTable> = match beam.lines() {
-        Some(Ok(table)) => Some(table),
-        Some(Err(e)) => return Err(DisasmError::chunk_decode("Line", e)),
-        None => None,
+    let owned_lines;
+    let lines = if let Some(tables) = &tables {
+        tables.lines
+    } else {
+        owned_lines = match beam.lines() {
+            Some(Ok(table)) => Some(table),
+            Some(Err(error)) => return Err(DisasmError::chunk_decode("Line", error)),
+            None => None,
+        };
+        owned_lines.as_ref()
     };
-
-    let source = Arc::<str>::from(cinf_source(beam)?.unwrap_or_default());
+    let source = if tables.is_some() {
+        Arc::<str>::from(format!("{}.erl", module.as_str()))
+    } else {
+        Arc::<str>::from(cinf_source(beam)?.unwrap_or_default())
+    };
     let line_files: Vec<Arc<str>> = lines
         .as_ref()
         .map(|table| {
@@ -172,10 +259,10 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         })
         .unwrap_or_default();
     let table = FunctionTable {
-        imports: &imports,
+        imports,
         strt,
         lambdas: &lambdas,
-        lines: lines.as_ref(),
+        lines,
         source: &source,
         line_files: &line_files,
     };
@@ -278,7 +365,7 @@ fn decode_stream(
     stream: &[u8],
     atoms: &[Atom],
     literals: &[Term],
-    types: &[types::BeamType],
+    types: types::TypeTable<'_>,
 ) -> Result<Vec<RawInstruction>, DisasmError> {
     let mut cursor = Cursor::new(stream, atoms, literals, types);
     let mut out = Vec::with_capacity(stream.len() / 4);

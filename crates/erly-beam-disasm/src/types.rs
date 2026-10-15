@@ -140,6 +140,26 @@ impl BeamType {
     }
 }
 
+/// Executable loading ignores incompatible Type bodies and their indices.
+/// Tooling and supported executable versions retain checked table lookup.
+pub(crate) enum TypeTable<'a> {
+    Checked(&'a [BeamType]),
+    Any,
+}
+
+impl TypeTable<'_> {
+    pub(crate) fn get(&self, index: u32) -> Option<BeamType> {
+        match self {
+            Self::Checked(entries) => entries.get(index as usize).cloned(),
+            Self::Any => Some(BeamType::from_bits(
+                (1 << ANY_KIND_COUNT_V29) - 1,
+                None,
+                None,
+            )),
+        }
+    }
+}
+
 /// Decode the optional BEAM `Type` chunk into table entries.
 pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, DisasmError> {
     let Some(raw) = raw else {

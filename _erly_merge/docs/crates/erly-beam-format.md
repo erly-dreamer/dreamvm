@@ -225,6 +225,25 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   `EncodeError` covers form-size and chunk-size overflow on encode.
   No `panic!` on user input.
 
+### Executable chunk admission
+
+`ParsedBeam::parse_executable(&[u8]) -> Result<ParsedBeam, BeamError>`
+uses the same checked IFF walk as `parse`, then selects the final occurrence
+of each chunk before decoding the atom table. Its borrowed chunk index omits
+zero-size optional `Attr`, `CInf`, `Line`, `LocT`, `FunT`, `LitT`, `Recs`,
+and `Type` entries. It requires `Code`, `ExpT`, and `ImpT`; an absent string
+table remains absent so the instruction decoder can validate actual string
+references. A modern `AtU8` table supersedes the obsolete `Atom` table,
+including in module MD5. Without a modern table, the existing obsolete-table
+encoding signal remains available for the executable caller to reject.
+
+This entry follows ERTS `beam_file.c` chunk selection rather than the tooling
+projection. `parse`, the free `module_md5_from_chunks`, and their byte-preserving
+round-trip contract keep their existing behavior. An executable index is not a
+verbatim file image: `chunks()` exposes selected entries, and encoding still
+applies the writer's tooling-required chunk gate. No executable caller needs to
+re-emit a normalized file before instruction decoding.
+
 ## Out of scope
 
 ### Out of domain

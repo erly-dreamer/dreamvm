@@ -10,7 +10,7 @@ use std::fmt;
 use erly_beam_format::BeamError;
 use erly_etf::TermDescription;
 
-/// Errors returned by [`crate::disassemble`].
+/// Errors returned by the tooling and executable instruction entry points.
 ///
 /// Not `PartialEq` / `Eq`: the [`DisasmError::ChunkDecode`] variant
 /// carries a typed [`BeamError`] source, which is not itself
@@ -22,6 +22,14 @@ pub enum DisasmError {
     CodeHeaderTruncated {
         /// Bytes present in the `Code` chunk.
         len: usize,
+    },
+    /// An executable Code header does not contain the known fields or extends
+    /// beyond its payload.
+    InvalidCodeHeaderSize {
+        /// Declared bytes after the size word.
+        declared: u32,
+        /// Bytes present in the complete Code payload.
+        available: usize,
     },
     /// `InstructionSet` (`BEAM_FORMAT_NUMBER`) in the sub-header was
     /// not 0. A non-zero value means a BEAM format this decoder does
@@ -210,6 +218,13 @@ impl fmt::Display for DisasmError {
             DisasmError::CodeHeaderTruncated { len } => write!(
                 f,
                 "Code chunk is {len} bytes; needs at least the 20-byte sub-header"
+            ),
+            DisasmError::InvalidCodeHeaderSize {
+                declared,
+                available,
+            } => write!(
+                f,
+                "invalid executable Code header size {declared} in {available} bytes"
             ),
             DisasmError::UnsupportedInstructionSet { found } => write!(
                 f,

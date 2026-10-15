@@ -228,6 +228,41 @@ pub use erly_symbols::Atom;
 operates on an already-parsed `ParsedBeam`. (ADR 0018 is about
 file-reading crates choosing their format; not applicable.)
 
+### Executable instruction decoding
+
+The executable entry accepts the final chunk index produced by
+`ParsedBeam::parse_executable` and the already decoded sibling tables:
+
+```rust
+pub struct ExecutableTables<'a> {
+    pub imports: &'a [Import],
+    pub literals: &'a [Term],
+    pub lines: Option<&'a LineTable>,
+}
+pub fn disassemble_executable(
+    beam: &ParsedBeam,
+    tables: ExecutableTables<'_>,
+) -> Result<Disassembly, DisasmError>;
+```
+
+`Import` and `LineTable` are re-exported beside the existing input vocabulary.
+The caller lends tables decoded from the same selected module; no source term
+is retained or re-encoded. Both entry points share instruction decoding,
+function chunking and positional resolution. Executable decoding starts at
+checked `4 + SubSize`, requiring the known header fields inside the declared
+header. It validates supported Type versions 3 and 4; absent and ignored
+versions use ERTS's any-type fallback without indexing their untrusted body.
+Literal, import, lambda and string references retain their existing validation.
+An invalid declared executable header returns `InvalidCodeHeaderSize {
+declared: u32, available: usize }`; a physically short known header retains
+`CodeHeaderTruncated`.
+
+Compile metadata remains the caller's raw reflection data. Executable line
+locations use the implicit module name plus `.erl`, as ERTS
+`beam_file.c::parse_line_chunk` specifies, and retain named Line-table files.
+The existing `disassemble` tooling entry still interprets compile source names,
+uses its original header projection and preserves its Type-version contract.
+
 ### Format details (precise)
 
 **Code sub-header (20 bytes).** `<<SubSize:32, InstructionSet:32,
