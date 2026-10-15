@@ -328,6 +328,7 @@ main([Path]) ->
 target(Owner) ->
     1 = erlang:system_info(scheduler_id),
     undefined = put(exit_body, once),
+    receive {link_ready, Observer} -> Observer ! {link_ready, self()} end,
     receive finish -> ok end,
     once = get(exit_body),
     Owner ! {body, self()},
@@ -340,6 +341,10 @@ observe(Owner, Target, Path) ->
     Me = self(),
     Ref = monitor(process, Target),
     true = link(Target),
+    %% The same sender's message follows its link signal at Target.
+    Target ! {link_ready, self()},
+    receive {link_ready, Target} -> ok
+        after 5000 -> error(link_setup_timeout) end,
     1 = erlang:trace(Target, true, [procs, {tracer, Port}]),
     Owner ! {armed, self()},
     Reason = {file_exit, <<"original reason">>},
