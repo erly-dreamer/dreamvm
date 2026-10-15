@@ -3444,6 +3444,12 @@ for ordinary replay; exact same-owner completion advances only to its sealed
 successor, while a produced transfer or pending result leaves the generated
 suffix and returns its original custody to scheduler settlement.
 
+When synchronous `CallExt` completes at its original successor without a
+signal handoff, its uncommitted rootless caller moves back into the original
+active holder. Exact source, generation, owner and paid debit must still
+match, and the attachment must carry no executable retirement hook. A real
+external callee retains its committed caller frame and ordinary return path.
+
 The selected runtime source also has a bounded same-function self-tail loop
 path. Its plan admits source-resolved `Allocate`, `Deallocate`, `IsInteger`,
 `IsGe`, `GcBif2`, and `CallOnly` operations through the same original

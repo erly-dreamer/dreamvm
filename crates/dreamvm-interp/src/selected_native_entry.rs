@@ -3790,6 +3790,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let next_ip = self.process.ip;
             let same_owner = request.owner.same_owner(self.cur_module.owner());
+            #[cfg(feature = "scoped-term-control-jit")]
+            if !signal_drained
+                && same_owner
+                && next_ip == success_ip
+                && self.process.native_local_call.active.is_none()
+                && self
+                    .process
+                    .native_local_call
+                    .pending_external
+                    .as_ref()
+                    .is_some_and(|attachment| {
+                        attachment.retirement.is_none()
+                            && attachment
+                                .successor
+                                .is_some_and(|successor| successor.offset.index() == success_ip)
+                            && attachment.state.as_ref().is_some_and(|state| {
+                                state.entry_mode == NativeLocalCallEntryMode::TermControl
+                                    && state.generation == request.generation
+                                    && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                                    && state.source == source
+                                    && state.paid == Some(opcode_debit)
+                            })
+                    })
+            {
+                // A synchronous BIF never commits this rootless caller to a
+                // callee frame. Move its original paid holder back before the
+                // existing same-source completion check; external returns keep
+                // their ordinary frame attachment and return authority.
+                let mut attachment = self
+                    .process
+                    .native_local_call
+                    .pending_external
+                    .take()
+                    .expect("qualified original rootless caller");
+                self.process.native_local_call.active = attachment.state.take();
+            }
             let original_holder_remains = self
                 .process
                 .native_local_call
