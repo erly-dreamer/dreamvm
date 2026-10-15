@@ -178,6 +178,63 @@ fn system_monitor_large_heap_fires() {
     assert_pass(&result, "system_monitor_large_heap");
 }
 
+#[test]
+fn system_monitor_large_heap_reaches_monitor_on_another_home() {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut primary = Scheduler::new(AtomTable::default(), bifs.clone()).unwrap();
+    let mut fixture = None;
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists", "system_monitor_large_heap"] {
+        let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+        let module = lower(&parsed, &bifs).unwrap();
+        let activated = primary.activate_portable_module(Arc::new(module)).unwrap();
+        if name == "system_monitor_large_heap" {
+            fixture = Some(activated);
+        }
+    }
+    let mut owners = dreamvm_sched::SchedulerSet::build(primary, 2).into_schedulers();
+    let function = owners[0].atom_table().intern("run").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Ordinary child placement visits home zero and then home one. Drive both
+    // original owners without changing the fixture's monitor or receive timer.
+    for round in 0..2 {
+        let entry = owners[0].spawn_activated_module(
+            fixture.as_ref().unwrap().clone(),
+            EntryPoint { function: function.clone(), args: vec![] },
+            SpawnOpts::default(),
+        );
+        let mut returned = false;
+        let mut child_home = None;
+        while !returned || child_home.is_none() {
+            assert!(std::time::Instant::now() < deadline, "monitor round {round} stalled");
+            let mut drained = true;
+            for (home, owner) in owners.iter_mut().enumerate() {
+                match owner.run_one() {
+                    RunResult::Exited(pid, reason, value) => {
+                        assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
+                        if pid == entry {
+                            assert_pass(&dreamvm_etf::owned_to_etf(value).unwrap(), "shared large_heap");
+                            returned = true;
+                        } else {
+                            assert!(child_home.replace(home).is_none(), "one actual child per round");
+                        }
+                        drained = false;
+                    }
+                    RunResult::Exception(pid, error) => panic!("monitor round {round} home {home} pid {pid:?}: {error:?}"),
+                    RunResult::Drained => {}
+                    _ => drained = false,
+                }
+            }
+            if drained {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(child_home, Some(round), "the actual child crosses homes");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // sm-2: long_gc wall-clock hook
 // ---------------------------------------------------------------------------
