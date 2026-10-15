@@ -137,3 +137,135 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
         "shutdown control must not overtake already-runnable VM work"
     );
 }
+
+#[derive(dreamvm_nif::Encode, dreamvm_nif::Decode, dreamvm_messaging::Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct RetirementWait;
+
+struct RetirementRelease(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for RetirementRelease {
+    fn drop(&mut self) {
+        let (released, changed) = &*self.0;
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+    }
+}
+
+struct RetiringService {
+    release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    retired: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for RetiringService {
+    fn drop(&mut self) {
+        let (released, changed) = &*self.release;
+        let mut released = released.lock().unwrap();
+        while !*released {
+            released = changed.wait(released).unwrap();
+        }
+        self.retired.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::TypedGenServer for RetiringService {
+    type Calls = RetirementWait;
+    type Cast = crate::NoMessage;
+    type Info = crate::NoMessage;
+}
+
+impl crate::HandleCall<RetirementWait> for RetiringService {
+    fn handle_call(
+        &mut self,
+        _: RetirementWait,
+        _: &mut crate::ServiceContext<'_>,
+    ) -> crate::TypedCallReply<u64, Self> {
+        crate::TypedCallReply::<_, Self>::apply(
+            erly_symbols::Atom::known("convergence_apply_identity"),
+            erly_symbols::Atom::known("receiving_fun"),
+            vec![],
+            |_, result, _| {
+                crate::TypedCallReply::<_, Self>::apply_fun(result.unwrap(), vec![], |_, _, _| {
+                    crate::TypedCallReply::Reply(0)
+                })
+            },
+        )
+    }
+}
+
+fn blocked_service_retirement_is_not_drained(lent: bool) {
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let module = dreamvm_ir::lower(
+        &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "convergence_apply_identity",
+        ))
+        .unwrap(),
+        &BifTable::new(),
+    )
+    .unwrap();
+    scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .unwrap();
+    let lent_runtime = lent.then(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    let mut runtime = match &lent_runtime {
+        Some(lent) => SchedulerRuntime::spawn_with_handle(scheduler, lent.handle().clone()),
+        None => SchedulerRuntime::spawn(scheduler),
+    }
+    .unwrap();
+    let release = RetirementRelease(std::sync::Arc::new((
+        std::sync::Mutex::new(false),
+        std::sync::Condvar::new(),
+    )));
+    let retired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = runtime
+        .node()
+        .spawn_service_blocking(crate::ServiceSpec::typed({
+            let release = release.0.clone();
+            let retired = retired.clone();
+            move || RetiringService {
+                release: release.clone(),
+                retired: retired.clone(),
+            }
+        }))
+        .unwrap();
+    let caller = service.clone();
+    let calling = std::thread::spawn(move || caller.call_blocking(RetirementWait, TEST_TIMEOUT));
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "original applied receive did not start"
+        );
+        std::thread::yield_now();
+    }
+    // The original state's destructor cannot complete before this release.
+    // The stop outcome must expose that pending retirement, even on a lent executor.
+    let outcome = runtime.shutdown_with_timeout(Some(Duration::from_millis(100)));
+    let retired_at_stop = retired.load(Ordering::SeqCst);
+    drop(release);
+    assert!(calling.join().unwrap().is_err());
+    assert_eq!(retired_at_stop, 0);
+    assert_eq!(outcome, ShutdownOutcome::TimedOut);
+}
+
+#[test]
+fn owned_runtime_cannot_report_drained_before_original_service_retirement() {
+    blocked_service_retirement_is_not_drained(false);
+}
+
+#[test]
+fn lent_runtime_cannot_report_drained_before_original_service_retirement() {
+    blocked_service_retirement_is_not_drained(true);
+}
