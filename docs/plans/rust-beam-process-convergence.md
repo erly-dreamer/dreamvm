@@ -163,8 +163,11 @@ proc_lib diagnostic core with actual startup metadata and original BEAM stack;
 the existing logger handler and supervisor report remain independently
 observable. The same actual application now distinguishes abnormal BEAM
 exit reporting from proc_lib's normal and shutdown exclusions, with original
-monitor reasons and pre-VM retirement. Controls for uncaught throws and forced signals, full neighbour snapshots
-and broader application lifecycle controls remain open.
+monitor reasons and pre-VM retirement. An uncaught child-apply throw preserves
+its raw report class and normalized `nocatch` terminal through the same
+application owner and restart. Forced-signal
+reporting controls, full neighbour snapshots and broader application lifecycle
+controls remain open.
 
 ### Caller-owned calls and registry resolution
 
