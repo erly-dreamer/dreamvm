@@ -12,8 +12,8 @@
 - **Verdict:** `not worth its complexity` in this fully deferred shape. It
   saves actual allocations and improves the many-small-input control, but
   retains spare Vec capacity for an entire large cohort, increasing its
-  measured producer-origin peak by about 47.4%. Reject this unbounded-by-input-
-  length deferral, not the genuine redundant-freeze finding or every narrower
+  measured producer-origin peak by about 47.4%. Reject this whole-cohort
+  deferral, not the genuine redundant-freeze finding or every narrower
   ownership design. The candidate remains unselected; its complete source is
   preserved in experiment history and frozen source/binary bindings.
 - **Evidence:** 2026-10-15, Linux x86-64, Intel Core Ultra 9 285HX, System
@@ -58,7 +58,7 @@ not application throughput or isolated copy latency.
 Original processes perform32 writes. Small, flush, below, seeded, direct and
 large inputs contain one binary of the named length; partial contains65
 8-byte binaries. Aggregate batches are1024 for small,512 for flush/below/direct,
-256 for seeded/partial and16 for large, evenly divided among workers. The
+256 for seeded/partial and32 for large, evenly divided among workers. The
 seeded case adds actual4096-byte then1024-byte setup writes, included in CPU
 but excluded from target receipts. Shared rows retain32MiB output until all
 four homes finish:512 direct batches or16 large batches. Shared output is
