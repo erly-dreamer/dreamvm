@@ -30,7 +30,8 @@
 //!
 //! 1. **BIF registry source scan** -- workspace `.rs` files are scanned for
 //!    `module = "…"` patterns in `#[bif(…)]` annotations and static
-//!    `BifEntry` struct-literal blocks.
+//!    `BifEntry` struct-literal blocks and crate-default `bif_module!`
+//!    declarations.
 //!
 //! 2. **Interp dispatch intercepts** -- `dreamvm-interp/src/lib.rs` is
 //!    scanned (using the same parser as `check-bif-duplicates`) for hard-coded
@@ -295,10 +296,11 @@ const INTERNAL_MODULES: &[&str] = &["dreamvm_internal", "erts_internal", "erts_d
 /// Scan workspace source files and return the set of module names that have
 /// at least one registered BIF.
 ///
-/// Two forms are recognized:
+/// Three forms are recognized:
 ///
 /// 1. `#[bif(… module = "name" …)]` annotation (inventory-based BIFs).
 /// 2. Struct-literal `module: "name",` inside static `BIF_REGISTRY` slices.
+/// 3. Crate-default `bif_module!("name")` declarations, including qualified paths.
 ///
 /// Test directories (`/tests/`), inline test modules (`#[cfg(test)] mod
 /// tests`), the proc-macro crate (`dreamvm-bif-macro`), the xtask crate, and
@@ -306,11 +308,11 @@ const INTERNAL_MODULES: &[&str] = &["dreamvm_internal", "erts_internal", "erts_d
 pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
     let crates_dir = workspace_root.join("crates");
 
-    // Use rg to find all .rs files that contain `module = "` or `module: "`.
+    // Include crate-default declarations whose BIFs live in sibling files.
     let output = Command::new("rg")
         .args([
             "--files-with-matches",
-            r#"module\s*[=:]\s*""#,
+            r#"module\s*[=:]\s*"|bif_module\s*!"#,
             crates_dir.to_str().unwrap_or("."),
             "--glob",
             "*.rs",
@@ -445,10 +447,11 @@ fn should_skip_path(path: &Path) -> bool {
 
 /// Extract all BIF module names from a single source file's text.
 ///
-/// Recognizes two patterns (both may appear in BIF crates):
+/// Recognizes explicit registrations and crate-default declarations:
 ///
 /// 1. `#[bif(` annotation block containing `module = "name"`.
 /// 2. `module: "name",` struct field literal in `BIF_REGISTRY` slices.
+/// 3. `bif_module!("name")`, optionally qualified with a Rust module path.
 ///
 /// Lines inside `#[cfg(test)]` blocks (inline `mod tests { … }` sections in
 /// production source files) are skipped; only top-level BIF registrations
@@ -515,6 +518,26 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
             continue;
         }
 
+        // A crate-default declaration also covers BIFs in sibling files.
+        // Reuse the existing comment/test filtering before reading its string.
+        if let Some((path, _)) = trimmed.split_once('!')
+            && path.trim().split("::").last() == Some("bif_module")
+        {
+            let mut block = trimmed.to_string();
+            while !block.contains(';') && i + 1 < lines.len() {
+                i += 1;
+                block.push(' ');
+                block.push_str(lines[i].trim());
+            }
+            if let Some(module) = extract_module_from_default_declaration(&block)
+                && is_erlang_module_name(&module)
+            {
+                result.push(module);
+            }
+            i += 1;
+            continue;
+        }
+
         // Pattern 1: #[bif(…)] annotation block.
         if trimmed.starts_with("#[bif(") || trimmed.starts_with("#[dreamvm_bif_macro::bif(") {
             // Collect the full attribute block (may span multiple lines).
@@ -568,6 +591,28 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
     result.sort();
     result.dedup();
     result
+}
+
+/// Read the string argument of a bare or qualified crate-default declaration.
+fn extract_module_from_default_declaration(block: &str) -> Option<String> {
+    let (path, arguments) = block.split_once('!')?;
+    if !path.trim().split("::").all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }) {
+        return None;
+    }
+    let argument = arguments.trim().strip_prefix('(')?.trim_start();
+    let literal = argument.strip_prefix('"')?;
+    let (module, suffix) = literal.split_once('"')?;
+    let suffix = suffix
+        .trim()
+        .strip_prefix(',')
+        .unwrap_or(suffix.trim())
+        .trim();
+    (suffix == ");").then(|| module.to_owned())
 }
 
 /// Whether this line begins a hand-written BIF registry static.
@@ -875,6 +920,38 @@ fn bif_sin(arg: Term) -> Result<Term, Exception> { todo!() }
 "#;
         let modules = extract_bif_modules_from_source(src);
         assert_eq!(modules, vec!["math"]);
+    }
+
+    #[test]
+    fn extract_crate_default_module_with_qualified_macro() {
+        let source = r#"
+// bif_module!("comment_only");
+dreamvm_native::bif::bif_module!("dreamvm_liveview");
+#[bif(arity = 1)]
+fn render() {}
+#[cfg(test)]
+mod tests {
+    bif_module!("test_only");
+}
+"#;
+        assert_eq!(
+            extract_bif_modules_from_source(source),
+            ["dreamvm_liveview"]
+        );
+        assert_eq!(
+            extract_bif_modules_from_source("bif_module!(\n  \"bare_view\",\n);"),
+            ["bare_view"]
+        );
+        assert!(
+            extract_bif_modules_from_source(
+                "let description = \"bif_module!(\\\"not_a_declaration\\\");\";"
+            )
+            .is_empty()
+        );
+        assert!(should_skip_path(Path::new("crates/view/tests/callback.rs")));
+        assert!(should_skip_path(Path::new(
+            "crates/dreamvm-bif-macro/src/lib.rs"
+        )));
     }
 
     #[test]
