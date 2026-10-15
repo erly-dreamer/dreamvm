@@ -493,28 +493,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
-- **Audit the other slot drains for the trap-poll ordering defect, which a
-  poke audit cannot see.** A scheduler slot polls trap completions
-  (`resume_completed_traps`) and only then runs its inbound drains. Any drain
-  that resolves a trapped process's reply therefore resolves it too late to be
-  polled that slot, and on a scheduler with nothing else runnable there is no
-  next slot to be had, because the poke that carried the reply was spent waking
-  it for that drain. It parks on top of a finished answer until some unrelated
-  event arrives. `drain_scheduler_inbox` is fixed; the slot re-polls when that
-  drain applied something.
-
-  The remaining drains in the same position have not been checked:
-  `drain_dist_inbox`, `drain_host_ops`, `drive_rust_hosts`,
-  `drain_substrate_queries`, `drain_spawn_child_requests`, and
-  `drain_autoload_preparations`. Whether any of them can fill a trap slot is
-  the open question, not whether the ordering is the same, which it is.
-
-  Worth stating plainly because the trap-completion wake audit recorded in
-  `docs/reference/otp-parity-gaps.md` looked for a different thing. It asked
-  "does the producer poke?" of every trap completion, and for this defect the
-  answer was yes: the poke fired, the scheduler woke, the reply was applied.
-  The cost was entirely in what the slot did after applying it. An audit that
-  only follows pokes cannot find that, so this class needs its own pass.
 - **Node-wide enumeration and trace selection.** Port counts now use the
   shared committed live set. The selected ports/0 plan still collects local
   table IDs. Complete or qualify ports/0, system_info(procs), and all/existing
