@@ -2180,17 +2180,104 @@ impl AsyncCtx {
         timeout: Duration,
     ) -> Result<R::Reply, crate::CallError>
     where
-        R: dreamvm_messaging::Request + Send + 'static,
-        D: Encode + Send + 'static,
+        R: dreamvm_messaging::Request,
+        D: Encode,
     {
-        self.apply_arguments(
-            process_call_target(),
-            process_call_arguments(destination, request, timeout),
-            true,
-        )
-        .await
-        .map_err(crate::CallError::Apply)
-        .and_then(crate::node::decode_process_call_reply)
+        self.ensure_live()
+            .map_err(|_| crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed))?;
+        self.ack.fire(InitAck::Ready);
+        if !self.ack.wait_startup_ready().await {
+            return Err(crate::CallError::Apply(
+                dreamvm_messaging::ProcessApplyError::Closed,
+            ));
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (destination, request, timeout);
+            Err(crate::CallError::Apply(
+                dreamvm_messaging::ProcessApplyError::Unavailable,
+            ))
+        }
+        #[cfg(feature = "beam")]
+        {
+            let arguments = self.prepare_borrowed_call_arguments(destination, request, timeout)?;
+            self.apply_arguments(process_call_target(), arguments, true)
+                .await
+                .map_err(crate::CallError::Apply)
+                .and_then(crate::node::decode_process_call_reply)
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn prepare_borrowed_call_arguments<D: Encode, R: Encode>(
+        &self,
+        destination: D,
+        request: R,
+        timeout: Duration,
+    ) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
+        use dreamvm_messaging::ProcessApplyError as Failure;
+        use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
+        let source = ProcessCallArguments {
+            destination,
+            request,
+            timeout_millis: timeout.as_millis(),
+        };
+        let encoding = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+                &source,
+                self.host_op_tx.identity_domain(),
+            )
+        }));
+        let (recipe, owned, rejection, mut incident) = match encoding {
+            Ok(Ok(recipe)) => (Some(recipe), None, None, None),
+            Ok(Err(failure)) => {
+                let (owned, rejection, incident) = failure.into_parts();
+                let rejection = rejection.map(|failure| match failure {
+                    EncodeFailure::Storage
+                    | EncodeFailure::Plan(
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                    ) => Failure::Resources,
+                    _ => Failure::Arguments,
+                });
+                (None, Some(owned), rejection, incident)
+            }
+            Err(incident) => (None, None, None, Some(incident)),
+        };
+        for retirement in [
+            std::panic::catch_unwind(AssertUnwindSafe(|| drop(source))),
+            std::panic::catch_unwind(AssertUnwindSafe(|| drop(owned))),
+        ] {
+            if let Err(later) = retirement {
+                if incident.is_none() {
+                    incident = Some(later);
+                } else {
+                    retire_native_home_value(later);
+                }
+            }
+        }
+        if let Some(incident) = incident {
+            // No callback source or fresh role crosses into a resident lease.
+            retire_native_home_value(recipe);
+            self.mailbox.close();
+            if let Err(source) = self.host_op_tx.send_selected_native_exit_source(
+                self.pid.clone(),
+                SelectedNativeExitSource::system_limit(),
+            ) {
+                crate::retire_selected_native_exit_source(source);
+            }
+            retire_native_home_value(incident);
+            return Err(crate::CallError::Apply(Failure::Closed));
+        }
+        if let Some(rejection) = rejection {
+            return Err(crate::CallError::Apply(rejection));
+        }
+        Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
+            arity: 3,
+            recipe: recipe
+                .expect("successful caller encoding retains one recipe")
+                .into_transfer(),
+        })
     }
 
     /// This process's pid.

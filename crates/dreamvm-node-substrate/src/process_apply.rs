@@ -12,7 +12,6 @@ use tokio::sync::oneshot;
 /// Keeping the source Send-safe also permits native-only callers to retain it
 /// until the runtime reports that interpreted execution is unavailable.
 #[doc(hidden)]
-#[derive(Debug)]
 pub enum ProcessApplyArguments {
     /// Independently owned arguments, never borrowed resident words.
     Owned(Vec<OwnedTerm>),
@@ -23,6 +22,30 @@ pub enum ProcessApplyArguments {
         /// Original Rust value and its selected encoding implementation.
         source: dreamvm_nif::SelectedEncodeSource,
     },
+    /// A caller-sealed recipe whose borrowed Rust source remains outside the VM.
+    Prepared {
+        /// Expected proper-list length, checked by the original heap installer.
+        arity: usize,
+        /// Inert custody of the exact owned roles and semantic recipe.
+        recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+    },
+}
+
+impl std::fmt::Debug for ProcessApplyArguments {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(values) => formatter.debug_tuple("Owned").field(values).finish(),
+            Self::Encoded { arity, source } => formatter
+                .debug_struct("Encoded")
+                .field("arity", arity)
+                .field("source", source)
+                .finish(),
+            Self::Prepared { arity, .. } => formatter
+                .debug_struct("Prepared")
+                .field("arity", arity)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// One completion producer. Closing it wakes the original Rust continuation.

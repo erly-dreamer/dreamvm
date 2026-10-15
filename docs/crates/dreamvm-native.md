@@ -2,6 +2,11 @@
 
 Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
 
+The process facade exposes `Node::with_process` and `ProcessScopeError` for
+borrowed external asynchronous bodies. It lends the existing exclusive
+`AsyncCtx`; cloneable process handles remain sending addresses. The public
+process-home reference owns normal, panic, cancellation and VM-stop behavior.
+
 ## Purpose
 
 `dreamvm-native` is the public Rust SDK for native services and embedded DREAM

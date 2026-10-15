@@ -23,6 +23,28 @@ Rust code needs state, a receive loop, independent failure, or supervision.
 processes. They use BEAM-compatible process semantics even in a Rust-only
 `native-processes` build.
 
+## Borrow an external async process context
+
+`Node::with_process(async |ctx| { ... })` creates one real process and lends its
+exclusive `AsyncCtx` to your external future. The body may borrow local values
+and remain on a current-thread executor with non-Send state. Repeated MFA, fun,
+typed service call and mailbox operations share its pid and dictionary. Async
+call inputs are sealed on that executor before their owned recipe enters the
+original process heap. Encoding and source retirement happen outside heap loans.
+
+The result is `Result<BodyResult, ProcessScopeError>`. Normal body return closes
+the original process before exposing its result. `Spawn` preserves admission
+errors. `Panicked(message)` contains Rust panic and selects the original
+`rust_panic` terminal. Process exit and VM stop return `Closed` and destroy the
+pending borrowed body on its external executor. Dropping the future kills the
+original process. Caught apply exceptions and typed call errors remain values
+inside the body; uncaught apply exceptions close the scope.
+
+Only sending addresses may be cloned. A handle imported through
+`try_assume_pid_scope` grants no execution context. See
+[reusable external calls](../../guides/calling-beam-from-rust.md#reuse-one-process-from-a-borrowed-async-body)
+for the smallest borrowed example.
+
 ## Start with a typed service for state
 
 `TypedGenServer` is the usual choice for a stateful request/reply service. A

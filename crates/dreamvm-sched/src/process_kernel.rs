@@ -77592,15 +77592,7 @@ impl ProcessKernel {
     ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
     {
         use ProcessApplyAdmissionFailure as Failure;
-        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
-        use dreamvm_term::{
-            OwnedTermImportBatchPreparationRejection as OwnedFailure,
-            OwnedTermTermBuildPreparationRejection as BuildFailure,
-            RegionSetFragmentInstallRejection as InstallFailure,
-            RegionSetResidentListCell as ListCell,
-            TermBuildPlanPreparationRejection as PlanFailure,
-        };
 
         // Borrow the source through encoding, keeping its destructor separate
         // from every formed owner and from the original resident lease.
@@ -77608,7 +77600,7 @@ impl ProcessKernel {
             source.prepare_in(self.state.identity_domain())
         }));
         let mut incident = None;
-        let (mut owned, mut recipe, rejection) = match encoding {
+        let (owned, recipe, rejection) = match encoding {
             Ok(Ok(recipe)) => {
                 let (owned, recipe) = recipe.into_parts();
                 (Some(owned), Some(recipe), None)
@@ -77635,11 +77627,59 @@ impl ProcessKernel {
             retire_selected_send_values(source).map_or(Ok(()), Err),
             &mut incident,
         );
-        let transaction = if incident.is_some() {
-            Err(Failure::Incident(None))
-        } else if let Some(rejection) = rejection {
-            Err(rejection)
-        } else {
+        if incident.is_none() && rejection.is_none() {
+            return self.prepare_process_recipe_apply_interp(pid, arity, owned, recipe, bridge);
+        }
+        retain_first_panic(
+            retire_selected_send_values(owned).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        retain_first_panic(
+            retire_selected_send_values(recipe).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        Err(match incident {
+            Some(incident) => Failure::Incident(Some(incident)),
+            None => rejection.expect("failed encoding retains its typed rejection"),
+        })
+    }
+
+    /// Restore caller-sealed inert arguments into the original heap installer.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_process_prepared_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        arity: usize,
+        recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
+        let (owned, recipe) = recipe.restore().into_parts();
+        self.prepare_process_recipe_apply_interp(pid, arity, Some(owned), Some(recipe), bridge)
+    }
+
+    #[cfg(feature = "beam")]
+    fn prepare_process_recipe_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        arity: usize,
+        mut owned: Option<Vec<dreamvm_term::OwnedTerm>>,
+        mut recipe: Option<dreamvm_term::PreparedTermBuildPlan>,
+        bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
+        use ProcessApplyAdmissionFailure as Failure;
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_term::{
+            OwnedTermImportBatchPreparationRejection as OwnedFailure,
+            OwnedTermTermBuildPreparationRejection as BuildFailure,
+            RegionSetFragmentInstallRejection as InstallFailure,
+            RegionSetResidentListCell as ListCell,
+            TermBuildPlanPreparationRejection as PlanFailure,
+        };
+
+        let mut incident = None;
+        let transaction = {
             let atoms = Arc::clone(&self.atom_table);
             let prefix = bridge
                 .map(|(module, function)| {

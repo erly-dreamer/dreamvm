@@ -35,6 +35,21 @@ No extracted file, separate parser or device registry is introduced.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
+`Node::with_process` lends the actual Async home context to an external
+caller-owned future. The body and its call inputs may borrow non-Send local
+values. Ordinary child admission, startup readiness and drive completion own
+its one PID and terminal; the existing mailbox closed state wakes the external
+body without a second receive queue. Normal return waits for original host
+retirement. Panic, future drop and VM stop retire the borrowed body on its
+external executor and revoke the same resource owner.
+
+Async typed calls seal their original destination and request on the caller's
+executor, independently retiring source and partial roles outside any resident
+loan. The existing move-only inert recipe transfer crosses ingress and rejoins
+the original proper-list argument installer, process heap limits and complete
+roots. Encoding or retirement panic closes the original process with the
+existing system-limit terminal; typed capacity refusal leaves it usable.
+
 ## Purpose
 
 `dreamvm-host-runtime` connects DREAM's scheduler-owned process state to Rust

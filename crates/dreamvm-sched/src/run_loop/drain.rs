@@ -8491,10 +8491,13 @@ impl Scheduler {
         use dreamvm_node_substrate::ProcessApplyArguments as Arguments;
         let arity = match &arguments {
             Arguments::Owned(arguments) => arguments.len(),
-            Arguments::Encoded { arity, .. } => *arity,
+            Arguments::Encoded { arity, .. } | Arguments::Prepared { arity, .. } => *arity,
         };
         if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Fun(_))
-            && matches!(&arguments, Arguments::Encoded { .. })
+            && matches!(
+                &arguments,
+                Arguments::Encoded { .. } | Arguments::Prepared { .. }
+            )
         {
             if let Some(incident) =
                 crate::process_kernel::retire_selected_send_values((target, arguments))
@@ -8599,6 +8602,19 @@ impl Scheduler {
                     };
                     self.kernel
                         .prepare_process_encoded_apply_interp(pid, arity, source, bridge)
+                }
+                Arguments::Prepared { arity, recipe } => {
+                    let bridge = match bridge_target {
+                        Some(dreamvm_messaging::ProcessApplyTarget::Mfa { module, function }) => {
+                            Some((module, function))
+                        }
+                        None => None,
+                        Some(dreamvm_messaging::ProcessApplyTarget::Fun(_)) => {
+                            unreachable!("encoded arguments enter MFA calls only")
+                        }
+                    };
+                    self.kernel
+                        .prepare_process_prepared_apply_interp(pid, arity, recipe, bridge)
                 }
             }?;
             interp.ip = entry;

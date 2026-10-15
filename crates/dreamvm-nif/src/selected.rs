@@ -1581,10 +1581,11 @@ impl std::fmt::Debug for SelectedEncodeRecipe {
 impl SelectedEncodeRecipe {
     /// Encode a borrowed Rust value without transferring its source authority.
     ///
-    /// Purpose-specific cross-thread ingress holders use this only after they
-    /// enter the destination scheduler. A rejection leaves the borrowed value
-    /// installed in that holder while returning every shared role formed by
-    /// the failed attempt.
+    /// The source remains with its caller while fresh owned roles and a
+    /// destination-neutral plan are prepared. An external process call can
+    /// move the existing inert recipe transfer into scheduler ingress; the
+    /// destination still supplies its original heap scope and complete roots.
+    /// Rejection returns every shared role formed by the failed attempt.
     #[doc(hidden)]
     pub fn try_from_borrowed<T: Encode + ?Sized>(
         value: &T,

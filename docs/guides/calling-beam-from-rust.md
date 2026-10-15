@@ -16,6 +16,38 @@ The [calling-beam example](../../examples/calling-beam/) shows isolated calls.
 [Embedded rules](../../examples/embedded-rules/) runs Async and Thread
 process-owned calls through a bundled Erlang module and a linked Rust helper.
 
+## Reuse one process from a borrowed async body
+
+Use `Node::with_process` when an external request handler needs one real caller
+across several operations. The body runs on your executor and borrows an
+exclusive `AsyncCtx`; local values and typed call inputs need neither `Send`
+nor a static lifetime.
+
+For a request type that implements `Request`, a borrowed view can enter the
+ordinary process-owned service call:
+
+```rust
+let values = vec![20_u64, 22];
+let reply = node.with_process(async |ctx| {
+    ctx.call(service_pid.clone(), Sum { values: &values }, CALL_TIMEOUT).await
+}).await??;
+```
+
+That body can also use `apply` and `apply_fun` before or after the call. Each
+operation retains the same pid, mailbox and process dictionary. Encoding stays
+on the caller's executor; only an owned inert recipe crosses into the VM, where
+ordinary heap limits and argument checks still apply.
+
+Normal return closes the process before returning the body result. A caught
+BEAM exception stays available through `apply_caught` or the typed call error.
+An uncaught exception or VM stop returns `ProcessScopeError::Closed`. A Rust
+panic returns `Panicked` and exits that process with `rust_panic`. Dropping the
+scope future kills its original process and retires pending work. Unread mail
+and resource ownership belong to that same lifetime.
+
+`Node::try_assume_pid_scope` imports a sending address; it does not create an
+execution context. `Node::eval` keeps its separate process and per-call deadline.
+
 ## Make one call
 
 Starting a VM gives you a `Node`, which is the handle you call through:

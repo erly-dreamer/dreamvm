@@ -17,9 +17,10 @@ to read a process heap outside its destination scope.
 ## Public API
 
 - `Encode` prepares a destination-neutral `SelectedEncodeRecipe` with exact
-  owned roles and one build plan. Same-thread fiber code may form a recipe
-  directly; off-thread async and blocking calls retain the exact `Send` Rust
-  value in `SelectedEncodeSource` until scheduler admission.
+  owned roles and one build plan. Fiber and external process-scope code may
+  form a recipe directly and move its existing inert transfer into ingress.
+  Owned off-thread calls can retain the exact `Send` Rust value in
+  `SelectedEncodeSource` until scheduler admission.
 - `Decode` advances `OwnedDecodeSession<T>` under an explicit work budget.
   Pending, capacity, and failure outcomes retain the exact `OwnedTerm` source
   or the session that owns it. `SelectedSemanticTermDocumentSession` produces

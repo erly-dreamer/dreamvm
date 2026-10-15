@@ -45,7 +45,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (205 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (206 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -203,7 +203,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 83 items)
+### `dreamvm_native::process` (tier `experimental`, 84 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -253,6 +253,7 @@ The named modules below remain the complete facade.
 | `ProcessLimit` | `dreamvm-host-runtime` |
 | `ProcessLimitError` | `dreamvm-host-runtime` |
 | `ProcessMonitor` | `dreamvm-host-runtime` |
+| `ProcessScopeError` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `dreamvm-term` |

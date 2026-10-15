@@ -904,6 +904,12 @@ losing the apply transport must not leave cancellation armed and upgrade that
 terminal to kill. The producer fits the existing cold admission owner and is
 excluded from cross-thread terminal transfer until settlement.
 
+Caller-prepared process application restores the existing inert encoding
+transfer into the same argument installer as an owned encoding source. Proper
+list arity, original heap limits, complete parked-parent roots, bridge argument
+projection and independent source-role retirement remain one consumer. A
+prepared request contains no borrowed Rust value or execution permission.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler
