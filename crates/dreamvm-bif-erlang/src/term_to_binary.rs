@@ -1142,9 +1142,19 @@ impl SelectedEtfContinuation {
                 }
                 match context.pop_list_root(cursor)? {
                     YieldingListCell::Cons { head } => {
-                        byte_list &= context
-                            .small_integer(head)?
-                            .is_some_and(|value| (0..=255).contains(&value));
+                        #[cfg(feature = "perf-etf-list-string-projection")]
+                        {
+                            byte_list = byte_list
+                                && context
+                                    .small_integer(head)?
+                                    .is_some_and(|value| (0..=255).contains(&value));
+                        }
+                        #[cfg(not(feature = "perf-etf-list-string-projection"))]
+                        {
+                            byte_list &= context
+                                .small_integer(head)?
+                                .is_some_and(|value| (0..=255).contains(&value));
+                        }
                         values.push(head);
                         frames.push(SelectedEtfEncodeFrame::ListScan {
                             cursor,

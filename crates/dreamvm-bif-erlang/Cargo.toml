@@ -9,6 +9,10 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
+# Private complete-ETF experiment: skip disproved list-string eligibility reads.
+# No facade forwards this feature; the selected yielding authority is unchanged.
+perf-etf-list-string-projection = []
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [

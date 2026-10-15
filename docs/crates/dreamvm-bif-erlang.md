@@ -12,6 +12,15 @@ option-taking form. Bounded semantic slices preserve reduction charging,
 same-home progress, and collection while the original source remains rooted.
 An immutable whole-graph loan does not provide those scheduling contracts.
 
+The private, default-off direct-crate `perf-etf-list-string-projection`
+experiment skips further Small projections during list scanning after the
+list is known to require LIST_EXT. Every captured head still enters ordinary
+value encoding, including its class/domain validation and Resource refusal.
+Root capture and release, per-cell logical work, yield bounds and wire events
+are unchanged. Compare the complete original `subsys_etf:run(500)` consumer;
+retain only if its exact output and runtime contracts survive without added
+complexity. No facade forwards this experimental feature.
+
 Selected loader preparation allocates its copied BEAM image, parsed metadata,
 and prepared-code registry metadata in the current VM's Code accounting
 category. Canonical atom interning retains its nested Atom category. Imported
