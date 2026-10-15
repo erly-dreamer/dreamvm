@@ -143,6 +143,25 @@ async fn exercise(
 ) {
     server.line("READY", deadline);
     let path = if stock { "/stock" } else { "/" };
+    for (asset, global) in [
+        ("/phoenix/phoenix.js", "var Phoenix"),
+        ("/liveview/phoenix_live_view.js", "var LiveView"),
+    ] {
+        let response = tls_client::https_get(
+            port,
+            asset,
+            &pki.ca_pem,
+            &pki.https.cert_pem,
+            &pki.https.key_pem,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200, "browser asset {asset}");
+        assert!(
+            response.body_string().contains(global),
+            "missing browser global in {asset}"
+        );
+    }
     let response = tls_client::https_get(
         port,
         path,

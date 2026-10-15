@@ -45,10 +45,10 @@ impl LiveView for Counter {
         _: Payload<'_>,
         ctx: &mut ViewCtx<'_>,
     ) -> Result<CounterAssigns, ViewError> {
-        if ctx.connected() {
-            if let Some(observer) = CONNECTED.get() {
-                let _ = observer.try_send(ctx.pid().clone());
-            }
+        if ctx.connected()
+            && let Some(observer) = CONNECTED.get()
+        {
+            let _ = observer.try_send(ctx.pid().clone());
         }
         Ok(CounterAssigns {
             count: 0,
