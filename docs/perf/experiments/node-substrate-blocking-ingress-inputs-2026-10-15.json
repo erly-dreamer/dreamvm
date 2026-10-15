@@ -15,66 +15,66 @@
       "env": {
         "DREAM_INGRESS_WORK": "blocking",
         "DREAM_INGRESS_OWNERS": "1",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2",
-      "expected_digest": "blocking:1:4096:0"
+      "expected_digest": "blocking:1:65536:0"
     },
     {
       "name": "blocking-4",
       "env": {
         "DREAM_INGRESS_WORK": "blocking",
         "DREAM_INGRESS_OWNERS": "4",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2,3,4,5",
-      "expected_digest": "blocking:4:4096:0"
+      "expected_digest": "blocking:4:65536:0"
     },
     {
       "name": "populated-1",
       "env": {
         "DREAM_INGRESS_WORK": "populated",
         "DREAM_INGRESS_OWNERS": "1",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2",
-      "expected_digest": "populated:1:4096:0"
+      "expected_digest": "populated:1:65536:0"
     },
     {
       "name": "populated-4",
       "env": {
         "DREAM_INGRESS_WORK": "populated",
         "DREAM_INGRESS_OWNERS": "4",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2,3,4,5",
-      "expected_digest": "populated:4:4096:0"
+      "expected_digest": "populated:4:65536:0"
     },
     {
       "name": "async-1",
       "env": {
         "DREAM_INGRESS_WORK": "async",
         "DREAM_INGRESS_OWNERS": "1",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2",
-      "expected_digest": "async:1:4096:0"
+      "expected_digest": "async:1:65536:0"
     },
     {
       "name": "try-1",
       "env": {
         "DREAM_INGRESS_WORK": "try",
         "DREAM_INGRESS_OWNERS": "1",
-        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_TOTAL": "65536",
         "DREAM_INGRESS_HOLD_MS": "0"
       },
       "cpu": "2",
-      "expected_digest": "try:1:4096:0"
+      "expected_digest": "try:1:65536:0"
     },
     {
       "name": "release-1",

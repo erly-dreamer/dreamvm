@@ -24,7 +24,7 @@ recovered operation has its exact unique identity checked and every original
 source is retired once. Ordinary threaded rows check each producer's FIFO;
 interproducer arrival order is intentionally unconstrained.
 
-Fast controls perform 4096 operations. One-producer blocking/async/try controls
+Fast controls perform a fixed 65536 operations. One-producer blocking/async/try controls
 send and consume each operation. Populated one-producer work retains a 32-value
 prefix in a capacity-64 lane. Four producers divide the same fixed total;
 the uncontended row reserves enough real channel capacity for the entire

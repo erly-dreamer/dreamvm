@@ -1,7 +1,7 @@
 //! Actual bounded lanes and owned sources, without executing or simulating a VM.
 use super::*;
-use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 struct Source {
@@ -9,9 +9,10 @@ struct Source {
     retired: Arc<Vec<AtomicUsize>>,
 }
 impl dreamvm_nif::Encode for Source {
-    fn encode_selected<'build>(&self, _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>)
-        -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
-    {
+    fn encode_selected<'build>(
+        &self,
+        _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         panic!("ingress transports the original source; this component does not run its encoder")
     }
 }
@@ -27,35 +28,65 @@ struct Fixture {
 }
 impl Fixture {
     fn new(count: usize) -> Self {
-        Self { domain: dreamvm_term::VmIdentityDomain::new(),
-            retired: Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect()) }
+        Self {
+            domain: dreamvm_term::VmIdentityDomain::new(),
+            retired: Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect()),
+        }
     }
     fn operation(&self, id: usize) -> HostOp {
-        let pid = self.domain.mint_pid((id + 1).try_into().unwrap(), 0).unwrap();
-        HostOp::OffVmSendSource { from: pid.clone(), dest: SendDest::LocalPid(pid),
-            source: SelectedHostSendSource::from_typed(Source { id, retired: Arc::clone(&self.retired) }) }
+        let pid = self
+            .domain
+            .mint_pid((id + 1).try_into().unwrap(), 0)
+            .unwrap();
+        HostOp::OffVmSendSource {
+            from: pid.clone(),
+            dest: SendDest::LocalPid(pid),
+            source: SelectedHostSendSource::from_typed(Source {
+                id,
+                retired: Arc::clone(&self.retired),
+            }),
+        }
     }
     fn accept(&self, op: HostOp, seen: &mut [bool]) -> usize {
-        let HostOp::OffVmSendSource { from, dest, source } = op else { panic!("original typed source operation") };
+        let HostOp::OffVmSendSource { from, dest, source } = op else {
+            panic!("original typed source operation")
+        };
         assert_eq!(dest, SendDest::LocalPid(from.clone()));
         let (number, serial) = from.local_parts(&self.domain).unwrap();
         assert_eq!(serial, 0);
         let id = number as usize - 1;
-        assert!(!std::mem::replace(&mut seen[id], true), "duplicate operation");
+        assert!(
+            !std::mem::replace(&mut seen[id], true),
+            "duplicate operation"
+        );
         drop(source);
         assert_eq!(self.retired[id].load(Ordering::SeqCst), 1);
         id
     }
     fn verify(&self, seen: &[bool]) {
         assert!(seen.iter().all(|seen| *seen));
-        assert!(self.retired.iter().all(|count| count.load(Ordering::SeqCst) == 1));
+        assert!(
+            self.retired
+                .iter()
+                .all(|count| count.load(Ordering::SeqCst) == 1)
+        );
     }
 }
 
-fn lane(capacity: usize) -> (SelectedBoundedHostOpSender, tokio::sync::mpsc::Receiver<HostOp>, SelectedIngressGate) {
+fn lane(
+    capacity: usize,
+) -> (
+    SelectedBoundedHostOpSender,
+    tokio::sync::mpsc::Receiver<HostOp>,
+    SelectedIngressGate,
+) {
     let (raw, receiver) = tokio::sync::mpsc::channel(capacity);
     let gate = SelectedIngressGate::new();
-    (SelectedBoundedHostOpSender::new(raw, gate.clone()), receiver, gate)
+    (
+        SelectedBoundedHostOpSender::new(raw, gate.clone()),
+        receiver,
+        gate,
+    )
 }
 
 fn fast(mode: &str, total: usize, populated: bool) {
@@ -63,8 +94,14 @@ fn fast(mode: &str, total: usize, populated: bool) {
     let fixture = Fixture::new(total + prefix);
     let (sender, mut receiver, _gate) = lane(64);
     let mut seen = vec![false; total + prefix];
-    for id in 0..prefix { sender.try_send(fixture.operation(id)).unwrap(); }
-    let runtime = (mode == "async").then(|| tokio::runtime::Builder::new_current_thread().build().unwrap());
+    for id in 0..prefix {
+        sender.try_send(fixture.operation(id)).unwrap();
+    }
+    let runtime = (mode == "async").then(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    });
     for id in prefix..total + prefix {
         let op = fixture.operation(id);
         match mode {
@@ -73,14 +110,21 @@ fn fast(mode: &str, total: usize, populated: bool) {
             "try" => sender.try_send(op).unwrap(),
             _ => unreachable!("validated fast mode"),
         }
-        assert_eq!(fixture.accept(receiver.try_recv().unwrap(), &mut seen), id - prefix);
+        assert_eq!(
+            fixture.accept(receiver.try_recv().unwrap(), &mut seen),
+            id - prefix
+        );
     }
     for id in total..total + prefix {
         assert_eq!(fixture.accept(receiver.try_recv().unwrap(), &mut seen), id);
     }
     assert!(receiver.try_recv().is_err());
     fixture.verify(&seen);
-    println!("accepted={} rejected=0 sources_retired={} prefix={prefix} capacity=64", total + prefix, total + prefix);
+    println!(
+        "accepted={} rejected=0 sources_retired={} prefix={prefix} capacity=64",
+        total + prefix,
+        total + prefix
+    );
 }
 
 fn threaded(total: usize, owners: usize, populated: bool) {
@@ -89,7 +133,9 @@ fn threaded(total: usize, owners: usize, populated: bool) {
     let fixture = Fixture::new(total + prefix);
     let (sender, mut receiver, _gate) = lane(capacity);
     let mut seen = vec![false; total + prefix];
-    for id in 0..prefix { sender.try_send(fixture.operation(id)).unwrap(); }
+    for id in 0..prefix {
+        sender.try_send(fixture.operation(id)).unwrap();
+    }
     let barrier = Barrier::new(owners + 1);
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -112,7 +158,9 @@ fn threaded(total: usize, owners: usize, populated: bool) {
             let mut next = vec![0; owners];
             for ordinal in 0..total + prefix {
                 let id = fixture.accept(receiver.blocking_recv().unwrap(), &mut seen);
-                if ordinal < prefix { assert_eq!(id, ordinal); } else {
+                if ordinal < prefix {
+                    assert_eq!(id, ordinal);
+                } else {
                     let owner = (id - prefix) / (total / owners);
                     let index = (id - prefix) % (total / owners);
                     assert_eq!(index, next[owner], "original producer FIFO");
@@ -121,7 +169,9 @@ fn threaded(total: usize, owners: usize, populated: bool) {
             }
             assert!(next.into_iter().all(|count| count == total / owners));
         }
-        for worker in workers { worker.join().unwrap(); }
+        for worker in workers {
+            worker.join().unwrap();
+        }
     });
     if !populated {
         let mut next = vec![0; owners];
@@ -135,7 +185,11 @@ fn threaded(total: usize, owners: usize, populated: bool) {
     }
     assert!(receiver.try_recv().is_err());
     fixture.verify(&seen);
-    println!("accepted={} rejected=0 sources_retired={} prefix={prefix} capacity={capacity} producers={owners}", total + prefix, total + prefix);
+    println!(
+        "accepted={} rejected=0 sources_retired={} prefix={prefix} capacity={capacity} producers={owners}",
+        total + prefix,
+        total + prefix
+    );
 }
 
 fn pressure(mode: &str, owners: usize, hold: Duration) {
@@ -170,8 +224,16 @@ fn pressure(mode: &str, owners: usize, hold: Duration) {
         assert_eq!(finished.load(Ordering::SeqCst), 0, "capacity remains held");
         match mode {
             "release" => {
-                assert_eq!(fixture.accept(receiver.as_mut().unwrap().try_recv().unwrap(), &mut seen), 0);
-                for _ in 0..owners { fixture.accept(receiver.as_mut().unwrap().blocking_recv().unwrap(), &mut seen); }
+                assert_eq!(
+                    fixture.accept(receiver.as_mut().unwrap().try_recv().unwrap(), &mut seen),
+                    0
+                );
+                for _ in 0..owners {
+                    fixture.accept(
+                        receiver.as_mut().unwrap().blocking_recv().unwrap(),
+                        &mut seen,
+                    );
+                }
             }
             "physical-close" => {
                 drop(receiver.take());
@@ -181,41 +243,79 @@ fn pressure(mode: &str, owners: usize, hold: Duration) {
             }
             "gate-close" => {
                 gate.close();
-                assert!(!receiver.as_ref().unwrap().is_closed(), "physical receiver remains open");
+                assert!(
+                    !receiver.as_ref().unwrap().is_closed(),
+                    "physical receiver remains open"
+                );
             }
             _ => unreachable!("validated pressure mode"),
         }
         for worker in workers {
             let (id, started, completed, result) = worker.join().unwrap();
             assert!(started < released && completed >= released);
-            if mode == "release" { assert!(result.is_ok()); } else {
+            if mode == "release" {
+                assert!(result.is_ok());
+            } else {
                 assert_eq!(fixture.accept(result.unwrap_err().into_op(), &mut seen), id);
             }
-            println!("producer={} wait_ns={} after_release_ns={}", id - 1, completed.duration_since(started).as_nanos(), completed.duration_since(released).as_nanos());
+            println!(
+                "producer={} wait_ns={} after_release_ns={}",
+                id - 1,
+                completed.duration_since(started).as_nanos(),
+                completed.duration_since(released).as_nanos()
+            );
         }
         if mode == "gate-close" {
             let receiver = receiver.as_mut().unwrap();
             assert_eq!(fixture.accept(receiver.try_recv().unwrap(), &mut seen), 0);
             assert!(receiver.try_recv().is_err());
         }
-        println!("hold_requested_ns={} hold_actual_ns={}", hold.as_nanos(), released.duration_since(held_from).as_nanos());
+        println!(
+            "hold_requested_ns={} hold_actual_ns={}",
+            hold.as_nanos(),
+            released.duration_since(held_from).as_nanos()
+        );
     });
     fixture.verify(&seen);
-    println!("accepted={} rejected={} sources_retired={} receiver_alive={}", if mode == "release" { owners + 1 } else { 1 }, if mode == "release" { 0 } else { owners }, owners + 1, receiver.is_some());
+    println!(
+        "accepted={} rejected={} sources_retired={} receiver_alive={}",
+        if mode == "release" { owners + 1 } else { 1 },
+        if mode == "release" { 0 } else { owners },
+        owners + 1,
+        receiver.is_some()
+    );
 }
 
 pub(crate) fn run_from_env() {
     let mode = std::env::var("DREAM_INGRESS_WORK").unwrap();
-    let owners: usize = std::env::var("DREAM_INGRESS_OWNERS").unwrap().parse().unwrap();
-    let total: usize = std::env::var("DREAM_INGRESS_TOTAL").unwrap().parse().unwrap();
-    let hold_ms: u64 = std::env::var("DREAM_INGRESS_HOLD_MS").unwrap().parse().unwrap();
+    let owners: usize = std::env::var("DREAM_INGRESS_OWNERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let total: usize = std::env::var("DREAM_INGRESS_TOTAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let hold_ms: u64 = std::env::var("DREAM_INGRESS_HOLD_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(matches!(owners, 1 | 4) && total > 0 && total <= 65536 && total % owners == 0);
     let probe = SelectedIngressGate::new();
-    println!("ordinary_library=true test=false component=bounded-ingress parking={} gate_handle_bytes={} gate_backing_bytes={} sender_bytes={} affinity=inherited", cfg!(feature = "blocking-ingress-parking"), std::mem::size_of_val(&probe), std::mem::size_of_val(&*probe.0), std::mem::size_of::<SelectedBoundedHostOpSender>());
+    println!(
+        "ordinary_library=true test=false component=bounded-ingress parking={} gate_handle_bytes={} gate_backing_bytes={} sender_bytes={} affinity=inherited",
+        cfg!(feature = "blocking-ingress-parking"),
+        std::mem::size_of_val(&probe),
+        std::mem::size_of_val(&*probe.0),
+        std::mem::size_of::<SelectedBoundedHostOpSender>()
+    );
     match mode.as_str() {
         "blocking" | "populated" if owners == 4 => threaded(total, owners, mode == "populated"),
         "blocking" | "populated" => fast("blocking", total, mode == "populated"),
-        "async" | "try" => { assert_eq!(owners, 1); fast(&mode, total, false); }
+        "async" | "try" => {
+            assert_eq!(owners, 1);
+            fast(&mode, total, false);
+        }
         "release" | "physical-close" | "gate-close" => {
             assert_eq!(total, owners);
             assert!(hold_ms > 0 && hold_ms <= 1000);
