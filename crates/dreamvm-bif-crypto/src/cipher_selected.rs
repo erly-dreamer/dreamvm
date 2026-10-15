@@ -1780,13 +1780,13 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CipherFailure
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
-enum CipherData {
+enum CipherInputData {
     DirectBinary { len: usize },
     Owned(Vec<u8>),
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
-impl CipherData {
+impl CipherInputData {
     fn len(&self) -> usize {
         match self {
             Self::DirectBinary { len } => *len,
@@ -1796,7 +1796,7 @@ impl CipherData {
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
-fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, CipherFailure> {
+fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherInputData, CipherFailure> {
     let binary_len = args
         .with_term_ref(index, |value| {
             if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
@@ -1807,8 +1807,8 @@ fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, Ciphe
         .map_err(access_failure)?
         .map_err(projection_failure)?;
     match binary_len {
-        Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherData::DirectBinary { len }),
-        _ => read_iodata(args, index).map(CipherData::Owned),
+        Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherInputData::DirectBinary { len }),
+        _ => read_iodata(args, index).map(CipherInputData::Owned),
     }
 }
 
@@ -1816,15 +1816,15 @@ fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, Ciphe
 fn with_cipher_data(
     args: BifArgs<'_>,
     index: usize,
-    data: &CipherData,
+    data: &CipherInputData,
     read: impl FnOnce(&[u8]) -> Result<Vec<u8>, CipherFailure>,
     bad_data: impl FnOnce() -> CipherFailure,
 ) -> Result<Vec<u8>, CipherFailure> {
     match data {
-        CipherData::Owned(bytes) => read(bytes),
+        CipherInputData::Owned(bytes) => read(bytes),
         // Original branded arguments remain immutable through projection and
         // owned state preparation. Re-lend only after those validations.
-        CipherData::DirectBinary { .. } => args
+        CipherInputData::DirectBinary { .. } => args
             .with_term_ref(index, |value| value.with_binary_bytes(read))
             .map_err(access_failure)?
             .map_err(projection_failure)?
@@ -2512,7 +2512,7 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
     let state = StreamState::new(inner, options);
     if data.len() > DIRECT_CIPHER_BYTES_MAX {
         #[cfg(feature = "borrow-direct-binary-data")]
-        let CipherData::Owned(data) = data else {
+        let CipherInputData::Owned(data) = data else {
             unreachable!("direct binary is bounded by the direct threshold")
         };
         let work = move |cancel: dreamvm_resources::CancelToken| {
