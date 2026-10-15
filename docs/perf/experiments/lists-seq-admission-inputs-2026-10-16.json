@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "scope": "real BEAM lists:seq/2,3 whole owning SchedulerSet consumer",
+  "aggregate_counts": true,
+  "smoke_total": 4,
+  "rows": [
+    {"id":"seq2-empty-one","case":"seq2_empty","owners":1,"total":65536},
+    {"id":"seq2-singleton-one","case":"seq2_singleton","owners":1,"total":65536},
+    {"id":"seq2-short-one","case":"seq2_short","owners":1,"total":32768},
+    {"id":"seq2-long-one","case":"seq2_long","owners":1,"total":256},
+    {"id":"seq3-empty-one","case":"seq3_empty","owners":1,"total":65536},
+    {"id":"seq3-ascending-one","case":"seq3_ascending","owners":1,"total":32768},
+    {"id":"seq3-descending-one","case":"seq3_descending","owners":1,"total":32768},
+    {"id":"big-positive-one","case":"big_positive","owners":1,"total":32768},
+    {"id":"big-negative-one","case":"big_negative","owners":1,"total":32768},
+    {"id":"big-step-one","case":"big_step","owners":1,"total":32768},
+    {"id":"seq2-short-four","case":"seq2_short","owners":4,"total":32768},
+    {"id":"seq3-ascending-four","case":"seq3_ascending","owners":4,"total":32768}
+  ]
+}
