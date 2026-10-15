@@ -50546,6 +50546,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         parsed: &SelectedIntrospectParsedRequest,
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
         sensitive: bool,
+        backtrace_depth: usize,
     ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
         let current_module = self
             .dispatch_module
@@ -50567,7 +50568,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             })
         };
-        let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+        // The textual diagnostic keeps its existing independent prefix.
+        // Current-stacktrace frames honor the current VM-wide depth, even
+        // when it exceeds the default or requests an empty frame list.
+        let cap = backtrace_depth.max(dreamvm_error::DEFAULT_BACKTRACE_SIZE);
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(cap)
@@ -50606,7 +50610,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         }
         let mut backtrace = Vec::new();
-        for (module, function, arity) in &frames {
+        for (module, function, arity) in frames.iter().take(dreamvm_error::DEFAULT_BACKTRACE_SIZE) {
             use std::io::Write;
             writeln!(
                 &mut backtrace,
@@ -50629,6 +50633,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             |function, arity| (Atom::known("init"), Atom::known(function), arity as u32),
         );
 
+        frames.truncate(backtrace_depth);
         let dictionary =
             prepare_process_dictionary_introspection(&self.pdict, scope, parsed, pins, sensitive)?;
         Ok(SelectedIntrospectExecutionSnapshot {

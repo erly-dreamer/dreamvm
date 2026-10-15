@@ -41,6 +41,20 @@ not a Rust stack or Rust heap profiler.
 `process_info/2` returns `undefined` after the process exits, as it does for any
 other pid.
 
+To inspect the current BEAM call stack of another local process, use
+`process_info(Pid, current_stacktrace)`. Its frame limit is the VM-wide
+`backtrace_depth` setting, including zero for an empty stacktrace:
+
+```erlang
+PreviousDepth = erlang:system_flag(backtrace_depth, 2),
+try process_info(Pid, current_stacktrace)
+after erlang:system_flag(backtrace_depth, PreviousDepth)
+end.
+```
+
+This captures the target's BEAM continuation, not its Rust stack. A native
+body without an active BEAM continuation does not fabricate BEAM frames.
+
 To retain recent BEAM calls in another local process, enable its call history:
 
 ```erlang

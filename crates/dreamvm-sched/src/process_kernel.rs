@@ -38083,6 +38083,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &parsed,
                 &mut pins,
                 process_snapshot.sensitive,
+                self.context.state.spawn_defaults().get().backtrace_depth,
             )
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
         let include_messages = !process_snapshot.sensitive
@@ -93971,6 +93972,7 @@ impl ProcessKernel {
                             &parsed,
                             &mut pins,
                             snapshot.sensitive,
+                            state.spawn_defaults().get().backtrace_depth,
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let include_messages = !snapshot.sensitive

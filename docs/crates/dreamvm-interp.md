@@ -37,6 +37,14 @@ materialization instead of entering an unresolved label.
 No second fun resolver or dormant callable-generation lease is introduced.
 Initial and called-body targets share ordinary loading policy.
 
+Selected execution snapshots read the current canonical VM backtrace depth at
+both running and parked target owners. The existing call-stack walk captures
+that bounded frame prefix, including an empty current stacktrace at depth zero
+and configured depths above the default. The textual backtrace retains its
+independent existing diagnostic prefix. No new snapshot owner or process-local
+depth cache is introduced. OTP's `erl_bif_info.c::current_stacktrace` supplies
+the configured `erts_backtrace_depth` to its frame builder.
+
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same
 heap scope and returns ordinals into the original transient pin vector. The
