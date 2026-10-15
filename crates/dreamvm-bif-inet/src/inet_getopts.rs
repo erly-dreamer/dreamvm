@@ -1552,13 +1552,26 @@ fn append_classic_multicast_interface(
 ) -> Result<(), crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     let (word, family) = if let Value::Tuple(fields) = value {
-        let [a, b, c, d] = fields.as_slice() else { return Err(Error::Driver("einval")) };
-        ([control_word(a, 11)? as u8, control_word(b, 11)? as u8,
-          control_word(c, 11)? as u8, control_word(d, 11)? as u8], 1_u32)
+        let [a, b, c, d] = fields.as_slice() else {
+            return Err(Error::Driver("einval"));
+        };
+        (
+            [
+                control_word(a, 11)? as u8,
+                control_word(b, 11)? as u8,
+                control_word(c, 11)? as u8,
+                control_word(d, 11)? as u8,
+            ],
+            1_u32,
+        )
     } else {
         (control_word(value, 11)?.to_be_bytes(), 2_u32)
     };
-    if reply.len().checked_add(9).is_none_or(|length| length > 64 * 1024) {
+    if reply
+        .len()
+        .checked_add(9)
+        .is_none_or(|length| length > 64 * 1024)
+    {
         return Err(Error::Driver("einval"));
     }
     reply.push(11);

@@ -938,35 +938,50 @@ mod tests {
 
     #[test]
     fn original_datagram_getopts_preserves_multicast_value_family_and_next_mode() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
         let _entered = runtime.enter();
         for ipv6 in [false, true] {
             let domain = dreamvm_term::VmIdentityDomain::new();
             let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
             let port = domain.mint_port(1).unwrap();
-            let descriptor = std::net::UdpSocket::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
+            let descriptor =
+                std::net::UdpSocket::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
             let socket = socket2::SockRef::from(&descriptor);
             if ipv6 {
                 socket.set_multicast_if_v6(0).unwrap();
             } else {
-                socket.set_multicast_if_v4(&std::net::Ipv4Addr::LOCALHOST).unwrap();
+                socket
+                    .set_multicast_if_v4(&std::net::Ipv4Addr::LOCALHOST)
+                    .unwrap();
             }
             descriptor.set_nonblocking(true).unwrap();
             let resource = Resource::new_unregistered(UdpSocketState::with_mode(
-                crate::resource::DatagramSocket::Inet(tokio::net::UdpSocket::from_std(descriptor).unwrap()),
-                None, true,
+                crate::resource::DatagramSocket::Inet(
+                    tokio::net::UdpSocket::from_std(descriptor).unwrap(),
+                ),
+                None,
+                true,
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
             ));
             let canonical = ClassicPortResource::from_resource_ref(
                 &resource.as_resource_ref(),
                 crate::ClassicBirthRegistry::Udp(Arc::new(crate::udp::UdpRegistry::new())),
-                port, domain.clone(), Arc::new(LiveIndexInput),
+                port,
+                domain.clone(),
+                Arc::new(LiveIndexInput),
                 Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
                 Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
-            ).unwrap();
+            )
+            .unwrap();
             let reply = crate::inet_getopts::classic_control_getopts(
-                &canonical, &[11, 24], dreamvm_resources::socket_delivery::ActiveMode::Passive,
-            ).unwrap();
+                &canonical,
+                &[11, 24],
+                dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            )
+            .unwrap();
             let expected = if ipv6 {
                 vec![1, 11, 0, 0, 0, 0, 0, 0, 0, 2, 24, 0, 0, 0, 1]
             } else {
