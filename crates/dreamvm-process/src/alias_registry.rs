@@ -283,6 +283,12 @@ impl AliasPidKey {
     }
 }
 
+#[derive(Default)]
+struct PriorityAliasOwner {
+    live: usize,
+    reserved: usize,
+}
+
 /// The node-global alias table: exact VM-local alias [`Ref`] -> [`AliasTarget`].
 pub struct AliasRegistry {
     domain: VmIdentityDomain,
@@ -307,6 +313,9 @@ pub struct AliasRegistry {
     /// `Pid` aliases are ever priority aliases (channel aliases are not
     /// BEAM-visible).
     priority_aliases: HashSet<AliasRefKey>,
+    /// Original owner query metadata. Reserved credit retains its map seat
+    /// across publication, but only live process aliases enable reception.
+    priority_owners: HashMap<AliasPidKey, PriorityAliasOwner>,
     /// Process aliases consumed by their first admitted alias message.
     reply_aliases: HashSet<AliasRefKey>,
 
@@ -325,6 +334,7 @@ impl AliasRegistry {
             process_aliases_by_owner,
             channel_monitors_by_target,
             priority_aliases,
+            priority_owners,
             reply_aliases,
 
             next_channel_reservation,
@@ -337,6 +347,12 @@ impl AliasRegistry {
         let _: &HashMap<AliasPidKey, HashSet<AliasRefKey>> = process_aliases_by_owner;
         let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
         let _: &HashSet<AliasRefKey> = priority_aliases;
+        let _: &HashMap<AliasPidKey, PriorityAliasOwner> = priority_owners;
+        let _: fn(&PriorityAliasOwner) = |owner| {
+            let PriorityAliasOwner { live, reserved } = owner;
+            let _: &usize = live;
+            let _: &usize = reserved;
+        };
         let _: &HashSet<AliasRefKey> = reply_aliases;
 
         let _: &core::num::NonZeroU64 = next_channel_reservation;
@@ -359,6 +375,7 @@ impl AliasRegistry {
             process_aliases_by_owner: HashMap::new(),
             channel_monitors_by_target: HashMap::new(),
             priority_aliases: HashSet::new(),
+            priority_owners: HashMap::new(),
             reply_aliases: HashSet::new(),
 
             next_channel_reservation: core::num::NonZeroU64::MIN,
@@ -445,6 +462,125 @@ impl AliasRegistry {
             .insert(alias);
     }
 
+    /// Whether this exact owner has a published priority process alias.
+    /// Reserved references and channel routes never contribute live credit.
+    #[must_use]
+    pub fn has_priority_aliases(&self, owner: &Pid) -> bool {
+        self.pid_key(owner)
+            .and_then(|key| self.priority_owners.get(&key))
+            .is_some_and(|entry| entry.live != 0)
+    }
+
+    fn retire_priority_owner(&mut self, alias: &AliasRefKey) {
+        if !self.priority_aliases.contains(alias) {
+            return;
+        }
+        let (owner, reserved) = match self.alias_to_target.get(alias) {
+            Some((_, AliasTarget::Pid(owner))) => (owner, false),
+            Some((_, AliasTarget::PidReserved { owner, .. })) => (owner, true),
+            _ => return,
+        };
+        let key = self
+            .pid_key(owner)
+            .expect("registered alias has its original owner key");
+        let entry = self
+            .priority_owners
+            .get_mut(&key)
+            .expect("a priority process alias retains its original owner credit");
+        let count = if reserved {
+            &mut entry.reserved
+        } else {
+            &mut entry.live
+        };
+        *count = count
+            .checked_sub(1)
+            .expect("one original priority alias credit");
+        if entry.live == 0 && entry.reserved == 0 {
+            self.priority_owners.remove(&key);
+        }
+    }
+
+    // The infallible insertion APIs already admit map storage. Selected
+    // reservation publication instead consumes its pre-seated credit below.
+    fn add_live_priority_owner(&mut self, alias: &AliasRefKey) {
+        if !self.priority_aliases.contains(alias) {
+            return;
+        }
+        let Some((_, AliasTarget::Pid(owner))) = self.alias_to_target.get(alias) else {
+            return;
+        };
+        let key = self
+            .pid_key(owner)
+            .expect("registered alias has its original owner key");
+        let entry = self.priority_owners.entry(key).or_default();
+        entry.live = entry
+            .live
+            .checked_add(1)
+            .expect("live credit fits admitted alias storage");
+    }
+
+    fn reserve_priority_owner(
+        &mut self,
+        key: AliasPidKey,
+    ) -> Result<(), SelectedProcessAliasReservationRejection> {
+        let failure = SelectedProcessAliasReservationRejection::Allocation;
+        if let Some(entry) = self.priority_owners.get_mut(&key) {
+            entry
+                .live
+                .checked_add(entry.reserved)
+                .and_then(|total| total.checked_add(1))
+                .ok_or(failure)?;
+            entry.reserved += 1;
+        } else {
+            self.priority_owners.try_reserve(1).map_err(|_| failure)?;
+            self.priority_owners.insert(
+                key,
+                PriorityAliasOwner {
+                    live: 0,
+                    reserved: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn publish_process_alias(&mut self, alias: &Ref, generation: core::num::NonZeroU64) -> bool {
+        let Some(key) = self.alias_key(alias) else {
+            return false;
+        };
+        let owner = match self.alias_to_target.get(&key) {
+            Some((
+                _,
+                AliasTarget::PidReserved {
+                    generation: current,
+                    owner,
+                },
+            )) if *current == generation => owner.clone(),
+            _ => return false,
+        };
+        if self.priority_aliases.contains(&key) {
+            let owner_key = self
+                .pid_key(&owner)
+                .expect("reserved alias has its original owner key");
+            let entry = self
+                .priority_owners
+                .get_mut(&owner_key)
+                .expect("original priority reservation retains its owner row");
+            entry.reserved = entry
+                .reserved
+                .checked_sub(1)
+                .expect("one original reservation credit");
+            // reserve_priority_owner checks live + reserved before the token
+            // escapes. Moving its credit to live cannot overflow or allocate.
+            entry.live += 1;
+        }
+        self.alias_to_target
+            .get_mut(&key)
+            .expect("exact original alias reservation")
+            .1 = AliasTarget::Pid(owner);
+        true
+    }
+
     /// Record `alias` -> `owner`. A re-insert of the same alias overwrites
     /// (BEAM's `erlang:alias/0` mints a fresh ref each call, so collisions do not
     /// occur in practice; overwrite keeps the op total).
@@ -475,8 +611,10 @@ impl AliasRegistry {
             self.remove_channel_monitor(&alias);
             self.insert_process_owner_edge(key.clone(), owner_key, prepared);
         }
+        self.retire_priority_owner(&key);
         self.alias_to_target
-            .insert(key, (alias, AliasTarget::Pid(owner)));
+            .insert(key.clone(), (alias, AliasTarget::Pid(owner)));
+        self.add_live_priority_owner(&key);
     }
 
     /// Record `alias` -> `owner` AND mark it a *priority alias* (EEP-76). Used by
@@ -509,9 +647,11 @@ impl AliasRegistry {
             self.remove_channel_monitor(&alias);
             self.insert_process_owner_edge(key.clone(), owner_key, prepared);
         }
+        self.retire_priority_owner(&key);
         self.alias_to_target
             .insert(key.clone(), (alias, AliasTarget::Pid(owner)));
-        self.priority_aliases.insert(key);
+        self.priority_aliases.insert(key.clone());
+        self.add_live_priority_owner(&key);
     }
 
     /// Record `alias` -> a channel completion route. Off-VM calls, evals, and
@@ -530,6 +670,7 @@ impl AliasRegistry {
         let key = self
             .alias_key(&alias)
             .expect("a channel alias must belong to the registry VM");
+        self.retire_priority_owner(&key);
         #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&key, None);
         self.priority_aliases.remove(&key);
@@ -581,6 +722,7 @@ impl AliasRegistry {
             .expect("a monitored channel target must belong to the registry VM");
         #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&alias_key, None);
+        self.retire_priority_owner(&alias_key);
         self.priority_aliases.remove(&alias_key);
         self.reply_aliases.remove(&alias_key);
         sender.monitor_target = Some(target.clone());
@@ -847,6 +989,7 @@ impl AliasRegistry {
             .try_prepare_process_owner(owner_key)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
         if priority {
+            self.reserve_priority_owner(owner_key)?;
             self.priority_aliases.insert(key.clone());
         }
         if reply {
@@ -879,6 +1022,7 @@ impl AliasRegistry {
         let key = self.alias_key(alias)?;
         #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&key, None);
+        self.retire_priority_owner(&key);
         self.priority_aliases.remove(&key);
         self.reply_aliases.remove(&key);
         self.remove_channel_monitor(alias);
@@ -898,11 +1042,11 @@ impl AliasRegistry {
     /// process, so this cleanup leaves them intact (they unregister on reply,
     /// monitored target exit, or when the off-VM caller drops).
     pub fn remove_owned_by(&mut self, owner: &Pid) {
+        let Some(owner_key) = self.pid_key(owner) else {
+            return;
+        };
         #[cfg(feature = "process-owner-alias-index")]
         {
-            let Some(owner_key) = self.pid_key(owner) else {
-                return;
-            };
             if let Some(aliases) = self.process_aliases_by_owner.remove(&owner_key) {
                 for alias in aliases {
                     self.priority_aliases.remove(&alias);
@@ -913,9 +1057,6 @@ impl AliasRegistry {
         }
         #[cfg(not(feature = "process-owner-alias-index"))]
         {
-            if self.pid_key(owner).is_none() {
-                return;
-            }
             self.priority_aliases
                 .retain(|alias| match self.alias_to_target.get(alias) {
                     Some((_, AliasTarget::Pid(pid))) => pid != owner,
@@ -942,6 +1083,7 @@ impl AliasRegistry {
                     AliasTarget::ChannelReserved { .. } => true,
                 });
         }
+        self.priority_owners.remove(&owner_key);
     }
 
     /// Consume every monitored channel alias watching `target`.
@@ -1138,21 +1280,7 @@ impl SelectedProcessAliasReservation {
                 .registry
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry
-                .alias_key(&self.alias)
-                .and_then(|key| registry.alias_to_target.get_mut(&key))
-                .is_some_and(|(_, target)| {
-                    let owner = match target {
-                        AliasTarget::PidReserved { generation, owner }
-                            if *generation == self.generation =>
-                        {
-                            owner.clone()
-                        }
-                        _ => return false,
-                    };
-                    *target = AliasTarget::Pid(owner);
-                    true
-                })
+            registry.publish_process_alias(&self.alias, self.generation)
         };
         self.active = false;
         committed
@@ -1177,11 +1305,7 @@ impl Drop for SelectedProcessAliasReservation {
                 if *generation == self.generation
         );
         if exact {
-            #[cfg(feature = "process-owner-alias-index")]
-            registry.remove_process_owner_edge(&key, None);
-            registry.alias_to_target.remove(&key);
-            registry.priority_aliases.remove(&key);
-            registry.reply_aliases.remove(&key);
+            registry.remove(&self.alias);
         }
     }
 }
@@ -1489,6 +1613,104 @@ mod tests {
     }
 
     #[test]
+    fn priority_owner_credit_follows_reserved_live_and_exit_lifetimes() {
+        let domain = VmIdentityDomain::new();
+        let owner = pid(&domain, 220);
+        let other = pid(&domain, 221);
+        let first = alias_ref(&domain, 220);
+        let second = alias_ref(&domain, 221);
+        let third = alias_ref(&domain, 222);
+        let registry = new_shared(domain);
+        let reserve = |alias: Ref| {
+            reserve_selected_process_alias_options(&registry, alias, owner.clone(), true, false)
+                .unwrap()
+        };
+        let first_pending = reserve(first.clone());
+        let second_pending = reserve(second.clone());
+        assert!(!registry.read().unwrap().has_priority_aliases(&owner));
+        assert!(first_pending.commit());
+        assert!(registry.read().unwrap().has_priority_aliases(&owner));
+        assert!(!registry.read().unwrap().has_priority_aliases(&other));
+        registry.write().unwrap().remove(&first);
+        assert!(!registry.read().unwrap().has_priority_aliases(&owner));
+        // Removing the last published alias cannot withdraw the other original
+        // reservation's owner seat. Its later publication needs no new seat.
+        assert!(second_pending.commit());
+        assert!(registry.read().unwrap().has_priority_aliases(&owner));
+        let third_pending = reserve(third.clone());
+        registry.write().unwrap().remove_owned_by(&owner);
+        assert!(!registry.read().unwrap().has_priority_aliases(&owner));
+        assert!(!third_pending.commit());
+        assert!(registry.read().unwrap().is_empty());
+        assert!(registry.read().unwrap().priority_owners.is_empty());
+
+        let cancelled = reserve(first);
+        drop(cancelled);
+        assert!(!registry.read().unwrap().has_priority_aliases(&owner));
+        assert!(registry.read().unwrap().priority_owners.is_empty());
+    }
+
+    #[test]
+    fn priority_owner_overwrite_preserves_target_and_stale_token_semantics() {
+        let domain = VmIdentityDomain::new();
+        let first = pid(&domain, 230);
+        let second = pid(&domain, 231);
+        let alias = alias_ref(&domain, 230);
+        let registry = new_shared(domain);
+        let stale = reserve_selected_process_alias_options(
+            &registry,
+            alias.clone(),
+            first.clone(),
+            true,
+            false,
+        )
+        .unwrap();
+        {
+            let mut aliases = registry.write().unwrap();
+            assert!(!aliases.has_priority_aliases(&first));
+            // The total insertion API preserves an existing priority marker
+            // while replacing the target, including a reserved target.
+            aliases.insert(alias.clone(), second.clone());
+            assert!(!aliases.has_priority_aliases(&first));
+            assert!(aliases.has_priority_aliases(&second));
+            assert!(aliases.take_channel(&alias).is_none());
+            assert!(aliases.has_priority_aliases(&second));
+        }
+        assert!(!stale.commit());
+        {
+            let mut aliases = registry.write().unwrap();
+            assert!(aliases.has_priority_aliases(&second));
+            aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+            assert!(!aliases.has_priority_aliases(&second));
+            assert!(aliases.take_channel(&alias).is_some());
+            assert!(aliases.priority_owners.is_empty());
+            aliases.insert_priority(alias.clone(), first.clone());
+            aliases.insert(alias.clone(), second.clone());
+            assert!(!aliases.has_priority_aliases(&first));
+            assert!(aliases.has_priority_aliases(&second));
+            aliases.remove(&alias);
+            assert!(aliases.priority_owners.is_empty());
+        }
+        let cancelled = reserve_selected_process_alias_options(
+            &registry,
+            alias.clone(),
+            first.clone(),
+            true,
+            false,
+        )
+        .unwrap();
+        registry
+            .write()
+            .unwrap()
+            .insert_priority(alias.clone(), second.clone());
+        drop(cancelled);
+        let aliases = registry.read().unwrap();
+        assert!(aliases.has_priority_aliases(&second));
+        assert!(!aliases.has_priority_aliases(&first));
+        assert_eq!(aliases.get(&alias), Some(second));
+    }
+
+    #[test]
     fn selected_reply_alias_admission_cancellation_and_first_message() {
         let domain = VmIdentityDomain::new();
         let registry = Arc::new(RwLock::new(AliasRegistry::new(domain.clone())));
@@ -1506,6 +1728,7 @@ mod tests {
             let aliases = registry.read().unwrap();
             assert_eq!(aliases.get(&alias), None);
             assert!(!aliases.is_priority(&alias));
+            assert!(!aliases.has_priority_aliases(&owner));
         }
         drop(reservation);
         assert!(registry.read().unwrap().is_empty());
@@ -1522,11 +1745,13 @@ mod tests {
             let mut aliases = registry.write().unwrap();
             assert_eq!(aliases.get(&alias), Some(owner.clone()));
             assert!(aliases.is_priority(&alias));
+            assert!(aliases.has_priority_aliases(&owner));
             aliases.consume_reply(&alias, &pid(&domain, 54));
             assert_eq!(aliases.get(&alias), Some(owner.clone()));
             aliases.consume_reply(&alias, &owner);
             assert_eq!(aliases.get(&alias), None);
             assert!(!aliases.is_priority(&alias));
+            assert!(!aliases.has_priority_aliases(&owner));
         }
         let explicit = alias_ref(&domain, 72);
         let reservation = reserve_selected_process_alias_options(

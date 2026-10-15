@@ -515,6 +515,12 @@ priority/reply metadata while the reference remains invisible. Commit exposes
 that same entry without allocation; cancellation and owner exit remove all
 metadata. Reply aliases deactivate only after their first ordered alias
 message installs, so destination refusal cannot consume an alias prematurely.
+Priority reception queries the same registry's owner-keyed live priority-alias
+credit. Invisible reservations seat their owner row and reserved credit before
+leaving the write transaction; publication converts that credit to live credit
+without allocation. Cancellation, overwrite, reply consumption and owner exit
+retire their original credit. Reserved and channel targets do not enable priority
+reception, and no process-side alias flag mirrors this registry observation.
 
 The selected `process_flag/2` boundary carries one validated rootless
 `SelectedProcessFlag` effect from the lexical BIF body to the active resident
