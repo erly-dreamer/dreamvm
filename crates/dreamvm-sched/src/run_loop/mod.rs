@@ -11875,9 +11875,6 @@ impl Scheduler {
             || self.io.pending_selected_native_apply_fun.is_some()
             || self.kernel.selected_host_op_cutoff_active()
             || self.io.has_pending_trace_delivered()
-            || self
-                .kernel
-                .selected_rust_host_receive_continuation_pending()
     }
 
     /// Observe the original transition and complete resident custody.

@@ -661,6 +661,15 @@ exact resident seat and nominates its existing owner Service. The Service
 scans the committed arrival and settles the retained native call before BEAM
 execution resumes; delivery does not queue its saved call instruction again.
 
+The original resident General Service also owns native callback, receive-detach
+and pre-callback trace retries. Initial active seating, pending child activation,
+qualified endpoint wakes, drained native arrivals and restored Rust homes join
+that same index. A retry or callback progress retains its exact membership;
+completion removes it only after the host has no remaining work. Idle parking
+uses the indexed Service deadline, and native-only retained-work observation
+uses that index directly rather than discovering continuations by scanning host
+attachments. Ordered HostOp cutoffs retain their separate original holders.
+
 Selected sendfile duplication is submitted when its admitted trap is polled,
 through the existing VM-accounted blocking workers. Only that worker acquires
 the file resource mutex. It checks cancellation before and after duplication;
