@@ -146,7 +146,31 @@ impl Worker {
             if let Some(result) = self.completed.remove(pid) {
                 return result;
             }
-            assert!(Instant::now() < deadline, "completion deadline for {pid:?}");
+            if Instant::now() >= deadline {
+                let states: Vec<_> = self
+                    .scheduler
+                    .kernel
+                    .residents
+                    .resident_pids()
+                    .unwrap()
+                    .into_iter()
+                    .map(|resident| {
+                        let state = self.scheduler.kernel.with_resident(&resident, |process| {
+                            (
+                                process.status.clone(),
+                                process.trap_wants_mailbox,
+                                process.inbox.message_len(),
+                                process.selected_mailbox_await_status(),
+                            )
+                        });
+                        (resident, state)
+                    })
+                    .collect();
+                panic!(
+                    "completion deadline for {pid:?}; owner={} service_steps={} residents={states:?}",
+                    self.owner, self.service_steps
+                );
+            }
             self.step();
         }
     }
@@ -188,6 +212,38 @@ impl Worker {
             self.scheduler
                 .kernel
                 .publish_selected_message_envelope(target, envelope, true)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn ordinary_reply(&mut self, awaiting: &Await, round: usize) {
+        // Keep the admitted VM-local capability through the ordinary typed
+        // builder; wire projection is for receipts, not the reply source.
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let reference = builder.reference(awaiting.cleanup.reply_alias.clone())?;
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let round = builder.signed_integer(i64::try_from(round).unwrap())?;
+            let payload = builder.tuple(&[ok, round])?;
+            let reply = builder.tuple(&[reference, payload])?;
+            builder.select_result(reply)
+        })
+        .unwrap();
+        assert!(
+            self.scheduler
+                .kernel
+                .publish_selected_mailbox_payload(
+                    &awaiting.caller,
+                    SelectedMailboxPayload::Build(plan),
+                    dreamvm_process::InboxMessageTokenPurpose::Reset,
+                    false,
+                    true,
+                    Some(dreamvm_resources::SelectedMessageFrom::Process(
+                        awaiting.target.clone()
+                    )),
+                    None,
+                )
                 .unwrap()
                 .is_some()
         );
@@ -430,14 +486,7 @@ impl Worker {
                 &awaiting.target,
                 &tuple([atom("reply"), tuple([atom("ok"), integer(round)])]),
             ),
-            _ => self.send(
-                &awaiting.target,
-                &awaiting.caller,
-                &tuple([
-                    Term::Reference(awaiting.cleanup.reply_alias.to_erly()),
-                    tuple([atom("ok"), integer(round)]),
-                ]),
-            ),
+            _ => self.ordinary_reply(&awaiting, round),
         }
         let expected = match work {
             Work::TimedOut => atom("$busy"),
