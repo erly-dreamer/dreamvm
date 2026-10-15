@@ -75,3 +75,14 @@ checks its complete returned PID order, then re-admits the same cohort through
 normal preparation/commit. The returned PID owners remain alive throughout
 that re-admission and retire at the end of the iteration on both sides. This
 is the full index drain consumer, without claiming Action terminal execution.
+
+The singleton identity guard also failed its thirty-row qualification: small
+Service and full pending_pids drain costs remain. Its immutable packet and
+scoped rejection retain the matched evidence. The next named decision changes
+only the candidate's two discovery searches to explicit logical indexing.
+Both searches remain present, with the same migration eligibility predicate,
+address equality and invariant check. This tests the observed out-of-line
+deque iterator code generation without bundling duplicate-search removal.
+Use exactly `guard_rows` again for the indexed revision: the unfavorable
+small controls, full Pids drain and large Service controls all remain.
+Build and freeze both peers from the same new source and input revision.

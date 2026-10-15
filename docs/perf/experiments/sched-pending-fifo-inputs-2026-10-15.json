@@ -584,5 +584,7 @@
       "cpus": "2,3,4,5"
     }
   ],
-  "guard_question": "Preserve identity suffix rotation; revisit small real-Service costs, actual pending_pids drain, primitive costs, and large Service gain against a freshly built matched Vec baseline."
+  "guard_question": "Preserve identity suffix rotation; revisit small real-Service costs, actual pending_pids drain, primitive costs, and large Service gain against a freshly built matched Vec baseline.",
+  "indexed_row_source": "guard_rows",
+  "indexed_question": "Does logical indexed discovery avoid the deque iterator code-generation costs while retaining both original searches and qualifying small Service/full drain and large controls?"
 }

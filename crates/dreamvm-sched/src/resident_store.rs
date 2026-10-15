@@ -3634,11 +3634,30 @@ impl ResidentStore {
     }
 
     fn first_local_pending(&self, pending: &PendingResidentIndex) -> Option<ResidentAddress> {
-        pending
-            .order
-            .iter()
-            .copied()
-            .find(|address| !self.is_migration_address(*address))
+        #[cfg(not(all(
+            any(test, feature = "pending-fifo-bench"),
+            feature = "pending-fifo-experiment"
+        )))]
+        {
+            pending
+                .order
+                .iter()
+                .copied()
+                .find(|address| !self.is_migration_address(*address))
+        }
+        #[cfg(all(
+            any(test, feature = "pending-fifo-bench"),
+            feature = "pending-fifo-experiment"
+        ))]
+        {
+            for index in 0..pending.order.len() {
+                let address = pending.order[index];
+                if !self.is_migration_address(address) {
+                    return Some(address);
+                }
+            }
+            None
+        }
     }
 
     fn rotate_local_pending(&mut self, kind: PendingResidentKind) {
@@ -3655,11 +3674,26 @@ impl ResidentStore {
         };
         if let Some(address) = address {
             let pending = self.pending_index_mut(kind);
-            let index = pending
-                .order
-                .iter()
-                .position(|item| *item == address)
-                .expect("the selected local pending owner remains indexed");
+            #[cfg(not(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            )))]
+            let index = pending.order.iter().position(|item| *item == address);
+            #[cfg(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            ))]
+            let index = {
+                let mut found = None;
+                for index in 0..pending.order.len() {
+                    if pending.order[index] == address {
+                        found = Some(index);
+                        break;
+                    }
+                }
+                found
+            };
+            let index = index.expect("the selected local pending owner remains indexed");
             #[cfg(not(all(
                 any(test, feature = "pending-fifo-bench"),
                 feature = "pending-fifo-experiment"
