@@ -141,7 +141,7 @@ fn selected_scan_uses_its_own_cursor_and_never_detaches_the_message() {
 }
 
 #[test]
-fn selected_process_alias_placeholder_is_invisible_and_generation_exact() {
+fn selected_process_alias_reservation_keeps_rootless_generation_state() {
     let aliases = process_source("alias_registry.rs");
     let reservation = declaration_body(&aliases, "pub struct SelectedProcessAliasReservation");
     assert!(reservation.contains("generation: core::num::NonZeroU64"));
@@ -150,16 +150,10 @@ fn selected_process_alias_placeholder_is_invisible_and_generation_exact() {
         assert!(!reservation.contains(forbidden));
     }
 
-    let commit = declaration_body(&aliases, "pub fn commit(mut self) -> bool");
-    assert!(commit.contains("AliasTarget::PidReserved"));
-    assert!(commit.contains("*generation == self.generation"));
-    assert!(commit.contains("*target = AliasTarget::Pid(owner)"));
-    assert!(!commit.contains("insert("));
-    assert!(!commit.contains("try_reserve"));
-
-    let resolve = declaration_body(&aliases, "pub fn get(&self, alias: &Ref) -> Option<Pid>");
-    let invisible_reserved_arm = "Some((_, AliasTarget::PidReserved { .. })) => None";
-    assert!(resolve.contains(invisible_reserved_arm));
+    // Visibility and exact-generation publication are behavioral laws in
+    // alias_registry's selected_process_alias tests. Their implementation may
+    // delegate to the registry's canonical priority-metadata owner; this guard
+    // only keeps transaction-local term roots out of the reservation token.
 }
 
 #[test]
