@@ -71,6 +71,7 @@ struct Worker {
     exited: HashSet<DreamPid>,
     steps: usize,
     idle: usize,
+    parks: usize,
     prepared: bool,
     work_done: bool,
     caller_done: bool,
@@ -150,6 +151,10 @@ impl Worker {
             crate::RunResult::Exception(pid, failure) => panic!("real fixture {pid:?} exception: {failure:?}"),
             crate::RunResult::Exited(pid, reason, _) => panic!("real fixture {pid:?} abnormal exit: {reason:?}"),
             crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("process-info workload terminated VM"),
+            crate::RunResult::Drained => {
+                self.parks += 1;
+                self.scheduler.park_for_io_public(1);
+            }
             _ => self.idle += 1,
         }
     }
@@ -251,7 +256,7 @@ impl Worker {
                         !live.contains(pid) && !self.scheduler.kernel.contains_resident(pid)
                     ), "global LiveSet and every actual home retire all original births");
                     assert!(self.physically_absent(self.all_births.as_ref().unwrap()));
-                    return format!("home={} queries={} peers={} service_steps={} other_run_results={} all_originals_retired=true results_verified=true", self.scheduler.id.0, self.count, self.population, self.steps, self.idle);
+                    return format!("home={} queries={} peers={} service_steps={} other_run_results={} drained_parks={} all_originals_retired=true results_verified=true", self.scheduler.id.0, self.count, self.population, self.steps, self.idle, self.parks);
                 }
                 Err(TryRecvError::Disconnected) => panic!("controller stopped; no sibling waits forever"),
                 Err(TryRecvError::Empty) => {},
@@ -347,7 +352,7 @@ pub(crate) fn run_from_env() {
                     report.send(Event::Born(home, birth.clone())).unwrap();
                     Worker { scheduler, module, home, count: total / owners, population, birth,
                         target: None, requested: None, own: None, all_births: None, local_births: HashSet::new(),
-                        exited: HashSet::new(), steps: 0, idle: 0, prepared: false, work_done: false, caller_done: false,
+                        exited: HashSet::new(), steps: 0, idle: 0, parks: 0, prepared: false, work_done: false, caller_done: false,
                     }.run(receiver, report.clone(), prep_deadline)
                 }));
                 match result { Ok(receipt) => receipt, Err(panic) => { let _ = report.send(Event::Failed(home)); std::panic::resume_unwind(panic) } }

@@ -42,8 +42,12 @@ one-home rows use CPU2. All siblings come from actual `SchedulerSet::build`,
 retain their original home, and keep running ordinary service after local
 completion until global release. No independent VM, observer-only constructor,
 replica ProcessTable, fabricated Task, forced rare state or forced status is
-used. Variable service and other-run-result counts are reported, not called
-fixed poll work or scheduler scaling.
+used. A genuinely `Drained` result uses the existing `park_for_io_public(1)` idle
+adapter, with the same fixed 1ms cap in both peers. Busy slots and other results
+continue ordinary service. Bare worker threads can sleep in that original
+adapter; controller commands are noticed within the idle cap. Variable service,
+other-run-result and drained-park counts are reported, not called fixed poll
+work or scheduler scaling.
 
 The driver activates the real erlang, erts_internal, lists and
 `process_info_selected_transport` modules and uses ordinary direct MFA
