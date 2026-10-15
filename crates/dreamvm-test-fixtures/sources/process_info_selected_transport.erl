@@ -164,6 +164,7 @@ await_one() ->
 %% BEAM processes; the Rust driver supplies only placement, ordinary service,
 %% phase bounds and terminal validation. Monitor references never leave the VM.
 snapshot_target(Caller, Population) ->
+    true = group_leader(self(), self()),
     put(snapshot_payload, {graph, [1,2,3,4,5,6,7,8]}),
     Target = self(),
     Pairs = snapshot_start_peers(Population, Target, []),
@@ -304,6 +305,7 @@ snapshot_validate_value(_Target, _Peers, garbage_collection, Value) ->
         ({max_heap_size, Limits}) ->
             #{size := Size, kill := Kill, error_logger := Log,
               include_shared_binaries := Shared} = Limits,
+            4 = map_size(Limits),
             true = is_integer(Size) andalso Size >= 0,
             true = is_boolean(Kill), true = is_boolean(Log), true = is_boolean(Shared);
         ({_Key, Count}) -> true = is_integer(Count) andalso Count >= 0
