@@ -581,16 +581,17 @@ main(_) ->
             owner_loop(Port, Self)
         end, [monitor, {scheduler, 2}]),
         receive {port, Owner, Port} ->
-            true = exact_mask(legacy, Port, Owner),
+            Legacy = run_mask(legacy, Port, Owner),
+            1 = set(legacy, Port, false, [send, ports]),
             Session = trace:session_create(exact_port_all_mask, undefined, []),
-            true = exact_mask(Session, Port, Owner),
+            Selected = run_mask(Session, Port, Owner),
             true = trace:session_destroy(Session),
             true = get(original_caller) =:= self(),
             Owner ! stop,
             receive {'DOWN', OwnerRef, process, Owner, normal} -> ok
             after 2000 -> error(owner_stop_timeout)
             end,
-            Parent ! {done, self(), {true, true, true}}
+            Parent ! {done, self(), {Legacy, Selected, true}}
         after 2000 -> error(port_start_timeout)
         end
     end, [monitor, {scheduler, 1}]),
@@ -614,6 +615,12 @@ set(Session, Port, How, Flags) -> trace:port(Session, Port, How, Flags).
 
 info(legacy, Port, Item) -> erlang:trace_info(Port, Item);
 info(Session, Port, Item) -> trace:info(Session, Port, Item).
+
+%% Report each API independently so a legacy failure cannot hide session coverage.
+run_mask(Session, Port, Owner) ->
+    try exact_mask(Session, Port, Owner)
+    catch Class:Reason -> {Class, Reason}
+    end.
 
 exact_mask(Session, Port, Owner) ->
     1 = set(Session, Port, true, [send, ports, {tracer, self()}]),
