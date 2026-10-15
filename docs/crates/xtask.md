@@ -164,6 +164,10 @@ External consumer and oracle gates:
   Rustler feature resolution checks the safe upstream feature chain; the
   ordinary process dependency does not introduce an ownership selector or
   optional runtime authority.
+  Tokenboard's public dependencies and all targets are checked here; its real
+  HTTP/WebSocket differential uses the explicit pinned Phoenix preparation
+  and wire command in the example README. SDK checks do not fetch or compile
+  a Phoenix application implicitly.
 - `check-rustler-oracle`: validate the retained Rustler NIF oracle under stock
   BEAM. This is a preflight stage.
 
@@ -754,8 +758,3 @@ active association replacement and builtin replacement after flags are disabled.
 Stock logger diagnostics go to stderr and remain visible, while stdout retains
 the exact fixture result protocol. The rejected active association emits an
 OTP diagnostic before raising the expected `badarg`.
-
-The SDK example inventory checks Tokenboard's public dependencies and compiles
-all its targets. Its real HTTP/WebSocket differential runs through the explicit
-pinned Phoenix preparation and wire command in the example README; ordinary
-SDK checks do not fetch or compile a Phoenix application implicitly.
