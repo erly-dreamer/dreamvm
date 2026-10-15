@@ -1,6 +1,7 @@
 // Actual child lifecycle requests; constructed native children do not claim
 // bytecode execution or hosted application throughput.
 use super::*;
+use dreamvm_node_substrate::SendDest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -8,18 +9,37 @@ use std::time::{Duration, Instant};
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Work { Helper, Slot, Compute }
+enum Work {
+    Helper,
+    Slot,
+    Compute,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Empty, Cutoff, Accepted, Rejected, Abandoned, Mixed }
+enum Case {
+    Empty,
+    Cutoff,
+    Accepted,
+    Rejected,
+    Abandoned,
+    Mixed,
+}
 #[derive(Debug, PartialEq, Eq)]
-enum Phase { Ready, Done, Failed }
+enum Phase {
+    Ready,
+    Done,
+    Failed,
+}
 
 struct Child(Arc<AtomicUsize>);
 impl Drop for Child {
-    fn drop(&mut self) { self.0.fetch_add(1, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 impl dreamvm_rust_process::RustProcess for Child {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> { Vec::new() }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        Vec::new()
+    }
 }
 
 fn pin(cpu: usize) {
@@ -29,7 +49,9 @@ fn pin(cpu: usize) {
     assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), affinity);
 }
 fn phase(receiver: &mpsc::Receiver<Phase>, expected: Phase, count: usize) {
-    for _ in 0..count { assert_eq!(receiver.recv_timeout(DEADLINE).unwrap(), expected); }
+    for _ in 0..count {
+        assert_eq!(receiver.recv_timeout(DEADLINE).unwrap(), expected);
+    }
 }
 fn step(scheduler: &mut Scheduler, work: Work) {
     std::hint::black_box(&mut *scheduler);
@@ -37,7 +59,10 @@ fn step(scheduler: &mut Scheduler, work: Work) {
         Work::Helper => scheduler.drain_spawn_child_requests(),
         Work::Slot => {
             let result = scheduler.run_one();
-            assert!(!matches!(result, crate::RunResult::Exception(..)), "{result:?}");
+            assert!(
+                !matches!(result, crate::RunResult::Exception(..)),
+                "{result:?}"
+            );
             std::hint::black_box(result);
         }
         Work::Compute => unreachable!(),
@@ -47,17 +72,26 @@ fn step(scheduler: &mut Scheduler, work: Work) {
 pub(crate) fn run_from_env() {
     let read = |key: &str| std::env::var(key).unwrap();
     let work = match read("DREAM_CHILD_WORK").as_str() {
-        "helper" => Work::Helper, "slot" => Work::Slot, "compute" => Work::Compute,
+        "helper" => Work::Helper,
+        "slot" => Work::Slot,
+        "compute" => Work::Compute,
         _ => panic!("unknown work"),
     };
     let case = match read("DREAM_CHILD_CASE").as_str() {
-        "empty" => Case::Empty, "cutoff" => Case::Cutoff, "accepted" => Case::Accepted,
-        "rejected" => Case::Rejected, "abandoned" => Case::Abandoned, "mixed" => Case::Mixed,
+        "empty" => Case::Empty,
+        "cutoff" => Case::Cutoff,
+        "accepted" => Case::Accepted,
+        "rejected" => Case::Rejected,
+        "abandoned" => Case::Abandoned,
+        "mixed" => Case::Mixed,
         _ => panic!("unknown case"),
     };
     let total: usize = read("DREAM_CHILD_TOTAL").parse().unwrap();
     let batch: usize = read("DREAM_CHILD_BATCH").parse().unwrap();
-    let cpus: Vec<usize> = read("DREAM_CHILD_CPUS").split(',').map(|s| s.parse().unwrap()).collect();
+    let cpus: Vec<usize> = read("DREAM_CHILD_CPUS")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
     assert!(matches!(cpus.len(), 1 | 4));
     assert!(total > 0 && total <= 16_777_216 && total.is_multiple_of(cpus.len()));
     assert!(batch <= 16);
@@ -68,7 +102,11 @@ pub(crate) fn run_from_env() {
         assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
         assert!(!cpus[..index].contains(&cpu));
     }
-    let primary = Scheduler::new(dreamvm_atom_table::AtomTable::default(), dreamvm_bif_erlang::BifTable::new()).unwrap();
+    let primary = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    )
+    .unwrap();
     let schedulers = crate::SchedulerSet::build(primary, cpus.len()).into_schedulers();
     let count = total / cpus.len();
     let (report, events) = mpsc::channel();
@@ -76,7 +114,8 @@ pub(crate) fn run_from_env() {
         let mut commands = Vec::new();
         let mut workers = Vec::new();
         for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
-            let (send, control) = mpsc::channel(); commands.push(send);
+            let (send, control) = mpsc::channel();
+            commands.push(send);
             let report = report.clone();
             workers.push(scope.spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -175,12 +214,21 @@ pub(crate) fn run_from_env() {
         }
         drop(report);
         phase(&events, Phase::Ready, cpus.len());
-        for command in &commands { command.send(()).unwrap(); }
+        for command in &commands {
+            command.send(()).unwrap();
+        }
         phase(&events, Phase::Done, cpus.len());
-        for command in commands { command.send(()).unwrap(); }
-        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        for command in commands {
+            command.send(()).unwrap();
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
     });
     let calls: usize = results.iter().map(|r| r.0).sum();
     let children: usize = results.iter().map(|r| r.1).sum();
-    println!("library_test_cfg=false test_observability=false work={work:?} case={case:?} batch={batch} cpus={cpus:?} results={results:?} work_digest={total}:{calls}:{children}");
+    println!(
+        "library_test_cfg=false test_observability=false work={work:?} case={case:?} batch={batch} cpus={cpus:?} results={results:?} work_digest={total}:{calls}:{children}"
+    );
 }
