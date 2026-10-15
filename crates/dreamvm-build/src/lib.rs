@@ -97,6 +97,7 @@
 //! and clean-copy runtime test.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -211,11 +212,13 @@ pub fn pack_application(
 
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
     for (path, bytes) in &files {
-        index.push_str(&format!(
-            "file={path}\t{}\t{APPLICATION_FILE_MODE:o}\t{}\n",
+        writeln!(
+            index,
+            "file={path}\t{}\t{APPLICATION_FILE_MODE:o}\t{:x}",
             bytes.len(),
-            sha256_hex(bytes)
-        ));
+            Sha256::digest(bytes)
+        )
+        .expect("writing to a String is infallible");
     }
     let index = index.into_bytes();
     enforce_file_size(".dreamvm/index", index.len() as u64)?;
@@ -501,10 +504,6 @@ fn enforce_file_size(path: &str, size: u64) -> Result<(), PackApplicationError> 
         )));
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]
