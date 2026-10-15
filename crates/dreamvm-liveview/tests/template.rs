@@ -1,3 +1,4 @@
+//! Checked template splitting, escaping and typed assign serialization.
 use dreamvm_liveview::{Assigns, Value, heex};
 
 #[derive(Assigns)]

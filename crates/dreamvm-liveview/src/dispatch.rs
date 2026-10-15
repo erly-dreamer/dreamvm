@@ -2,7 +2,7 @@
 use crate::{Assigns, EventOutcome, LiveEvent, LiveView, Payload, Value, ViewCtx, ViewError};
 use dreamvm_native::bif::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, ProcessBifContext,
-    bif, bif_module,
+    bif,
 };
 use dreamvm_native::codec::RegionSetTermBuildRejection;
 use dreamvm_native::prelude::{Pid, atom};
@@ -159,7 +159,6 @@ fn reject<'call>(call: &mut NativeCall<'call>) -> NativeOutcome<'call> {
     call.raise(ExceptionSpec::Badarg)
         .expect("one callback terminal")
 }
-bif_module!("dreamvm_liveview");
 
 #[bif(arity = 1)]
 fn template<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {

@@ -1,4 +1,4 @@
-//! Typed Rust callbacks for Phoenix LiveView's original channel process.
+//! Typed Rust callbacks for Phoenix LiveView's original calling process.
 //!
 //! The socket owns persistent assigns. Each callback borrows its arguments,
 //! decodes the declared fields, and returns updates to Phoenix's ordinary
@@ -13,6 +13,8 @@
 //! ```
 
 mod dispatch;
+
+dreamvm_native::bif::bif_module!("dreamvm_liveview");
 pub mod html;
 
 use dreamvm_native::bif::{BifArgs, MapValueRef};
@@ -164,7 +166,7 @@ impl<'call> Payload<'call> {
     ///
     /// # Errors
     /// Returns a conversion error for a missing, incompatible or refused field.
-    pub fn assign<T: Field>(self, key: &str) -> Result<T, ViewError> {
+    pub fn assign<T: Field>(self, key: &'static str) -> Result<T, ViewError> {
         self.args
             .with_term_ref(self.index, |map| {
                 map.with_atom_map_value(&atom(key), MAX_MAP_PAIRS, T::read)
@@ -173,7 +175,7 @@ impl<'call> Payload<'call> {
             .map_err(|_| ViewError::ProjectionRefused)?
             .ok_or(ViewError::InvalidField)?
     }
-    fn changed(self, key: &str) -> Result<bool, ViewError> {
+    fn changed(self, key: &'static str) -> Result<bool, ViewError> {
         self.args
             .with_term_ref(self.index, |map| {
                 map.with_atom_map_value(&atom("__changed__"), MAX_MAP_PAIRS, |changes| {
@@ -224,14 +226,17 @@ pub enum EventOutcome {
     /// Reply with string-keyed scalar pairs, converted into a map by the adapter.
     Reply(Vec<(String, Value)>),
 }
-/// Callback context tied to the actual Phoenix channel process.
+/// Callback context tied to the actual Phoenix caller.
+/// Connected callbacks use the channel process; a disconnected mount uses
+/// Phoenix's static-render process.
 pub struct ViewCtx<'a> {
     pid: &'a Pid,
     connected: bool,
     pushes: Vec<(String, Vec<(String, Value)>)>,
 }
 impl<'a> ViewCtx<'a> {
-    /// Original channel process identity, also used for server info messages.
+    /// Original caller identity. When connected, this is the channel address
+    /// to which ordinary server info messages can be sent.
     pub fn pid(&self) -> &Pid {
         self.pid
     }
@@ -256,7 +261,7 @@ impl<'a> ViewCtx<'a> {
 }
 
 /// Implement a synchronous view using typed assigns and event enums.
-/// The callback runs on the original Phoenix channel scheduler slot; do not
+/// The callback runs on the original Phoenix caller's scheduler slot; do not
 /// block it or retain borrowed payloads. No Rust process or state registry is
 /// created. Unknown info messages leave the original assigns unchanged.
 pub trait LiveView: Send + Sync + 'static {

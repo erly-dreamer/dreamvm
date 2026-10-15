@@ -1,3 +1,5 @@
+//! Typed scalar round-trips through actual linked native callbacks.
+use std::collections::HashMap;
 use std::time::Duration;
 
 use dreamvm_liveview::prelude::*;
@@ -42,8 +44,6 @@ register_live_view!(ScalarView);
 
 #[beam_module("dreamvm_liveview")]
 mod view {
-    use super::Counter;
-    use std::collections::HashMap;
     #[import]
     pub(super) fn mount(
         key: String,
