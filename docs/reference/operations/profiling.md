@@ -14,7 +14,7 @@ see [Operator observability](observability.md).
 | `tprof` | Supported | Call counts and time match OTP. `:call_memory` counts every call but only totals words allocated by bytecode; see [Allocation totals](#allocation-totals-under-call_memory). |
 | `cprof` | Supported | Call-count reports are covered by an OTP differential test. |
 | `eprof` | Supported | Per-process call counts and time are covered by an OTP differential test. |
-| `fprof` with a tracer process | Supported with a caveat | The trace, profile, and analysis pipeline runs, but the call counts in the report can be too high; see [Call counts in the `fprof` report](#call-counts-in-the-fprof-report). |
+| `fprof` with a tracer process | Supported for covered workflows | Evaluated expressions, scripts, caller reports and both sort modes pass paired OTP controls; see [Report accuracy](#fprof-report-accuracy). |
 | `fprof:apply/3` and file traces | Not yet supported | These require the `trace_file_drv` linked-in driver. |
 | `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
 | `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
@@ -127,35 +127,36 @@ MyModule.work()
 :ok = :fprof.analyse()
 ```
 
-Consult the OTP `fprof` documentation for the exact process and destination
-options for your workload.
+The bundled Mix task uses a tracer process by default. For a small complete
+example, run:
 
-### Call counts in the `fprof` report
+```console
+dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers
+```
 
-`fprof` rebuilds its call graph from the trace stream, entering a function on a
-`call` event and leaving it on a `return_to` event. DREAM emits fewer
-`return_to` events than OTP does, most notably on return from a built-in
-function, so `fprof` sometimes fails to leave a function and records the next
-call into it as a second entry. The `CNT` column can therefore be higher than
-the real number of calls — commonly double for a function that calls into
-built-ins.
+The report includes `MapSet.new/1` with `CNT` equal to 5. Omit `--callers` for
+the flat report, or use `--sort acc` or `--sort own` to select the ordering.
+Consult the OTP `fprof` documentation for process and destination options.
 
-The function names, the parent/child structure, and the `ACC`/`OWN` timings are
-usable; treat `CNT` as approximate. When you need exact counts, take them from
-`cprof`, `eprof`, or `tprof` with `:call_count`, all of which read per-function
-counters rather than replaying the trace stream.
+### `fprof` report accuracy
 
-A second difference is structural rather than a defect: DREAM implements parts
-of `lists`, `sets`, and `maps` natively, so helper functions that exist only as
-Erlang code in OTP have no counterpart here and do not appear as rows. A DREAM
-`fprof` report over standard-library-heavy code is legitimately shorter than
-OTP's.
+`fprof` reconstructs its call graph from call and return trace events.
+Public Mix evaluated-expression, script, callers and sort workflows pass the
+original MapSet call-count and nonnegative accounting assertions against the
+pinned OTP release. This does not establish complete trace-stream or callgraph
+parity for arbitrary workloads.
+
+Missing helper calls, incorrect counts or mismatched returns are compatibility
+issues, including when native code implements the operation. A shorter report
+is not inherently valid. Use an independent call-count profile from `cprof`,
+`eprof` or `tprof` with `:call_count` when investigating an unexpected report,
+and include the workload when reporting a difference.
 
 The file-backed path does not work yet. `fprof:apply/3` forces a file trace
 through `dbg:trace_port(file, ...)`, which opens OTP's `trace_file_drv`
-linked-in driver. DREAM does not currently implement that driver. The standard
-`mix profile.fprof` flow depends on this path, so use `tprof`, `eprof`, or the
-explicit tracer-process form for now.
+linked-in driver. DREAM does not currently implement that driver. Mix selects
+this path only with `--trace-to-file`; leave that option off for the supported
+tracer-process workflow.
 
 ## `dbg`, `recon_trace`, and `redbug`
 
@@ -193,8 +194,8 @@ global allocator capability.
   tool.
 - Use `cprof` for inexpensive call-count sampling.
 - Use `eprof` when the set of processes being profiled is the useful boundary.
-- Use the tracer-process form of `fprof` when you need its call graph, and take
-  exact counts from one of the other three.
+- Use the tracer-process form of `fprof` when you need its call graph, keeping
+  the covered-workflow and complete-stream limits above in mind.
 - Use `dbg`, `recon_trace`, or `redbug` for targeted live tracing rather than a
   whole-run profile.
 - Use `:timer.tc/1,2,3` for a small, explicit wall-clock measurement.
