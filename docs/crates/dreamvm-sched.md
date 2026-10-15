@@ -2402,7 +2402,10 @@ Sibling schedulers attach to one `NativeResourceDomain` owned by the shared
 code server. The domain queues Rustler custom destructors and non-trivial
 ordinary `Drop` work; each scheduler drains a bounded auxiliary batch. Pending
 finalizers block drained and parked decisions, and enqueue wakes one attached
-scheduler.
+scheduler. A slot probes the existing pending flag before entering the bounded
+drain. This probe does not govern wake registration: timer and I/O parking keep
+listening to the scheduler notify even after an empty observation. The retained
+scheduler attachment and last-detach path continue to own stopping acknowledgement.
 
 Sibling schedulers share the configured distributed-spawn cleanup
 registry too. A requester may exit before its peer replies. The primary

@@ -46,7 +46,6 @@ scoped-term-control-jit = ["beam", "dreamvm-interp/scoped-term-control-jit"]
 alias-lookup-bench = ["beam"]
 # Private finalizer qualification; no facade forwarding.
 resource-finalizer-bench = ["beam"]
-finalizer-pending-gate = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module

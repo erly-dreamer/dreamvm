@@ -3614,7 +3614,6 @@ impl Scheduler {
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
         let domain = &self.native_resource_domain;
-        #[cfg(feature = "finalizer-pending-gate")]
         if !domain.has_pending_finalizers() {
             return 0;
         }
