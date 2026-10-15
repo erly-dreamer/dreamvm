@@ -1,10 +1,14 @@
-# Tokenboard
+# Rust counter LiveView
 
-The Tokenboard Rust services and Rust LiveView companion were retired during
-the C1 runtime-authority cutover. They used the owning-term BIF and
-BEAM-started native-process interfaces that C1 replaces. Git history retains
-their source and tests for the later C5 Rust interop redesign.
+Tokenboard is a small Rust LiveView application using Phoenix's ordinary HTTP
+and WebSocket lifecycle. The counter, event enum, and escaped template are Rust
+application code. A shipped generic BEAM companion owns the Phoenix socket and
+its term-valued assigns.
 
-The [Phoenix application](../../acceptance/phoenix_app/) remains in the
-workspace. Its Rust integration and assembled executable need a new selected
-runtime interface before those acceptance scenarios can run again.
+The example's `beam/` directory supplies only the endpoint, router, and OTP
+application supervision. Its test-only `StockCounterLive` is an independent
+Phoenix oracle, not a fallback for Rust callbacks.
+
+The executable and wire consumer are being connected to the typed SDK and
+companion. The existing [Phoenix application](../../acceptance/phoenix_app/)
+retains its independent acceptance routes.
