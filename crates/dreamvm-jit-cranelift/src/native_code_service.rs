@@ -6047,6 +6047,110 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_ping_pong_client_compares_atoms_under_original_native_loan() {
+        use dreamvm_sched::{RunResult, SchedulerExitReason};
+
+        struct ClientFactory {
+            module: Arc<DreamModule>,
+            bifs: Arc<BifTable>,
+        }
+        impl dreamvm_sched::SelectedNativeServiceBackendFactory for ClientFactory {
+            fn build(&self, plan: VmNativeTextPlan) -> dreamvm_sched::SelectedNativeServiceConstruction {
+                let limits = plan.limits();
+                let (construction, provider) = execution_word_invocation::build_selected(plan);
+                let service = provider.upgrade().expect("original native service");
+                let waiter = pending(service.request_module(&self.module, &self.bifs, declaration(limits)));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                construction
+            }
+        }
+
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let bifs = Arc::new(dreamvm::build_bif_table());
+        let module = lowered_fixture_module("ping_pong_bench", &bifs);
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            panic!("unchanged raw benchmark source");
+        };
+        for native in [false, true] {
+            let mut vm = dreamvm::Vm::new();
+            vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(otp.ebin_dirs().unwrap()));
+            if native {
+                let identity = RuntimeIdentity {
+                    otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+                    runtime_profile: "minimal".to_owned(),
+                    runtime_archives: BTreeMap::new(),
+                    features: BTreeSet::new(),
+                    capabilities: BTreeSet::new(),
+                    helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+                    bif_abi: Fingerprint::new(*bifs.abi_fingerprint().unwrap().as_bytes()),
+                };
+                vm.configure_native_code_service(
+                    VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
+                        dreamvm_interp::pinned_otp_version(), "minimal", BTreeMap::new()),
+                    dreamvm_sched::SelectedNativeServiceFactory::new(ClientFactory {
+                        module: Arc::clone(&module), bifs: Arc::clone(&bifs),
+                    }),
+                );
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            let _entered = runtime.enter();
+            let mut scheduler = vm.build_persistent_scheduler().expect("original runtime");
+            scheduler.activate_portable_module(lowered_fixture_module("g1_counter", &bifs)).unwrap();
+            let sibling_module = scheduler.activate_portable_module(lowered_fixture_module("rec_hold", &bifs)).unwrap();
+            let driver = scheduler.activate_portable_module(Arc::clone(&module)).unwrap();
+            let entry = scheduler.prepare_selected_direct_entry(scheduler.atom_table().intern("run").unwrap(), &[erly_etf::Term::Integer(5000)]).unwrap();
+            let pid = scheduler.try_spawn_activated_boot_driver(driver, entry).unwrap();
+            execution_word_invocation::observation::begin(source, 256);
+            let mut sibling = None;
+            let mut sibling_done = false;
+            let mut collection_requested = false;
+            let mut before_gc = None;
+            let mut completed = false;
+            for _ in 0..100000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                        assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), erly_etf::Term::Integer(5000));
+                        if native {
+                            assert!(sibling_done, "runnable sibling completes before the client");
+                            assert!(scheduler.vm_registries().gc_accounting.totals().0 > before_gc.expect("an actual native guard precedes forced collection"));
+                        }
+                        completed = true;
+                        break;
+                    }
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value) if sibling.as_ref() == Some(&owner) => {
+                        assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), erly_etf::Term::SmallInteger(73));
+                        sibling_done = true;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => panic!("original client raised {error:?}"),
+                    _ => {}
+                }
+                let counts = execution_word_invocation::observation::snapshot();
+                if native && counts.exact_atom_guard_projections > 0 && sibling.is_none() {
+                    let entry = scheduler.prepare_selected_direct_entry(scheduler.atom_table().intern("hold").unwrap(), &[erly_etf::Term::SmallInteger(0), erly_etf::Term::SmallInteger(73)]).unwrap();
+                    sibling = Some(scheduler.try_spawn_activated_boot_driver(Arc::clone(&sibling_module), entry).unwrap());
+                }
+                if native && counts.exact_atom_guard_projections > 0 && !collection_requested {
+                    before_gc = Some(scheduler.vm_registries().gc_accounting.totals().0);
+                    assert!(scheduler.test_request_major_gc(&pid, &pid, 97011));
+                    collection_requested = true;
+                }
+            }
+            assert!(completed, "the complete original client run terminates");
+            let counts = execution_word_invocation::observation::snapshot();
+            if native {
+                assert_eq!(counts.exact_atom_guard_projections, 5000, "every original ok assertion runs under its scoped reader: {counts:?}");
+                assert!(counts.calls > 0 && counts.resumes > 0, "actual client native work: {counts:?}");
+                assert_eq!(counts.exits[4], 0, "no changed Refused receipt: {counts:?}");
+            } else {
+                assert_eq!(counts.calls, 0);
+                assert_eq!(counts.exact_atom_guard_projections, 0);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     fn real_scheduler_opaque_parent_term(
         native_capacity: Option<usize>,
         collect: bool,

@@ -722,13 +722,13 @@ pub(crate) fn lower_integer_body(
     let mut external_successors = BTreeSet::new();
     for (instruction, &ip) in instructions.iter().zip(source_ips) {
         if sites.contains_key(&ip)
-            && matches!(
+            && (matches!(
                 instruction,
                 Instruction::CallExt { .. }
                     | Instruction::BsStartMatch3 { .. }
                     | Instruction::BsStartMatch4 { .. }
                     | Instruction::BsMatch { .. }
-            )
+            ) || exact_atom_guard(instruction))
         {
             let successor = ip
                 .checked_add(1)
@@ -782,8 +782,12 @@ pub(crate) fn lower_integer_body(
     }
     publication_sources.extend(external_successors.iter().copied());
     for instruction in instructions {
-        if let Instruction::BsMatch { fail, .. } | Instruction::IsEqExact { fail, .. } = instruction
-            && let Some(ip) = label_ips.get(fail)
+        let fail = match instruction {
+            Instruction::BsMatch { fail, .. } => Some(fail),
+            Instruction::IsEqExact { fail, .. } if exact_atom_guard(instruction) => Some(fail),
+            _ => None,
+        };
+        if let Some(ip) = fail.and_then(|fail| label_ips.get(fail))
             && sites.contains_key(ip)
         {
             publication_sources.insert(*ip);
