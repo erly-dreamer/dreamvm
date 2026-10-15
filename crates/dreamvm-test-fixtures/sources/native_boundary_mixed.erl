@@ -13,7 +13,7 @@ step(Sequence) ->
     Sibling ! {work, self(), Sequence},
     Work = convergence_mixed_target:work(32),
     {Sequence, Payload} = receive {boundary_payload, Sequence, Value} -> {Sequence, Value} end,
-    _ = erlang:garbage_collect(),
+    true = erlang:garbage_collect(),
     64 = length(Payload),
     Checksum = lists:sum(Payload),
     receive

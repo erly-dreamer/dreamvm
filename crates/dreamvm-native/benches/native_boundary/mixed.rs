@@ -39,7 +39,10 @@ struct State {
 fn target(mode: u64, sequence: u64) -> (Atom, Vec<OwnedTerm>) {
     match mode {
         0 => (atom("start"), vec![]),
-        1 => (atom("step"), vec![encode_owned(sequence)]),
+        1 => (
+            atom("step"),
+            vec![OwnedTerm::portable_small(sequence.try_into().unwrap()).unwrap()],
+        ),
         2 => (atom("stop"), vec![]),
         3 => (atom("queue_len"), vec![]),
         _ => unreachable!("bounded mixed benchmark protocol"),
