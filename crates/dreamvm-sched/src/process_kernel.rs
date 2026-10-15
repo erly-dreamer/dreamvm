@@ -112157,6 +112157,11 @@ pub(crate) mod classic_accept_poll_perf;
 #[path = "process_kernel_inbound_name_perf.rs"]
 pub(crate) mod inbound_name_perf;
 
+#[cfg(all(feature = "ets-fixation-exit-bench", target_os = "linux", not(loom),
+    not(any(test, feature = "test-observability"))))]
+#[path = "process_kernel_ets_fixation_exit_perf.rs"]
+pub(crate) mod ets_fixation_exit_perf;
+
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/port_exit_progress_tests.rs"]
 mod port_exit_progress_tests;

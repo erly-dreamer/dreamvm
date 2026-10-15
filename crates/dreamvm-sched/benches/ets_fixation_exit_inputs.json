@@ -1,0 +1,29 @@
+{
+  "description":"Actual BEAM safe_fixtable producers and selected exits in one shared VM; background counts are genuine fixers per table. Four-home member rows may overlap up to four transient target memberships.",
+  "full_total":1024,
+  "reduced_total":4,
+  "phase_seconds":{"prepare_including_startup":600,"work":180,"teardown":600},
+  "outer_timeout_seconds":1500,
+  "outer_timeout_signal":"TERM",
+  "outer_kill_after_seconds":10,
+  "rows":[
+    {"label":"absent-zero-h1","work":"targets","tables":1,"background_fixers":0,"nesting":0,"homes":1},
+    {"label":"absent-zero-h4","work":"targets","tables":1,"background_fixers":0,"nesting":0,"homes":4},
+    {"label":"absent-one-h1","work":"targets","tables":1,"background_fixers":1,"nesting":0,"homes":1},
+    {"label":"absent-one-h4","work":"targets","tables":1,"background_fixers":1,"nesting":0,"homes":4},
+    {"label":"absent-64-h1","work":"targets","tables":1,"background_fixers":64,"nesting":0,"homes":1},
+    {"label":"absent-64-h4","work":"targets","tables":1,"background_fixers":64,"nesting":0,"homes":4},
+    {"label":"absent-1024-h1","work":"targets","tables":1,"background_fixers":1024,"nesting":0,"homes":1},
+    {"label":"absent-1024-h4","work":"targets","tables":1,"background_fixers":1024,"nesting":0,"homes":4},
+    {"label":"member-after-64-h1","work":"targets","tables":1,"background_fixers":64,"nesting":1,"homes":1},
+    {"label":"member-after-64-h4","work":"targets","tables":1,"background_fixers":64,"nesting":1,"homes":4},
+    {"label":"member-after-1024-h1","work":"targets","tables":1,"background_fixers":1024,"nesting":1,"homes":1},
+    {"label":"member-after-1024-h4","work":"targets","tables":1,"background_fixers":1024,"nesting":1,"homes":4},
+    {"label":"sole-nested-three-h1","work":"targets","tables":1,"background_fixers":0,"nesting":3,"homes":1},
+    {"label":"sole-nested-three-h4","work":"targets","tables":1,"background_fixers":0,"nesting":3,"homes":4},
+    {"label":"absent-64-tables-h1","work":"targets","tables":64,"background_fixers":1,"nesting":0,"homes":1},
+    {"label":"absent-64-tables-h4","work":"targets","tables":64,"background_fixers":1,"nesting":0,"homes":4},
+    {"label":"ordinary-pairs-h1","work":"pairs","tables":1,"background_fixers":1,"nesting":0,"homes":1},
+    {"label":"ordinary-pairs-h4","work":"pairs","tables":1,"background_fixers":1,"nesting":0,"homes":4}
+  ]
+}

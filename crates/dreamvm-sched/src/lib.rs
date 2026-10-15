@@ -436,6 +436,16 @@ pub fn selected_owner_exit_benchmark() {
     process_kernel::inbound_name_perf::run_from_env();
 }
 
+/// Execute the private real selected fixation-exit workload.
+#[cfg(all(feature = "ets-fixation-exit-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn ets_fixation_exit_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("fixation-exit workload requires normal non-observer libraries");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::ets_fixation_exit_perf::run_from_env();
+}
+
 /// Run the private real-BEAM sequence admission comparison.
 ///
 /// # Panics

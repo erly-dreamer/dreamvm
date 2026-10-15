@@ -8,6 +8,7 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 
 [features]
 selected-owner-exit-bench = ["beam"]
+ets-fixation-exit-bench = ["beam"]
 default = ["beam"]
 native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "dep:dreamvm-messaging", "dep:erly-etf"]
 beam = [
@@ -366,6 +367,11 @@ harness = false
 [[bench]]
 name = "selected_owner_exit"
 required-features = ["selected-owner-exit-bench"]
+harness = false
+
+[[bench]]
+name = "ets_fixation_exit"
+required-features = ["ets-fixation-exit-bench"]
 harness = false
 
 [[bench]]
