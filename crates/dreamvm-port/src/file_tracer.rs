@@ -37,6 +37,13 @@ impl FileTracer {
         Ok(Self { file: Some(file) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_only_for_test(path: &std::path::Path) -> Self {
+        Self {
+            file: Some(File::open(path).expect("real read-only file descriptor")),
+        }
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.file.is_some()
     }

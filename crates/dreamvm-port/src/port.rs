@@ -3211,6 +3211,41 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_output_error_retires_descriptor_and_keeps_one_terminal() {
+        let path =
+            std::env::temp_dir().join(format!("dream-file-output-error-{}", std::process::id()));
+        std::fs::write(&path, []).expect("real regular file");
+        let signals = PortDeliverySignals::isolated(Arc::new(Notify::new()));
+        let mut port = Port::open_trace_file(
+            path.to_str().unwrap(),
+            &PortConfig::default(),
+            make_port_id(999),
+            test_owner(),
+            &local_handle(),
+            signals.clone(),
+        )
+        .unwrap();
+        // Use an actual read-only descriptor to exercise the OS failure path,
+        // without an injected errno, driver mock or another writer owner.
+        port.trace_file.as_mut().unwrap().0 =
+            crate::file_tracer::FileTracer::read_only_for_test(&path);
+        port.write_file_trace(&[131, 97, 1]);
+        assert!(!port.file_tracer_is_live());
+        port.write_file_trace(&[131, 97, 2]);
+        assert_eq!(signals.pending_messages.load(Ordering::Acquire), 1);
+        let messages = port.drain_messages();
+        assert!(matches!(
+            messages.as_slice(),
+            [PortMessage::DriverExit("ebadf")]
+        ));
+        assert_eq!(signals.pending_messages.load(Ordering::Acquire), 0);
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        port.close_on_admitting_runtime();
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn spawn_echo_and_drain_data() {
         let handle = local_handle();

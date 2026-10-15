@@ -6473,6 +6473,10 @@ impl PortTable {
         let id = self.require_local_port(port)?;
         Ok(self.port_exists(id)
             && (self.ip_tracers.contains_key(&id)
+                || self
+                    .ports
+                    .get(&id)
+                    .is_some_and(|port| port.file_tracer_is_live())
                 || self.inet_drivers.contains_key(&id)
                 || self.classic_ports.contains_key(&id)))
     }

@@ -485,7 +485,9 @@ OTP linked-in drivers have native DREAM implementations:
 - Non-wrapping `trace_file_drv n Path` uses the existing Port descriptor seat
   and generic prepared trace batch. The regular-file callback writes OTP's
   zero tag, big-endian length and exact ETF synchronously, sharing that framing
-  with ordinary `port_command`. The `$f` control acknowledges visibility of
+  with ordinary `port_command`. File metadata, open and writes are synchronous
+  host syscalls; direct callbacks may retain the active resident heap lease.
+  This is not an asynchronous or nonblocking file API. The `$f` control acknowledges visibility of
   prior writes, not filesystem durability; normal close releases the same
   descriptor. Wrapped commands and special-file backings are refused.
   A write failure retires the descriptor and retains one POSIX driver terminal
