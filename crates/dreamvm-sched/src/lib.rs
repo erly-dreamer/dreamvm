@@ -484,3 +484,16 @@ pub fn bif0_dispatch_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::bif0_dispatch_perf::run_from_env();
 }
+
+/// Run the private real-BEAM ChaCha20-Poly1305 consumer.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated vector, result or retirement laws.
+#[cfg(all(feature = "crypto-aead-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn crypto_aead_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("crypto timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::crypto_aead_perf::run_from_env();
+}

@@ -2386,6 +2386,7 @@ dependencies = [
  "crossbeam-deque",
  "dreamvm-alloc",
  "dreamvm-atom-table",
+ "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",

@@ -9,6 +9,8 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 [features]
 # Private normal-library consumer; the Interp decision is enabled directly.
 bif0-dispatch-bench = ["beam"]
+# Private real OTP crypto consumer; the Crypto decision stays direct.
+crypto-aead-bench = ["beam", "dep:dreamvm-bif-crypto"]
 selected-owner-exit-bench = ["beam"]
 ets-fixation-exit-bench = ["beam"]
 default = ["beam"]
@@ -140,6 +142,7 @@ dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-gc = { path = "../dreamvm-gc", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
 dreamvm-bif-file = { path = "../dreamvm-bif-file", optional = true }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists", optional = true }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
@@ -389,4 +392,9 @@ harness = false
 [[bench]]
 name = "bif0_dispatch"
 required-features = ["bif0-dispatch-bench"]
+harness = false
+
+[[bench]]
+name = "crypto_aead"
+required-features = ["crypto-aead-bench"]
 harness = false

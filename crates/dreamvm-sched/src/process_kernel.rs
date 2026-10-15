@@ -112213,3 +112213,12 @@ pub(crate) mod lists_subtract_roots_perf;
 ))]
 #[path = "process_kernel_bif0_dispatch_perf.rs"]
 pub(crate) mod bif0_dispatch_perf;
+
+#[cfg(all(
+    feature = "crypto-aead-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_crypto_aead_perf.rs"]
+pub(crate) mod crypto_aead_perf;
