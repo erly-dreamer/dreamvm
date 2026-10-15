@@ -2134,8 +2134,8 @@ impl ResidentEtsTable {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = match &self.storage {
-            ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
-            ResidentEtsTableStorage::Ordered(table) => table.snapshot().object_count(),
+            ResidentEtsTableStorage::Hash(table) => table.object_count(),
+            ResidentEtsTableStorage::Ordered(table) => table.object_count(),
         };
         for (name, item) in ITEMS {
             let value = match item {
@@ -2183,8 +2183,8 @@ impl ResidentEtsTable {
     /// Use [`Self::prepare_fixation_observation`] for fixation fields.
     pub fn snapshot_info(&self, item: ResidentEtsInfoItem) -> ResidentEtsInfoSnapshot {
         let object_count = || match &self.storage {
-            ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
-            ResidentEtsTableStorage::Ordered(table) => table.snapshot().object_count(),
+            ResidentEtsTableStorage::Hash(table) => table.object_count(),
+            ResidentEtsTableStorage::Ordered(table) => table.object_count(),
         };
         let value = match item {
             ResidentEtsInfoItem::Binary => None,
@@ -2695,8 +2695,8 @@ impl ResidentEtsRegistry {
                 name: table.name(),
                 table_type: table.table_type(),
                 object_count: match &table.storage {
-                    ResidentEtsTableStorage::Hash(store) => store.snapshot().object_count(),
-                    ResidentEtsTableStorage::Ordered(store) => store.snapshot().object_count(),
+                    ResidentEtsTableStorage::Hash(store) => store.object_count(),
+                    ResidentEtsTableStorage::Ordered(store) => store.object_count(),
                 },
             });
         }
@@ -2753,13 +2753,11 @@ impl ResidentEtsRegistry {
             };
             let object_count = match &table.storage {
                 ResidentEtsTableStorage::Hash(store) => store
-                    .try_snapshot()
-                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?
-                    .object_count(),
+                    .try_object_count()
+                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?,
                 ResidentEtsTableStorage::Ordered(store) => store
-                    .try_snapshot()
-                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?
-                    .object_count(),
+                    .try_object_count()
+                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?,
             };
             infos.push(ResidentEtsHostTableInfo {
                 owner,

@@ -965,6 +965,23 @@ impl ResidentEtsHashTable {
         })
     }
 
+    /// Read the current count without retaining a snapshot capability.
+    ///
+    /// # Panics
+    /// Panics if an earlier writer poisoned the publication lock.
+    pub(crate) fn object_count(&self) -> usize {
+        self.publication
+            .read()
+            .expect("selected ETS hash publication poisoned")
+            .version
+            .object_count()
+    }
+
+    /// Read the count only if the publication lock is free and unpoisoned.
+    pub(crate) fn try_object_count(&self) -> Option<usize> {
+        Some(self.publication.try_read().ok()?.version.object_count())
+    }
+
     /// Retain one immutable current version.
     ///
     /// # Panics
