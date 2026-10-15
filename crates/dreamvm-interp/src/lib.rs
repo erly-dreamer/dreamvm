@@ -28621,7 +28621,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .input
                                 .as_ref()
                                 .ok_or(ResidentEtsFailure::StaleRequest)?,
-                            &counter.original_integers,
+                            &mut counter.original_integers,
                             counter.keypos.ok_or(ResidentEtsFailure::StaleRequest)?,
                         )
                         .map_err(|failure| match failure {

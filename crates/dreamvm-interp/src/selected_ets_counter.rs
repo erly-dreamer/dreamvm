@@ -47,9 +47,11 @@ pub(super) struct CounterRecipe {
 impl CounterRecipe {
     /// Validate every operation against the original row before computing any
     /// update. Repeated positions are subsequently evaluated in supplied order.
+    /// On success, transfer the original decoded fields into this recipe. Any
+    /// validation or storage refusal leaves that source vector unchanged.
     pub(super) fn prepare(
         input: &CounterInput,
-        original: &[Option<BigInt>],
+        original: &mut Vec<Option<BigInt>>,
         keypos: usize,
     ) -> Result<Self, CounterFailure> {
         if keypos == 0 || keypos > original.len() {
@@ -66,10 +68,6 @@ impl CounterRecipe {
         let mut results = Vec::new();
         results
             .try_reserve_exact(count)
-            .map_err(|_| CounterFailure::Allocation)?;
-        let mut fields = Vec::new();
-        fields
-            .try_reserve_exact(original.len())
             .map_err(|_| CounterFailure::Allocation)?;
         let mut updated_fields = Vec::new();
         updated_fields
@@ -111,9 +109,8 @@ impl CounterRecipe {
                 }
             }
         }
-        fields.extend(original.iter().cloned());
         Ok(Self {
-            fields,
+            fields: std::mem::take(original),
             updates,
             updated_fields,
             results,
