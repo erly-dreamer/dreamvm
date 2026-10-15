@@ -1685,7 +1685,7 @@ impl VmIdentityDomain {
             magic_reference_recovery: Mutex::new(Vec::new()),
             local_ext_seed: next_local_ext_seed(),
             fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
-                std::num::NonZeroU64::new(1).expect("one is nonzero"),
+                std::num::NonZeroU64::MIN,
             )),
             node_entries,
         }))
