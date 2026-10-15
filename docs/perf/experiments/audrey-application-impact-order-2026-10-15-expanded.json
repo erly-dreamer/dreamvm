@@ -1,23 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "4ade6f4b77b85691f8420070bf39ace45a4e3e6c",
+  "base_source": "3bdd4cb4b5ac000b21a75a890c5e1df5b86ad018",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 328,
+  "pending_findings": 326,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "16d4473ec93420285ce7dab0f956335fc36d4002d566af2c13bc9c9b6d3b9175",
+      "input_sha256": "0cf3ad80293aa72f63a77b168f9db564dd0415342ac284e59d806b06a99987f3",
       "findings": [
-        {
-          "id": "F-0084",
-          "title": "Local PID validation returns an owned clone to callers that only inspect or borrow it"
-        },
-        {
-          "id": "F-0177",
-          "title": "Mailbox dispatch retains VM registries before delegating to a holder that captures them again"
-        },
         {
           "id": "F-0189",
           "title": "Alias reply handling scans the whole monitor-alias registry for a known reference"
@@ -759,8 +751,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0084",
-            "F-0177",
             "F-0189",
             "F-0095",
             "F-0185",

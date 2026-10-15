@@ -70099,7 +70099,6 @@ impl ProcessKernel {
         from: Option<dreamvm_resources::SelectedMessageFrom>,
         monitor_down: Option<DreamRef>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
-        let receive_vm = self.vm_registries.clone();
         let token_has_label = matches!(
             &token,
             dreamvm_process::InboxMessageTokenPurpose::Install(_)
@@ -70128,6 +70127,7 @@ impl ProcessKernel {
                 monitor_down,
             );
         }
+        let receive_vm = self.vm_registries.clone();
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(target)
@@ -71995,10 +71995,10 @@ impl ProcessKernel {
         }
     }
 
-    /// Retain a VM-owned pid only after proving it belongs to this kernel.
-    fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
+    /// Borrow a pid only after proving it belongs to this kernel.
+    fn local_pid_key<'pid>(&self, pid: &'pid DreamPid) -> Option<&'pid DreamPid> {
         pid.local_parts(self.state().identity_domain())?;
-        Some(pid.clone())
+        Some(pid)
     }
 
     /// Construct a native process kernel on the non-distributed local node.
@@ -86751,7 +86751,7 @@ impl ProcessKernel {
 
             HostOp::MonitorNodes { subscriber, ack } => {
                 let subscriber = self.local_pid_key(&subscriber);
-                let subscribed = subscriber.as_ref().and_then(|subscriber| {
+                let subscribed = subscriber.and_then(|subscriber| {
                     self.with_resident_mut(subscriber, |process| {
                         process.flags.monitor_nodes_subscribe(
                             dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
@@ -91329,7 +91329,7 @@ impl ProcessKernel {
         let Some(resident_pid) = self.resident_pid(resident_pid) else {
             return false;
         };
-        let pid = &pid_key;
+        let pid = pid_key;
         let mut progressed = false;
         #[cfg(feature = "beam")]
         if self
@@ -98384,7 +98384,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::ArmPgMask => {
-                            self.with_resident_mut(&pid_key, |process| {
+                            self.with_resident_mut(pid_key, |process| {
                                 process.flags.arm_kernel(dreamvm_process::KernelMask::PG);
                             });
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
@@ -98392,7 +98392,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::MonitorNodes => {
-                            self.with_resident_mut(&pid_key, |process| {
+                            self.with_resident_mut(pid_key, |process| {
                                 process.flags.monitor_nodes_subscribe(
                                     dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
                                 );

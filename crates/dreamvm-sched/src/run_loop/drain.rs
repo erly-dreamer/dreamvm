@@ -3112,9 +3112,9 @@ impl Scheduler {
 
     /// Validate an in-VM pid before using it as a scheduler-local resident
     /// identity.
-    fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
+    fn local_pid_key<'pid>(&self, pid: &'pid DreamPid) -> Option<&'pid DreamPid> {
         pid.local_parts(self.kernel.state().identity_domain())?;
-        Some(pid.clone())
+        Some(pid)
     }
 
     /// Whether a reference belongs to this VM.
@@ -3300,7 +3300,7 @@ impl Scheduler {
                 }
                 let slot = self
                     .kernel
-                    .with_resident_mut(&key, |proc| {
+                    .with_resident_mut(key, |proc| {
                         proc.rare_opt_mut()
                             .and_then(|r| r.introspect_reply_waiters.remove(&req_ref))
                     })
@@ -7991,7 +7991,7 @@ impl Scheduler {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
                     return;
                 };
-                let nodes = self.kernel.with_resident_mut(&subscriber, |process| {
+                let nodes = self.kernel.with_resident_mut(subscriber, |process| {
                     process
                         .flags
                         .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
@@ -8020,7 +8020,7 @@ impl Scheduler {
                 };
                 if self
                     .kernel
-                    .with_resident_mut(&subscriber_key, |process| {
+                    .with_resident_mut(subscriber_key, |process| {
                         process
                             .flags
                             .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
@@ -8211,9 +8211,9 @@ impl Scheduler {
         if !self.is_local_ref(&alias) {
             return;
         }
-        let Some(watcher_key) = self.local_pid_key(&watcher) else {
+        if self.local_pid_key(&watcher).is_none() {
             return;
-        };
+        }
         if target
             .local_parts(self.kernel.state().identity_domain())
             .is_none()
@@ -8224,7 +8224,7 @@ impl Scheduler {
             self.kernel.state_mut().queue_off_vm_remote_channel_monitor(
                 PendingOffVmRemoteChannelMonitor {
                     ref_: alias,
-                    wire_watcher: watcher_key,
+                    wire_watcher: watcher,
                     target: OffVmRemoteChannelTarget::Pid(target),
                     action: OffVmRemoteAction::MonitorOnly,
                 },
@@ -10622,7 +10622,7 @@ impl Scheduler {
             };
             let routed = self.kernel.try_route_cross_sched(routed_monitor);
             if routed {
-                self.kernel.with_resident_mut(&watcher_key, |process| {
+                self.kernel.with_resident_mut(watcher_key, |process| {
                     process
                         .rare_mut()
                         .monitors_out
@@ -10636,7 +10636,7 @@ impl Scheduler {
                 .is_none()
             {
                 match self.kernel.publish_selected_immediate_monitor_down(
-                    &watcher_key,
+                    watcher_key,
                     &ref_,
                     MonitorObject::Pid(target.clone()),
                     Atom::known("noproc"),
@@ -10657,7 +10657,7 @@ impl Scheduler {
                         ..
                     } => {
                         self.terminate_process_immediately_with_incident(
-                            &watcher_key,
+                            watcher_key,
                             ExitReason::SystemLimit,
                             incident,
                         );
@@ -10666,7 +10666,7 @@ impl Scheduler {
                         incident: None,
                         ..
                     } => {
-                        self.terminate_process_immediately(&watcher_key, ExitReason::SystemLimit);
+                        self.terminate_process_immediately(watcher_key, ExitReason::SystemLimit);
                     }
                 }
             }
@@ -10676,7 +10676,7 @@ impl Scheduler {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
-        self.kernel.with_resident_mut(&watcher_key, |process| {
+        self.kernel.with_resident_mut(watcher_key, |process| {
             process
                 .rare_mut()
                 .monitors_out
@@ -10719,7 +10719,7 @@ impl Scheduler {
                 from: from.clone(),
             };
             if self.kernel.try_route_cross_sched(routed_link) {
-                self.kernel.with_resident_mut(&from_key, |process| {
+                self.kernel.with_resident_mut(from_key, |process| {
                     let rare = process.rare_mut();
                     rare.links.insert(to.clone());
                     rare.links_unlinking.remove(to);
@@ -10728,7 +10728,7 @@ impl Scheduler {
             }
             return if self
                 .kernel
-                .with_resident_ops(|residents| residents.link(&from_key, to))
+                .with_resident_ops(|residents| residents.link(from_key, to))
             {
                 Ok(ProcessEffectOutcome::Done)
             } else {
@@ -10739,7 +10739,7 @@ impl Scheduler {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
-        self.kernel.with_resident_mut(&from_key, |process| {
+        self.kernel.with_resident_mut(from_key, |process| {
             let rare = process.rare_mut();
             rare.links.insert(to.clone());
             rare.links_unlinking.remove(to);
@@ -10776,7 +10776,7 @@ impl Scheduler {
                 let commit = from != to
                     && self
                         .kernel
-                        .with_resident(&from_key, |process| {
+                        .with_resident(from_key, |process| {
                             process
                                 .rare_opt()
                                 .is_none_or(|rare| !rare.links.contains(to))
@@ -10790,7 +10790,7 @@ impl Scheduler {
         if self.kernel.state().has_distribution_identity() {
             let commit = self
                 .kernel
-                .with_resident(&from_key, |process| {
+                .with_resident(from_key, |process| {
                     process
                         .rare_opt()
                         .is_none_or(|rare| !rare.links.contains(to))
@@ -10865,13 +10865,13 @@ impl Scheduler {
             let reason = OwnedTerm::portable_atom(Atom::known("noproc"));
             match self
                 .kernel
-                .publish_selected_cross_sched_exit(&from_key, to, reason, true, false)
+                .publish_selected_cross_sched_exit(from_key, to, reason, true, false)
             {
                 crate::process_kernel::SelectedInboundExitPublication::Settled {
                     incident: None,
                     ..
                 } => {
-                    self.kernel.with_resident_mut(&from_key, |process| {
+                    self.kernel.with_resident_mut(from_key, |process| {
                         process.rare_mut().links.insert(to.clone());
                     });
                 }
@@ -10883,7 +10883,7 @@ impl Scheduler {
                     incident: Some(incident),
                     ..
                 } => self.terminate_process_immediately_with_incident(
-                    &from_key,
+                    from_key,
                     ExitReason::SystemLimit,
                     incident,
                 ),
@@ -10891,7 +10891,7 @@ impl Scheduler {
                 | crate::process_kernel::SelectedInboundExitPublication::Fatal {
                     incident: None,
                     ..
-                } => self.terminate_process_immediately(&from_key, ExitReason::SystemLimit),
+                } => self.terminate_process_immediately(from_key, ExitReason::SystemLimit),
             }
         }
     }
@@ -10913,7 +10913,7 @@ impl Scheduler {
         {
             let (linked, unlinking) = self
                 .kernel
-                .with_resident(&from_key, |process| {
+                .with_resident(from_key, |process| {
                     process.rare_opt().map_or((false, false), |rare| {
                         (
                             rare.links.contains(to),
@@ -10925,14 +10925,14 @@ impl Scheduler {
             if linked && !unlinking && !self.kernel.home_is_local(to) {
                 let id = self
                     .kernel
-                    .with_resident(&from_key, dreamvm_process::Process::next_unlink_id)
+                    .with_resident(from_key, dreamvm_process::Process::next_unlink_id)
                     .expect("a linked resident retains its unlink counter");
                 if self.kernel.try_route_cross_sched(CrossSchedSignal::Unlink {
                     target: to.clone(),
                     from: from.clone(),
                     id,
                 }) {
-                    self.kernel.with_resident_mut(&from_key, |process| {
+                    self.kernel.with_resident_mut(from_key, |process| {
                         process.rare_mut().links_unlinking.insert(to.clone(), id);
                     });
                     return Ok(ProcessEffectOutcome::Done);
@@ -10947,7 +10947,7 @@ impl Scheduler {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
-        let Some(link_state) = self.kernel.with_resident(&from_key, |process| {
+        let Some(link_state) = self.kernel.with_resident(from_key, |process| {
             process.rare_opt().map(|rare| {
                 (
                     rare.links.contains(to),
@@ -10965,9 +10965,9 @@ impl Scheduler {
         }
         let id = self
             .kernel
-            .with_resident(&from_key, dreamvm_process::Process::next_unlink_id)
+            .with_resident(from_key, dreamvm_process::Process::next_unlink_id)
             .expect("a linked resident retains its unlink counter");
-        self.kernel.with_resident_mut(&from_key, |process| {
+        self.kernel.with_resident_mut(from_key, |process| {
             process.rare_mut().links_unlinking.insert(to.clone(), id);
         });
         self.kernel
@@ -11086,7 +11086,7 @@ impl Scheduler {
                         // resolving that reference with an immediate DOWN.
 
                         match self.kernel.publish_selected_immediate_monitor_down(
-                            &from_key,
+                            from_key,
                             &ref_,
                             MonitorObject::Pid(target_pid),
                             Atom::known("noconnection"),
@@ -11103,7 +11103,7 @@ impl Scheduler {
                                 incident: Some(incident),
                                 ..
                             } => self.terminate_process_immediately_with_incident(
-                                &from_key,
+                                from_key,
                                 ExitReason::SystemLimit,
                                 incident,
                             ),
@@ -11112,14 +11112,14 @@ impl Scheduler {
                                 incident: None,
                                 ..
                             } => self.terminate_process_immediately(
-                                &from_key,
+                                from_key,
                                 ExitReason::SystemLimit,
                             ),
                         }
                     }
 
                     (None, Err(ProcessEffectError::EncodingUnavailable)) => {
-                        self.terminate_process_immediately(&from_key, ExitReason::SystemLimit)
+                        self.terminate_process_immediately(from_key, ExitReason::SystemLimit)
                     }
                     (None, _) => {}
                 }
@@ -11141,7 +11141,7 @@ impl Scheduler {
                     {
                         let node = AtomIndex::pack(self.kernel.state().local_node(), 0, 0);
                         match self.kernel.publish_selected_immediate_monitor_down(
-                            &from_key,
+                            from_key,
                             &ref_,
                             MonitorObject::Name {
                                 name: name_idx,
@@ -11165,7 +11165,7 @@ impl Scheduler {
                                 ..
                             } => {
                                 self.terminate_process_immediately_with_incident(
-                                    &from_key,
+                                    from_key,
                                     ExitReason::SystemLimit,
                                     incident,
                                 );
@@ -11176,7 +11176,7 @@ impl Scheduler {
                                 ..
                             } => {
                                 self.terminate_process_immediately(
-                                    &from_key,
+                                    from_key,
                                     ExitReason::SystemLimit,
                                 );
                                 Ok(ProcessEffectOutcome::Done)
@@ -11190,7 +11190,7 @@ impl Scheduler {
                     (Some(ack), outcome) => ack.complete(outcome),
 
                     (None, Err(ProcessEffectError::EncodingUnavailable)) => {
-                        self.terminate_process_immediately(&from_key, ExitReason::SystemLimit)
+                        self.terminate_process_immediately(from_key, ExitReason::SystemLimit)
                     }
                     (None, _) => {}
                 }
