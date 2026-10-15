@@ -187,3 +187,120 @@ Compressed raw packet SHA-256: `7c5e024cc3813535c8097bf42b703d0b431772dd081c73d3
 a newly representative application consumer demonstrates a CPU/cycle benefit
 against the current code while preserving the populated/collecting controls.
 Instruction savings or the source observation count alone are insufficient.
+
+## Unconditional VecDeque rotation for pending resident FIFOs
+
+**Idea:** Replace the private `PendingResidentIndex.order` Vec with VecDeque,
+keeping its membership HashSet and prepublication reservations. Use push_back
+for admission, preadmitted push_front for retry restoration, front pop for
+completion with ordered retain for arbitrary removal, and remove(index) then
+push_back for deferred rotation. Carry the owned deque through both drain
+consumers. Keep the separate duplicate prefix search unchanged.
+
+**Verdict:** slower on common small queues. Do not promote this shape merely
+for its large-backlog gains. A one-element Vec suffix rotation is an identity,
+whereas the unconditional deque removal/reinsertion writes metadata and data.
+That explains a specific next shape, but is not the only measured cost: real
+64-entry deferred service, singleton completion and singleton storage custody
+also regress beyond their A/A controls. This rejects this implementation,
+not every possible deque or FIFO design. The finding remains under evaluation.
+
+**Evidence:** Fifty matched rows measured on 2026-10-15 against the current
+Vec scheduler after result-writer borrowing and run-lane head reuse. Intel
+Core Ultra 9 285HX/Linux, pinned CPU2 or CPUs2–5; independent final-thread
+kernel owners, default BEAM features plus the same private benchmark entry.
+Both sides use the normal opt-level-3 library, with cfg(test) false, System
+allocation and no test-observability feature. The candidate alone enables the
+private container feature. No builds or reviewer CPU work ran during timing.
+Seven alternating A/A pairs precede seven interleaved A/B pairs per row.
+CPU is wait4 child user+system time; userspace instructions/cycles include the
+common launcher. Whole-command costs include admission, assertions, thread
+protocol and destruction. These are owning Service/index workloads, not a
+shared-VM application throughput measurement.
+
+Service rows call actual due/complete/renominate methods on admitted bare
+residents. Deferred queries rotate all future candidates. Due rounds complete
+all fronts and renominate the same cohort. Primitive rows exercise the actual
+index/Store operations, with final exact order/membership and retained-capacity
+checks. Custody is an index storage control, not the full pending_pids consumer.
+Constructed eligibility prefixes exercise skipping without claiming physical
+migration replay. Both unit peers and both normal-library peers passed all
+fifty smoke rows with matched digests; the separate FIFO/deadline guard passed.
+The unit binaries' existing validation counter is excluded from decision timing.
+
+Selected median deltas against Vec (positive is worse):
+
+| Work | Population per owner | Prefix | Owners | Instructions % | Cycles % | CPU % | A/A CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| deferred | 1 | 0 | 1 | +20.772 | +26.939 | +34.366 | +0.115 |
+| deferred | 1 | 0 | 4 | +23.963 | +33.110 | +35.060 | -0.109 |
+| deferred | 64 | 0 | 1 | -9.409 | +9.527 | +13.536 | +0.271 |
+| deferred | 64 | 0 | 4 | -11.072 | +12.222 | +13.709 | +0.294 |
+| deferred | 64 | 3 | 1 | -4.905 | +12.830 | +17.867 | -0.161 |
+| deferred | 64 | 3 | 4 | -5.681 | +16.601 | +18.231 | -0.164 |
+| due | 1 | 0 | 1 | +1.322 | +3.529 | +4.268 | -0.061 |
+| due | 1 | 0 | 4 | +1.446 | +3.489 | +3.988 | -0.077 |
+| rotate | 1 | 0 | 1 | +107.706 | +133.836 | +208.862 | -0.571 |
+| rotate | 1 | 0 | 4 | +120.295 | +194.383 | +221.844 | +0.204 |
+| custody | 1 | 0 | 1 | +20.370 | +7.944 | +12.136 | +0.076 |
+| custody | 1 | 0 | 4 | +22.457 | +12.015 | +13.187 | +0.199 |
+| cancel | 1 | 0 | 1 | +6.579 | +3.070 | +4.238 | -0.341 |
+| cancel | 1 | 0 | 4 | +7.026 | +3.004 | +3.254 | -1.056 |
+| deferred | 10000 | 0 | 1 | -82.639 | -80.351 | -81.726 | +0.232 |
+| deferred | 10000 | 0 | 4 | -84.745 | -82.712 | -81.280 | -0.131 |
+| due | 10000 | 0 | 1 | -82.402 | -71.374 | -72.817 | +0.167 |
+| due | 10000 | 0 | 4 | -83.811 | -73.576 | -72.212 | -0.195 |
+
+The [frozen evidence index](../runs/sched-pending-fifo-unconditional-2026-10-15.json)
+and [immutable raw packet](../runs/sched-pending-fifo-unconditional-2026-10-15.json.zst)
+bind complete source snapshots, input/feature identities and all fifty rows.
+The baseline executable SHA-256 is `1fc4dbf86858a00645e630086fe9f4fd8a87cc4d19bae0a19757798330461df3`;
+the candidate is `85db9ca802400d85a8612bd721a4ccb4f8c4db183e72c3b0d14a47fa961a9d3e`.
+These are file-content identities, not rebasing commit references.
+
+The measured singleton rotation uses 4000000 rounds; deferred singleton
+500000, deferred64 5000, due singleton 100000, custody/cancel singleton
+2000000, and 10000-entry Service rows four rounds. Build with
+`cargo bench -p dreamvm-sched --bench pending_fifo --features pending-fifo-bench
+--no-run --message-format=json`; add `pending-fifo-experiment` for the peer.
+Run the frozen executable without test arguments, setting `DREAM_PENDING_WORK`,
+`DREAM_PENDING_POPULATION`, `DREAM_PENDING_ROUNDS`, `DREAM_PENDING_PREFIX` and
+`DREAM_PENDING_CPUS` from these rows. The maintained
+`scripts/perf-fixed-compare.py --task-cpu wait4-total --peak-rss` supplies the
+pinned A/A and A/B campaign. The prospective fifty-row matrix retains the
+other populations and primitive controls. No old rejection or fixed minimum
+percentage is used as evidence.
+
+The deque index header is 80 versus 72 bytes: eight added bytes per index,
+or 48 across the Store's six indices. Reported order capacities and membership
+capacities remain stable within every smoke workload. These are typed/requested
+extents, not allocator usable-byte or RSS savings; process peak RSS is separate.
+
+**Source:** The selected order is `VecDeque<ResidentAddress>` under the private
+unit/bench feature. Reservation methods are unchanged. Its operations are:
+
+```rust
+// After the original membership admission:
+self.order.push_back(address);
+// After original retained-capacity and absent-member checks:
+self.order.push_front(address);
+
+fn remove(&mut self, slot: SlotId) {
+    if self.members.remove(&slot) {
+        if self.order.front().is_some_and(|address| address.slot == slot) {
+            let _ = self.order.pop_front();
+        } else {
+            self.order.retain(|address| address.slot != slot);
+        }
+    }
+}
+// After the original two searches establish index:
+let address = pending.order.remove(index).expect("selected owner remains indexed");
+pending.order.push_back(address);
+// take/restore_drained_storage transfer the owned deque unchanged.
+```
+
+**Reopen when:** A concrete revised shape removes identity-rotation work and
+qualifies the small real-Service costs, the full pending_pids consumer and
+large-backlog controls against a freshly matched Vec baseline. Do not infer
+that a singleton guard alone resolves the 64-entry or custody regressions.
