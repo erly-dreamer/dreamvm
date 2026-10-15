@@ -692,7 +692,7 @@ impl SelectedNativeInfoSnapshot {
         domain: dreamvm_term::VmIdentityDomain,
         mut rows: Vec<(Pid, erly_symbols::Atom)>,
     ) -> Self {
-        rows.sort_unstable_by_key(|row| row.0.to_erly());
+        rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         Self { domain, rows }
     }
 
