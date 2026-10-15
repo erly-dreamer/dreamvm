@@ -1202,10 +1202,12 @@ fn parse_http_header(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketV
         Some((idx, canonical)) => (PacketValue::int(idx as i64), atom_named(canonical)),
         None => {
             let title_cased = http_header_title_case(name);
-            (
-                PacketValue::int(0),
-                build_http_string(bytes, &title_cased, binary_form),
-            )
+            let name_term = if binary_form {
+                PacketValue::Binary(title_cased)
+            } else {
+                PacketValue::ByteList(title_cased)
+            };
+            (PacketValue::int(0), name_term)
         }
     };
     let oname_term = build_http_string(bytes, name, binary_form);
