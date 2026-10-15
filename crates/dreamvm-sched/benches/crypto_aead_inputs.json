@@ -1,0 +1,169 @@
+{
+  "schema": 1,
+  "description": "Actual crypto.beam wrapper/provider on one original scheduler home; equal call counts, distinct payload bytes.",
+  "phase_seconds": {
+    "preparation": 600,
+    "work": 600,
+    "teardown": 600
+  },
+  "outer_timeout_seconds": 2100,
+  "kill_after_seconds": 10,
+  "rows": [
+    {
+      "name": "full_empty",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "full_empty",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 0,
+      "aggregate_payload_bytes": 0,
+      "homes": 1
+    },
+    {
+      "name": "full_small",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "full_small",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16,
+      "aggregate_payload_bytes": 16384,
+      "homes": 1
+    },
+    {
+      "name": "full_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "full_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "bad_tag_small",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "bad_tag_small",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16,
+      "aggregate_payload_bytes": 16384,
+      "homes": 1
+    },
+    {
+      "name": "bad_tag_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "bad_tag_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "bad_cipher_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "bad_cipher_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "short1_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "short1_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "short15_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "short15_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "short15_bad_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "short15_bad_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "encrypt_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "encrypt_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "resource_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "resource_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    },
+    {
+      "name": "resource_bad_record",
+      "env": {
+        "DREAM_CRYPTO_AEAD_CASE": "resource_bad_record",
+        "DREAM_CRYPTO_AEAD_CALLS": "1024",
+        "DREAM_CRYPTO_AEAD_CPU": "2"
+      },
+      "aggregate_calls": 1024,
+      "reduced_calls": 4,
+      "payload_bytes": 16384,
+      "aggregate_payload_bytes": 16777216,
+      "homes": 1
+    }
+  ]
+}
