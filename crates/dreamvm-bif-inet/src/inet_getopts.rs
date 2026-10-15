@@ -294,6 +294,7 @@ impl Snapshot {
             datagram: self.datagram,
         }
     }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     fn from_socket(socket: &crate::resource::SocketState) -> Self {
         let inner = socket.inner();
         let mut soft = socket.soft_opts();
@@ -313,6 +314,7 @@ impl Snapshot {
             datagram: false,
         }
     }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     fn from_listener(listener: &crate::resource::ListenerState) -> Option<Self> {
         Some(Self {
             active: listener.listen_active(),
@@ -321,6 +323,7 @@ impl Snapshot {
             datagram: false,
         })
     }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     fn from_datagram(socket: &crate::udp::UdpSocketState) -> Self {
         let inner = socket.inner();
         let mut soft = socket.soft_opts();
@@ -336,6 +339,7 @@ impl Snapshot {
             datagram: true,
         }
     }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     fn read(resource: &dreamvm_term::ResourceRef) -> Option<Self> {
         if let Some(socket) = crate::tcp::lookup_socket(resource) {
             return socket.with_value(Self::from_socket).ok();
@@ -347,6 +351,7 @@ impl Snapshot {
             .with_value(Self::from_datagram)
             .ok()
     }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     fn read_classic(resource: &crate::classic_port::ClassicPortResource) -> Option<Self> {
         use crate::classic_port::ClassicResource;
         match resource.original_resource() {
@@ -355,6 +360,75 @@ impl Snapshot {
                 listener.with_value(Self::from_listener).ok().flatten()
             }
             ClassicResource::Datagram(socket) => socket.with_value(Self::from_datagram).ok(),
+        }
+    }
+
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn from_socket(socket: &crate::resource::SocketState, mask: crate::resource::KernelOptMask) -> Self {
+        let inner = socket.inner();
+        let mut soft = socket.soft_opts();
+        soft.send_timeout_ms = socket.send_timeout_ms();
+        soft.send_timeout_close = socket.send_timeout_close_word();
+        soft.exit_on_close = inner
+            .exit_on_close
+            .load(std::sync::atomic::Ordering::Acquire);
+        let active = socket
+            .delivery_id()
+            .and_then(dreamvm_resources::socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        Self {
+            active,
+            kernel: crate::resource::read_requested_kernel_opts(&*inner.socket_fd, mask),
+            soft,
+            datagram: false,
+        }
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn from_listener(listener: &crate::resource::ListenerState, mask: crate::resource::KernelOptMask) -> Option<Self> {
+        Some(Self {
+            active: listener.listen_active(),
+            kernel: listener.requested_kernel_opts(mask)?,
+            soft: listener.soft_opts(),
+            datagram: false,
+        })
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn from_datagram(socket: &crate::udp::UdpSocketState, mask: crate::resource::KernelOptMask) -> Self {
+        let inner = socket.inner();
+        let mut soft = socket.soft_opts();
+        soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
+        let active = socket
+            .delivery_id()
+            .and_then(dreamvm_resources::socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        Self {
+            active,
+            kernel: crate::resource::read_requested_kernel_opts(&*inner.sock_handle, mask),
+            soft,
+            datagram: true,
+        }
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn read(resource: &dreamvm_term::ResourceRef, mask: crate::resource::KernelOptMask) -> Option<Self> {
+        if let Some(socket) = crate::tcp::lookup_socket(resource) {
+            return socket.with_value(|state| Self::from_socket(state, mask)).ok();
+        }
+        if let Some(listener) = crate::tcp::lookup_listener(resource) {
+            return listener.with_value(|state| Self::from_listener(state, mask)).ok().flatten();
+        }
+        crate::udp::lookup_udp(resource)?
+            .with_value(|state| Self::from_datagram(state, mask))
+            .ok()
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn read_classic(resource: &crate::classic_port::ClassicPortResource, mask: crate::resource::KernelOptMask) -> Option<Self> {
+        use crate::classic_port::ClassicResource;
+        match resource.original_resource() {
+            ClassicResource::Connected(socket) => socket.with_value(|state| Self::from_socket(state, mask)).ok(),
+            ClassicResource::Listener(listener) => {
+                listener.with_value(|state| Self::from_listener(state, mask)).ok().flatten()
+            }
+            ClassicResource::Datagram(socket) => socket.with_value(|state| Self::from_datagram(state, mask)).ok(),
         }
     }
 }
@@ -402,6 +476,8 @@ impl YieldingBifSeed for Seed {
             malformed: self.malformed,
             driver_rejected: false,
             encoded_arities: Vec::new(),
+            #[cfg(feature = "getopts-requested-kernel")]
+            kernel_mask: crate::resource::KernelOptMask::default(),
         }))
     }
 }
@@ -420,6 +496,8 @@ struct Query {
     malformed: bool,
     driver_rejected: bool,
     encoded_arities: Vec<u8>,
+    #[cfg(feature = "getopts-requested-kernel")]
+    kernel_mask: crate::resource::KernelOptMask,
 }
 impl Query {
     fn error(
@@ -469,6 +547,10 @@ impl YieldingBifContinuation for Query {
                     };
                     if matches!(&key, Key::Raw { size, .. } if *size > 65536) {
                         self.driver_rejected = true;
+                    }
+                    #[cfg(feature = "getopts-requested-kernel")]
+                    if let Key::Name(name) = &key {
+                        self.kernel_mask.include_name(name.as_str());
                     }
                     self.keys.push(key);
                     self.encoded_arities.push(arity);
@@ -530,7 +612,10 @@ impl YieldingBifContinuation for Query {
                 else {
                     return self.error(context, work);
                 };
-                let Some(snapshot) = Snapshot::read(&resource) else {
+                let Some(snapshot) = Snapshot::read(&resource,
+                    #[cfg(feature = "getopts-requested-kernel")]
+                    self.kernel_mask,
+                ) else {
                     return self.error(context, work);
                 };
                 self.snapshot = Some(snapshot);
@@ -1096,6 +1181,64 @@ fn selected_getopts<'call>(
     }))
 }
 
+// Advisory only: never return an error or execute an option here. In particular,
+// raw reads may consume state (SO_ERROR), so the retained named snapshot still
+// precedes every raw read in the original executor below. A malformed suffix
+// must not suppress the executor's accepted prefix effects.
+#[cfg(feature = "getopts-requested-kernel")]
+fn classic_kernel_mask(mut cursor: &[u8]) -> crate::resource::KernelOptMask {
+    let mut mask = crate::resource::KernelOptMask::default();
+    while let Some((&id, tail)) = cursor.split_first() {
+        cursor = tail;
+        if id == 34 {
+            let Some(header) = cursor.get(..13) else { break };
+            let size = u32::from_be_bytes(header[9..13].try_into().expect("checked raw header")) as usize;
+            if size > 64 * 1024 { break; }
+            let supplied = header[8] != 0;
+            let Some(skip) = 13_usize.checked_add(if supplied { size } else { 0 }) else { break };
+            let Some(rest) = cursor.get(skip..) else { break };
+            cursor = rest;
+            continue;
+        }
+        let name = match id {
+            0 => "reuseaddr",
+            1 => "keepalive",
+            2 => "dontroute",
+            3 => "linger",
+            4 => "broadcast",
+            6 => "sndbuf",
+            7 => "recbuf",
+            8 => "priority",
+            9 => "tos",
+            10 => "nodelay",
+            11 => "multicast_if",
+            12 => "multicast_ttl",
+            13 => "multicast_loop",
+            16 => "ipv6_v6only",
+            17 => "reuseport",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            18 => "reuseport",
+            41 => "tclass",
+            43 => "recvtos",
+            44 => "recvtclass",
+            46 => "ttl",
+            47 => "recvttl",
+            51 => "keepcnt",
+            52 => "keepidle",
+            53 => "keepintvl",
+            // These original cases do not read the common kernel snapshot.
+            5 | 20..=28 | 30..=33 | 35..=39 | 48..=50 | 54 | 99 => continue,
+            #[cfg(not(windows))]
+            19 => continue,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            42 | 45 => continue,
+            _ => break,
+        };
+        mask.include_name(name);
+    }
+    mask
+}
+
 // The control bytes are the pinned inet_drv protocol, not a term carrier.
 // Keep the same typed socket snapshot used by selected inet:getopts.
 pub(crate) fn classic_control_getopts(
@@ -1105,7 +1248,10 @@ pub(crate) fn classic_control_getopts(
 ) -> Result<Vec<u8>, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     const LIMIT: usize = 64 * 1024;
-    let mut snapshot = Snapshot::read_classic(resource).ok_or(Error::Driver("einval"))?;
+    let mut snapshot = Snapshot::read_classic(resource,
+        #[cfg(feature = "getopts-requested-kernel")]
+        classic_kernel_mask(request),
+    ).ok_or(Error::Driver("einval"))?;
     snapshot.active = active;
     let mut reply = Vec::new();
     reply.try_reserve_exact(LIMIT).map_err(|_| Error::Storage)?;

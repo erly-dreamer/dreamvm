@@ -13,6 +13,8 @@ test-observability = []
 socket-exit-associations = []
 # Owning normal-library component qualification, without facade forwarding.
 socket-exit-bench = []
+# Private requested-kernel-snapshot candidate; no facade forwarding.
+getopts-requested-kernel = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }

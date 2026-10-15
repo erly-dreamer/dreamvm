@@ -899,8 +899,14 @@ impl ListenerState {
     }
 
     /// Read the same live descriptor used by accept and socket options.
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
         self.inner.kind().map(|kind| read_kernel_opts(&kind))
+    }
+
+    #[cfg(feature = "getopts-requested-kernel")]
+    pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> Option<KernelOptSnapshot> {
+        self.inner.kind().map(|kind| read_requested_kernel_opts(&kind, mask))
     }
 
     /// Read a raw option while retaining the exact current listener descriptor.
@@ -5338,7 +5344,144 @@ where
     })
 }
 
+// Private inactive candidate. Keep the complete original reader below for the
+// baseline rather than measuring a mask refactor against another mask refactor.
+#[cfg(feature = "getopts-requested-kernel")]
+#[derive(Clone, Copy)]
+enum KernelOptField {
+    Recbuf,
+    Sndbuf,
+    Nodelay,
+    Keepalive,
+    Reuseaddr,
+    Linger,
+    Tos,
+    Priority,
+    Reuseport,
+    Broadcast,
+    Dontroute,
+    Ttl,
+    Recvtos,
+    Recvttl,
+    Keepidle,
+    Keepintvl,
+    Keepcnt,
+    OnlyV6,
+    Recvtclass,
+    Tclass,
+    MulticastIf,
+    MulticastTtl,
+    MulticastLoop,
+}
+
+#[cfg(feature = "getopts-requested-kernel")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KernelOptMask(u32);
+
+#[cfg(feature = "getopts-requested-kernel")]
+impl KernelOptMask {
+    pub(crate) fn include_name(&mut self, name: &str) {
+        let field = match name {
+            "recbuf" => KernelOptField::Recbuf,
+            "sndbuf" => KernelOptField::Sndbuf,
+            "nodelay" => KernelOptField::Nodelay,
+            "keepalive" => KernelOptField::Keepalive,
+            "reuseaddr" => KernelOptField::Reuseaddr,
+            "linger" => KernelOptField::Linger,
+            "tos" => KernelOptField::Tos,
+            "priority" => KernelOptField::Priority,
+            "reuseport" => KernelOptField::Reuseport,
+            "broadcast" => KernelOptField::Broadcast,
+            "dontroute" => KernelOptField::Dontroute,
+            "ttl" => KernelOptField::Ttl,
+            "recvtos" => KernelOptField::Recvtos,
+            "recvttl" => KernelOptField::Recvttl,
+            "keepidle" => KernelOptField::Keepidle,
+            "keepintvl" => KernelOptField::Keepintvl,
+            "keepcnt" => KernelOptField::Keepcnt,
+            "ipv6_v6only" => KernelOptField::OnlyV6,
+            "recvtclass" => KernelOptField::Recvtclass,
+            "tclass" => KernelOptField::Tclass,
+            "multicast_if" => KernelOptField::MulticastIf,
+            "multicast_ttl" => KernelOptField::MulticastTtl,
+            "multicast_loop" => KernelOptField::MulticastLoop,
+            _ => return,
+        };
+        self.0 |= 1 << field as u32;
+    }
+
+    fn requests(self, field: KernelOptField) -> bool {
+        self.0 & (1 << field as u32) != 0
+    }
+
+    fn read<T>(self, field: KernelOptField, read: impl FnOnce() -> Option<T>) -> Option<T> {
+        if self.requests(field) { read() } else { None }
+    }
+}
+
+#[cfg(feature = "getopts-requested-kernel")]
+pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> KernelOptSnapshot {
+    let sock = socket2::SockRef::from(&fd);
+    KernelOptSnapshot {
+        recbuf: mask.read(KernelOptField::Recbuf, || sock.recv_buffer_size().ok()),
+        sndbuf: mask.read(KernelOptField::Sndbuf, || sock.send_buffer_size().ok()),
+        nodelay: mask.read(KernelOptField::Nodelay, || sock.nodelay().ok()),
+        keepalive: mask.read(KernelOptField::Keepalive, || sock.keepalive().ok()),
+        reuseaddr: mask.read(KernelOptField::Reuseaddr, || sock.reuse_address().ok()),
+        linger: mask.read(KernelOptField::Linger, || match sock.linger() {
+            Ok(Some(dur)) => Some((true, dur.as_secs() as u32)),
+            Ok(None) => Some((false, 0)),
+            Err(_) => None,
+        }),
+        tos: mask.read(KernelOptField::Tos, || sock.tos().ok()),
+        priority: mask.read(KernelOptField::Priority, || read_priority_opt(&fd)),
+        reuseport: mask.read(KernelOptField::Reuseport, || sock.reuse_port().ok()),
+        broadcast: mask.read(KernelOptField::Broadcast, || sock.broadcast().ok()),
+        dontroute: mask.read(KernelOptField::Dontroute, || read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0)),
+        ttl: mask.read(KernelOptField::Ttl, || sock.ttl().ok()),
+        recvtos: mask.read(KernelOptField::Recvtos, || sock.recv_tos().ok()),
+        recvttl: mask.read(KernelOptField::Recvttl, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0)),
+        keepidle: mask.read(KernelOptField::Keepidle, || sock.keepalive_time().ok().map(|d| d.as_secs() as u32)),
+        keepintvl: mask.read(KernelOptField::Keepintvl, || sock.keepalive_interval().ok().map(|d| d.as_secs() as u32)),
+        keepcnt: mask.read(KernelOptField::Keepcnt, || sock.keepalive_retries().ok()),
+        only_v6: mask.read(KernelOptField::OnlyV6, || sock.only_v6().ok()),
+        recvtclass: mask.read(KernelOptField::Recvtclass, || sock.recv_tclass_v6().ok()),
+        tclass: mask.read(KernelOptField::Tclass, || read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32)),
+        // OTP reads IP_MULTICAST_{TTL,LOOP} at IPPROTO_IP for any socket; on Linux
+        // these succeed on TCP and IPv6 descriptors too, returning the IPv4
+        // defaults (TTL 1, loop on) the inet driver reports.
+        multicast_if: if mask.requests(KernelOptField::MulticastIf) { match sock.local_addr() {
+            Ok(address) if address.is_ipv4() => {
+                match crate::raw_sockopt::raw_getsockopt(
+                    &fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    4,
+                ) {
+                    Ok(bytes) if bytes.len() == 4 => {
+                        MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    }
+                    _ => MulticastInterface::Unavailable,
+                }
+            }
+            Ok(address) if address.is_ipv6() => {
+                read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
+                    .map_or(MulticastInterface::Unavailable, |index| {
+                        MulticastInterface::Ipv6(index as u32)
+                    })
+            }
+            Ok(_) => MulticastInterface::Unsupported,
+            Err(_) => MulticastInterface::Unavailable,
+        } } else { MulticastInterface::Unavailable },
+        multicast_ttl: mask.read(KernelOptField::MulticastTtl, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
+            .map(|v| v as u32)),
+        multicast_loop: mask.read(KernelOptField::MulticastLoop, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
+            .map(|v| v != 0)),
+    }
+}
+
 /// Read the full live kernel-option set off one borrowed fd.
+#[cfg(not(feature = "getopts-requested-kernel"))]
 pub(crate) fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
     let sock = socket2::SockRef::from(&fd);
     KernelOptSnapshot {
