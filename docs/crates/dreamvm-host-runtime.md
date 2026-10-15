@@ -429,7 +429,9 @@ classification stay in the existing serialized driver.
 Hosted typed and raw services process OTP suspend, resume and status requests
 at the serialized callback boundary. The driver retains suspension state and
 selects only supported system envelopes and its exact parent's trapped exit
-while paused. Ordinary mail remains in the original inbox; pending callback
+while paused. The running receive likewise routes its exact parent's trapped
+exit to the existing orderly terminal path before ordinary info dispatch.
+Ordinary mail remains in the original inbox; pending callback
 work and relative receive timeouts do not execute during suspension. Returning
 to the running receive loop starts the original relative timeout again,
 matching OTP's plain gen_server timeout contract. Independent explicit timer

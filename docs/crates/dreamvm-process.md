@@ -14,8 +14,12 @@ Settling a non-converting signal advances the same receive generation as an
 ordinary entry removal, including independent reference scans.
 
 The native mailbox endpoint also serves the hosted driver's suspended
-system receive and status metadata read. System selection leaves ordinary
-mail and unrelated trapped exits in the original inbox. A metadata request
+system receive and status metadata read. Service-message selection classifies
+the exact parent's trapped exit under the original owner in both running and
+suspended modes. That scalar classification follows the existing candidate,
+trace settlement and generation-qualified completion; ordinary native body
+receives retain their own exit policy. Suspended system selection leaves
+ordinary mail and unrelated trapped exits in the original inbox. A metadata request
 uses the same bounded detach slot for paired dictionary keys and values,
 without removing an inbox entry or installing a receive trace. The complete
 inventory relocates its retained cohort through collection; cancellation
