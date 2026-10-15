@@ -243,6 +243,10 @@ criterion = { workspace = true }
 
 # These real-BEAM tests use the selected owned-ingress/mailbox test hooks.
 [[test]]
+name = "cross_sched_bif_establishment"
+required-features = ["test-observability"]
+
+[[test]]
 name = "cross_sched_alias_send"
 required-features = ["test-observability"]
 

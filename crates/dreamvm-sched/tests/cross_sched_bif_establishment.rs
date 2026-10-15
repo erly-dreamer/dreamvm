@@ -168,6 +168,17 @@ fn group_leader_2_waits_for_sibling_target_owner() {
                     _ => {}
                 }
             }
+            assert!(
+                scheds[SCHED_P]
+                    .test_with_resident(&caller, |process| {
+                        matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
+                    })
+                    .expect("the original caller remains alive awaiting acknowledgement")
+            );
+            // Adopt the accepted arrival claim without dispatching the target
+            // or folding its request. The resident alone cannot count staging
+            // until the original queued notice installs that claim.
+            assert!(scheds[SCHED_Q].test_drain_scheduler_inbox());
             scheds[SCHED_Q]
                 .test_with_resident(&q, |process| {
                     assert_eq!(process.group_leader, original);
