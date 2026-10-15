@@ -190,6 +190,18 @@ impl PendingResidentMaterialization {
                 }
                 _ => false,
             },
+            Self::NameRegistry(pending) => {
+                pending
+                    .events
+                    .iter_mut()
+                    .flatten()
+                    .any(|event| match event {
+                        PendingResidentNameRegistryTrace::RoutedPort(routed) => {
+                            routed.accepted_pending()
+                        }
+                        _ => false,
+                    })
+            }
             Self::Send(
                 PendingResidentSend::Prepared { ordinary, .. }
                 | PendingResidentSend::RetiringNoProcess { ordinary, .. },
@@ -2662,6 +2674,7 @@ pub(crate) enum PendingResidentNameRegistryTrace {
     CallbackInFlight,
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
+    RoutedPort(PendingRoutedPortTrace),
 }
 
 /// One same-IP selected call trace with an optional bounded IP port encoder.

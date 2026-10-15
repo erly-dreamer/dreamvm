@@ -4956,6 +4956,13 @@ impl Scheduler {
             }
             return;
         }
+        if self
+            .kernel
+            .drive_selected_name_port_trace(pid, &self.io.port_table)
+        {
+            self.nominate_selected_resident_service(pid, 0);
+            return;
+        }
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         match self.kernel.retire_stale_selected_name_traces(pid) {
             Ok(true) => {

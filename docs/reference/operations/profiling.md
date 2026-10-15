@@ -164,10 +164,10 @@ dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --c
 
 Nonwrapping regular files support ordinary writes, flush, close and readback.
 Flush completes the writes; it does not promise `fsync` durability. Wrapping
-trace files and special-file destinations are unsupported. Cross-scheduler
-Port delivery is incomplete for name-registration and process-exit trace
-events. `trace_delivered` does not establish that unfinished Port trace
-encoding has completed. The report-accuracy limits above also apply to file
+trace files and special-file destinations are unsupported. Name-registration,
+unregistration and process-exit events support a Port on another scheduler
+home. `trace_delivered` does not establish that unfinished Port trace encoding
+has completed. The report-accuracy limits above also apply to file
 traces.
 
 ## `dbg`, `recon_trace`, and `redbug`

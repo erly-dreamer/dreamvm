@@ -4613,9 +4613,7 @@ existing captured HostOp sender slice. A sibling-home Port frame moves through
 that Port's original input and retained postlease cursor; it does not require a
 local backing row. Active schedule and GC preparation retains the same admitted
 cohort on the existing event until the resident loan ends. No published prefix
-is rebuilt on retry. This does not extend the trace-delivered cutoff. Foreign
-Port destinations for name-registry events remain unqualified; that separate
-producer still uses local backing checks.
+is rebuilt on retry. This does not extend the trace-delivered cutoff.
 
 Preclose process-exit tracing qualifies the committed Port Home and retains
 foreign-home frames in the original prepared terminal. Local batch admission
@@ -4624,6 +4622,15 @@ retains its exact source; an accepted frame waits for its original driver
 receipt before the terminal cursor advances. Physical close, linked exits and
 monitor DOWN publication therefore follow trace settlement, preserving the
 original PID and exit reason. This does not extend the trace-delivered cutoff.
+
+Process name register and unregister events preadmit sibling-home frames in
+the same ordered name transaction as local Port batches and process routes.
+The existing caller holder retains the original operation, expected target,
+IP and generation through argument preparation and final registry
+revalidation. After mutation, its postlease cursor submits each routed frame
+and waits for the original driver receipt before publishing the next route or
+returning to the caller. Refused admission cannot mutate the name or emit an
+old target's event; an accepted frame is neither rebuilt nor replayed.
 
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original

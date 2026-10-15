@@ -44408,14 +44408,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut retired_routes,
             ) {
                 Ok(admission) => {
-                    let custom = events.iter().flatten().any(|event| {
+                    let deferred = events.iter().flatten().any(|event| {
                         matches!(
                             event,
                             crate::task::PendingResidentNameRegistryTrace::CustomRecipe { .. }
+                                | crate::task::PendingResidentNameRegistryTrace::RoutedPort(_)
                         )
                     });
                     prepared = Some(admission);
-                    !custom
+                    !deferred
                 }
                 Err(_) => {
                     rejection = Some(Rejection::Resource);
@@ -44615,6 +44616,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         } => work_charged = work_charged.saturating_add(charged),
                         crate::task::SelectedPortTraceAdvance::Pending { .. }
                         | crate::task::SelectedPortTraceAdvance::Fatal { .. } => return Err(()),
+                    }
+                    if port_table
+                        .selected_port_home(&event.port)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|home| home != port_table.original_home())
+                    {
+                        let routed =
+                            prepare_routed_port_trace(port_table, self.host_op_router, event)
+                                .map_err(|_| ())?;
+                        events.push(Some(Event::RoutedPort(routed)));
+                        continue;
                     }
                     let bytes = event
                         .ready
@@ -44865,7 +44878,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 event @ (Event::CustomRecipe { .. }
                 | Event::ModuleEvent(_)
                 | Event::PreparedModuleEvent(_)
-                | Event::CallbackInFlight) => {
+                | Event::CallbackInFlight
+                | Event::RoutedPort(_)) => {
                     pending.events[pending.next] = Some(event);
                     return RunningResidentMaterialization::Retry(pending);
                 }
@@ -73319,6 +73333,64 @@ impl ProcessKernel {
             Ok(()) => Ok(event),
             Err(error) => Err((error, event.map(|(_, _, event)| event))),
         }
+    }
+
+    /// Advance the original sibling-home frame only after restoring its caller.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_selected_name_port_trace(
+        &mut self,
+        pid: &DreamPid,
+        table: &dreamvm_port::PortTable,
+    ) -> bool {
+        use crate::task::{
+            PendingResidentMaterialization as Purpose, PendingResidentNameRegistryTrace as Trace,
+        };
+        let Some((index, mut routed)) = self
+            .with_beam_task_mut(pid, |task| {
+                let Some(Purpose::NameRegistry(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return None;
+                };
+                if pending.operation.is_some() {
+                    return None;
+                }
+                let slot = pending.events.get_mut(pending.next)?;
+                if !matches!(slot, Some(Trace::RoutedPort(_))) {
+                    return None;
+                }
+                let Some(Trace::RoutedPort(routed)) = slot.take() else {
+                    unreachable!("same original frame");
+                };
+                *slot = Some(Trace::CallbackInFlight);
+                Some((pending.next, routed))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        let complete = routed.advance(table);
+        let mut routed = Some(routed);
+        self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::NameRegistry(pending)) =
+                task.pending_resident_materialization.as_mut()
+            else {
+                return;
+            };
+            assert_eq!(pending.next, index, "same original name trace cursor");
+            assert!(matches!(
+                pending.events[index],
+                Some(Trace::CallbackInFlight)
+            ));
+            pending.events[index] = Some(if complete {
+                Trace::Completed
+            } else {
+                Trace::RoutedPort(routed.take().expect("one original frame receipt"))
+            });
+        });
+        // Any unclaimed receipt/source retires after both lexical loans.
+        drop(routed);
+        true
     }
 
     #[cfg(feature = "beam")]
