@@ -635,7 +635,7 @@ pub(crate) fn run_from_env() {
                         }
                         assert_eq!(scheduler.io.port_table.len(), own);
                         report.send((index, 0)).unwrap();
-                        assert_eq!(receive.recv_timeout(DEADLINE).unwrap(), true);
+                        assert!(receive.recv_timeout(DEADLINE).unwrap());
                         let done = work(&mut scheduler, &controller, which, total / owners, own);
                         assert_eq!(scheduler.io.port_table.len(), own);
                         for port in &descriptors {
@@ -654,7 +654,7 @@ pub(crate) fn run_from_env() {
                             );
                         }
                         report.send((index, done)).unwrap();
-                        assert_eq!(receive.recv_timeout(DEADLINE).unwrap(), false);
+                        assert!(!receive.recv_timeout(DEADLINE).unwrap());
                         send_atom(&mut scheduler, &controller, &controller, "stop");
                         let result = result(&mut scheduler, &controller);
                         assert_eq!(result, Term::Atom(erly_symbols::Atom::known("ok")));
