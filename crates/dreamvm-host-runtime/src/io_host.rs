@@ -263,11 +263,7 @@ async fn drive(
     supervisor_pid: DreamPid,
     sink: Box<dyn IoSink>,
 ) {
-    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
-        host_op_tx,
-        pid_gen,
-        supervisor_pid,
-    );
+    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(host_op_tx, pid_gen, supervisor_pid);
 
     // with_substrate binds the existing resident supervisor pid and queues its
     // own idempotent register("group_leader", _). The transmitter remains

@@ -316,11 +316,7 @@ async fn drive(
             pid_gen,
             supervisor_pid.clone(),
         ),
-        None => DreamSubstrateTx::with_self_pid(
-            host_op_tx,
-            pid_gen,
-            supervisor_pid.clone(),
-        ),
+        None => DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid.clone()),
     };
     // Bind the host's identity to the supervisor's real, mailbox-backed pid so
     // the monitors it takes on registered pids deliver their DOWN somewhere

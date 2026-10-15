@@ -307,11 +307,8 @@ mod bridge_accounting_tests {
         let (host_op_tx, host_op_rx) = mpsc::channel();
         drop(host_op_rx);
         let host_op_tx = HostOpSender::without_wake_in_domain(host_op_tx, identity_domain.clone());
-        let mut tx = DreamSubstrateTx::with_self_pid(
-            host_op_tx,
-            Arc::new(PidGenerator::new()),
-            pid.clone(),
-        );
+        let mut tx =
+            DreamSubstrateTx::with_self_pid(host_op_tx, Arc::new(PidGenerator::new()), pid.clone());
         let mut timer = ReceiveTimeout::new();
 
         assert_eq!(

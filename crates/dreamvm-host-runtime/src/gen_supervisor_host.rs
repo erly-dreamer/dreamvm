@@ -1450,10 +1450,7 @@ async fn drive(
     let stop_host_op_tx = host_op_tx.clone();
     let sup_pid_for_stop = supervisor_pid.clone();
 
-    let mut tx = host_op_tx.into_substrate(
-        Arc::clone(&pid_gen),
-        supervisor_pid.clone(),
-    );
+    let mut tx = host_op_tx.into_substrate(Arc::clone(&pid_gen), supervisor_pid.clone());
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
         supervisor_pid.to_erly(),
         HostMailbox::resident(),

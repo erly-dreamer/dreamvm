@@ -86,8 +86,7 @@ fn substrate() -> (SubstrateFixture, mpsc::Receiver<HostOp>) {
     let pid = candidate.publish(&mut table);
     let sender = HostOpSender::without_wake_in_domain(tx, identity_domain)
         .with_pid_directory(table.pid_directory_handle());
-    let inner =
-        DreamSubstrateTx::with_resident_bootstrap_pid(sender, table.arc_pid_gen(), pid);
+    let inner = DreamSubstrateTx::with_resident_bootstrap_pid(sender, table.arc_pid_gen(), pid);
     (SubstrateFixture { inner, table }, rx)
 }
 
@@ -985,11 +984,8 @@ fn delayed_host_start_preserves_its_pid_and_rejects_spawn_after_shutdown() {
     let host_op_tx = HostOpSender::without_wake_in_domain(tx, identity_domain.clone());
 
     drop(owner);
-    let mut substrate = DreamSubstrateTx::with_self_pid(
-        host_op_tx,
-        Arc::new(PidGenerator::new()),
-        supervisor_pid,
-    );
+    let mut substrate =
+        DreamSubstrateTx::with_self_pid(host_op_tx, Arc::new(PidGenerator::new()), supervisor_pid);
     let error = substrate
         .spawn_local(SpawnOptions::default())
         .expect_err("a delayed host task cannot mint a pid after VM shutdown");

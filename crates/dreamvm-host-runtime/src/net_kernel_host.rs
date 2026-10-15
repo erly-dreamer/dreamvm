@@ -673,8 +673,7 @@ fn spawn_connect_reply(
                 () = lifecycle.cancelled() => false,
                 result = orx => result.unwrap_or(false),
             };
-            let mut tx =
-                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
+            let mut tx = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
 
             let _ = tx.reply_gen_call(
                 &reply_to,
@@ -721,8 +720,7 @@ fn spawn_net_ticktime_reply(
             };
             let reply = net_ticktime_reply_term(reply);
 
-            let mut tx =
-                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
+            let mut tx = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
 
             let _ = tx.reply_gen_call(&reply_to, reply);
         },

@@ -794,11 +794,8 @@ async fn drive(
     root: FileRoot,
     config: FileHostConfig,
 ) {
-    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
-        host_op_tx,
-        pid_gen,
-        supervisor_pid.clone(),
-    );
+    let mut tx =
+        DreamSubstrateTx::with_resident_bootstrap_pid(host_op_tx, pid_gen, supervisor_pid.clone());
 
     // with_substrate mints its setup pid and queues its own HostOp::Register for
     // file_server_2 (which loses to the supervisor's earlier one). The seeded

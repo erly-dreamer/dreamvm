@@ -300,11 +300,7 @@ async fn drive(
     supervisor_pid: DreamPid,
     mut host: ErpcHost,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
-        host_op_tx,
-        pid_gen,
-        supervisor_pid.clone(),
-    );
+    let mut tx = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid.clone());
     let mut tick = tokio::time::interval(RESULT_DRAIN_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

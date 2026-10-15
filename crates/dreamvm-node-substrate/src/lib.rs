@@ -132,7 +132,6 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
 
 use dreamvm_term::{
@@ -561,11 +560,7 @@ impl DreamSubstrateTx {
     /// process directly in the scheduler first, so it supplies that existing
     /// provenance-bearing pid here without erasing and reclassifying it.
     /// Outbound send and exit effects then carry the real sender.
-    pub fn with_self_pid(
-        tx: HostOpSender,
-        pid_gen: Arc<PidGenerator>,
-        self_pid: DreamPid,
-    ) -> Self {
+    pub fn with_self_pid(tx: HostOpSender, pid_gen: Arc<PidGenerator>, self_pid: DreamPid) -> Self {
         let substrate = Self::new(tx, pid_gen);
         substrate.record_self_pid(&self_pid);
         substrate
@@ -649,10 +644,7 @@ impl DreamSubstrateTx {
     /// and every effect fails closed after the retained generation stops being
     /// current.
     #[doc(hidden)]
-    pub fn with_resident(
-        effects: ResidentHostEffects,
-        pid_gen: Arc<PidGenerator>,
-    ) -> Self {
+    pub fn with_resident(effects: ResidentHostEffects, pid_gen: Arc<PidGenerator>) -> Self {
         let identity_domain = effects.identity_domain().clone();
         let self_pid = effects.pid().clone();
 

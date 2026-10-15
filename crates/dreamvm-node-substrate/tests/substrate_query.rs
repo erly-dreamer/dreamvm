@@ -189,15 +189,10 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
         }
     });
 
-    let (host_op_tx, query_tx, pid_gen, live_pid, name) =
-        setup_rx.recv().expect("scheduler setup");
+    let (host_op_tx, query_tx, pid_gen, live_pid, name) = setup_rx.recv().expect("scheduler setup");
 
     // The query-wired Tx (what the global host's drive task builds).
-    let tx = DreamSubstrateTx::with_query(
-        host_op_tx,
-        query_tx.clone(),
-        pid_gen,
-    );
+    let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx.clone(), pid_gen);
 
     // --- whereis: the name was registered directly with the scheduler, never via the
     // Tx, so the push-only snapshot would return None. The authoritative query

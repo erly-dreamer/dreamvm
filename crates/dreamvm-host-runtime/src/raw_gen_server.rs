@@ -834,9 +834,9 @@ impl ReplyTo {
     /// other than term conversion or a closed VM channel. Every `ReplyTo` this
     /// crate hands out is unscoped and targets a pid or alias.
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
-        let mut tx =
-            self.host_op_tx
-                .into_substrate(self.pid_gen, self.service_pid);
+        let mut tx = self
+            .host_op_tx
+            .into_substrate(self.pid_gen, self.service_pid);
         match tx.reply_etf(self.inner, value) {
             Ok(()) => Ok(()),
             Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),

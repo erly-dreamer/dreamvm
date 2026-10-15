@@ -279,11 +279,8 @@ async fn drive(
     modules: Vec<ModuleEntry>,
     code_server: Arc<Mutex<CodeServer>>,
 ) {
-    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
-        host_op_tx,
-        pid_gen,
-        supervisor_pid.clone(),
-    );
+    let mut tx =
+        DreamSubstrateTx::with_resident_bootstrap_pid(host_op_tx, pid_gen, supervisor_pid.clone());
 
     // with_substrate binds the existing resident supervisor pid and queues its
     // own idempotent HostOp::Register for code_server. The transmitter remains

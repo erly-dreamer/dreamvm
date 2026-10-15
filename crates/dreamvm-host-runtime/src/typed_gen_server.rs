@@ -1351,9 +1351,9 @@ struct TypedReplySink {
 
 impl TypedReplySink {
     fn reply<R: Encode + Send + 'static>(self, reply: R) {
-        let mut tx =
-            self.host_op_tx
-                .into_substrate(self.pid_gen, self.service_pid);
+        let mut tx = self
+            .host_op_tx
+            .into_substrate(self.pid_gen, self.service_pid);
         let _ = tx.reply_term(self.reply_to, reply);
     }
 }

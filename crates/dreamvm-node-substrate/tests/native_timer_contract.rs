@@ -160,10 +160,7 @@ fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler.test_admit_resident(SpawnOpts::default());
     let dest = scheduler.test_admit_resident(SpawnOpts::default());
-    let mut substrate = DreamSubstrateTx::new(
-        scheduler.host_op_sender(),
-        scheduler.arc_pid_gen(),
-    );
+    let mut substrate = DreamSubstrateTx::new(scheduler.host_op_sender(), scheduler.arc_pid_gen());
     let stop = Arc::new(AtomicBool::new(false));
     let driver_stop = Arc::clone(&stop);
     let driver = std::thread::spawn(move || {

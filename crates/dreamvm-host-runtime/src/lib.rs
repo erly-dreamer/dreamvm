@@ -337,14 +337,12 @@ impl RuntimeHostEffects {
         pid: dreamvm_term::Pid,
     ) -> dreamvm_node_substrate::DreamSubstrateTx {
         match self {
-            Self::Trusted(sender) => dreamvm_node_substrate::DreamSubstrateTx::with_self_pid(
-                sender, pid_gen, pid,
-            ),
+            Self::Trusted(sender) => {
+                dreamvm_node_substrate::DreamSubstrateTx::with_self_pid(sender, pid_gen, pid)
+            }
             Self::Resident(effects) => {
                 debug_assert_eq!(effects.pid(), &pid);
-                dreamvm_node_substrate::DreamSubstrateTx::with_resident(
-                    effects, pid_gen,
-                )
+                dreamvm_node_substrate::DreamSubstrateTx::with_resident(effects, pid_gen)
             }
         }
     }
