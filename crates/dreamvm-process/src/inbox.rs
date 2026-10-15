@@ -1981,7 +1981,6 @@ impl ResidentSendTraceRecipe {
     ) -> Result<ResidentSendTracePreparedParts, ResidentSendTracePlanPreparationFailure> {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
-        let tracee = self.tracee.clone();
         let root_count = self.root_count();
         let target = match &self.target {
             ResidentSendTraceRecipeTarget::Rootless(target) => Some(target.clone()),
@@ -1989,7 +1988,7 @@ impl ResidentSendTraceRecipe {
         };
         let operation = self.operation;
         let timestamp = self.timestamp;
-        let plan_tracee = tracee.clone();
+        let plan_tracee = self.tracee.clone();
         let plan_target = target.clone();
         let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let trace = builder.atom(erly_symbols::Atom::known(match timestamp {
@@ -2463,11 +2462,9 @@ impl ResidentSeqTraceReceiveRecipe {
 
         let last_count = self.last_count;
         let serial = self.serial;
-        let sender = self.sender.clone();
-        let receiver = self.receiver.clone();
         let timestamp = self.timestamp;
-        let plan_sender = sender.clone();
-        let plan_receiver = receiver.clone();
+        let plan_sender = self.sender.clone();
+        let plan_receiver = self.receiver.clone();
         let plan = match PreparedTermBuildPlan::build(2, move |builder, roots| {
             let seq_trace = builder.atom(erly_symbols::Atom::known("seq_trace"))?;
             let label = builder.existing(
@@ -3217,7 +3214,6 @@ impl ResidentCallTraceRecipe {
         ResidentCallTracePlanPreparationFailure,
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
-        let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
             ResidentCallTraceRecipeKind::PortSchedule {
@@ -3345,7 +3341,7 @@ impl ResidentCallTraceRecipe {
                 }
             }
         };
-        let plan_tracee = tracee.clone();
+        let plan_tracee = self.tracee.clone();
         let plan_shape = shape.clone();
         let root_count = match &shape {
             ResidentCallTraceShape::Call {
@@ -3652,7 +3648,7 @@ impl ResidentCallTraceRecipe {
             } => roots.push(value),
             _ => {}
         }
-        Ok((roots, plan, tracee, timestamp, shape))
+        Ok((roots, plan, self.tracee, timestamp, shape))
     }
 
     fn from_prepared_parts(
@@ -3955,9 +3951,8 @@ impl ResidentExitTraceRecipe {
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
-        let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
-        let plan_tracee = tracee.clone();
+        let plan_tracee = self.tracee.clone();
         let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
             let tag = builder.atom(erly_symbols::Atom::known(
                 if matches!(timestamp, TraceTimestampSnapshot::None) {
@@ -4010,7 +4005,7 @@ impl ResidentExitTraceRecipe {
             return Err(ResidentExitTracePlanPreparationFailure::Retry(self));
         }
         reasons.push(self.reason);
-        Ok((reasons, plan, tracee, timestamp))
+        Ok((reasons, plan, self.tracee, timestamp))
     }
 
     fn from_prepared_parts(
