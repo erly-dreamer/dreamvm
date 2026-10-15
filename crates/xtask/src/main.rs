@@ -2650,6 +2650,9 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-test-epmd",
         "dreamvm-test",
         "dreamvm-test-macro",
+        // Linked application fixture used only by runtime consumer tests.
+        // Its Rustler registration is application code, not a VM layer.
+        "linked-rustler-consumer",
         "dreamvm-bif-macro",
         "dreamvm-nif-derive",
         "dreamvm-acceptance",
