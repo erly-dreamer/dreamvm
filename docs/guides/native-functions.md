@@ -8,8 +8,8 @@ and assembly entry. The
 lexical `NativeCall` arguments, destination-owned results, costs, exceptions,
 and supported Rustler normal/dirty callbacks.
 
-Use a Rust process for retained state, asynchronous work, or blocking operations;
-see [Process homes](process-homes.md). Synchronous native functions run on a
+Use a Rust process for Rust-owned state, asynchronous work, or blocking
+operations; see [Process homes](process-homes.md). Synchronous native functions run on a
 scheduler thread and must remain bounded. A process-aware declaration can
 select an owned BEAM call and finish through a one-shot Rust continuation.
 The runtime preserves the caller pid, mailbox, dictionary, and original BEAM
@@ -24,6 +24,39 @@ reload rejection, and independent VM activation. See
 for the focused evidence. The source in
 [examples/ported-nif](../../examples/ported-nif/) remains a broader stock OTP
 oracle.
+
+## Supply callbacks to an OTP behaviour
+
+An OTP process can keep its event loop and BEAM state while calling Rust
+functions for its behaviour callbacks. The
+[native event handler example](../../examples/native-event-handler/) supplies
+`gen_event` callbacks with `#[bif]` declarations. After linking that application,
+BEAM callers use the ordinary OTP interface:
+
+```erlang
+{ok, Manager} = gen_event:start(),
+ok = gen_event:add_handler(Manager, native_event_handler, 0),
+ok = gen_event:sync_notify(Manager, increment),
+{Manager, 1} = gen_event:call(Manager, native_event_handler, inspect),
+{Manager, 1} = gen_event:delete_handler(Manager, native_event_handler, normal),
+ok = gen_event:stop(Manager).
+```
+
+`gen_event` owns the counter as a BEAM term and passes it into each callback.
+Rust returns ordinary callback tuples such as `{ok, NewState}`. The callbacks
+run in the original event-manager process; the inspection and termination
+results above contain its PID. The retained state lives in the BEAM heap;
+each Rust callback borrows its arguments only for the call.
+
+The example also raises `error:badarg` from an event callback. OTP removes
+that handler, invokes its `terminate/2` callback with the caught failure and
+original state, and keeps the manager alive. Synchronous Rust callbacks still
+need bounded bodies and lexical heap borrows.
+
+Linked public callbacks are visible to `erlang:function_exported/3`, including
+the optional termination hook. Registration does not supply a complete loaded
+BEAM module with `module_info/0,1` or `code:ensure_loaded/1` discovery. Check
+those requirements when choosing another behaviour or library.
 
 ## Call BEAM from a process-aware function
 

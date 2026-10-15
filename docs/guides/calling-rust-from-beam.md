@@ -36,7 +36,10 @@ The scoped lexical call boundary handles synchronous lexical work.
 ## Choose a function or process
 
 Use a function for a short operation with a direct return value. Use a Rust
-process for retained state, asynchronous work, or blocking operations.
+process for Rust-owned state, asynchronous work, or blocking operations.
+An OTP behaviour can instead retain its state as BEAM terms and call Rust
+functions; see the
+[event handler example](native-functions.md#supply-callbacks-to-an-otp-behaviour).
 Runtime-installed compiled Rust service factories can be started through
 `dreamvm:spawn_native/2,3`; see [Use Erlang and Rust](erlang-with-rust.md).
 Rust can call BEAM functions through typed imports or eval; see
