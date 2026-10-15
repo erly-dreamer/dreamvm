@@ -78,7 +78,7 @@ enum CallbackPurpose {
 /// ```
 pub struct Context<'a> {
     host_op_tx: &'a RuntimeHostEffects,
-    mailbox: &'a crate::process_tier::NativeMailbox,
+    mailbox: Option<&'a crate::process_tier::NativeMailbox>,
     service_pid: &'a DreamPid,
     purpose: CallbackPurpose,
     #[cfg(feature = "beam")]
@@ -146,7 +146,7 @@ impl<'a> Context<'a> {
     pub(crate) fn new(router: &'a ReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
-            mailbox: router.native_mailbox.as_deref().expect("the original service mailbox is bound before callbacks"),
+            mailbox: router.native_mailbox.as_deref(),
             purpose: CallbackPurpose::Live,
             service_pid: router
                 .service_pid

@@ -374,16 +374,16 @@ pub(crate) fn prepare_original_process_arguments<
     A: dreamvm_nif::imports::ProcessImportArguments,
 >(
     effects: &RuntimeHostEffects,
-    mailbox: &NativeMailbox,
+    mailbox: Option<&NativeMailbox>,
     pid: &DreamPid,
     source: A,
 ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_messaging::ProcessApplyError> {
     use dreamvm_messaging::ProcessApplyError as Failure;
-    if mailbox.ensure_live().is_err() {
+    let Some(mailbox)=mailbox.filter(|mailbox| mailbox.ensure_live().is_ok()) else {
         let retired = std::panic::catch_unwind(AssertUnwindSafe(|| source.retire()));
         retire_native_home_value(retired);
         return Err(Failure::Closed);
-    }
+    };
     #[cfg(feature = "beam")]
     let domain = Some(effects.identity_domain());
     #[cfg(not(feature = "beam"))]
@@ -2676,7 +2676,7 @@ impl AsyncCtx {
     ) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
         let recipe = prepare_original_process_arguments(
             &self.host_op_tx,
-            &self.mailbox,
+            Some(&self.mailbox),
             &self.pid,
             ProcessCallArguments {
                 destination,
@@ -5020,7 +5020,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for AsyncCtx {
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
-        prepare_original_process_arguments(&self.host_op_tx, &self.mailbox, &self.pid, arguments)
+        prepare_original_process_arguments(&self.host_op_tx, Some(&self.mailbox), &self.pid, arguments)
             .map_err(|failure| process_import_failure(failure, registration))
     }
 }
@@ -5049,7 +5049,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ThreadCtx {
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
-        prepare_original_process_arguments(&self.host_op_tx, &self.mailbox, &self.pid, arguments)
+        prepare_original_process_arguments(&self.host_op_tx, Some(&self.mailbox), &self.pid, arguments)
             .map_err(|failure| process_import_failure(failure, registration))
     }
 }

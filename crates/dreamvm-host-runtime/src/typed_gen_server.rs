@@ -307,7 +307,7 @@ impl ServiceInitContext {
 /// ```
 pub struct ServiceContext<'a> {
     host_op_tx: &'a RuntimeHostEffects,
-    mailbox: &'a crate::process_tier::NativeMailbox,
+    mailbox: Option<&'a crate::process_tier::NativeMailbox>,
     resource_owner: &'a dreamvm_resources::ResourceOwner,
     service_pid: &'a dreamvm_term::Pid,
     terminal_effects: Option<&'a dreamvm_node_substrate::ResidentHostEffects>,
@@ -326,7 +326,7 @@ impl<'a> ServiceContext<'a> {
     fn new(router: &'a TypedReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
-            mailbox: router.native_mailbox.as_deref().expect("the original service mailbox is bound before callbacks"),
+            mailbox: router.native_mailbox.as_deref(),
             resource_owner: router.resource_owner(),
             terminal_effects: None,
             service_pid: router
@@ -2745,7 +2745,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceInitContext {
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
             &self.router.host_op_tx,
-            &self.mailbox,
+            Some(&self.mailbox),
             self.router.pid(),
             arguments,
         )
