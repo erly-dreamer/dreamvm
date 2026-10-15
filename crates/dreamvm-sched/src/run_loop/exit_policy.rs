@@ -637,12 +637,11 @@ impl Scheduler {
             let classic = prepared
                 .cancel_classic_birth_before_close(&mut self.kernel, &mut self.io.port_table);
             prepared.retain_preclose_panic(classic);
-            let (ready, incident) =
-                crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
-                    &mut self.io.port_table,
-                    &mut prepared,
-                    self.id.get(),
-                );
+            let (ready, incident) = self.kernel.prepare_preclose_selected_exit_traces(
+                &mut self.io.port_table,
+                &mut prepared,
+                self.id.get(),
+            );
             if let Some(incident) = incident {
                 prepared.retain_preclose_panic(Err(incident));
             }
@@ -818,12 +817,11 @@ impl Scheduler {
             let classic = prepared
                 .cancel_classic_birth_before_close(&mut self.kernel, &mut self.io.port_table);
             prepared.retain_preclose_panic(classic);
-            let (ready, incident) =
-                crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
-                    &mut self.io.port_table,
-                    &mut prepared,
-                    self.id.get(),
-                );
+            let (ready, incident) = self.kernel.prepare_preclose_selected_exit_traces(
+                &mut self.io.port_table,
+                &mut prepared,
+                self.id.get(),
+            );
             if let Some(incident) = incident {
                 prepared.retain_preclose_panic(Err(incident));
             }

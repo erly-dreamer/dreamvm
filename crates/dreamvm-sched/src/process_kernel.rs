@@ -12998,6 +12998,7 @@ enum SelectedScheduledExitTrace {
     Module(crate::selected_tracer_event::SelectedTracerEvent),
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
+    RoutedPort(crate::task::PendingRoutedPortTrace),
     Dropped,
 }
 
@@ -77391,10 +77392,11 @@ impl ProcessKernel {
     }
 
     /// Publish the selected exit trace while the tracee is still resident.
-    /// Admit every IP tracer frame before publishing any ordered route.
+    /// Admit each local batch and routed frame before publishing ordered routes.
     /// A refusal retains the exact prepared terminal for a later bounded step.
     #[cfg(feature = "beam")]
     pub(crate) fn prepare_preclose_selected_exit_traces(
+        &self,
         port_table: &mut dreamvm_port::PortTable,
         selected: &mut PreparedSelectedResidentTerminal,
         scheduler_id: u32,
@@ -77465,7 +77467,9 @@ impl ProcessKernel {
                         return (false, Some(Box::new(failure)));
                     }
                 },
-                SelectedScheduledExitTrace::Process(_) | SelectedScheduledExitTrace::Dropped => {}
+                SelectedScheduledExitTrace::Process(_)
+                | SelectedScheduledExitTrace::RoutedPort(_)
+                | SelectedScheduledExitTrace::Dropped => {}
                 SelectedScheduledExitTrace::Port(event) => match event.advance(4_096) {
                     SelectedPortTraceAdvance::Ready { .. } => {}
                     SelectedPortTraceAdvance::Pending { .. } => return (false, None),
@@ -77490,14 +77494,26 @@ impl ProcessKernel {
         if selected.exit_prepare_cursor < routes.len() {
             return (false, None);
         }
-        // OTP erl_tracer_nif.c::enabled/3 discards a module state whose port
-        // is no longer local. One stale route must not reject the complete
-        // encoded batch and suppress another session's live tracer.
+        // Qualify the original committed Home, not this scheduler's backing.
+        // One closed route must not suppress another session's live tracer.
         for route in routes.iter_mut() {
             let SelectedScheduledExitTrace::Port(event) = route else {
                 continue;
             };
-            if !port_table.is_port_open(&event.port).unwrap_or(false) {
+            let home = port_table.selected_port_home(&event.port).ok().flatten();
+            if home.is_some_and(|home| home != port_table.original_home()) {
+                let original = core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
+                let SelectedScheduledExitTrace::Port(event) = original else {
+                    unreachable!("same original encoded exit route");
+                };
+                match prepare_routed_port_trace(port_table, self.host_op_router.as_ref(), event) {
+                    Ok(routed) => *route = SelectedScheduledExitTrace::RoutedPort(routed),
+                    Err(event) => {
+                        *route = SelectedScheduledExitTrace::Port(event);
+                        return (false, None);
+                    }
+                }
+            } else if home.is_none() || !port_table.is_port_open(&event.port).unwrap_or(false) {
                 let discarded = core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
                 let retirement =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(discarded)));
@@ -77604,8 +77620,15 @@ impl ProcessKernel {
                     Err(incident) => retain_first_panic(Err(incident), &mut first),
                 }
             }
+            if let SelectedScheduledExitTrace::RoutedPort(routed) = &mut routes[index]
+                && !routed.advance(port_table)
+            {
+                // The same terminal retains its source or accepted frame receipt.
+                // Link and monitor publication must not pass this exit event.
+                return (false, first.map_or(Ok(()), Err));
+            }
             // Withdraw the accepted route before any effect or resource cleanup.
-            // Callback Pending above leaves its exact position and source intact.
+            // Pending above leaves its exact position and source intact.
             let route = std::mem::replace(&mut routes[index], SelectedScheduledExitTrace::Dropped);
             selected.exit_publish_cursor += 1;
             let settled = match route {
@@ -77639,7 +77662,9 @@ impl ProcessKernel {
                         }
                     }
                 }
-                SelectedScheduledExitTrace::Dropped => Ok(()),
+                SelectedScheduledExitTrace::RoutedPort(_) | SelectedScheduledExitTrace::Dropped => {
+                    Ok(())
+                }
             };
             retain_first_panic(settled, &mut first);
         }
