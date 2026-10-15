@@ -558,6 +558,24 @@ impl NativeMailbox {
         }
     }
 
+    #[cfg(feature = "beam")]
+    fn apply_blocking(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        pid: &DreamPid,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
+        caught: bool,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        let (receive, mut cancellation) =
+            self.dispatch_apply(effects, pid, target, arguments, caught)?;
+        let result = receive
+            .blocking_recv()
+            .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
+        cancellation.armed = false;
+        result
+    }
+
     fn begin_receive(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
@@ -1198,8 +1216,20 @@ mod async_effect_cancellation_tests {
                 kernel_mask: ctx.kernel_mask,
                 resource_owner: ctx.resource_owner,
             };
+            // This synthetic owner has no startup receipt. Exercise the
+            // actual post-ready completion consumer; real spawning tests
+            // separately qualify the public wrapper's ready fence.
             assert!(matches!(
-                ctx.apply(Atom::known("erlang"), Atom::known("self"), vec![]),
+                ctx.mailbox.apply_blocking(
+                    &ctx.host_op_tx,
+                    &ctx.pid,
+                    dreamvm_messaging::ProcessApplyTarget::Mfa {
+                        module: Atom::known("erlang"),
+                        function: Atom::known("self"),
+                    },
+                    dreamvm_node_substrate::ProcessApplyArguments::Owned(vec![]),
+                    false,
+                ),
                 Err(dreamvm_node_substrate::ProcessApplyError::Closed)
             ));
             assert_eq!(
@@ -3411,18 +3441,8 @@ impl ThreadCtx {
         }
         #[cfg(feature = "beam")]
         {
-            let (receive, mut cancellation) = self.mailbox.dispatch_apply(
-                &self.host_op_tx,
-                &self.pid,
-                target,
-                arguments,
-                caught,
-            )?;
-            let result = receive
-                .blocking_recv()
-                .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
-            cancellation.armed = false;
-            result
+            self.mailbox
+                .apply_blocking(&self.host_op_tx, &self.pid, target, arguments, caught)
         }
         #[cfg(not(feature = "beam"))]
         {
