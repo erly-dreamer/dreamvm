@@ -33,14 +33,16 @@ its continuation receives a caught result after the original caller is restored.
 The continuation returns a completion recipe, for example
 `dreamvm_native::bif::resume::return_owned(value)` for a successful owned value.
 Neither the lexical arguments nor either scoped context can escape into it.
+Select one operation per callback and return its outcome immediately.
 
 Use `ProcessBifContext::apply_fun` when Rust already owns the BEAM function
 value, for example a policy closure cached in a Rust resource. Pass the owned
 fun, owned argument vector and the same kind of one-shot completion. Local
 funs use their defining code under ordinary BEAM purge rules and keep captured
-values alive; external funs resolve the current export. The selected fun may call another linked
-process-aware Rust function before returning. Every parked caller retains its
-roots, and the original pid, dictionary and unread mail remain shared.
+values alive; external funs resolve the current export. The selected fun may
+call another linked process-aware Rust function before returning. Every parked
+caller retains its roots, and the original pid, dictionary and unread mail
+remain shared.
 
 A non-fun target or wrong argument count reaches the continuation as the
 ordinary caught `badfun` or `badarity` exception. A cached owned fun is distinct

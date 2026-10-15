@@ -2061,14 +2061,20 @@ closes.
 
 `ProcessBifContext::apply` selects one owned MFA application; `apply_fun`
 selects an owned local or external fun through the same request and one-shot
-result transform. Local funs retain their defining generation and captures,
-while external funs resolve the current export. Further process-aware callbacks
-park additional original tasks under the same ancestry inventory. The lexical nil return is only a private admission marker;
+result transform. Local funs use their defining code under ordinary BEAM purge
+rules and retain captures, while external funs resolve the current export.
+Further process-aware callbacks park additional original tasks under the same
+ancestry inventory. The lexical nil return is only a private admission marker;
 the scheduler converts the original call into its existing direct trap before
 any synchronous result becomes visible. No borrowed argument or context enters
 the retained effect. The transform receives the caught owned child result only
 after the original task and dictionary are restored, outside the heap lease,
 and supplies the original call's existing `ResumeRecipe` completion.
+A refused second selection retains the prior effect and new owned application
+in the same cold rejection packet. Return-marker refusal also keeps the actual
+owned inputs. Postlease retirement extracts the prior chain iteratively and
+contains each application target, argument cohort and transform independently;
+it does not invoke either refused continuation or fabricate a return marker.
 
 `SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
 Its higher-ranked body

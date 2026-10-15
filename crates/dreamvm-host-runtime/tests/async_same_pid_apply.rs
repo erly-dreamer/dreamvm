@@ -2334,7 +2334,9 @@ impl CachedPolicyFrame {
         {
             let mut original = witness.callback_thread.lock().unwrap();
             if original.is_some_and(|original| original != thread) {
-                witness.wrong_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                witness
+                    .wrong_thread
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             original.get_or_insert(thread);
         }
@@ -2362,7 +2364,9 @@ impl CachedPolicyFrame {
 impl Drop for CachedPolicyFrame {
     fn drop(&mut self) {
         if IN_CACHED_POLICY_CALLBACK.with(std::cell::Cell::get) {
-            self.witness.dropped_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.witness
+                .dropped_in_callback
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if self.thread != std::thread::current().id() {
             self.witness
@@ -2668,10 +2672,10 @@ fn cached_owned_fun_identical_reload_matches_otp_generation_identity() {
 
 #[derive(Clone, Copy)]
 enum CachedPolicyRefusal {
-    AfterFun,
-    AfterMfa,
-    AfterYield,
-    AfterTerminal,
+    Fun,
+    Mfa,
+    Yield,
+    Terminal,
 }
 
 struct PanickingPolicyCapture(CachedPolicyFrame);
@@ -2703,7 +2707,7 @@ fn refuse_cached_policy<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let capture = PanickingPolicyCapture(frame);
     match refusal {
-        CachedPolicyRefusal::AfterFun => {
+        CachedPolicyRefusal::Fun => {
             let first = process
                 .apply_fun(call, args, fun, vec![], move |result| {
                     capture.forbidden(result)
@@ -2724,7 +2728,7 @@ fn refuse_cached_policy<'call>(
             );
             first
         }
-        CachedPolicyRefusal::AfterMfa => {
+        CachedPolicyRefusal::Mfa => {
             let first = process
                 .apply(
                     call,
@@ -2744,8 +2748,8 @@ fn refuse_cached_policy<'call>(
             );
             first
         }
-        CachedPolicyRefusal::AfterYield | CachedPolicyRefusal::AfterTerminal => {
-            if matches!(refusal, CachedPolicyRefusal::AfterYield) {
+        CachedPolicyRefusal::Yield | CachedPolicyRefusal::Terminal => {
+            if matches!(refusal, CachedPolicyRefusal::Yield) {
                 process.select_yield().unwrap();
             }
             let first = call.return_atom(args, atom("original_terminal")).unwrap();
@@ -2802,10 +2806,7 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
         *parent.pid()
     );
     assert!(down_rx.try_recv().is_err());
-    let captures = if matches!(
-        refusal,
-        CachedPolicyRefusal::AfterFun | CachedPolicyRefusal::AfterMfa
-    ) {
+    let captures = if matches!(refusal, CachedPolicyRefusal::Fun | CachedPolicyRefusal::Mfa) {
         2
     } else {
         1
@@ -2813,6 +2814,7 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
     assert_eq!(witness.entered.load(Ordering::Relaxed), captures);
     assert_eq!(witness.captures_dropped.load(Ordering::Relaxed), captures);
     assert_eq!(witness.resumed.load(Ordering::Relaxed), 0);
+    assert_eq!(CALLBACK_FORBIDDEN_CALLS.load(Ordering::Relaxed), 0);
     assert!(!witness.wrong_thread.load(Ordering::Relaxed));
     assert!(!witness.dropped_in_callback.load(Ordering::Relaxed));
     assert_eq!(
@@ -2825,7 +2827,11 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
     executor
         .block_on(node.with_process(async |context| {
             let pid = context
-                .apply(atom("convergence_apply_identity"), atom("target_self"), vec![])
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -2838,17 +2844,17 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
 
 #[test]
 fn refusing_mfa_after_owned_fun_retires_both_panicking_captures() {
-    assert_cached_policy_refusal(CachedPolicyRefusal::AfterFun);
+    assert_cached_policy_refusal(CachedPolicyRefusal::Fun);
 }
 #[test]
 fn refusing_owned_fun_after_mfa_retires_both_panicking_captures() {
-    assert_cached_policy_refusal(CachedPolicyRefusal::AfterMfa);
+    assert_cached_policy_refusal(CachedPolicyRefusal::Mfa);
 }
 #[test]
 fn refusing_owned_fun_after_other_effect_retires_panicking_capture() {
-    assert_cached_policy_refusal(CachedPolicyRefusal::AfterYield);
+    assert_cached_policy_refusal(CachedPolicyRefusal::Yield);
 }
 #[test]
 fn refusing_owned_fun_after_terminal_retires_panicking_capture() {
-    assert_cached_policy_refusal(CachedPolicyRefusal::AfterTerminal);
+    assert_cached_policy_refusal(CachedPolicyRefusal::Terminal);
 }
