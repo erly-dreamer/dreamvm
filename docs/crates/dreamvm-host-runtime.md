@@ -91,6 +91,16 @@ failed owned preparation and installation retire every retained source under
 containment. Shared compound inputs and local identities use the same qualified
 import coordinator as other owned native effects.
 
+Generated `#[import(process)]` wrappers use exclusive Async, Thread and
+borrowed service-initialization adapters. Argument owners encode and retire
+before the wrapper returns its future. The existing Prepared recipe transfers
+through the original endpoint; Async and Thread retain their caller-acceptance
+fence, while initialization deliberately stays pre-ready. Caught exceptions
+reuse the NIF import classifier and preserve the original context. Fiber needs
+an adapter to its cooperative recipe handoff, and serialized callbacks need an
+owned action continuation; neither can retain a borrowed service context
+across an await.
+
 A native callback's first resident effect can arrive before its queued drive
 release request. The scheduler advances only that attachment's stored released
 gate after checking the current directory generation and exact resident lease,

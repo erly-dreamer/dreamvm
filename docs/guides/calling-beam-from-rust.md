@@ -73,8 +73,9 @@ prefix the Elixir compiler gives them, so `IO` is `"Elixir.IO"` and
 `MyApp.Pricing` is `"Elixir.MyApp.Pricing"`. There is no separate registry of
 callable functions; if BEAM code could call it, so can you.
 
-**Eval and imports require a timeout.** These forms take a `Duration`, because the code
-you are calling can block, loop, or wait for a message.
+**Isolated calls require a timeout.** Eval and plain imports take a `Duration`,
+because the code can block, loop, or wait for a message. Process imports use the
+original process lifecycle and take no timeout argument.
 
 **The result is a `Result`.** The error type describes the *call*, not your
 application's idea of failure. A function that returns `{:error, :not_found}`
@@ -328,9 +329,37 @@ quotes Erlang would need. When arguments do not share one Rust type, encode
 them individually and use the `_terms` forms; the example shows
 `Elixir.Enum.join/2` taking a list and a separator that way.
 
+## Generate a call for the original process
+
+When the target and its types are stable, declare `#[import(process)]`:
+
+```rust
+#[beam_module("order_rules")]
+mod rules {
+    #[import(process)]
+    pub fn last_quote() -> Quote;
+}
+
+let quote = rules::last_quote(&mut context).await?;
+```
+
+The async wrapper accepts an exclusive Async or service initialization context.
+A Thread body calls `last_quote_blocking(&mut context)`. BEAM code uses that
+process's PID, mailbox and dictionary, and the return term decodes as `Quote`.
+There is no timeout parameter or isolated helper. Dropping an active call
+cancels the original process. Arguments encode and their Rust owners retire
+before the returned future is polled, so borrowed non-Send inputs do not have
+to survive a suspension.
+
+The [embedded-rules example](../../examples/embedded-rules) uses this form for
+its Async and Thread quote callers and borrowed service initialization. Fiber
+and serialized service callbacks continue to use their process-owned apply and
+action APIs. See the [import reference](../reference/rust-sdk/imports.md) for
+the complete error and cancellation contract.
+
 ## Understand what a call actually does
 
-The eval and typed import forms run the function in **a fresh BEAM process**
+Eval and plain `#[import]` wrappers run the function in **a fresh BEAM process**
 created for that call and thrown away afterwards. This explains their
 isolation and failure behavior:
 
@@ -378,7 +407,7 @@ so you can decode a structured error term instead of parsing a message.
 - The [calling-beam example](../../examples/calling-beam/) runs everything on
   this page in one executable.
 - [Calling BEAM functions from Rust](../reference/rust-sdk/imports.md) is the
-  complete reference: inline imports, every eval variant, and the exact
+  complete reference: process imports, every eval variant, and the exact
   cancellation contract for each.
 - [Terms and the codec](../reference/rust-sdk/terms-and-codec.md) for mapping
   richer values across the boundary.

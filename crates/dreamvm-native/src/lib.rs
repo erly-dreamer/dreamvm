@@ -712,7 +712,6 @@ pub mod process {
     }
 }
 
-#[cfg(feature = "beam")]
 pub mod imports {
     //! Call BEAM modules from Rust through typed imports.
     //!
@@ -744,6 +743,13 @@ pub mod imports {
     //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
+    //! `#[import(process)]` takes an exclusive Async or service initialization
+    //! context and generates a `_blocking` sibling for Thread. It uses the
+    //! original PID, mailbox and dictionary, without a timeout argument.
+    //! Arguments encode and retire before the returned future is polled.
+    //! Dropping an active process import cancels that original process.
+    //! Native-only runtimes return [`ImportError::Unavailable`].
+    //!
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. The macro also
     //! registers each target for boot and reload validation.
     //!

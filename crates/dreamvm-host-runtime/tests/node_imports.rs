@@ -262,3 +262,65 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
 
     drop(vm);
 }
+
+// Process imports share the existing fixture and original resident endpoint.
+#[beam_module("node_import_probe")]
+mod process_probe {
+    #[import(process)]
+    pub(super) fn add(a: i64, b: i64) -> i64;
+
+    #[import(process)]
+    pub(super) fn boom() -> i64;
+
+    #[import(process)]
+    pub(super) fn gone(x: i64) -> i64;
+}
+
+#[test]
+fn generated_process_imports_preserve_context_after_caught_errors() {
+    let runtime = boot();
+    let (done, received) = channel();
+    let async_done = done.clone();
+    let asynchronous = runtime.node().spawn_process_blocking(
+        ProcessSpec::async_task(move |mut context| async move {
+            let pid = context.self_pid();
+            context.send(pid.clone(), 17_u64).unwrap();
+            assert_eq!(process_probe::add(&mut context, 7, 35).await.unwrap(), 42);
+            assert!(matches!(process_probe::boom(&mut context).await,
+                Err(ImportError::Raised(_))));
+            assert!(matches!(process_probe::gone(&mut context, 8).await,
+                Err(ImportError::Undef { module, function, arity: 1 })
+                if module == "node_import_probe" && function == "gone"));
+            assert_eq!(process_probe::add(&mut context, 1, 2).await.unwrap(), 3);
+            assert!(matches!(context.recv::<u64>().await,
+                Some(dreamvm_messaging::Delivery::Info(17))));
+            assert_eq!(context.self_pid(), pid);
+            async_done.send(()).unwrap();
+            Ok(())
+        })
+    ).unwrap();
+    let threaded = runtime.node().spawn_process_blocking(
+        ProcessSpec::thread(move |mut context| {
+            let thread = std::thread::current().id();
+            let pid = context.self_pid();
+            context.send(pid.clone(), 23_u64).unwrap();
+            assert_eq!(process_probe::add_blocking(&mut context, 7, 35).unwrap(), 42);
+            assert!(matches!(process_probe::boom_blocking(&mut context),
+                Err(ImportError::Raised(_))));
+            assert!(matches!(process_probe::gone_blocking(&mut context, 8),
+                Err(ImportError::Undef { module, function, arity: 1 })
+                if module == "node_import_probe" && function == "gone"));
+            assert_eq!(process_probe::add_blocking(&mut context, 1, 2).unwrap(), 3);
+            assert!(matches!(context.recv::<u64>(),
+                Some(dreamvm_messaging::Delivery::Info(23))));
+            assert_eq!(context.self_pid(), pid);
+            assert_eq!(std::thread::current().id(), thread);
+            done.send(()).unwrap();
+            Ok(())
+        })
+    ).unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop((asynchronous, threaded));
+    drop(runtime);
+}

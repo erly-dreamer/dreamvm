@@ -86,7 +86,7 @@
 //! inventory registrations that resolve against the consumer's chosen crate
 //! set, and contributes no runtime code of its own.
 
-use heck::{ToSnakeCase, ToUpperCamelCase};
+use heck::ToSnakeCase;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -2182,13 +2182,15 @@ fn process_import_wrapper(
     let types: Vec<_> = (0..arguments.len()).map(|index| format_ident!("__A{index}")).collect();
     let fields: Vec<_> = (0..arguments.len()).map(|index| format_ident!("argument_{index}")).collect();
     let count = arguments.len();
-    let owner = format_ident!("__ProcessArguments{}", name.unraw().to_string().to_upper_camel_case());
+    let owner = format_ident!("__ProcessArguments_{}", name.unraw());
     let generics = if types.is_empty() { quote!() } else { quote!(<#(#types),*>) };
     let encode_generics = if types.is_empty() { quote!() } else {
         quote!(<#(#types: dreamvm_nif::Encode),*>)
     };
     let construct = quote!(#owner { #(#fields: Some(#patterns)),* });
     quote! {
+        // Retain the exact Rust spelling to avoid generated-name collisions.
+        #[allow(non_camel_case_types)]
         struct #owner #generics { #(#fields: Option<#types>),* }
 
         impl #encode_generics dreamvm_nif::Encode for #owner #generics {
@@ -2235,9 +2237,10 @@ fn process_import_wrapper(
         #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
             host: &'__process mut __H, #(#declarations),*
         ) -> impl ::core::future::Future<Output = Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
-            let prepared = dreamvm_nif::imports::AsyncProcessImportHost::prepare_process_import(host, &#registration, #construct);
+            let prepared = dreamvm_nif::imports::AsyncProcessImportHost::prepare_process_import(host, &#registration, #construct)
+                .map(dreamvm_nif::imports::PreparedProcessImport::new);
             async move {
-                let value = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(host, &#registration, prepared?).await?;
+                let value = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(host, &#registration, prepared?.into_recipe()).await?;
                 dreamvm_nif::imports::decode_process_import(value)
             }
         }

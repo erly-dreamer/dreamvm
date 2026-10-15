@@ -174,6 +174,32 @@ pub fn retire_process_import_value<T>(value: T) {
     }
 }
 
+/// Exact prepared import custody before its execution future is polled.
+#[doc(hidden)]
+pub struct PreparedProcessImport(Option<crate::SelectedEncodeRecipeTransfer>);
+
+impl PreparedProcessImport {
+    /// Retain the original recipe without granting an execution scope.
+    pub fn new(recipe: crate::SelectedEncodeRecipeTransfer) -> Self {
+        Self(Some(recipe))
+    }
+
+    /// Move the original recipe into the existing endpoint exactly once.
+    pub fn into_recipe(mut self) -> crate::SelectedEncodeRecipeTransfer {
+        self.0.take().expect("one original prepared process import")
+    }
+}
+
+impl Drop for PreparedProcessImport {
+    fn drop(&mut self) {
+        if let Some(recipe) = self.0.take() {
+            let (roles, plan) = recipe.restore().into_parts();
+            for role in roles { retire_process_import_value(role); }
+            retire_process_import_value(plan);
+        }
+    }
+}
+
 /// Exclusive asynchronous process endpoint used by generated process imports.
 #[doc(hidden)]
 pub trait AsyncProcessImportHost: Send {

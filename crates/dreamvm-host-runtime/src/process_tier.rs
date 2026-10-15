@@ -429,6 +429,43 @@ pub(crate) fn prepare_original_process_arguments<A: dreamvm_nif::imports::Proces
     { Err(Failure::Unavailable) }
 }
 
+// Caller-side custody while the existing readiness receipt is outstanding.
+struct PendingProcessApply {
+    target: Option<dreamvm_messaging::ProcessApplyTarget>,
+    arguments: Option<dreamvm_node_substrate::ProcessApplyArguments>,
+}
+
+impl PendingProcessApply {
+    fn new(target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments) -> Self {
+        Self { target: Some(target), arguments: Some(arguments) }
+    }
+
+    fn into_parts(mut self) -> (dreamvm_messaging::ProcessApplyTarget,
+        dreamvm_node_substrate::ProcessApplyArguments) {
+        (self.target.take().expect("one original apply target"),
+            self.arguments.take().expect("one original argument owner"))
+    }
+}
+
+impl Drop for PendingProcessApply {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() { retire_native_home_value(target); }
+        if let Some(arguments) = self.arguments.take() {
+            use dreamvm_node_substrate::ProcessApplyArguments;
+            match arguments {
+                ProcessApplyArguments::Owned(roles) => {
+                    for role in roles { retire_native_home_value(role); }
+                }
+                ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
+                ProcessApplyArguments::Prepared { recipe, .. } => {
+                    drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn process_import_target(
     registration: &dreamvm_nif::imports::BeamImportRegistration,
 ) -> dreamvm_messaging::ProcessApplyTarget {
@@ -861,6 +898,7 @@ impl NativeMailbox {
         ),
         dreamvm_node_substrate::ProcessApplyError,
     > {
+        let pending = PendingProcessApply::new(target, arguments);
         let generation = {
             let mut state = self.state.lock().expect("native context poisoned");
             if state.closed {
@@ -876,6 +914,7 @@ impl NativeMailbox {
                 .expect("process operation generation exhausted");
             state.generation
         };
+        let (target, arguments) = pending.into_parts();
         let (ack, receive) = dreamvm_node_substrate::ProcessApplyAck::channel();
         effects
             .send(HostOp::ApplyInProcess {
@@ -2531,12 +2570,14 @@ impl AsyncCtx {
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
+        let pending = PendingProcessApply::new(target, arguments);
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
         if !self.ack.wait_startup_ready().await {
             return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
         }
+        let (target, arguments) = pending.into_parts();
         #[cfg(feature = "beam")]
         { self.mailbox.apply(&self.host_op_tx, &self.pid, target, arguments, caught).await }
         #[cfg(not(feature = "beam"))]
@@ -4012,6 +4053,7 @@ impl ThreadCtx {
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
+        let pending = PendingProcessApply::new(target, arguments);
         self.mailbox
             .ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
@@ -4019,6 +4061,7 @@ impl ThreadCtx {
         if !self.ack.wait_startup_ready_blocking() {
             return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
         }
+        let (target, arguments) = pending.into_parts();
         #[cfg(feature = "beam")]
         {
             self.mailbox
