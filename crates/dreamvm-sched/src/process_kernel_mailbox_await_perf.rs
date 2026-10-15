@@ -44,7 +44,6 @@ struct Await {
     cleanup: dreamvm_process::SelectedMailboxAwaitCleanupSnapshot,
     unrelated: DreamRef,
     nonmatches: usize,
-    round: usize,
 }
 
 struct Worker {
@@ -295,7 +294,6 @@ impl Worker {
             cleanup,
             unrelated,
             nonmatches,
-            round,
         }
     }
 
