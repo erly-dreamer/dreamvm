@@ -2377,13 +2377,14 @@ an optional initial online count `M` for `+S N:M`, and
 wires their inbox senders, wake notifies, opaque run-queue observers, and home
 resolver. `SchedulerId` is one-based, matching OTP's scheduler numbering.
 `erlang:system_info(schedulers)` and `schedulers_online` read the real per-VM
-counts. Production residency is local-only until the joined owner-granted
-transfer exists. Explicit BEAM scheduler bindings survive birth in the original
-Process owner. An offline sibling keeps those residents queued without bytecode
-dispatch until their scheduler returns. It still services ingress, timers,
-finalizers and control work. Unbound residents still execute on their existing
-home; online reduction needs complete owner transfer before it matches OTP.
-Direct Rust admission accepts a binding only for the receiving scheduler.
+counts. Ordinary BEAM residents move through the existing owner-granted
+complete-body handoff. Explicit scheduler bindings survive birth in the
+original Process owner. An offline sibling keeps bound residents queued without
+bytecode dispatch until their scheduler returns. It still services ingress,
+timers, finalizers and control work. Online reduction evacuates unbound ordinary
+BEAM residents and pending spawn intents to online homes before acknowledging
+the transition. Direct Rust admission accepts a binding only for the receiving
+scheduler; native bodies retain their original home.
 
 The same shared environment owns stable logical dirty-CPU execution seats.
 DREAM initializes their total/online pair from the finalized normal scheduler
