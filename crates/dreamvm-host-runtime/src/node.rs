@@ -3613,6 +3613,19 @@ impl Node {
     /// calls share the same pid, mailbox, dictionary and resource owner. Normal
     /// return closes that process before returning the body result.
     ///
+    /// ```no_run
+    /// # async fn example(node: &dreamvm_host_runtime::Node) -> Result<(), Box<dyn std::error::Error>> {
+    /// let request = String::from("borrowed request");
+    /// let reply = node.with_process(async |ctx| {
+    ///     ctx.send(ctx.self_pid(), 42_i64).unwrap();
+    ///     assert!(ctx.recv::<i64>().await.is_some());
+    ///     request.as_str()
+    /// }).await?;
+    /// assert_eq!(reply, "borrowed request");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// This creates an executing caller; importing a pid with
     /// [`Self::try_assume_pid_scope`] supplies only a sending address. Isolated
     /// evaluation creates a separate caller for each invocation.
@@ -3625,8 +3638,10 @@ impl Node {
     ///
     /// # Cancellation
     ///
-    /// Dropping this future closes the original process and suppresses its
-    /// pending child and body continuation.
+    /// Dropping this future requests the original process's kill and suppresses
+    /// its pending child and body continuation. A terminal already selected by
+    /// that process keeps its original cause. Synchronous body code cooperates
+    /// by returning or yielding to its executor.
     pub async fn with_process<R, F>(&self, body: F) -> Result<R, crate::ProcessScopeError>
     where
         F: AsyncFnOnce(&mut crate::AsyncCtx) -> R,

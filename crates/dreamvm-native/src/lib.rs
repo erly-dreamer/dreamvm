@@ -537,6 +537,16 @@ pub mod process {
     //! }
     //! ```
     //!
+    //! Use [`Node::with_process`] to borrow one real Async process context from
+    //! an external request handler. Its body, inputs and result may borrow local
+    //! non-Send values. The body stays on the caller's executor; a multithreaded
+    //! executor may move a Send future between threads. Thread and Fiber homes
+    //! retain their own original thread contracts. Repeated operations share one
+    //! pid, dictionary and mailbox until the scope closes. [`ProcessScopeError`]
+    //! distinguishes admission, Rust panic and process closure. Importing a pid
+    //! with [`Node::try_assume_pid_scope`] supplies only a sending address;
+    //! isolated evaluation uses its own process for each invocation.
+    //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
     //! values through [`AsyncCtx`] or [`ThreadCtx`]. Async bodies use
     //! [`probe`](AsyncCtx::probe) to inspect resident queued work; thread bodies

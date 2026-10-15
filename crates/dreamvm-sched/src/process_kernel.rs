@@ -105695,7 +105695,7 @@ mod tests {
             let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
                 &values,
                 kernel.state.identity_domain(),
-            ).unwrap().into_transfer();
+            ).unwrap_or_else(|_| panic!("valid caller-sealed argument recipe")).into_transfer();
             let result = kernel.prepare_process_prepared_apply_interp(&pid, arity, recipe, None);
             if accepted { assert!(result.is_ok()); }
             else { assert!(matches!(result, Err(ProcessApplyAdmissionFailure::Arguments))); }
@@ -105704,7 +105704,7 @@ mod tests {
         let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
             &(11_i64, 22_i64),
             kernel.state.identity_domain(),
-        ).unwrap().into_transfer();
+        ).unwrap_or_else(|_| panic!("valid caller-sealed argument recipe")).into_transfer();
         assert!(matches!(kernel.prepare_process_prepared_apply_interp(&pid, 2, recipe, None), Err(ProcessApplyAdmissionFailure::Arguments)));
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 0);

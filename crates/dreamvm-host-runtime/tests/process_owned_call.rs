@@ -621,7 +621,7 @@ fn abandoning_a_waiting_call_closes_the_original_caller_without_stopping_target(
 }
 
 // The borrowed request deliberately carries a thread-affine value. Only its
-// sealed recipe may cross a Fiber suspension.
+// sealed recipe may cross a process-owned suspension.
 struct BorrowedInspect<'a> {
     values: &'a Vec<u64>,
     local: std::rc::Rc<()>,
@@ -923,7 +923,9 @@ enum ScopeTerminal {
     PanicPayload,
     Drop,
     DropPanic,
+    DropPrepared,
     VmStop,
+    VmStopPrepared,
 }
 fn assert_external_scope_terminal(mode: ScopeTerminal) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -939,6 +941,7 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
     let resource_drops = Arc::new(AtomicUsize::new(0));
     let resumes = Arc::new(AtomicUsize::new(0));
     let payload_drops = Arc::new(AtomicUsize::new(0));
+    let source_drops = Arc::new(AtomicUsize::new(0));
     let (created, created_rx) = std::sync::mpsc::channel();
     let (down, down_rx) = std::sync::mpsc::channel();
     let (pid, resource, owner, shutdown) = executor.block_on(async {
@@ -951,9 +954,18 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
                 ScopeTerminal::Return => { drop(body); return 17; }
                 ScopeTerminal::Panic => panic!("external scope panic"),
                 ScopeTerminal::PanicPayload => std::panic::panic_any(ScopePanicPayload(payload_drops.clone())),
-                ScopeTerminal::Drop | ScopeTerminal::DropPanic | ScopeTerminal::VmStop => {}
+                ScopeTerminal::Drop | ScopeTerminal::DropPanic | ScopeTerminal::DropPrepared | ScopeTerminal::VmStop | ScopeTerminal::VmStopPrepared => {}
             }
-            let _ = context.apply(atom("convergence_apply_mailbox"), atom("take_wait"), vec![OwnedTerm::portable_atom(atom("scope_release"))]).await;
+            if matches!(mode, ScopeTerminal::DropPrepared | ScopeTerminal::VmStopPrepared) {
+                let values = vec![42];
+                let _ = context.call(
+                    (atom("via"), atom("fiber_via_registry"), atom("block_with_witness")),
+                    ScopePreparedRequest { values: &values, local: std::rc::Rc::new(()), thread, drops: source_drops.clone() },
+                    TIMEOUT,
+                ).await;
+            } else {
+                let _ = context.apply(atom("convergence_apply_mailbox"), atom("take_wait"), vec![OwnedTerm::portable_atom(atom("scope_release"))]).await;
+            }
             resumes.fetch_add(1, Ordering::Relaxed);
             drop(body);
             18
@@ -976,7 +988,9 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
             };
             let address = node.try_assume_pid_scope(created.0.to_erly()).unwrap();
             loop {
-                if address.summary().await.unwrap().unwrap().status == "waiting" { break; }
+                let summary = address.summary().await.unwrap().unwrap();
+                let prepared = matches!(mode, ScopeTerminal::DropPrepared | ScopeTerminal::VmStopPrepared);
+                if summary.status == "waiting" && (!prepared || summary.message_queue_len == 1) { break; }
                 tokio::task::yield_now().await;
             }
             created
@@ -986,11 +1000,11 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
             _ = &mut scope => panic!("scope child cannot return before release"),
         };
         let shutdown = match mode {
-            ScopeTerminal::Drop | ScopeTerminal::DropPanic => {
+            ScopeTerminal::Drop | ScopeTerminal::DropPanic | ScopeTerminal::DropPrepared => {
                 assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(scope))).is_ok());
                 None
             }
-            ScopeTerminal::VmStop => {
+            ScopeTerminal::VmStop | ScopeTerminal::VmStopPrepared => {
                 let stopped = runtime.take().unwrap();
                 let shutdown = std::thread::spawn(move || stopped.shutdown());
                 assert!(matches!(tokio::time::timeout(TIMEOUT, scope).await.unwrap(), Err(dreamvm_host_runtime::ProcessScopeError::Closed)));
@@ -1003,6 +1017,7 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
     assert_eq!(down_rx.recv_timeout(TIMEOUT).unwrap(), pid);
     assert!(down_rx.try_recv().is_err());
     assert_eq!(body_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(source_drops.load(Ordering::Relaxed), usize::from(matches!(mode, ScopeTerminal::DropPrepared | ScopeTerminal::VmStopPrepared)));
     assert!(!wrong_thread.load(Ordering::Relaxed));
     assert_eq!(resumes.load(Ordering::Relaxed), 0);
     assert_eq!(payload_drops.load(Ordering::Relaxed), usize::from(matches!(mode, ScopeTerminal::PanicPayload)));
@@ -1014,13 +1029,13 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
     }
     assert_eq!(
         resource.track_owner(&owner),
-        Err(if matches!(mode, ScopeTerminal::VmStop) {
+        Err(if matches!(mode, ScopeTerminal::VmStop | ScopeTerminal::VmStopPrepared) {
             dreamvm_resources::ResourceOwnerError::VmStopped
         } else {
             dreamvm_resources::ResourceOwnerError::OwnerExited
         })
     );
-    if !matches!(mode, ScopeTerminal::VmStop) {
+    if !matches!(mode, ScopeTerminal::VmStop | ScopeTerminal::VmStopPrepared) {
         assert!(
             node.try_assume_pid_scope(pid.to_erly())
                 .unwrap()
@@ -1258,4 +1273,78 @@ fn external_scope_contains_returned_value_discard_after_original_exit() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(source_drops.load(Ordering::Relaxed), 1);
     assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
+}
+
+struct ScopePreparedRequest<'a> {
+    values: &'a Vec<u64>,
+    local: std::rc::Rc<()>,
+    thread: std::thread::ThreadId,
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Encode for ScopePreparedRequest<'_> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        assert_eq!(self.thread, std::thread::current().id());
+        assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
+        (atom("inspect"), self.values).encode_selected(context)
+    }
+}
+impl Request for ScopePreparedRequest<'_> { type Reply = (Pid, u64); }
+impl Drop for ScopePreparedRequest<'_> {
+    fn drop(&mut self) {
+        assert_eq!(self.thread, std::thread::current().id());
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[test]
+fn dropping_external_scope_during_prepared_registry_call_retires_original_owner() {
+    assert_external_scope_terminal(ScopeTerminal::DropPrepared);
+}
+#[test]
+fn vm_stop_during_external_scope_prepared_call_retires_original_owner() {
+    assert_external_scope_terminal(ScopeTerminal::VmStopPrepared);
+}
+
+#[test]
+fn external_scope_unpolled_and_closed_calls_retain_independent_source_owners() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for closed in [false, true] {
+        let runtime = runtime();
+        let target = runtime.node().spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil)).unwrap();
+        let executor = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let destination_drops = Arc::new(AtomicUsize::new(0));
+        let request_drops = Arc::new(AtomicUsize::new(0));
+        let incidents = Arc::new(AtomicUsize::new(0));
+        let values = vec![42];
+        let thread = std::thread::current().id();
+        let outcome = executor.block_on(runtime.node().with_process(async |context| {
+            if closed {
+                let error = context.call(target.pid().clone(), ScopeSource {
+                    values: &values, local: std::rc::Rc::new(()), fault: ScopeSourceFault::Drop,
+                    thread, source_drops: Arc::new(AtomicUsize::new(0)), incident_drops: Arc::new(AtomicUsize::new(0)),
+                }, TIMEOUT).await.unwrap_err();
+                assert!(matches!(error, dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed)));
+            }
+            let call = context.call(
+                ScopeDestination { pid: target.pid().clone(), drops: destination_drops.clone(), incidents: incidents.clone() },
+                ScopeSource { values: &values, local: std::rc::Rc::new(()), fault: ScopeSourceFault::Encode, thread, source_drops: request_drops.clone(), incident_drops: incidents.clone() },
+                TIMEOUT,
+            );
+            if closed {
+                assert!(matches!(call.await, Err(dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed))));
+            } else {
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call))).is_ok());
+                let value = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
+                assert_eq!(decode_owned::<Pid>(value), context.self_pid());
+            }
+        }));
+        if closed { assert!(matches!(outcome, Err(dreamvm_host_runtime::ProcessScopeError::Closed))); }
+        else { outcome.unwrap(); }
+        assert_eq!(destination_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(request_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(incidents.load(Ordering::Relaxed), 1, "neither refused nor unpolled input encodes");
+        assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
+    }
 }

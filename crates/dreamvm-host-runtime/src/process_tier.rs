@@ -277,9 +277,21 @@ fn retire_selected_task_bridge_payload(source: OwnedTerm) {
     retire_native_home_value(source);
 }
 
-// Encode the ordinary gen_server:call/3 argument list only after it reaches
-// the original process owner. Destinations use normal BEAM values, including
-// {via, Module, Name}; the ordinary gen path owns their resolution.
+// The external call owns these sources even before its first poll or startup
+// readiness. Cancellation retires known fields independently, without encoding.
+struct BorrowedCallSources<D, R> {
+    destination: Option<D>,
+    request: Option<R>,
+}
+impl<D, R> Drop for BorrowedCallSources<D, R> {
+    fn drop(&mut self) {
+        retire_native_home_value(self.destination.take());
+        retire_native_home_value(self.request.take());
+    }
+}
+
+// Ordinary gen_server:call/3 arguments. Destinations use normal BEAM values,
+// including {via, Module, Name}; the gen path owns their resolution.
 struct ProcessCallArguments<D, R> {
     destination: D,
     request: R,
@@ -2178,6 +2190,12 @@ impl AsyncCtx {
     /// is passed in milliseconds and bounds ordinary BEAM reply waiting;
     /// registry resolution follows the registry's own behavior.
     ///
+    /// Destination and request may borrow local non-Send state. They encode and
+    /// retire on the caller's executor before their owned recipe enters the
+    /// original process heap. An encoding or subsequent preparation retirement
+    /// panic closes the process with `system_limit`; capacity refusal remains a
+    /// typed error. Dropping an unpolled call only retires its inputs.
+    ///
     /// Dropping an active call terminates this process.
     ///
     /// # Errors
@@ -2186,16 +2204,21 @@ impl AsyncCtx {
     /// BEAM exceptions, including timeout and calling self. A runtime without
     /// BEAM execution reports `Unavailable`. Reply decoding uses the request's
     /// associated reply type and reports ordinary codec errors.
-    pub async fn call<R, D>(
+    pub fn call<R, D>(
         &mut self,
         destination: D,
         request: R,
         timeout: Duration,
-    ) -> Result<R::Reply, crate::CallError>
+    ) -> impl std::future::Future<Output = Result<R::Reply, crate::CallError>>
     where
         R: dreamvm_messaging::Request,
         D: Encode,
     {
+        let mut sources = BorrowedCallSources {
+            destination: Some(destination),
+            request: Some(request),
+        };
+        async move {
         self.ensure_live()
             .map_err(|_| crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed))?;
         self.ack.fire(InitAck::Ready);
@@ -2204,6 +2227,8 @@ impl AsyncCtx {
                 dreamvm_messaging::ProcessApplyError::Closed,
             ));
         }
+        let destination = sources.destination.take().expect("one original call destination");
+        let request = sources.request.take().expect("one original call request");
         #[cfg(not(feature = "beam"))]
         {
             let _ = timeout;
@@ -2244,6 +2269,7 @@ impl AsyncCtx {
                 .await
                 .map_err(crate::CallError::Apply)
                 .and_then(crate::node::decode_process_call_reply)
+        }
         }
     }
 
