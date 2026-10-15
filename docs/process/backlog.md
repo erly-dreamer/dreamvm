@@ -711,6 +711,14 @@ must identify the actual build profile and workload.
   attribute these boundaries before changing runtime behavior, deadlines, or
   oracle results.
 
+  The process-placement milestone sweep also reports zero of nine result rows
+  in `controlling_process_edge_semantics_pin_otp` after EPP startup raises
+  `system_limit`. The exact same compiled test passes with matched
+  `RUST_MIN_STACK`. Its failure-time cause remains unknown; the later resource
+  snapshot does not explain it. On recurrence, distinguish monitor-setup
+  refusal from the EPP worker's propagated DOWN reason through existing
+  diagnostics before changing runtime behavior, deadlines, or the oracle.
+
 - **One test still declares more sequential budget than its cap allows, and it
   wants a look rather than a number.** `session_cookie_round_trip_returns_200`
   does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
