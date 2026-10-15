@@ -73,8 +73,8 @@ The same walkthrough is an automated test that checks the output above exactly:
 mise exec -- cargo test --manifest-path examples/calling-beam/Cargo.toml
 ```
 
-Every call into the VM takes a deadline, sized for a release build on an idle
-machine. Section 2 runs the Elixir compiler inside the VM, so an unoptimized
+The isolated calls and typed service request take explicit deadlines, sized
+for a release build on an idle machine. Section 2 runs the Elixir compiler inside the VM, so an unoptimized
 build makes it seconds of work rather than milliseconds; the example already
 scales its deadlines for a debug build. If you are sharing a machine with other
 heavy jobs, buy more headroom without editing anything:
@@ -99,9 +99,10 @@ Two details are worth pausing on:
   `Elixir.String`, and the rest reachable. A distributable binary swaps the
   filesystem roots for `RuntimeBundle::elixir` or is assembled with
   `dreamvm build`; the call sites do not change.
-- Every call runs in its own throwaway BEAM process. That is why a raise in
-  BEAM code arrives as a Rust `Err` instead of taking the program down, and why
-  every call requires an explicit timeout.
+- Plain typed imports and eval run in a temporary BEAM process. Their raises
+  arrive as Rust errors and their deadlines cancel that helper. The
+  `AsyncCtx::call` service request uses its original Rust process instead;
+  dropping that dispatched future terminates its caller.
 
 Section 2 compiles its Elixir module at runtime with `Code.compile_string/1`
 only so this example stays self-contained. A real application ships

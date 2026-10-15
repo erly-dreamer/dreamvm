@@ -97,9 +97,12 @@ dependency because the SDK does not re-export Tokio. See
 ownership rules.
 
 Async operations clean up according to what they own. Cancelling a spawn reaps
-an unclaimed child. Cancelling a call or process wait removes caller-side reply
-or monitor state without stopping the target. Cancelling a send before VM
-ingress accepts it sends nothing; an accepted message cannot be recalled. Once
+an unclaimed child. Cancelling `Node::call` or a process wait removes
+caller-side reply or monitor state without stopping the target. A dispatched
+`AsyncCtx::call`, apply, or generated process import owns its original caller; dropping that active future
+terminates the caller, while the target service keeps running. Cancelling a
+send before VM ingress accepts it sends nothing; an accepted message cannot be
+recalled. Once
 `Vm::stop` is polled, shutdown continues even if its awaiting task is
 cancelled. [Failures and cancellation](lifecycle.md) lists the exact commit
 boundary for each operation family.
@@ -139,8 +142,9 @@ For mixed Rust and BEAM applications:
 - [Calling BEAM](../../../examples/calling-beam) calls Erlang and Elixir
   functions from Rust through typed imports and dynamic eval.
 - [Embedded rules](../../../examples/embedded-rules) compiles and packages an
-  Erlang application from a Rust build, then calls it as Async and Thread
-  processes with a linked Rust function and shared mailbox and dictionary.
+  Erlang application from a Rust build. Async and Thread callers, a borrowed
+  service initializer, and serialized service actions use generated process
+  imports with a linked Rust function and shared mailbox and dictionary.
 - [Embedded Elixir](../../../examples/embedded-elixir) boots and reloads Elixir
   from a Rust application.
 

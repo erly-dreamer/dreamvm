@@ -137,8 +137,8 @@ Arguments encode and their original Rust owners retire when the generated
 function is called, before suspension or polling its returned Async future.
 Borrowed values and non-Send input owners therefore do not have to survive a
 suspension. The Async future retains the exclusive process borrow and the
-encoded arguments. Successful results decode into the declared Rust type. BEAM exceptions
-return `ImportError::Raised` or `ImportError::Undef`, leaving the context usable.
+encoded arguments. Successful results decode into the declared Rust type.
+BEAM exceptions return `ImportError::Raised` or `ImportError::Undef`, leaving the context usable.
 
 Process imports have no per-import timeout. Dropping an active call cancels its
 original process, so retain and await the future when the process must continue.
@@ -159,8 +159,8 @@ original state and reply capability, then gives the continuation a decoded
 `Result<T, ImportError>` and a fresh callback scope. Other callbacks stay queued
 until it returns its next action. Handle preparation errors before returning an
 action. Dropping an unused prepared call retires its arguments without running
-BEAM; original process termination suppresses an active continuation. If encoding
-or source retirement panics, the original process stops with `system_limit`.
+BEAM; original process termination suppresses an active continuation. If
+encoding or source retirement panics, the original process stops with `system_limit`.
 The driver discards the callback's unpublished reply or action and retains its
 state for termination, even if discarding a captured owner also panics.
 
@@ -405,20 +405,21 @@ wants to choose the policy from an environment variable or configuration file,
 it should parse that input itself and pass the resulting boolean to
 `VmConfig::strict_imports`.
 
-## Prefer a process boundary for state or waiting
+## Call a service when it owns independent state
 
-An imported function is a good fit for a stateless computation or a one-shot
-operation whose result is the function's return term. Use a process or service
-boundary instead when the BEAM side:
+Process imports can keep state in the original caller's dictionary and wait
+for its mail. Plain imports isolate each call, so state in their temporary
+caller does not persist. Use a separately addressed service when the BEAM side:
 
-- owns mutable state across calls;
-- needs to receive messages or wait for I/O;
+- owns state independently of the calling process;
 - should be supervised and restarted independently;
 - needs backpressure through a mailbox; or
 - has a lifecycle that Rust callers should monitor.
 
 For a stateful request/reply service, define a `Request` and use
-`Node::call`, `ProcessHandle::call`, or `Fiber::call`. The target may be an
+`Node::call` or `ProcessHandle::call` from external Rust, or a process-owned
+context/action `call` when its original caller identity matters. `Fiber::call`
+uses its monitored request path directly. The target may be an
 Elixir GenServer or a native typed service with the same wire protocol. See
 [Messaging between Rust and BEAM processes](messaging.md) and [Choosing a
 process home](process-homes.md).

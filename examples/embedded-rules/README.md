@@ -12,7 +12,8 @@ deterministic packer used by `dreamvm build`, and includes the archive in the
 Rust executable. At runtime, Rust calls `order_rules:quote/2` through a typed
 import. The Erlang function calls a registered typed Rust service and returns a
 `Quote` value. The service queues its discount request to its own mailbox,
-then returns `TypedCallReply::apply` to suspend that callback. BEAM receives
+then returns `TypedCallReply::import` with its generated prepared call to
+suspend that callback. BEAM receives
 that request as the same service pid, calls the linked application Rust
 `#[bif]` fee helper, and retains the discount in the process dictionary.
 The one-shot Rust continuation checks the pid and replies to the original
@@ -81,28 +82,40 @@ call deadline if no reply arrives.
 
 ## Keep the original process across a BEAM call
 
-The first quote uses a typed import and its isolated BEAM process. It also
-loads the bundled module before the following process-owned calls.
+An isolated `last_quote` query loads the bundled module before service
+initialization. The first quote then uses a plain typed import and its
+isolated BEAM process.
 
 `async_quote` and `thread_quote` send two messages to their own pid: an unrelated
 `left` message and a `quote_request`. Each then calls `quote_in_process/0`
-through its context's `apply`. Erlang selectively receives the request, calls
-the Rust service, which runs its own BEAM discount and linked fee helper,
+through its generated process import. Erlang selectively receives the request,
+calls the Rust service, which runs its own BEAM discount and linked fee helper,
 stores the quote in the process
 dictionary, and sends `quote_ready` to itself.
 
-The result carries the Erlang caller's pid and quote. Rust decodes that owned
-result, checks the original pid and dictionary, and receives the untouched
-`left` message before `quote_ready`. The thread version also checks that it
-returns on its original OS thread. Both catch a negative quote's
+The generated wrapper decodes the Erlang caller's pid and quote. Rust checks
+the original pid and dictionary, and receives the untouched `left` message
+before `quote_ready`. The thread version also checks that it returns on its original OS thread. Both catch a negative quote's
 `function_clause` with `apply_caught`, then continue using the same context.
 The output test checks every observed value.
 
-`apply` requires an exported target in a loaded module. Linking a Rust helper
-provides its implementation; loading its BEAM module makes the call available.
-The helper's Erlang stub raises `nif_not_loaded`, so a successful quote also
+This embedded runtime explicitly loads the application modules. Linking a
+Rust helper provides its implementation; loading its BEAM module makes the
+call available. The helper's Erlang stub raises `nif_not_loaded`, so a successful quote also
 proves that the linked Rust implementation ran. This synchronous lexical
 callback computes a fee and returns; it does not suspend or enter BEAM again.
+
+The Async and Thread quote callers use `#[import(process)]` as well. Generated
+functions take an exclusive context instead of a Node and timeout, decode their
+success value, and preserve the caller's PID, unread mail and dictionary. A
+Thread caller uses the generated `_blocking` sibling and returns on its original
+OS thread. Borrowed arguments encode and retire before the async wrapper returns
+its future. Dropping an active call cancels that original process.
+
+The discount callback uses `discount_in_process_prepare(context)` and
+`TypedCallReply::import`. Preparation ends its borrowed callback scope; the
+owned action retains the original state and reply capability until BEAM
+returns the decoded discount. Other callbacks wait during that call.
 
 An uncaught BEAM exception terminates the applying process. Dropping a
 dispatched async apply future before it returns also terminates that process,
@@ -118,15 +131,3 @@ refuse. Use `apply_caught` to handle exceptions and keep running; use an isolate
   process-owned and isolated call choices
 - [Process homes](../../docs/reference/rust-sdk/process-homes.md) for apply,
   receive, exception and cancellation contracts
-
-The Async and Thread quote callers use `#[import(process)]` as well. Generated
-functions take an exclusive context instead of a Node and timeout, decode their
-success value, and preserve the caller's PID, unread mail and dictionary. A
-Thread caller uses the generated `_blocking` sibling and returns on its original
-OS thread. Borrowed arguments encode and retire before the async wrapper returns
-its future. Dropping an active call cancels that original process.
-
-The discount callback uses `discount_in_process_prepare(context)` and
-`TypedCallReply::import`. Preparation ends its borrowed callback scope; the
-owned action retains the original state and reply capability until BEAM
-returns the decoded discount. Other callbacks wait during that call.

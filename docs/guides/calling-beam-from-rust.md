@@ -1,16 +1,17 @@
 # Call BEAM code from Rust
 
-Rust code running on DREAM can call any Erlang, Elixir, or Gleam function that
-the VM has loaded, get a typed Rust value back, and handle failure without
-crashing. This guide covers that direction. For the opposite one (exposing Rust
-so BEAM code can call it), read
+Rust code running on DREAM can call exported Erlang, Elixir, or Gleam
+functions, decode their results, and handle BEAM exceptions as values. This
+guide covers that direction. For the opposite one, exposing Rust so BEAM code
+can call it, read
 [Call Rust from BEAM code](calling-rust-from-beam.md). Real applications
 usually do both, and the two directions use the same terms, pids, and
 processes.
 
-Use a process context's `apply` when BEAM must share your Rust process's pid,
-mailbox and dictionary. Use `Node::eval` or a typed import for an isolated call
-with its own process and deadline.
+Use `#[import(process)]` for a declared function or a process context's `apply`
+for a dynamic target when BEAM must share your Rust process's pid, mailbox and
+dictionary. Plain `#[import]` and `Node::eval` run isolated calls with their
+own process and deadline.
 
 The [calling-beam example](../../examples/calling-beam/) shows isolated calls.
 [Embedded rules](../../examples/embedded-rules/) runs Async and Thread
@@ -101,7 +102,7 @@ with `dreamvm build`. Your call sites do not change. See
 
 ## Call BEAM as your Rust process
 
-An Async or Thread process can enter a loaded exported BEAM function through
+An Async, Thread or Fiber process can enter an exported BEAM function through
 its own context. BEAM observes the original pid, mailbox, dictionary and group
 leader. Return resumes the original Rust body with an independently owned
 `OwnedTerm`; the Thread form returns on the same OS thread.
@@ -121,8 +122,9 @@ let result = ctx.apply(atom("order_rules"), atom("quote_in_process"), vec![])
 using a registered Rust service and a linked `#[bif]` fee helper, stores it in
 the process dictionary, and returns `{process_quote, self(), Quote}`. Rust can
 read the dictionary through another apply and receive messages left by BEAM.
-The runnable example decodes the result through `OwnedDecodeSession` and checks
-identity, dictionary and unread mail for both homes.
+The runnable example uses generated process imports to decode the result and
+checks identity, dictionary and unread mail for both homes. The lower-level
+`apply` form above returns an `OwnedTerm` for an explicit decoder.
 
 `ctx.apply_caught(...)` returns `ProcessApplyError::Exception` with the exact
 class, reason and BEAM stacktrace. An uncaught exception terminates the process.
@@ -137,8 +139,9 @@ Initial targets use the runtime's ordinary code path and error handler. A
 missing module can load before the call enters its function; an absent export
 or unavailable file follows ordinary BEAM `undef` behavior. Embedded runtimes
 require explicit code admission and do not load absent modules automatically.
-A native-only runtime reports `Unavailable`. Dropping a dispatched async apply future before it
-returns terminates the applying process and closes the context, including
+A native-only runtime reports `Unavailable`. Dropping a dispatched async
+apply future before it returns terminates the applying process and closes the
+context, including
 when a result was published concurrently. This also applies to racing the call
 in `select!`. Admission errors preserve the caller. See
 [Process homes](../reference/rust-sdk/process-homes.md) for the full contract.
@@ -163,7 +166,7 @@ its helpers.
 
 `Fiber::call` uses the original process for `global` and `via` resolution too,
 then sends its monitored request directly. It accepts borrowed request values
-and `Timeout::infinity`; direct calls also work in a native-only VM. Registry
+and `Timeout::infinity()`; direct calls also work in a native-only VM. Registry
 exceptions return `FiberCallError::Resolve`. `Fiber::send` uses the same
 original-process resolver and accepts borrowed message inputs. It returns
 after message publication, without waiting for recipient processing.
@@ -189,39 +192,39 @@ same operation before initialization returns its state.
 
 ## Call BEAM while keeping service state exclusive
 
-A typed call handler returns an apply action to suspend its callback and run
-BEAM under the service's pid. The embedded rules service queues its request
-through the borrowed context, then enters the loaded rules module:
+A typed call handler prepares a generated import and returns an action to
+suspend its callback and run BEAM under the service's pid. The embedded rules
+service queues its request through the borrowed context, then enters the loaded rules module:
 
 ```rust
 let service_pid = context.self_pid().clone();
 context.send_self((atom("discount_request"), request.subtotal, request.credits))
     .expect("live service queues its owned request");
-TypedCallReply::<_, Self>::apply(
-    atom("order_rules"), atom("discount_in_process"), vec![],
-    move |_, result, _| {
-        let discount: ServiceDiscount = decode_owned(result.expect("loaded rules return"))
-            .expect("rules return the declared discount");
-        assert_eq!(discount.caller, service_pid);
-        TypedCallReply::Reply(Discounted {
-            net: discount.net, service_fee: discount.service_fee,
-        })
-    },
-)
+let prepared = process_rules::discount_in_process_prepare(context)
+    .expect("discount arguments encode");
+TypedCallReply::<_, Self>::import(prepared, move |_, result, _| {
+    let discount = result.expect("rules return the declared discount");
+    assert_eq!(discount.caller, service_pid);
+    TypedCallReply::Reply(Discounted {
+        net: discount.net, service_fee: discount.service_fee,
+    })
+})
 ```
 
 The runnable [embedded rules](../../examples/embedded-rules/) consumer contains
-the result decoder and complete handler. Erlang receives that request from the
-service's original mailbox, calls the linked Rust fee helper, retains its
+the generated declaration and complete handler. Erlang receives that request
+from the service's original mailbox, calls the linked Rust fee helper, retains its
 discount in its dictionary, and returns the service pid with the discount.
 The Rust continuation checks that pid before replying.
 
 The callback's return type is `TypedCallReply<Reply, Self>`; the second type
 names the state resumed by its one-shot continuation. That continuation gets a
 fresh borrowed `ServiceContext`, so it never holds a context across an await.
-Other service callbacks remain queued while BEAM runs. Use `apply_caught` when
-the continuation should inspect a BEAM exception. Raw `CallReply<State>` has
-the same actions; capture the original `Call` to retain its reply capability.
+Other service callbacks remain queued while BEAM runs. Generated imports
+return caught BEAM exceptions as `ImportError`. For a dynamic target, use
+`apply_caught` to inspect a BEAM exception in its `ProcessApplyResult`
+continuation. Raw `CallReply<State>` has the same
+actions; capture the original `Call` to retain its reply capability.
 
 Startup, cast, info and foreign-message handlers use `TypedAction<Self>` for
 the same operation. Their continuation updates the state and returns its next
@@ -296,9 +299,9 @@ be the direct target and takes precedence over the stub body in `erlang.beam`.
 
 ## Pick the form that matches where your code runs
 
-Each declared import generates three functions, and `Node`/`Fiber` offer the
-matching `eval` forms. Which one you call depends on where the *calling* code
-runs, not on what you are calling:
+Each plain `#[import]` generates three isolated-call functions, and
+`Node`/`Fiber` offer the matching `eval` forms. Which one you call depends on
+where the *calling* code runs, not on what you are calling:
 
 | Your code runs on | Import | Dynamic |
 | --- | --- | --- |

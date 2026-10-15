@@ -492,6 +492,21 @@ Request/reply operations clean up the work governed by their explicit timeout:
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
+Process-owned calls have a different cancellation owner from `Node::call`.
+`AsyncCtx::call` and `ServiceInitContext::call` run `gen_server:call/3` as the
+original process. Their reply timeout starts after registry resolution and
+returns a caught BEAM exception through `CallError::Apply`; it does not stop
+the server. Dropping the dispatched call future terminates the caller.
+Generated `#[import(process)]` and apply calls have no per-call deadline;
+dropping an active async call likewise terminates its original process.
+Dropping an unpolled generated import only releases its prepared arguments.
+
+Service action continuations retain the original state and reply capability.
+A client timeout expires that client's reply alias while the service action
+continues. A service terminal suppresses the continuation and unpublished
+reply or next action. Ordinary `defer` replies continue to allow other service
+callbacks while their independent future runs.
+
 Async process-home lifecycle operations have two commit boundaries:
 
 - `AsyncCtx::link`, `monitor`, `start_timer`, and `send_after` prepare state
@@ -511,14 +526,15 @@ same deadline. Timing out while a request is still waiting for ingress reclaims
 its pending reply sender; timing out after dispatch unregisters the alias and,
 for eval, kills the transient runner.
 
-The blocking variants park their calling thread, but never wait without a
-deadline: call, eval, typed imports, and runtime source compilation all require
-an explicit `Duration`. They run directly on an ordinary OS thread or in
+The blocking Node variants park their calling thread with an explicit
+`Duration`: call, eval, plain typed imports, and runtime source compilation
+require a deadline. Use them from an ordinary OS thread or
 `tokio::task::spawn_blocking`. On a multi-thread Tokio task, DREAM enters
 `block_in_place` so another worker can keep the runtime moving; prefer the async
 sibling because the rest of that task pauses. A direct call on a current-thread
 runtime panics. A call from a DREAM scheduler slot or fiber also panics; use the
-async or fiber operation there.
+async or fiber operation there. Thread process imports and apply instead run
+on the original process thread, with its lifecycle and no per-call timeout.
 
 Cancellation cleanup never blocks a dropping Rust task. A VM-scoped guard
 queues the alias unregister on the scheduler's cleanup ingress; eval cleanup

@@ -114,7 +114,11 @@ service's pid and passes its typed reply or `CallError` to the same one-shot
 continuation. Registry resolution observes this service's dictionary. The
 reply timeout starts after resolution; an expired alias discards late replies
 without stopping the target. Raw actions and `ServiceInitContext::call` use
-the same process-owned request.
+the same process-owned request. These forms run OTP `gen_server:call/3`, so
+configure a BEAM runtime with its OTP modules even when the target is a Rust
+service. A native-only runtime returns
+`CallError::Apply(ProcessApplyError::Unavailable)`. External `Node::call` and
+direct `Fiber::call` also support native-only targets without that BEAM call.
 
 Startup, cast, info and foreign-message callbacks return
 `TypedAction<Self>`. Its apply constructors use the same state and fresh-context
@@ -133,6 +137,15 @@ returning state. Returning state completes initialization. The context cannot be
 retained in that state. The typed `started` callback runs after initialization.
 See [Initialization and restarts](lifecycle.md) for an example and cancellation
 contracts.
+
+For a declared target, `#[import(process)]` also generates `function_prepare`.
+Call it with the borrowed callback context, then pass its owned
+`ProcessImport<T>` to `TypedCallReply::import` or `TypedAction::import`. Raw
+services use `CallReply::import(state, call, resume)` and
+`Action::import(state, call, resume)`. Preparation encodes borrowed arguments
+and retains no callback scope; the existing continuation receives the decoded
+`Result<T, ImportError>` after the service returns. An unused prepared call
+releases its arguments without executing BEAM.
 
 These actions keep one callback active; ordinary deferred replies
 continue to let other callbacks run. A caller timeout expires its reply alias
@@ -211,8 +224,7 @@ ordinary `badfun` or `badarity` exception behavior. These entry failures include
 `dreamvm_native_apply:apply/2` in the stacktrace. Once the tail call accepts its
 target, that entry frame disappears, including when the called function raises.
 Admission errors leave the original context available; `Resources` reports that
-process storage could not admit the call. The native home stays on its original scheduler while the
-applied function runs.
+process storage could not admit the call.
 
 After dispatch, dropping the apply future before it returns terminates the
 process and closes its execution context, including when a result was published
@@ -221,8 +233,8 @@ refuse. Returning a result disarms cancellation. Node-level eval remains an
 explicit isolated operation with a separate process.
 
 If the body performs initialization before its first receive, call
-`ctx.ready()` when initialization succeeds. Otherwise the first receive or
-apply acknowledges readiness.
+`ctx.ready()` when initialization succeeds. Otherwise the first receive, apply
+or process-owned call acknowledges readiness.
 
 By default each `Vm` owns a Tokio runtime. A Tokio application can lend its
 current runtime with `VmConfig::tokio_handle`; the application must keep
@@ -320,12 +332,17 @@ A typed `#[import(process)]` exposes the same operation as a generated
 values and retire before suspension. `eval` and plain `#[import]` remain
 explicitly isolated operations with a separate process.
 
+The first receive or `try_recv` acknowledges Fiber readiness. An apply before
+that point is initialization work. Since spawning waits for readiness, that
+BEAM code must not depend on messages sent only after the spawn returns.
+
 Fibers are experimental. A fiber stays on the scheduler thread that first
 polls it and has a finite stack, which defaults to 1 MiB. Size the stack for
-recursion and large frames, and keep values that cross a fiber wait owned.
-Fiber bodies return `Result<(), SelectedNativeExitSource>`. Typed exit
-payloads require `Encode + Send + 'static`. The source stays rootless until the scheduler owns
-the exact parked process and builds its terminal reason.
+recursion and large frames, and account for values retained on the stack across
+a fiber wait. Borrowed inputs are supported where the operation encodes them
+before parking. Fiber bodies return `Result<(), SelectedNativeExitSource>`.
+Typed exit payloads require `Encode + Send + 'static`. The scheduler builds the
+reason after reclaiming the parked process.
 
 ## Keep caller-owned work in a BIF
 
