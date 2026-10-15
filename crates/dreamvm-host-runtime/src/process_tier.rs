@@ -660,6 +660,7 @@ struct NativeOwnerPrompt {
 
 struct NativeReceiveRequest {
     generation: u64,
+    system_only: bool,
     deadline: Option<std::time::Instant>,
     probe: bool,
     claimed: bool,
@@ -740,7 +741,24 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        let (_guard, deadline) = self.begin_receive(effects, timeout, probe)?;
+        self.receive_selected(effects, timeout, probe, false).await
+    }
+
+    pub(crate) async fn receive_system(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+    ) -> Result<OwnedTerm, RecvTimeout> {
+        self.receive_selected(effects, None, false, true).await
+    }
+
+    async fn receive_selected(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+        system_only: bool,
+    ) -> Result<OwnedTerm, RecvTimeout> {
+        let (_guard, deadline) = self.begin_receive(effects, timeout, probe, system_only)?;
         self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
@@ -822,6 +840,7 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
         timeout: Option<Duration>,
         probe: bool,
+        system_only: bool,
     ) -> Result<(NativeReceiveGuard, Option<std::time::Instant>), RecvTimeout> {
         let (generation, deadline) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
@@ -841,6 +860,7 @@ impl NativeMailbox {
                 timeout.and_then(|duration| std::time::Instant::now().checked_add(duration));
             state.request = Some(NativeReceiveRequest {
                 generation,
+                system_only,
                 deadline,
                 probe,
                 claimed: false,
@@ -863,7 +883,7 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        let (_guard, mut deadline) = self.begin_receive(effects, timeout, probe)?;
+        let (_guard, mut deadline) = self.begin_receive(effects, timeout, probe, false)?;
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         self.prompt_owner(effects);
@@ -1050,7 +1070,11 @@ impl RustProcess for TaskBridge {
         if request.result.is_some() || selected.is_some() {
             return Ok(None);
         }
-        let taken = dreamvm_rust_process::take_native_message_with_residents(residents, pid);
+        let taken = if request.system_only {
+            residents.take_native_system_message_owned(pid)
+        } else {
+            dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+        };
         match &taken {
             Ok(Some(_)) => {
                 *selected = Some(request.generation);

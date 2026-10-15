@@ -5503,6 +5503,23 @@ fn resident_mailbox_ref_ordinal(
         .map(Option::flatten)
 }
 
+fn resident_system_message_match(
+    message: RegionSetTermRef<'_>,
+) -> Result<Option<(usize, ResidentFiberReceiveMatchKind)>, RegionSetTermProjectionRejection> {
+    if message.tuple_arity()? != Some(3) {
+        return Ok(None);
+    }
+    let system = message
+        .with_tuple_element(0, |tag| {
+            tag.atom_registry_index().is_some_and(|index| {
+                dreamvm_term::atom_registry::resolve(index)
+                    .is_some_and(|entry| entry.atom_index().atom().as_str() == "system")
+            })
+        })?
+        .unwrap_or(false);
+    Ok(system.then_some((0, ResidentFiberReceiveMatchKind::Other)))
+}
+
 fn resident_fiber_receive_match(
     message: RegionSetTermRef<'_>,
     selection: ResidentFiberReceiveSelection<'_>,
@@ -6796,7 +6813,10 @@ impl ProcessTermContext<'_> {
 /// The wrapper exposes no lexical reads, raw words, heap mutation, or storage
 /// owner. Its higher-ranked callback lifetime prevents retention.
 #[doc(hidden)]
-pub struct ResidentNativeMailboxTermScope<'scope>(&'scope dyn ProcessTermLender);
+pub struct ResidentNativeMailboxTermScope<'scope> {
+    heap: &'scope dyn ProcessTermLender,
+    system_only: bool,
+}
 
 impl ResidentNativeMailboxTermScope<'_> {
     /// Detach the current message and optional live label as one exact cohort.
@@ -6810,14 +6830,24 @@ impl ResidentNativeMailboxTermScope<'_> {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
-        take_native_mailbox_message_owned_from(process, self.0, lease, NativeMailboxTakeMode::Any)
-            .map(|message| message.map(|(message, token, _)| (message, token)))
+        take_native_mailbox_message_owned_from(
+            process,
+            self.heap,
+            lease,
+            if self.system_only {
+                NativeMailboxTakeMode::System
+            } else {
+                NativeMailboxTakeMode::Any
+            },
+        )
+        .map(|message| message.map(|(message, token, _)| (message, token)))
     }
 }
 
 #[derive(Clone, Copy)]
 enum NativeMailboxTakeMode<'refs> {
     Any,
+    System,
     Refs {
         refs: &'refs [DreamRef],
         strict_gen_call: bool,
@@ -6852,7 +6882,7 @@ fn take_native_mailbox_message_owned_from(
                             NativeMailboxTakeMode::Any
                         ) | (
                             ResidentNativeMailboxCandidate::Refs(_, _, _),
-                            NativeMailboxTakeMode::Refs { .. }
+                            NativeMailboxTakeMode::Refs { .. } | NativeMailboxTakeMode::System
                         )
                     )
                 })?;
@@ -6892,10 +6922,8 @@ fn take_native_mailbox_message_owned_from(
                         live_token,
                     )
                 }
-                NativeMailboxTakeMode::Refs {
-                    refs,
-                    strict_gen_call,
-                } => {
+                selection
+                @ (NativeMailboxTakeMode::Refs { .. } | NativeMailboxTakeMode::System) => {
                     let Some(candidate) = process.next_selected_native_ref_candidate()? else {
                         return Ok(None);
                     };
@@ -6906,10 +6934,18 @@ fn take_native_mailbox_message_owned_from(
                             |payload, live_trace| {
                                 let mut matched = None;
                                 heap.with_term_ref(payload, &mut |message| {
-                                    matched = Some(resident_fiber_receive_match(
-                                        message,
-                                        ResidentFiberReceiveSelection::Refs(refs),
-                                    ));
+                                    matched = Some(match selection {
+                                        NativeMailboxTakeMode::System => {
+                                            resident_system_message_match(message)
+                                        }
+                                        NativeMailboxTakeMode::Refs { refs, .. } => {
+                                            resident_fiber_receive_match(
+                                                message,
+                                                ResidentFiberReceiveSelection::Refs(refs),
+                                            )
+                                        }
+                                        NativeMailboxTakeMode::Any => unreachable!(),
+                                    });
                                 })
                                 .map_err(ResidentNativeMailboxTakeFailure::Term)?;
                                 let Some((watched_index, kind)) = matched
@@ -6918,7 +6954,14 @@ fn take_native_mailbox_message_owned_from(
                                 else {
                                     return Ok(None);
                                 };
-                                if strict_gen_call && kind == ResidentFiberReceiveMatchKind::Other {
+                                if matches!(
+                                    selection,
+                                    NativeMailboxTakeMode::Refs {
+                                        strict_gen_call: true,
+                                        ..
+                                    }
+                                ) && kind == ResidentFiberReceiveMatchKind::Other
+                                {
                                     return Ok(None);
                                 }
                                 let live_token = live_trace.is_some();
@@ -7227,10 +7270,11 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
         self.write_process(pid, |process| {
-            if let Some(process) = process
-                && let Some(request) = process.resident_native_mailbox_detach_request()
-            {
-                process.cancel_resident_native_mailbox_detach(request);
+            if let Some(process) = process {
+                if let Some(request) = process.resident_native_mailbox_detach_request() {
+                    process.cancel_resident_native_mailbox_detach(request);
+                }
+                process.clear_selected_native_ref_scan();
             }
         });
     }
@@ -8217,14 +8261,40 @@ impl<'a> ResidentOps<'a> {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
+        self.take_native_mailbox_message_with_selection(pid, false)
+    }
+
+    /// Select a system envelope without withdrawing earlier ordinary mail.
+    /// Uses the same bounded cohort detach, trace settlement and removal owner.
+    #[doc(hidden)]
+    pub fn take_native_system_message_owned(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_message_with_selection(pid, true)
+    }
+
+    fn take_native_mailbox_message_with_selection(
+        &mut self,
+        pid: &Pid,
+        system_only: bool,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
         let Some(_current) = self.current.filter(|_| self.addresses_current(pid)) else {
             return Ok(None);
         };
         let Some(heap) = self.current_heap else {
             return Ok(None);
         };
-        self.backend
-            .take_native_mailbox_message_owned(pid, ResidentNativeMailboxTermScope(heap))
+        self.backend.take_native_mailbox_message_owned(
+            pid,
+            ResidentNativeMailboxTermScope { heap, system_only },
+        )
     }
 
     /// Advance a resident's selective-receive save position.
