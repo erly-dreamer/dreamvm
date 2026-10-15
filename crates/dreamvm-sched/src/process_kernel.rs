@@ -18680,9 +18680,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Lend one complete selected running holder scope to a heap transaction.
     ///
     /// The callback receives only the scheduler lease and an unadmitted scope.
-    /// Its heap transaction must consume the scope through
+    /// A transaction that may relocate existing roots must consume the scope through
     /// [`RunningRootInventory::admit`], which couples every category placement
-    /// to the heap's narrow owner-bound validator.
+    /// to the heap's narrow owner-bound validator. A qualified nonmoving
+    /// operation may retain the unadmitted scope through its callback instead.
     pub(crate) fn with_running_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18692,6 +18693,89 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         run: impl for<'roots> FnOnce(
             &dreamvm_term::SchedulerTermLease,
             RunningRootInventory<'roots>,
+        ) -> R,
+    ) -> Result<R, TasklessGcBlock> {
+        #[cfg(feature = "ets-binding-root-scope")]
+        {
+            self.with_running_root_scope(task, x_extent, y_extent, |lease, scope| {
+                run(lease, RunningRootInventory::new(scope, plan))
+            })
+        }
+        #[cfg(not(feature = "ets-binding-root-scope"))]
+        {
+            let Self {
+                context,
+                store_roots,
+                services: _,
+                hosts,
+                fibers,
+                native_executor: _,
+                vm_registries: _,
+                persistent_term_table: _,
+                terminal: _,
+                query_router: _,
+                query_sender: _,
+                query_wake: _,
+                tracer_scheduler_id: _,
+                beam_birth_routes: _,
+                beam_birth_cursor: _,
+                #[cfg(feature = "beam")]
+                    online_transitions: _,
+                dist_buf_busy_limit: _,
+                classic_datagram_home: _,
+                monitor_ingress_active: _,
+                host_op_router: _,
+                arrival_retirement: _,
+                port_birth_trace_head: _,
+            } = self;
+            let ResidentAccess::Current(resident) = &mut context.residents else {
+                unreachable!("an active BEAM root inventory owns its current resident")
+            };
+            let pid = resident.process().pid.clone();
+            if fibers.contains(&pid) {
+                return Err(TasklessGcBlock::NativeFiber);
+            }
+            if hosts.contains(&pid) {
+                return Err(TasklessGcBlock::RustHost);
+            }
+            let native_owner = TaskNativeOwnerAuthority {
+                absence: NativeOwnerAbsence {
+                    host_attachments: hosts,
+                    fibers,
+                },
+            };
+            let lease = context.state.term_domain_lease();
+            let authorities = BeamResidentRootAuthorities {
+                state: context.state.gc_root_authorities(),
+                store: store_roots.reborrow(),
+            };
+            let mut task = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            Ok(run(lease, RunningRootInventory::new(scope, plan)))
+        }
+    }
+
+    /// Lend the original running Task and owner guard without counting roots.
+    ///
+    /// Noncollecting publication may use the lease while this lexical scope
+    /// remains live. Heap operations that can relocate existing roots must use
+    /// the complete inventory wrapper and its ordinary admission protocol.
+    #[cfg(feature = "ets-binding-root-scope")]
+    fn with_running_root_scope<R>(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        x_extent: usize,
+        y_extent: usize,
+        run: impl for<'roots> FnOnce(
+            &dreamvm_term::SchedulerTermLease,
+            RootScope<'roots>,
         ) -> R,
     ) -> Result<R, TasklessGcBlock> {
         let Self {
@@ -18749,7 +18833,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             y_extent,
             authorities,
         );
-        Ok(run(lease, RunningRootInventory::new(scope, plan)))
+        Ok(run(lease, scope))
     }
 
     /// Fold the sealed arrival prefix while the active task still
@@ -36163,20 +36247,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let owned = if let Some(source) = source {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                    let plan = RootCountPlan::running(
-                        self.process(),
-                        &task.interp,
-                        x_extent,
-                        y_extent,
-                        task.parked_apply_task(),
+                    #[cfg(feature = "ets-binding-root-scope")]
+                    let published = self.with_running_root_scope(
+                        task, x_extent, y_extent, |lease, _scope| source.publish_owned(lease),
                     );
-                    let published = self.with_running_root_inventory(
-                        task,
-                        x_extent,
-                        y_extent,
-                        plan,
-                        |lease, _inventory| source.publish_owned(lease),
-                    );
+                    #[cfg(not(feature = "ets-binding-root-scope"))]
+                    let published = {
+                        let plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                            task.parked_apply_task(),
+                        );
+                        self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            plan,
+                            |lease, _inventory| source.publish_owned(lease),
+                        )
+                    };
                     match published {
                         Ok(Ok(owned)) => Some(owned),
                         Ok(Err(dreamvm_term::OwnedTermNodePublicationRejection::Storage)) => {
