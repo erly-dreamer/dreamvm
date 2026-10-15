@@ -156,7 +156,7 @@ fn nested_exit_bridge<'call>(
 }
 
 fn raise_original(
-    result: dreamvm_host_runtime::ProcessApplyResult,
+    result: Result<OwnedTerm, dreamvm_host_runtime::ProcessApplyError>,
     expected_class: dreamvm_error::Class,
     capture: CallbackCapture,
 ) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
