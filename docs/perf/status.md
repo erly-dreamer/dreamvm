@@ -42,10 +42,18 @@ The [integrated delivery screen](runs/runtime-delivery-screen-2026-10-14.md)
 refreshes the retained subset with frozen current and historical executables.
 All outputs agree, but every row still misses historical default performance.
 It is one round without noise qualification, so it prioritizes work rather
-than certifying recovery or small gains. ETF roundtrip now takes 15.86 perf
+than certifying recovery or small gains. Its source precedes the subsequent
+upstream performance rebase. ETF roundtrip in that screen takes 15.86 perf
 task-clock seconds versus 0.71 historically; its sampled source preparation
 motivates a compound-comparison investigation. The earlier spike table above
 remains evidence for its own frozen source.
+
+The later [Fibonacci attribution and CLI follow-up](runs/native-fib-attribution-2026-10-14.md)
+use separate frozen products after that rebase. The prepared scheduler run
+accounts for nearly all logical debit in native execution. A single ordinary
+CLI screen records 414.95 ms of scheduled task-clock on the retained input,
+without reproducing the earlier seven-second screen. Neither observation
+refreshes the complete basket or establishes historical recovery.
 
 The subsequent [paired comparison](runs/rooted-semantic-slices-2026-10-14.md)
 selects bounded source-pair lending. On the unchanged ETF roundtrip, perf
