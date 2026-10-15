@@ -809,6 +809,71 @@ mod tests {
     }
 
     #[test]
+    fn queued_dirty_cancellation_does_not_wake_seat_waiters() {
+        use super::DirtyWorkKind;
+        use std::future::Future;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for kind in [DirtyWorkKind::Cpu, DirtyWorkKind::Io] {
+            for executing in [false, true] {
+                for waiting in [1, 16, 128] {
+                    let metrics = Arc::new(RuntimeMetrics::new());
+                    metrics.prepare_dirty_seats(1, 1, 1).unwrap();
+                    let mut occupied = metrics.admit_dirty_work(kind);
+                    assert!(occupied.try_acquire_seat());
+                    if executing {
+                        assert!(occupied.try_start());
+                    }
+                    let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+                    let waker = Waker::from(Arc::clone(&counter));
+                    let mut context = Context::from_waker(&waker);
+                    let mut waiters: Vec<_> = (0..waiting)
+                        .map(|_| metrics.admit_dirty_work(kind))
+                        .collect();
+                    let mut futures: Vec<_> = waiters
+                        .iter_mut()
+                        .map(|waiter| Box::pin(waiter.acquire_seat()))
+                        .collect();
+                    for future in &mut futures {
+                        assert_eq!(future.as_mut().poll(&mut context), Poll::Pending);
+                    }
+                    // Neither kind's queued retirement releases an execution
+                    // seat, including while the other kind's callers wait.
+                    for cancelled_kind in [DirtyWorkKind::Cpu, DirtyWorkKind::Io] {
+                        drop(metrics.admit_dirty_work(cancelled_kind));
+                        assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+                    }
+                    // Both an unstarted reservation and a running callback
+                    // release real capacity and must wake every registered wait.
+                    drop(occupied);
+                    assert_eq!(counter.0.load(Ordering::Relaxed), waiting);
+                    assert_eq!(futures[0].as_mut().poll(&mut context), Poll::Ready(()));
+                    for future in futures.iter_mut().skip(1) {
+                        assert_eq!(future.as_mut().poll(&mut context), Poll::Pending);
+                    }
+                    drop(futures);
+                    drop(waiters);
+                    for counts in metrics.dirty_work_snapshot() {
+                        assert_eq!((counts.queued, counts.executing), (0, 0));
+                    }
+                    assert!(metrics.admit_dirty_work(kind).try_acquire_seat());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sampled_runtime_prefixes_and_refused_results_share_one_total() {
         let metrics = RuntimeMetrics::new();
         // One home publishes its observed prefix before another home asks.
