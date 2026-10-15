@@ -3028,7 +3028,7 @@ async fn udp_send_resolved(
     };
     let mut last_err = None;
     for dest in &dests {
-        match udp_send(inner, dest, data.clone()).await {
+        match udp_send(inner, dest, &data).await {
             Ok(()) => return UdpTrapReply::Atom(atom_ok()),
             Err(e) => last_err = Some(e),
         }
@@ -3080,12 +3080,12 @@ async fn udp_send_resolved_ancillary(
     ))
 }
 
-async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: Vec<u8>) -> Result<(), std::io::Error> {
+async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: &[u8]) -> Result<(), std::io::Error> {
     let _io_guard = inner.lock_descriptor_io().await;
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
-            let n = sock.send_to(&data, dest).await?;
+            let n = sock.send_to(data, dest).await?;
             inner.stats.record_send(n);
             Ok(())
         }
