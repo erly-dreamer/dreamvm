@@ -133,7 +133,10 @@ impl Worker {
             };
             diagnostic.counts[category] += 1;
             if diagnostic.transitions.len() < 64 && (category != 0 || diagnostic.counts[0] == 1) {
-                diagnostic.transitions.push(format!("step={} phase={} result={result:?}", self.service_steps, diagnostic.phase));
+                diagnostic.transitions.push(format!(
+                    "step={} phase={} result={result:?}",
+                    self.service_steps, diagnostic.phase
+                ));
             }
         }
         match result {
@@ -181,25 +184,54 @@ impl Worker {
                 // This existing owner-local visit includes retained closing
                 // bodies; resident_pids deliberately excludes prepared closes.
                 self.scheduler.kernel.residents.visit_residents(|process| {
-                    states.push((process.pid.clone(), process.status.clone(),
-                        process.trap_wants_mailbox, process.inbox.message_len(),
-                        process.selected_mailbox_await_status()));
+                    states.push((
+                        process.pid.clone(),
+                        process.status.clone(),
+                        process.trap_wants_mailbox,
+                        process.inbox.message_len(),
+                        process.selected_mailbox_await_status(),
+                    ));
                 });
                 let peers = self.diagnostic.as_ref().map(|diagnostic| {
-                    diagnostic.peers.iter().map(|(role, pid)| {
-                        (role, pid, self.scheduler.kernel.contains_resident(pid),
-                         self.scheduler.kernel.residents.observe(pid),
-                         self.scheduler.kernel.residents.resident_has_pending_owner_exit(pid),
-                         self.scheduler.kernel.residents.has_deferred_selected_close(pid),
-                         self.scheduler.kernel.residents.pending_owner_exit_schedule_state(pid))
-                    }).collect::<Vec<_>>()
+                    diagnostic
+                        .peers
+                        .iter()
+                        .map(|(role, pid)| {
+                            (
+                                role,
+                                pid,
+                                self.scheduler.kernel.contains_resident(pid),
+                                self.scheduler.kernel.residents.observe(pid),
+                                self.scheduler
+                                    .kernel
+                                    .residents
+                                    .resident_has_pending_owner_exit(pid),
+                                self.scheduler
+                                    .kernel
+                                    .residents
+                                    .has_deferred_selected_close(pid),
+                                self.scheduler
+                                    .kernel
+                                    .residents
+                                    .pending_owner_exit_schedule_state(pid),
+                            )
+                        })
+                        .collect::<Vec<_>>()
                 });
-                panic!("completion deadline phase={phase} pid={pid:?}; owner={} service_steps={} queued={} residents={states:?} peers={peers:?} completed={:?} diagnostic={:?} service_front={:?} exit_front={:?} exit_front_closing={:?}",
-                    self.owner, self.service_steps, self.scheduler.kernel.runnable_resident_count(),
-                    self.completed, self.diagnostic,
+                panic!(
+                    "completion deadline phase={phase} pid={pid:?}; owner={} service_steps={} queued={} residents={states:?} peers={peers:?} completed={:?} diagnostic={:?} service_front={:?} exit_front={:?} exit_front_closing={:?}",
+                    self.owner,
+                    self.service_steps,
+                    self.scheduler.kernel.runnable_resident_count(),
+                    self.completed,
+                    self.diagnostic,
                     self.scheduler.kernel.residents.pending_service_front(),
                     self.scheduler.kernel.residents.pending_owner_exit_front(),
-                    self.scheduler.kernel.residents.pending_owner_exit_front_is_closing());
+                    self.scheduler
+                        .kernel
+                        .residents
+                        .pending_owner_exit_front_is_closing()
+                );
             }
             self.step();
         }
@@ -281,7 +313,10 @@ impl Worker {
 
     fn admit(&mut self, round: usize, nonmatches: usize, timeout: Term) -> Await {
         if let Some(diagnostic) = &mut self.diagnostic {
-            *diagnostic = Diagnostic { phase: "admission", ..Diagnostic::default() };
+            *diagnostic = Diagnostic {
+                phase: "admission",
+                ..Diagnostic::default()
+            };
         }
         let observe_timeout = timeout == integer(0);
         let observer = self.spawn("collect2", &[]);
