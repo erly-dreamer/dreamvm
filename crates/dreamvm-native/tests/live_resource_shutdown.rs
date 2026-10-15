@@ -85,7 +85,10 @@ fn await_socket_rebind<T>(bind: impl Fn() -> std::io::Result<T>) -> T {
         match bind() {
             Ok(socket) => return socket,
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                assert!(Instant::now() < deadline, "the owned socket never released its address");
+                assert!(
+                    Instant::now() < deadline,
+                    "the owned socket never released its address"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => panic!("rebind the actual released address: {error}"),
@@ -223,7 +226,9 @@ fn assert_live_resource_close(close_at: CloseAt) {
         }
         CloseAt::NormalOwnerExit | CloseAt::AbnormalOwnerExit => {
             // Poll the actual external monitor before publishing the exit command.
-            // Both requests use the original bounded host ingress in FIFO order.
+            // This isolated readiness cut has consumed all prior host requests.
+            // Both new requests use the original host ingress in FIFO order;
+            // poll-once is not a registration receipt under full capacity.
             let mut exit = std::pin::pin!(owner.wait());
             let mut context = Context::from_waker(Waker::noop());
             assert!(exit.as_mut().poll(&mut context).is_pending());
@@ -260,8 +265,10 @@ fn assert_live_resource_close(close_at: CloseAt) {
         0,
         "the TCP peer sees closure"
     );
-    let _listener = await_socket_rebind(|| TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)));
-    let _datagram = await_socket_rebind(|| UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)));
+    let _listener =
+        await_socket_rebind(|| TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)));
+    let _datagram =
+        await_socket_rebind(|| UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)));
     // Owner-exit cases retain the VM until after all I/O evidence.
     if let Some(vm) = retained_vm {
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
