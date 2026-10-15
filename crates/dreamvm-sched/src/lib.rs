@@ -230,3 +230,19 @@ include!("beam.rs");
 
 #[cfg(not(feature = "beam"))]
 pub use process_kernel::{RunResult, Scheduler, fiber};
+
+#[cfg(all(feature = "resource-finalizer-bench", target_os = "linux", not(loom)))]
+mod resource_finalizer_perf;
+
+/// Run the private scheduler resource-finalizer workload.
+///
+/// # Panics
+/// Panics for invalid inputs or a violated workload contract.
+#[cfg(all(feature = "resource-finalizer-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn resource_finalizer_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("finalizer timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    resource_finalizer_perf::run_from_env();
+}

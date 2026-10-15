@@ -3614,6 +3614,10 @@ impl Scheduler {
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
         let domain = &self.native_resource_domain;
+        #[cfg(feature = "finalizer-pending-gate")]
+        if !domain.has_pending_finalizers() {
+            return 0;
+        }
         let mut callback_env = SchedulerResourceCallbackEnv {
             kernel: &mut self.kernel,
             _scope: std::marker::PhantomData,
@@ -9308,6 +9312,57 @@ mod tests {
         let _ = primary.run_one();
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 17);
         assert_eq!(&*targets.lock().unwrap(), &vec![target; 17]);
+    }
+
+    #[test]
+    fn resource_destructors_enqueue_successors_after_an_empty_drain_and_while_stopping() {
+        struct Chain {
+            next: Option<dreamvm_resources::NativeResourceArc<Chain>>,
+            callbacks: Arc<AtomicUsize>,
+        }
+        fn destructor(
+            value: Box<dyn std::any::Any + Send>,
+            _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+            _lease: dreamvm_resources::NativeResourceTypeLease,
+        ) {
+            let value = *value.downcast::<Chain>().unwrap();
+            value.callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(value.next);
+        }
+        for stopping in [false, true] {
+            let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+            let domain = scheduler.native_resource_domain();
+            assert_eq!(scheduler.drain_native_resource_finalizers(), 0);
+            let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
+                "chain_finalizer_module", "test",
+            );
+            transaction.register(
+                dreamvm_resources::NativeResourceRegistration::new::<Chain>()
+                    .with_name("chain-finalizer-probe")
+                    .with_destructor(Some(destructor)),
+            ).unwrap();
+            let types = Arc::new(transaction.finish().bind_to_domain(
+                Arc::clone(&domain), "chain_finalizer_module",
+            ));
+            types.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create).unwrap();
+            let lease = types.lease_for::<Chain>().unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let count = NATIVE_RESOURCE_FINALIZER_BATCH * 2 + 1;
+            let mut next = None;
+            for sequence in 1..=count {
+                next = Some(dreamvm_resources::NativeResourceArc::new(
+                    Chain { next, callbacks: Arc::clone(&callbacks) }, lease.clone(),
+                    scheduler.vm_identity_domain().mint_ref([1, 0, sequence as u32]).unwrap(),
+                ).unwrap());
+            }
+            if stopping { domain.begin_stopping(); }
+            drop(next);
+            assert_eq!(scheduler.drain_native_resource_finalizers(), NATIVE_RESOURCE_FINALIZER_BATCH);
+            assert!(domain.has_pending_finalizers());
+            assert!(matches!(scheduler.run_one(), RunResult::Drained));
+            assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), count);
+            assert!(!domain.has_pending_finalizers());
+        }
     }
 
     #[test]
