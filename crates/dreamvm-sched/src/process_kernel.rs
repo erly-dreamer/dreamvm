@@ -101665,6 +101665,172 @@ mod tests {
 
     use super::*;
 
+    /// This is a custody control: the peer owns actual routed frames but does
+    /// not execute a driver. The CLI oracle separately executes file output.
+    #[cfg(feature = "beam")]
+    #[test]
+    fn committed_name_trace_suffix_survives_original_caller_exit() {
+        use crate::task::{
+            PendingResidentMaterialization as Purpose, PendingResidentNameRegistry as Name,
+            PendingResidentNameRegistryTrace as Event,
+        };
+        fn drive_original_terminal(scheduler: &mut crate::Scheduler) {
+            if let Some(due) = scheduler.kernel.pending_owner_exit_retry_deadline() {
+                match scheduler.kernel.drive_due_pending_owner_exit(due) {
+                    Some(
+                        PendingSelectedOwnerExitDrive::Prepared(terminal)
+                        | PendingSelectedOwnerExitDrive::Contained(terminal),
+                    ) => {
+                        let _ = scheduler.finish_prepared_selected_process_immediately(terminal);
+                    }
+                    Some(
+                        PendingSelectedOwnerExitDrive::Deferred
+                        | PendingSelectedOwnerExitDrive::Reparked,
+                    )
+                    | None => {}
+                }
+            }
+        }
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let owner = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &owner) {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(
+            waiting,
+            "the original caller parks before terminal custody is installed"
+        );
+        let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        let port = scheduler
+            .io
+            .port_table
+            .register_ram_file(true, tracer)
+            .unwrap();
+        let name = scheduler
+            .atom_table()
+            .intern("committed_name_trace_suffix")
+            .unwrap();
+        scheduler
+            .register_name(name.clone(), owner.clone())
+            .unwrap();
+        let result = scheduler.atom_table().intern("true").unwrap();
+        let domain = scheduler.vm_identity_domain().clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let sender =
+            dreamvm_node_substrate::HostOpSender::without_wake_in_domain(send, domain.clone());
+        let mut routes = Vec::new();
+        for _ in 0..2 {
+            let recipe = dreamvm_process::ResidentCallTraceRecipe::name_event(
+                owner.clone(),
+                name.atom().clone(),
+                true,
+                dreamvm_trace::message::TraceTimestampSnapshot::None,
+            );
+            let mut event = crate::task::PendingSelectedPortTrace::new(
+                port.clone(),
+                recipe.into_selected_port_parts(),
+            );
+            assert!(matches!(
+                event.advance(4096),
+                crate::task::SelectedPortTraceAdvance::Ready { .. }
+            ));
+            let (completion, receiver) = std::sync::mpsc::channel();
+            routes.push(crate::task::PendingRoutedPortTrace {
+                sender: sender.clone(),
+                frame: Some(
+                    dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame {
+                        port: port.clone(),
+                        domain: domain.clone(),
+                        payload: event.ready.take(),
+                        encoded: [event.first.take(), event.second.take()],
+                        parts: Some(event.parts),
+                        completion: Some(completion),
+                    },
+                ),
+                completion: receiver,
+                disposition: None,
+            });
+        }
+        assert!(!routes[0].advance(&scheduler.io.port_table));
+        let HostOp::SelectedPortTraceFrame(first) = receive.try_recv().unwrap() else {
+            panic!("first original frame");
+        };
+        let expected = first.payload.clone();
+        scheduler
+            .kernel
+            .with_beam_task_mut(&owner, |task| {
+                task.pending_resident_materialization.try_admit().unwrap();
+                task.pending_resident_materialization
+                    .set(Some(Purpose::NameRegistry(Name {
+                        operation: None,
+                        port_home: None,
+                        expected_target: None,
+                        documents_ready: true,
+                        call: None,
+                        failure: None,
+                        retired_routes: Vec::new(),
+                        result,
+                        events: routes
+                            .into_iter()
+                            .map(|route| Some(Event::RoutedPort(route)))
+                            .collect(),
+                        next: 0,
+                        port_batch: None,
+                    })));
+            })
+            .unwrap();
+        scheduler.terminate_process_immediately(&owner, ExitReason::Killed);
+        first.retire(true).unwrap();
+        let mut second = None;
+        for _ in 0..64 {
+            drive_original_terminal(&mut scheduler);
+            if let Ok(HostOp::SelectedPortTraceFrame(frame)) = receive.try_recv() {
+                second = Some(frame);
+                break;
+            }
+        }
+        let second = second.expect("the committed suffix leaves the original terminal owner");
+        assert_eq!(second.port, port);
+        assert_eq!(
+            second.payload, expected,
+            "the routed suffix retains its exact name payload"
+        );
+        second.retire(true).unwrap();
+        for _ in 0..64 {
+            drive_original_terminal(&mut scheduler);
+            if !scheduler.kernel.contains_resident(&owner) {
+                break;
+            }
+        }
+        assert!(!scheduler.kernel.contains_resident(&owner));
+        assert!(
+            receive.try_recv().is_err(),
+            "no completed prefix is replayed"
+        );
+    }
+
     macro_rules! test_fiber_normal_completion {
         () => {{ selected_normal_completion() }};
     }
