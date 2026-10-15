@@ -606,7 +606,9 @@ crash boundary matters.
 scheduler thread. In a BEAM-capable VM they first apply the kernel shutdown
 hook, if configured, and send `shutdown` to registered application masters.
 Detached and unsupervised processes are outside that application-master
-contract. Both methods return an outcome that must be inspected; a joined
+contract. Remaining hosted services are cancelled without orderly terminate
+callbacks, and their original drivers retire before a `Drained` result.
+Both methods return an outcome that must be inspected; a joined
 scheduler does not necessarily mean application shutdown drained cleanly.
 
 The default cooperative deadline is five seconds. A positive kernel
@@ -625,8 +627,9 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`ShutdownOutcome::Drained` means the bounded scheduler work completed.
-`TimedOut` means remaining work was abandoned. `SchedulerStopped` means the
+`ShutdownOutcome::Drained` means bounded scheduler work and hosted state and
+capture retirement completed. `TimedOut` means the deadline elapsed; a blocked
+Rust destructor may still be running on an owned or borrowed executor. `SchedulerStopped` means the
 scheduler ended before acknowledging the request, while `SchedulerPanicked`
 means its owning thread panicked. Async shutdown returns
 `Result<ShutdownOutcome, ShutdownError>` so a cancelled or panicked Tokio

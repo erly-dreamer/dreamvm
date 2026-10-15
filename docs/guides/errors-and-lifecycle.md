@@ -130,22 +130,24 @@ child specifications.
 ## Graceful shutdown
 
 `vm.stop_blocking()` (or `vm.stop().await`) drains the VM: supervisors stop
-their children according to each child's `Shutdown` policy, and the VM waits
-for processes to finish.
+their children according to each child's `Shutdown` policy. Remaining hosted
+services are cancelled without orderly terminate callbacks, and the VM waits
+for their original state and captures to retire.
 
 It takes no arguments and returns a `ShutdownOutcome` describing what actually
 happened:
 
 ```rust
 match vm.stop_blocking() {
-    ShutdownOutcome::Drained => println!("every process exited on its own"),
-    ShutdownOutcome::TimedOut => eprintln!("deadline elapsed; remaining work abandoned"),
+    ShutdownOutcome::Drained => println!("application shutdown and hosted retirement completed"),
+    ShutdownOutcome::TimedOut => eprintln!("deadline elapsed; retirement may remain pending"),
     other => eprintln!("shutdown ended early: {other:?}"),
 }
 ```
 
 `Drained` is the only outcome that means a clean stop. `TimedOut` means the
-cooperative deadline elapsed and work was abandoned; `SchedulerStopped` and
+cooperative deadline elapsed; a blocked Rust destructor may still be running.
+`SchedulerStopped` and
 `SchedulerPanicked` mean the scheduler was already gone. Treat anything other
 than `Drained` as a signal worth reporting — ignoring the return value is how a
 partial shutdown becomes invisible.

@@ -33,11 +33,11 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[must_use = "inspect how shutdown completed"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
-    /// Graceful shutdown work completed and the scheduler reached a quiescent
-    /// state.
+    /// Cooperative teardown and remaining hosted state and capture retirement
+    /// completed. Remaining services are cancelled without orderly callbacks.
     Drained,
-    /// The configured cooperative deadline elapsed; remaining work was
-    /// abandoned before the scheduler thread was joined.
+    /// The configured deadline elapsed before teardown or retirement completed.
+    /// A blocked Rust destructor can outlive the joined scheduler thread.
     TimedOut,
     /// The scheduler thread stopped before it could acknowledge the request.
     SchedulerStopped,
