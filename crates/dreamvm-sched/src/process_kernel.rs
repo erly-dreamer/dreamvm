@@ -47802,16 +47802,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
-            (
-                ResidentStatelessBifInvocation::Synchronous {
-                    terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
-                    retained_pins,
-                },
-                Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
-            ) if retained_pins.is_empty() => {
-                task.interp
-                    .arm_direct_process_bif_trap(call)
-                    .map_err(|(failure, _)| failure)?;
+            (invocation, Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request))) => {
+                let marker_matches = matches!(invocation,
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                        ref retained_pins,
+                    } if retained_pins.is_empty());
+                let ready = matches!(
+                    request.disposition,
+                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready
+                );
+                if marker_matches && ready {
+                    if task.interp.arm_direct_process_bif_trap(call).is_err() {
+                        request.disposition =
+                            dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(
+                                None,
+                            );
+                    }
+                } else if ready {
+                    request.disposition =
+                        dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(
+                            None,
+                        );
+                }
                 self.process_mut().status = ProcessStatus::Waiting;
                 return Ok(RunningSelectedProcessBifSettlement::CallbackApply(request));
             }

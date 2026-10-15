@@ -46069,14 +46069,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                     ResidentStatelessBifInvocation::Synchronous {
                         terminal,
-                        retained_pins: call_backend.retained_pins,
+                        retained_pins: std::mem::take(&mut call_backend.retained_pins),
                     }
                 }
             };
             Ok((invocation, process.take_effect()))
         })();
         if transaction.is_err() {
-            let _ = process.take_effect();
+            if let Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request)) =
+                process.take_effect()
+            {
+                if matches!(
+                    request.disposition,
+                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready
+                ) {
+                    request.disposition =
+                        dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(
+                            None,
+                        );
+                }
+                return Ok((
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: call_backend
+                            .terminal
+                            .take()
+                            .expect("an owned application retains its unpublished lexical marker"),
+                        retained_pins: std::mem::take(&mut call_backend.retained_pins),
+                    },
+                    Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
+                ));
+            }
         }
         transaction
     }

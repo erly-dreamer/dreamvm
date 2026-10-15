@@ -8612,7 +8612,25 @@ impl Scheduler {
     /// Enter an ordinary interpreter child under its original opaque Rust home.
     #[cfg(feature = "beam")]
     pub(crate) fn start_process_callback_apply(&mut self, pid: DreamPid, request: dreamvm_process::SelectedProcessApply) {
-        let dreamvm_process::SelectedProcessApply { target, arguments, resume } = request;
+        let dreamvm_process::SelectedProcessApply { target, arguments, resume, disposition } = request;
+        if let dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(mut incident) = disposition {
+            for retirement in [
+                crate::process_kernel::retire_selected_send_values(target),
+                crate::process_kernel::retire_selected_send_values(arguments),
+                crate::process_kernel::retire_selected_send_values(resume),
+            ] {
+                if let Some(later) = retirement {
+                    if incident.is_none() { incident = Some(later); }
+                    else { crate::host_attachment::retire_panic_contained(later); }
+                }
+            }
+            if let Some(incident) = incident {
+                self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident);
+            } else {
+                self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+            }
+            return;
+        }
         match self.prepare_same_pid_apply_task(&pid, target, dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments)) {
             Ok(task) => match self.kernel.enter_callback_apply(&pid, task, resume) {
                 Ok(()) => {}
@@ -8631,6 +8649,11 @@ impl Scheduler {
                     self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident);
                 } else {
                     self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                }
+            }
+            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Closed) => {
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume))) {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
             }
             Err(failure) => self.kernel.finish_process_callback_apply(&pid, Err(failure.into_public_error()), resume),
@@ -16931,6 +16954,31 @@ mod selected_apply_route_fail_close_tests {
             .claim_resident_home()
             .expect("direct apply-route fixtures run on their final home thread");
         scheduler
+    }
+
+    #[test]
+    fn closed_owned_callback_admission_suppresses_its_transform() {
+        let mut scheduler = scheduler();
+        let pid = scheduler.vm_identity_domain().mint_pid(123_456, 0).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let capture = DropEncode(Arc::clone(&drops));
+        let called = Arc::clone(&resumes);
+        scheduler.start_process_callback_apply(pid, dreamvm_process::SelectedProcessApply {
+            target: dreamvm_messaging::ProcessApplyTarget::Mfa {
+                module: Atom::known("absent_callback_target"),
+                function: Atom::known("run"),
+            },
+            arguments: vec![],
+            resume: Box::new(move |_| {
+                called.fetch_add(1, Ordering::SeqCst);
+                drop(capture);
+                dreamvm_error::resume::return_owned(OwnedTerm::portable_nil())
+            }),
+            disposition: dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready,
+        });
+        assert_eq!(resumes.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

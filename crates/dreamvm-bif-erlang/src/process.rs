@@ -6426,11 +6426,15 @@ impl ProcessBifTable {
         match outcome {
             Ok(outcome) => {
                 if let Err(fault) = Self::selected_outcome_contract(idx, call, &outcome) {
-                    let _ = process.take_effect();
+                    if !process.retain_owned_apply_failure(None) {
+                        let _ = process.take_effect();
+                    }
                     return Err(fault);
                 }
                 if !process.effect_matches_outcome(&outcome) {
-                    let _ = process.take_effect();
+                    if !process.retain_owned_apply_failure(None) {
+                        let _ = process.take_effect();
+                    }
                     return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
                         index: idx.slot() as u32,
                         outcome: "process_effect",
@@ -6439,8 +6443,10 @@ impl ProcessBifTable {
                 }
                 Ok(outcome)
             }
-            Err(_) if !call.terminal_installed() => {
-                let _ = process.take_effect();
+            Err(incident) if !call.terminal_installed() => {
+                if !process.retain_owned_apply_failure(Some(incident)) {
+                    let _ = process.take_effect();
+                }
                 call.raise(ExceptionSpec::RustPanic).map_err(|rejection| {
                     crate::dispatch::StatelessDispatchFault::PanicExceptionInstall {
                         index: idx.slot() as u32,
@@ -6448,8 +6454,10 @@ impl ProcessBifTable {
                     }
                 })
             }
-            Err(_) => {
-                let _ = process.take_effect();
+            Err(incident) => {
+                if !process.retain_owned_apply_failure(Some(incident)) {
+                    let _ = process.take_effect();
+                }
                 Err(
                     crate::dispatch::StatelessDispatchFault::PanicAfterTerminal {
                         index: idx.slot() as u32,

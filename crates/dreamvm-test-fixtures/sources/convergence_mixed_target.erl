@@ -33,6 +33,9 @@
     nested_error_outer/0,
     nested_error_bridge/0,
     nested_error_inner/0,
+    nested_rejected_outer/0,
+    nested_rejected_bridge/0,
+    nested_forbidden/0,
     linked_identity/1,
     sum_to/1,
     collect/1,
@@ -235,3 +238,7 @@ nested_error_bridge() ->
 nested_error_inner() ->
     put(nested_state, error_child),
     erlang:error(nested_error).
+
+nested_rejected_outer() -> ?MODULE:nested_rejected_bridge().
+nested_rejected_bridge() -> erlang:error(native_only).
+nested_forbidden() -> true.

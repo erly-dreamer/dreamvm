@@ -51,6 +51,14 @@ pub struct SelectedProcessApply {
     pub target: dreamvm_messaging::ProcessApplyTarget,
     pub arguments: Vec<dreamvm_term::OwnedTerm>,
     pub resume: SelectedProcessApplyContinuation,
+    pub disposition: SelectedProcessApplyDisposition,
+}
+
+/// Postlease handling of an owned callback application.
+#[doc(hidden)]
+pub enum SelectedProcessApplyDisposition {
+    Ready,
+    Rejected(Option<Box<dyn std::any::Any + Send>>),
 }
 
 /// Closed rejection from selected process-scoped atom interning.
@@ -1662,6 +1670,7 @@ impl<'resident> ProcessBifContext<'resident> {
             target: dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
             arguments,
             resume: Box::new(resume),
+            disposition: SelectedProcessApplyDisposition::Ready,
         }));
         Ok(outcome)
     }
@@ -2824,7 +2833,28 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(wait)
     }
 
-    /// Take the sole effect after the selected terminal passed validation.
+    /// Retain an owned application for retirement after lexical scope exit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the same application is rejected more than once.
+    #[doc(hidden)]
+    pub fn retain_owned_apply_failure(
+        &mut self,
+        incident: Option<Box<dyn std::any::Any + Send>>,
+    ) -> bool {
+        let Some(SelectedProcessBifEffect::Apply(request)) = self.effect.as_mut() else {
+            return false;
+        };
+        assert!(matches!(
+            request.disposition,
+            SelectedProcessApplyDisposition::Ready
+        ));
+        request.disposition = SelectedProcessApplyDisposition::Rejected(incident);
+        true
+    }
+
+    /// Take the selected effect without borrowing any heap data.
     #[doc(hidden)]
     pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
         self.effect.take()

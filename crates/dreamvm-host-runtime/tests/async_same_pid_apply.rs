@@ -1698,3 +1698,155 @@ fn linked_process_callback_receives_the_exact_caught_child_exception() {
         .recv_timeout(Duration::from_secs(5))
         .expect("caught child restores its caller and dictionary");
 }
+
+static CALLBACK_FAULT_MODE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CALLBACK_CAPTURE_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CALLBACK_FAULT_RESUMES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CALLBACK_FORBIDDEN_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CALLBACK_INCIDENT_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct CallbackCapture;
+impl Drop for CallbackCapture {
+    fn drop(&mut self) {
+        CALLBACK_CAPTURE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("owned callback capture retirement");
+    }
+}
+struct CallbackIncident;
+impl Drop for CallbackIncident {
+    fn drop(&mut self) {
+        CALLBACK_INCIDENT_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_forbidden",
+    arity = 0,
+    cost = 1
+)]
+fn nested_forbidden<'call>(
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    CALLBACK_FORBIDDEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    call.return_bool(args, true).unwrap()
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_rejected_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_rejected_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = CallbackCapture;
+    let _outcome = process
+        .apply(
+            call,
+            args,
+            atom("convergence_mixed_target"),
+            atom("nested_forbidden"),
+            vec![],
+            move |result| {
+                CALLBACK_FAULT_RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                drop(capture);
+                dreamvm_error::resume::return_owned(result.unwrap())
+            },
+        )
+        .unwrap();
+    if CALLBACK_FAULT_MODE.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+        std::panic::panic_any(CallbackIncident);
+    }
+    dreamvm_bif_traits::NativeOutcome::NotHandled
+}
+
+#[test]
+fn rejected_owned_callback_effect_retires_outside_the_lease_without_reentry() {
+    for mode in [0, 1] {
+        CALLBACK_FAULT_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_CAPTURE_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_FAULT_RESUMES.store(0, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_FORBIDDEN_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_INCIDENT_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let runtime = runtime();
+        let (done, received) = std::sync::mpsc::channel();
+        let process = runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+                assert!(matches!(
+                    context
+                        .apply_caught(
+                            atom("convergence_mixed_target"),
+                            atom("nested_rejected_outer"),
+                            vec![]
+                        )
+                        .await,
+                    Err(dreamvm_host_runtime::ProcessApplyError::Closed)
+                ));
+                done.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rejected callback settles its original process");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process.summary_blocking().unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rejected callback retained its original pid"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            CALLBACK_CAPTURE_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            CALLBACK_FAULT_RESUMES.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            CALLBACK_FORBIDDEN_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            CALLBACK_INCIDENT_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            mode
+        );
+        let (live, live_rx) = std::sync::mpsc::channel();
+        runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+                let pid = context
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("target_self"),
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(pid).unwrap(),
+                    erly_etf::Term::Pid(context.self_pid().to_erly())
+                );
+                live.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        live_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("contained capture panic leaves the scheduler usable");
+    }
+}

@@ -12503,6 +12503,18 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
     catch_terminal_drop(terminal_status_drop_probe, &mut first);
     #[cfg(test)]
     catch_terminal_drop(drop_probe, &mut first);
+    #[cfg(feature = "beam")]
+    let mut execution = execution;
+    #[cfg(feature = "beam")]
+    if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut execution
+        && let Some(incident) = task.retire_apply_continuations()
+    {
+        if first.is_none() {
+            first = Some(incident);
+        } else {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
     catch_terminal_drop(execution, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
 
