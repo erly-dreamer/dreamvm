@@ -103,7 +103,7 @@ fn churn<T: Send + Sync + 'static, const MONITOR: bool>(
     iterations: usize,
 ) {
     let lease = set.lease_for::<T>().unwrap();
-    let mut env = super::tests::EmptyCallbackEnv::default();
+    let mut env = super::callback_env_for_tests();
     for index in 0..iterations {
         let reference = vm
             .mint_ref([owner, 0, u32::try_from(index).unwrap()])
@@ -223,7 +223,7 @@ fn fixed_work() {
             .map(|h| h.join().unwrap())
             .collect::<Vec<_>>()
     });
-    let mut env = super::tests::EmptyCallbackEnv::default();
+    let mut env = super::callback_env_for_tests();
     while domain.drain_finalizers(&mut env, 256) > 0 {}
     for (calls, work) in results {
         assert_eq!(

@@ -1295,3 +1295,9 @@ mod tests {
 #[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "native_resource_drop_perf.rs"]
 mod drop_perf;
+
+// Shared callback fixture boundary for owning resource lifecycle drivers.
+#[cfg(test)]
+pub(crate) fn callback_env_for_tests() -> impl dreamvm_bif_traits::NifResourceCallbackEnv {
+    tests::EmptyCallbackEnv::default()
+}

@@ -2067,3 +2067,7 @@ mod tests {
         domain.finalizers.lock().unwrap().reservations = 0;
     }
 }
+
+#[cfg(all(test, target_os = "linux", not(loom)))]
+#[path = "native_monitor_cohort_perf.rs"]
+mod cohort_perf;
