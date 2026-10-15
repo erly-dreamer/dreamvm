@@ -106859,8 +106859,54 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         assert!(kernel.rust_host_signal_service_pids().is_empty());
 
-        // Accepted system work can outlive its Inbox signal, including a GC
-        // deferred behind a prior collection. It must still select service.
+        // Actual host introspection remains selected after its arrival has
+        // moved into the accepted cold request, with no Inbox signal left.
+        let requester = kernel.spawn_resident(SpawnOpts::default());
+        let (ack, _wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
+        let reply = kernel
+            .state
+            .prepare_resident_delivery_route(&requester)
+            .unwrap()
+            .unwrap()
+            .prepare_introspect_reply(ack)
+            .unwrap();
+        let request = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_introspect_request(
+                dreamvm_resources::IntrospectItems::CurrentFunction,
+                reply,
+                false,
+            )
+            .unwrap();
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::IntrospectBoundary { .. }
+        ));
+        assert!(
+            !kernel
+                .with_resident(&pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap()
+        );
+        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid.clone()]);
+        assert!(matches!(
+            kernel.complete_rust_host_selected_introspect(&pid, None),
+            Ok(true)
+        ));
+        assert!(kernel.rust_host_signal_service_pids().is_empty());
+
+        // The common resident predicate also preserves accepted Taskless GC,
+        // including a request deferred behind a prior collection. This is a
+        // Taskless predicate control, not a RustHost collection proof.
         let taskless = kernel.spawn_resident(SpawnOpts::default());
         stage_taskless_test_gc(&mut kernel, &pid, &taskless, 73);
         kernel
