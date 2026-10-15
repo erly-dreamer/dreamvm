@@ -69,7 +69,7 @@ fn counter(init: &Init) -> ServiceSpec {
         })
     })
 }
-dreamvm_native::register_service!("gleam_counter", counter);
+dreamvm_native::register_service!("gleam_counter_factory", counter);
 
 #[cfg(test)]
 fn panicking_constructor(_: &Atom) -> ServiceSpec {
@@ -84,7 +84,7 @@ fn check_start_errors(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
         "dreamvm",
         "spawn_native",
         &[
-            atom("gleam_counter"),
+            atom("gleam_counter_factory"),
             atom("bad_init"),
             atom("rejected_counter"),
         ],

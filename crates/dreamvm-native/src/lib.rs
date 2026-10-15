@@ -699,6 +699,8 @@ pub mod process {
     //! compacted while idle. Scheduler-level spawn functions are runtime
     //! implementation details and are not part of this SDK.
     pub use crate::fixed_atom::atom;
+    #[cfg(feature = "beam")]
+    pub use crate::register_service;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
     pub use dreamvm_host_runtime::ProcessApplyError;

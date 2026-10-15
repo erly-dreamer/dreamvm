@@ -32,7 +32,7 @@ separate stock Phoenix counterpart.
 | [ported-nif](ported-nif/) | One unchanged Elixir wrapper on stock BEAM/Rustler and on dreamvm. |
 | [erlang-interop](erlang-interop/) | Erlang and a typed Rust service assembled with rebar3. |
 | [supervised-counter](supervised-counter/) | An Elixir supervisor restarts a Rust service called with `GenServer.call/2`. |
-| [gleam-interop](gleam-interop/) | Gleam and Rust exchanging tagged BEAM messages in one executable. |
+| [gleam-service](gleam-service/) | A Gleam application starts, calls and stops an OTP-supervised Rust service. |
 | [interop-testing](interop-testing/) | Live source compilation plus committed `.beam` fixtures with OTP oracle results. |
 
 The Rust process cookbook ([`../docs/guides/cookbook.md`](../docs/guides/cookbook.md))

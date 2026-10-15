@@ -37,11 +37,11 @@ fn counter(init: &Init) -> ServiceSpec {
         Counter { owner: context.self_pid().clone(), count }
     }))
 }
-dreamvm_native::register_service!("gleam_counter", counter);
+dreamvm_native::register_service!("gleam_counter_factory", counter);
 ```
 
 The type name matches the atom in
-`dreamvm:spawn_native(gleam_counter, {init, 0}, gleam_counter)`. The last argument
+`dreamvm:spawn_native(gleam_counter_factory, {init, 0}, gleam_counter)`. The last argument
 chooses the registered name. The child links to its actual supervisor, and
 startup returns after initialization is ready. Gleam's small Erlang bridge
 uses ordinary application and `gen_server` APIs; the Rust service owns its

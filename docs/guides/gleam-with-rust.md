@@ -17,10 +17,10 @@ cargo run --manifest-path examples/gleam-service/Cargo.toml
 ```
 
 Register an initialization constructor with
-`dreamvm_native::register_service!("gleam_counter", counter)`. It borrows a
+`dreamvm_native::register_service!("gleam_counter_factory", counter)`. It borrows a
 value decoded through the ordinary `Decode` contract and returns a
 `ServiceSpec` containing the state factory. The example's OTP supervisor calls
-`dreamvm:spawn_native(gleam_counter, {init, 0}, gleam_counter)`: the first atom selects
+`dreamvm:spawn_native(gleam_counter_factory, {init, 0}, gleam_counter)`: the first atom selects
 the exact registered factory type, the tuple supplies initialization data,
 and the last atom chooses the service name. Startup links the child to its
 original supervisor and waits for readiness. Invalid initialization data

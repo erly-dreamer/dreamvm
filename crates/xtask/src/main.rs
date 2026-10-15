@@ -886,6 +886,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "--",
                 "lint",
                 "--deny-lints",
+                "examples/gleam-service/src",
+                "examples/gleam-service/tests",
                 "examples/native-event-handler/src",
                 "examples/native-event-handler/tests",
                 "examples/tokenboard/src",
@@ -1715,6 +1717,19 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             "native-supervision",
             "dreamvm-native-supervision-example",
             native_only.clone(),
+        ),
+        (
+            "gleam-service",
+            "dreamvm-gleam-service-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm-build".to_owned(), DependencyKind::Build),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
         ),
         (
             "native-event-handler",

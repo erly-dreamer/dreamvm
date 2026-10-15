@@ -22,6 +22,6 @@ stop(Service) ->
 
 start_link() ->
     case application:get_env(gleam_counter, backend, native) of
-        native -> dreamvm:spawn_native(gleam_counter, {init, 0}, gleam_counter);
+        native -> dreamvm:spawn_native(gleam_counter_factory, {init, 0}, gleam_counter);
         otp -> gleam_counter_otp:start_link()
     end.
