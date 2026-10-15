@@ -11073,7 +11073,7 @@ impl ProcessState {
     ) -> Option<PendingOwnedDistSend> {
         let monitor_index = self.pending_dist_monitors.iter().position(|monitor| {
             monitor.watcher == *caller
-                && monitor.target == DistMonitorTarget::Pid(target.clone())
+                && matches!(&monitor.target, DistMonitorTarget::Pid(pid) if pid == target)
                 && monitor.ref_ == *monitor_ref
         });
         let send_index = self.pending_owned_dist_sends.iter().position(|send| {
