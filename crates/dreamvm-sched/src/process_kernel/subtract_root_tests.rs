@@ -34,7 +34,9 @@ thread_local! {
     static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
 }
 
+#[cfg(feature = "test-observability")]
 struct Reset;
+#[cfg(feature = "test-observability")]
 impl Drop for Reset {
     fn drop(&mut self) {
         PROBE.with(|probe| *probe.borrow_mut() = Probe::default());
