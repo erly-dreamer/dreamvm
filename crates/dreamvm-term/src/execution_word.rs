@@ -225,7 +225,7 @@ pub use region_set::{
     RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
-    RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,
+    RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,
     RegionSetMapUpdatePointRejection, RegionSetMapValueRef, RegionSetModuleLiteralTermBuildCommit,
     RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwnedTermCohortInstallCommit,

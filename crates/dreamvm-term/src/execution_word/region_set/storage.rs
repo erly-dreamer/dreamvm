@@ -4910,13 +4910,6 @@ pub enum RegionSetTermProjectionRejection {
         /// Declared tuple arity.
         arity: usize,
     },
-    /// A lexical map lookup exceeds its caller-supplied pair bound.
-    MapLookupLimit {
-        /// Actual map size.
-        pair_count: usize,
-        /// Maximum admitted pairs.
-        limit: usize,
-    },
     /// The visitor requested children that the current value does not own.
     TraversalControlMismatch,
 }
@@ -14178,6 +14171,26 @@ pub struct RegionSetTermRef<'owner> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Refusal of an exact lexical map-field lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionSetMapLookupRejection {
+    /// The caller's synchronous candidate bound is too small.
+    Limit {
+        /// Number of candidates requiring admission.
+        pair_count: usize,
+        /// Maximum admitted candidates.
+        limit: usize,
+    },
+    /// The original source cannot be projected.
+    Projection(RegionSetTermProjectionRejection),
+}
+
+impl From<RegionSetTermProjectionRejection> for RegionSetMapLookupRejection {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        Self::Projection(rejection)
+    }
+}
+
 /// Nonowning lexical field view over resident or immutable Store-backed terms.
 ///
 /// This view cannot be retained, sent, pinned, or converted to a resident word.
@@ -14249,6 +14262,22 @@ impl RegionSetMapValueRef<'_> {
     /// Test nil without traversing the source.
     pub fn is_nil(&self) -> bool {
         matches!(self.value, SemanticValue::Scalar(SemanticScalar::Nil))
+    }
+
+    /// Test the exact map shape without enumerating fields.
+    ///
+    /// # Errors
+    /// Returns the original source projection rejection.
+    pub fn is_map(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.source
+                .object_header(*object)
+                .map_err(map_live_semantic_rejection)?,
+            SemanticObjectHeader::Map { .. }
+        ))
     }
 
     /// Lend whole binary bytes. Only this field is copied when needed.
@@ -14347,26 +14376,26 @@ impl RegionSetMapValueRef<'_> {
     /// Look up one exact atom key under a caller-supplied map bound.
     ///
     /// # Errors
-    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_atom_map_value<R>(
         &self,
         key: &Atom,
         pair_limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         self.with_map_value(pair_limit, LexicalMapKey::Atom(key.as_str()), read)
     }
 
     /// Look up one exact binary key; atom keys never match binary names.
     ///
     /// # Errors
-    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_binary_map_value<R>(
         &self,
         key: &[u8],
         pair_limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         self.with_map_value(pair_limit, LexicalMapKey::Binary(key), read)
     }
 
@@ -14376,7 +14405,7 @@ impl RegionSetMapValueRef<'_> {
         key: LexicalMapKey<'_>,
         limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         let hash = hash_scalar(
             &FixedMapKeyState,
             &key.scalar(),
@@ -14388,7 +14417,7 @@ impl RegionSetMapValueRef<'_> {
             .map_err(map_live_semantic_rejection)?;
         let count = route.candidate_count();
         if count > limit {
-            return Err(RegionSetTermProjectionRejection::MapLookupLimit {
+            return Err(RegionSetMapLookupRejection::Limit {
                 pair_count: count,
                 limit,
             });
@@ -14426,7 +14455,7 @@ impl RegionSetMapValueRef<'_> {
         limit: usize,
         key: LexicalMapKey<'_>,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         let SemanticValue::Object(map) = &self.value else {
             return Ok(None);
         };
@@ -14456,7 +14485,7 @@ impl RegionSetMapValueRef<'_> {
             let base = descriptor.store.len();
             let origins = pair_count - base;
             if origins > limit {
-                return Err(RegionSetTermProjectionRejection::MapLookupLimit {
+                return Err(RegionSetMapLookupRejection::Limit {
                     pair_count: origins,
                     limit,
                 });
@@ -14481,7 +14510,7 @@ impl RegionSetMapValueRef<'_> {
             return self.with_store_value(&descriptor.store, key, limit - origins, read);
         }
         if pair_count > limit {
-            return Err(RegionSetTermProjectionRejection::MapLookupLimit { pair_count, limit });
+            return Err(RegionSetMapLookupRejection::Limit { pair_count, limit });
         }
         for index in 0..pair_count {
             let candidate = self
@@ -15119,13 +15148,13 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Lend a map field selected by exact atom identity.
     ///
     /// # Errors
-    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_atom_map_value<R>(
         &self,
         key: &Atom,
         pair_limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         let source = SocketMessageSource {
             live: self
                 .semantic_source()
@@ -15143,13 +15172,13 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Lend a map field selected by exact binary bytes.
     ///
     /// # Errors
-    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_binary_map_value<R>(
         &self,
         key: &[u8],
         pair_limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
         let source = SocketMessageSource {
             live: self
                 .semantic_source()
@@ -77543,6 +77572,119 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn lexical_map_fields_read_flat_and_store_children_without_detaching() {
+        let domain = Domain::new();
+        let name = Atom::known("field");
+        let fields = vec![
+            (
+                EtfTerm::Atom(name.clone()),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::SmallInteger(17),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Binary(b"value".to_vec())],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
+            ),
+            (
+                EtfTerm::Binary(b"field".to_vec()),
+                EtfTerm::SmallInteger(29),
+            ),
+        ];
+        for hamt in [false, true] {
+            let mut pairs = fields.clone();
+            if hamt {
+                pairs.extend(
+                    (0_u8..40).map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key))),
+                );
+            }
+            let term = EtfTerm::Map(pairs);
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&term)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let installed = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            let mut roots = installed.exported_roots;
+            drop(cohort);
+            for collect in [false, true] {
+                if collect {
+                    owner
+                        .compact_stopped_roots(
+                            &domain.lease,
+                            RegionSetCollectionKind::Full,
+                            &mut roots,
+                        )
+                        .unwrap();
+                }
+                let before = owner_projection_state(&owner);
+                owner
+                    .with_term_ref(&domain.lease, roots[0], |map| {
+                        // A large Store must follow its hash route even though the
+                        // total size exceeds this local candidate-work bound.
+                        map.with_atom_map_value(&name, 2, |field| {
+                            field
+                                .with_tuple_element(0, |value| {
+                                    assert_eq!(value.as_small(), Some(17))
+                                })
+                                .unwrap()
+                                .unwrap();
+                            field
+                                .with_tuple_element(1, |list| {
+                                    list.with_cons(|head, tail| {
+                                        assert_eq!(
+                                            head.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
+                                            Some(b"value".to_vec())
+                                        );
+                                        assert!(tail.is_nil());
+                                    })
+                                    .unwrap()
+                                    .unwrap();
+                                })
+                                .unwrap()
+                                .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                        assert_eq!(
+                            map.with_binary_map_value(b"field", 2, |value| value.as_small())
+                                .unwrap(),
+                            Some(Some(29))
+                        );
+                        assert!(
+                            map.with_binary_map_value(b"missing", 2, |_| ())
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(
+                            map.with_atom_map_value(&Atom::known("missing"), 2, |_| ())
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(matches!(
+                            map.with_atom_map_value(&name, 0, |_| ()),
+                            Err(RegionSetMapLookupRejection::Limit { .. })
+                        ));
+                    })
+                    .unwrap();
+                assert_eq!(owner_projection_state(&owner), before);
+            }
+            owner.close();
+        }
     }
 
     #[test]

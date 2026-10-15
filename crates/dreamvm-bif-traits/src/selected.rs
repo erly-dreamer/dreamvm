@@ -87,7 +87,9 @@ pub trait TermScopeBackend {
 ///
 /// Resident and immutable Store-backed children share this read-only surface.
 /// It grants no result installation, ownership conversion or thread transfer.
-pub use dreamvm_term::RegionSetMapValueRef as MapValueRef;
+pub use dreamvm_term::{
+    RegionSetMapLookupRejection as MapLookupRejection, RegionSetMapValueRef as MapValueRef,
+};
 
 /// Invariant identity shared by one call's arguments and installation target.
 #[doc(hidden)]
@@ -1079,12 +1081,22 @@ impl<'view> TermRef<'view> {
     ///
     /// # Errors
     /// Returns a projection rejection for malformed storage or excess candidates.
+    ///
+    /// A field cannot escape the original lexical read:
+    ///
+    /// ```compile_fail
+    /// use dreamvm_bif_traits::{MapValueRef, TermRef};
+    /// fn escape<'call>(map: TermRef<'call>) -> MapValueRef<'call> {
+    ///     map.with_atom_map_value(&erly_symbols::Atom::known("field"), 8, |value| value)
+    ///         .unwrap().unwrap()
+    /// }
+    /// ```
     pub fn with_atom_map_value<R>(
         self,
         key: &Atom,
         pair_limit: usize,
         read: impl for<'child> FnOnce(MapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, MapLookupRejection> {
         self.joined.with_atom_map_value(key, pair_limit, read)
     }
 
@@ -1097,7 +1109,7 @@ impl<'view> TermRef<'view> {
         key: &[u8],
         pair_limit: usize,
         read: impl for<'child> FnOnce(MapValueRef<'child>) -> R,
-    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<R>, MapLookupRejection> {
         self.joined.with_binary_map_value(key, pair_limit, read)
     }
 
