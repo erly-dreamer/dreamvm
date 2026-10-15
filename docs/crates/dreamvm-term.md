@@ -53,6 +53,11 @@ original bit loops; ownership, output padding and semantic charges stay fixed.
 Owned builder prefixes use the byte writer only when the complete append fits
 existing capacity, preserving general builder growth and refusal behavior.
 
+Direct binary byte lending uses the lease descriptor already validated with
+its window under the same immutable source borrow. Slot, generation, record,
+backing and extent checks precede lending; the descriptor does not escape the
+callback. Inline and unaligned copies retain their original bounded scratch.
+
 External manifests own concrete carriers from fallible acquisition through
 sealing, immutable borrowing and final Drop. They expose no attachment,
 partition or reacquisition protocol. Conservation snapshots and their

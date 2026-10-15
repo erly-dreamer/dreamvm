@@ -16697,8 +16697,8 @@ impl<'owner> RegionSetTermRef<'owner> {
             if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
                 return Ok(None);
             }
-            let window = source
-                .validate_binary_window(space, object_start, header)
+            let (window, descriptor) = source
+                .validate_binary_window_with_lease(space, object_start, header)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             if header.kind() != ObjectKind::Binary || !window.bit_len.is_multiple_of(8) {
                 return Ok(None);
@@ -16714,33 +16714,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 return Ok(None);
             }
 
-            if let (Some(bit_start), Some(lease)) = (window.bit_start, window.lease) {
-                let one_based_slot = u32::try_from(lease.slot_index)
-                    .ok()
-                    .and_then(|slot| slot.checked_add(1))
-                    .and_then(NonZeroU32::new)
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let qualified = self
-                    .owner
-                    .descriptor_reference_in_source(one_based_slot, Some(source))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                if qualified.generation != lease.slot_generation
-                    || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
-                {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                }
-                let ResidentDescriptorView::BinaryLease(descriptor) = self
-                    .owner
-                    .project_descriptor_in_source(qualified, Some(source))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                else {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                };
-                if descriptor.generation != lease.generation
-                    || descriptor.retained_words() != lease.retained_words
-                {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                }
+            if let (Some(bit_start), Some(descriptor)) = (window.bit_start, descriptor) {
                 if !bit_start.is_multiple_of(8) {
                     let requested_bit_start = u64::try_from(requested_start)
                         .ok()
@@ -26479,6 +26453,21 @@ impl<'owner> LiveB5Source<'owner> {
         index: usize,
         header: super::super::ObjectHeader,
     ) -> Result<ValidatedBinaryWindow, B5RelocationRejection> {
+        self.validate_binary_window_with_lease(space, index, header)
+            .map(|(window, _)| window)
+    }
+
+    // Keep the already validated lease inside this immutable source borrow.
+    // Byte lending needs its backing immediately after checking the window.
+    fn validate_binary_window_with_lease(
+        &self,
+        space: DirectSpace,
+        index: usize,
+        header: super::super::ObjectHeader,
+    ) -> Result<
+        (ValidatedBinaryWindow, Option<&ResidentBinaryLeaseDescriptor>),
+        B5RelocationRejection,
+    > {
         let kind = header.kind();
         if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) {
             return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -26562,12 +26551,15 @@ impl<'owner> LiveB5Source<'owner> {
                         .into());
                     }
                 }
-                Ok(ValidatedBinaryWindow {
-                    bit_len,
-                    bit_start: None,
-                    active_writable_epoch: None,
-                    lease: None,
-                })
+                Ok((
+                    ValidatedBinaryWindow {
+                        bit_len,
+                        bit_start: None,
+                        active_writable_epoch: None,
+                        lease: None,
+                    },
+                    None,
+                ))
             }
             BINARY_WINDOW_LEASED | BINARY_WINDOW_ACTIVE_WRITABLE => {
                 let active_writable = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
@@ -26706,19 +26698,22 @@ impl<'owner> LiveB5Source<'owner> {
                     )
                     .into());
                 }
-                Ok(ValidatedBinaryWindow {
-                    bit_len,
-                    bit_start: Some(bit_start),
-                    active_writable_epoch,
-                    lease: Some(ValidatedBinaryLease {
-                        root_identity: lease.owner.root_identity(),
-                        writable_active: lease.writable_active,
-                        slot_index,
-                        slot_generation: expected_generation,
-                        retained_words: lease.retained_words(),
-                        generation: lease.generation,
-                    }),
-                })
+                Ok((
+                    ValidatedBinaryWindow {
+                        bit_len,
+                        bit_start: Some(bit_start),
+                        active_writable_epoch,
+                        lease: Some(ValidatedBinaryLease {
+                            root_identity: lease.owner.root_identity(),
+                            writable_active: lease.writable_active,
+                            slot_index,
+                            slot_generation: expected_generation,
+                            retained_words: lease.retained_words(),
+                            generation: lease.generation,
+                        }),
+                    },
+                    Some(lease),
+                ))
             }
             other => Err(DescriptorPayloadRejection::BinaryWindow(
                 BinaryWindowPayloadRejection::UnknownStorageMode(other),
