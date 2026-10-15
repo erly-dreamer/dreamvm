@@ -1319,6 +1319,116 @@ mod tests {
         domain.mint_ref([n, 0, 0]).expect("valid local test ref")
     }
 
+    #[cfg(feature = "process-owner-alias-index")]
+    fn assert_process_owner_index(registry: &AliasRegistry) {
+        let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::new();
+        for (alias, (_, target)) in &registry.alias_to_target {
+            if let AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. } = target {
+                expected.entry(registry.pid_key(owner).unwrap())
+                    .or_default().insert(alias.clone());
+            }
+        }
+        assert_eq!(registry.process_aliases_by_owner, expected);
+        for alias in registry.priority_aliases.iter().chain(&registry.reply_aliases) {
+            assert!(matches!(registry.alias_to_target.get(alias),
+                Some((_, AliasTarget::Pid(_) | AliasTarget::PidReserved { .. }))));
+        }
+    }
+
+    #[cfg(feature = "process-owner-alias-index")]
+    #[test]
+    fn process_owner_cohorts_follow_overwrite_reply_exit_and_stale_reservations() {
+        let domain = VmIdentityDomain::new();
+        let registry = new_shared(domain.clone());
+        let first = pid(&domain, 61);
+        let second = pid(&domain, 62);
+        let alias = alias_ref(&domain, 76);
+        let unrelated = alias_ref(&domain, 77);
+        let channel = alias_ref(&domain, 78);
+        {
+            let mut aliases = registry.write().unwrap();
+            aliases.insert_priority(alias.clone(), first.clone());
+            aliases.insert(alias.clone(), first.clone());
+            assert_process_owner_index(&aliases);
+            aliases.insert(alias.clone(), second.clone());
+            aliases.insert(unrelated.clone(), first.clone());
+            aliases.insert_monitored_channel(channel.clone(), second.clone(), CompletionSender::new_owned(drop));
+            assert_process_owner_index(&aliases);
+            aliases.remove_owned_by(&first);
+            assert_eq!(aliases.get(&unrelated), None);
+            assert_eq!(aliases.get(&alias), Some(second.clone()));
+            assert!(aliases.is_priority(&alias));
+            assert!(aliases.take_channel(&alias).is_none());
+            assert_process_owner_index(&aliases);
+            aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+            assert_process_owner_index(&aliases);
+            aliases.insert(alias.clone(), first.clone());
+            assert!(!aliases.is_priority(&alias));
+            assert_eq!(aliases.remove(&alias), Some(first.clone()));
+            assert_process_owner_index(&aliases);
+        }
+        let stale = reserve_selected_process_alias_options(
+            &registry, alias.clone(), first.clone(), true, true,
+        ).unwrap();
+        {
+            let mut aliases = registry.write().unwrap();
+            assert_process_owner_index(&aliases);
+            aliases.remove_owned_by(&first);
+        }
+        let replacement = reserve_selected_process_alias_options(
+            &registry, alias.clone(), second.clone(), true, true,
+        ).unwrap();
+        drop(stale);
+        assert_process_owner_index(&registry.read().unwrap());
+        assert!(replacement.commit(), "stale rollback cannot consume the new owner cohort");
+        {
+            let mut aliases = registry.write().unwrap();
+            aliases.consume_reply(&alias, &first);
+            assert_eq!(aliases.get(&alias), Some(second.clone()));
+            aliases.consume_reply(&alias, &second);
+            assert_eq!(aliases.get(&alias), None);
+            assert_process_owner_index(&aliases);
+            assert_eq!(aliases.take_channel_monitors(&second).len(), 1,
+                "process cohorts never consume the separate channel-monitor cohort");
+            assert!(aliases.is_empty());
+        }
+        let reservation = reserve_selected_process_alias(&registry, alias.clone(), second.clone()).unwrap();
+        registry.write().unwrap().remove_owned_by(&second);
+        assert!(!reservation.commit(), "owner exit beats an unpublished alias commit");
+        assert_process_owner_index(&registry.read().unwrap());
+    }
+
+    #[cfg(feature = "process-owner-alias-index")]
+    #[test]
+    fn process_owner_cohorts_do_not_publish_rejected_admissions() {
+        let domain = VmIdentityDomain::new();
+        let registry = new_shared(domain.clone());
+        let alias = alias_ref(&domain, 79);
+        let owner = pid(&domain, 63);
+        let reservation = reserve_selected_process_alias_options(
+            &registry, alias.clone(), owner.clone(), true, true,
+        ).unwrap();
+        assert!(matches!(reserve_selected_process_alias(&registry, alias.clone(), owner.clone()),
+            Err(SelectedProcessAliasReservationRejection::Occupied)));
+        let foreign = VmIdentityDomain::new();
+        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&foreign, 80), owner.clone()),
+            Err(SelectedProcessAliasReservationRejection::Domain)));
+        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&domain, 80), pid(&foreign, 63)),
+            Err(SelectedProcessAliasReservationRejection::Domain)));
+        {
+            let mut aliases = registry.write().unwrap();
+            aliases.next_process_reservation = core::num::NonZeroU64::new(u64::MAX).unwrap();
+            assert_process_owner_index(&aliases);
+        }
+        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&domain, 80), owner),
+            Err(SelectedProcessAliasReservationRejection::GenerationExhausted)));
+        assert_process_owner_index(&registry.read().unwrap());
+        drop(reservation);
+        let aliases = registry.read().unwrap();
+        assert!(aliases.is_empty());
+        assert_process_owner_index(&aliases);
+    }
+
     #[test]
     fn selected_reply_alias_admission_cancellation_and_first_message() {
         let domain = VmIdentityDomain::new();
