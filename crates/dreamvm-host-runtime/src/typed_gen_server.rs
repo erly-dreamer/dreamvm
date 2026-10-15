@@ -2571,10 +2571,14 @@ mod context_tests {
         Atom::from_utf8(name.as_bytes()).expect("valid atom")
     }
 
-    fn router_on(node: &str) -> (TypedReplyRouter, mpsc::Receiver<HostOp>) {
+    struct TestOwner {
+        _table: dreamvm_process::ProcessTable,
+        _registry: Arc<dreamvm_resources::ResourceOwnerRegistry>,
+    }
+
+    fn router_on(node: &str) -> (TypedReplyRouter, mpsc::Receiver<HostOp>, TestOwner) {
         let (tx, rx) = mpsc::channel();
         let (lifetime, _lifetime_rx) = tokio::sync::watch::channel(());
-        let pid = ErlPid::new(atom(node), 7, 0, 0);
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
         let incarnation = identity_domain
             .begin_distribution_incarnation()
@@ -2587,11 +2591,22 @@ mod context_tests {
             .activate_distribution(&incarnation, &mut reservation)
             .expect("activate typed callback test identity");
         drop(incarnation);
-        let host_op_tx = HostOpSender::without_wake_in_domain(tx, identity_domain);
-        let pid = host_op_tx
-            .identity_domain()
-            .classify_pid(pid, None)
-            .expect("callback pid belongs to its host-op domain");
+        let table = dreamvm_process::ProcessTable::new_in_domain(
+            Arc::new(AtomTable::default()),
+            identity_domain.clone(),
+        );
+        let directory = table.pid_directory_handle();
+        let (pid, _generation) = directory
+            .publish_observation_fixture()
+            .expect("publish typed callback test process");
+        let registry = Arc::new(dreamvm_resources::ResourceOwnerRegistry::new(
+            identity_domain.clone(),
+        ));
+        let resource_owner = registry
+            .capture_live_process(pid.clone())
+            .expect("published callback test process is live");
+        let host_op_tx =
+            HostOpSender::without_wake_in_domain(tx, identity_domain).with_pid_directory(directory);
         (
             TypedReplyRouter {
                 runtime: Handle::current(),
@@ -2600,16 +2615,21 @@ mod context_tests {
                 pid_gen: Arc::new(PidGenerator::new()),
                 atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),
+                resource_owner: Some(resource_owner),
                 native_mailbox: None,
                 lifetime,
             },
             rx,
+            TestOwner {
+                _table: table,
+                _registry: registry,
+            },
         )
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn monitor_and_demonitor_queue_without_acknowledgement() {
-        let (router, rx) = router_on("typed-monitor@host");
+        let (router, rx, _owner) = router_on("typed-monitor@host");
         let mut context = ServiceContext::new(&router);
         let target = router
             .host_op_tx
@@ -2636,7 +2656,7 @@ mod context_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn unnamed_vm_rejects_remote_monitor_without_queueing() {
-        let (router, rx) = router_on("nonode@nohost");
+        let (router, rx, _owner) = router_on("nonode@nohost");
         let mut context = ServiceContext::new(&router);
 
         assert_eq!(
@@ -2653,7 +2673,7 @@ mod context_tests {
 
     #[tokio::test]
     async fn demonitor_queues_a_foreign_handle_for_idempotent_local_cleanup() {
-        let (router, rx) = router_on("nonode@nohost");
+        let (router, rx, _owner) = router_on("nonode@nohost");
         let mut context = ServiceContext::new(&router);
         let foreign = ProcessMonitor::new(DreamRef::external(
             ErlRef::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref"),
