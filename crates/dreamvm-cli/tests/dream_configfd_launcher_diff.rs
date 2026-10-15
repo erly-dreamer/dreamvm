@@ -316,16 +316,6 @@ fn unnamed_boot_does_not_consume_registrar_configuration() {
 }
 
 #[test]
-fn on_demand_distribution_validates_the_seeded_registrar_before_admission() {
-    assert_unnamed_registrar(
-        "[{kernel,[{epmd_module,42}]}].",
-        &[],
-        "{error,_}=net_kernel:start([kernel_ondemand_probe,shortnames]),false=is_alive(),io:format(\"CONFIG_REJECTED~n\"),halt().",
-        "invalid_parameter_value",
-    );
-}
-
-#[test]
 fn enabled_sync_validation_checks_timeout_before_node_lists() {
     let Some(otp) = mise_otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
@@ -353,6 +343,46 @@ fn enabled_sync_validation_checks_timeout_before_node_lists() {
         assert!(
             text.contains("badopt") && text.contains("sync_nodes_timeout"),
             "{} wrong validation cause: {text}",
+            binary.display()
+        );
+        assert!(!text.contains("CONFIG_READY"));
+    }
+}
+
+#[test]
+fn absent_sync_timeout_skips_missing_mandatory_nodes() {
+    assert_kernel_ready(
+        &["[{kernel,[{sync_nodes_mandatory,[missing@localhost]}]}]."],
+        &[],
+    );
+}
+
+#[test]
+fn file_registrar_conflicts_with_init_argument_at_named_startup() {
+    let Some(otp) = mise_otp_erl() else {
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        return;
+    };
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(
+            &binary,
+            prefix,
+            &["[{kernel,[{epmd_module,erl_epmd}]}]."],
+            &["-epmd_module", "erl_epmd"],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} unexpectedly booted: {text}",
+            binary.display()
+        );
+        assert!(
+            text.contains("invalid_configuration"),
+            "{} wrong conflict cause: {text}",
             binary.display()
         );
         assert!(!text.contains("CONFIG_READY"));

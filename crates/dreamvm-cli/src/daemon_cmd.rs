@@ -2990,9 +2990,9 @@ fn resolve_config(
         dreamvm_config::resolve_epmd_module(&epmd_args, kernel_module)
             .map_err(|error| DaemonError::usage(error.to_string()))?
     } else {
-        // An unnamed boot does not consume registrar configuration. The real
-        // net_kernel bytecode validates this environment if distribution is
-        // started later; native routing only needs the valid module hint.
+        // An unnamed boot does not consume registrar configuration. Preserve
+        // that inert environment even when its registrar value is invalid.
+        // Native on-demand startup has a separate validation/lifecycle gap.
         epmd_args
             .flags_named("-epmd_module")
             .find_map(|flag| flag.args.first().cloned())

@@ -279,9 +279,11 @@ failure lifecycle. Malformed list elements also remain unsupported.
 `kernel.epmd_module` can select a registrar from a configuration file or
 command-line application environment. Its effective value must be an atom;
 specifying it together with the init argument `-epmd_module` is an error when
-distribution starts. An unnamed boot leaves this configuration inert until
-on-demand distribution consumes it. Registrar selection does not remove the
-early `-master` callback restriction described above.
+named startup consumes it. An unnamed boot leaves these values inert. Native
+on-demand startup does not yet validate this environment or reproduce OTP's
+supervisor startup failures. Custom registrar selection also retains the
+early `-master` and initial `pg` startup callback restrictions unless
+`ERL_DIST_PORT` bypasses those callbacks.
 
 On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
 the operating system's `man` command. DREAM points `MANPATH` at the `man/`
