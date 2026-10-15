@@ -1,8 +1,9 @@
 # Application-impact execution order
 
-The current frozen input snapshot contains 415 unresolved findings across
-22 reports: 218 scheduler findings through F0245, 84 interpreter findings
-through F0084, and eighteen xtask findings through F0018. The complete IDs,
+The frozen input snapshot contains 447 unresolved findings across
+23 reports: 244 scheduler findings through F0272, 84 interpreter findings
+through F0084, eighteen xtask findings through F0018, and six new Rustler
+shim findings through F0006. The complete IDs,
 titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 Git retains previous rankings. Later arrivals remain in the active goal and
@@ -22,36 +23,48 @@ it; work each report end to end before advancing to the next report.
 | 3 | dreamvm-process | Signals, owned sends, mailboxes and relationships |
 | 4 | dreamvm-jit-cranelift | Admitted native entry/resume in the CLI composition |
 | 5 | dreamvm-bif-traits | Shared result construction and boundary adaptation |
-| 6 | dreamvm-nif-derive | Generated typed SDK encode operations at runtime |
-| 7 | dreamvm-nif | Native container encoding and decoding |
-| 8 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
-| 9 | dreamvm-bif-lists | Ordinary list APIs and spine work |
-| 10 | dreamvm-persistent-term | Shared cache/config reads and mutation |
-| 11 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
-| 12 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
-| 13 | dreamvm-bif-zstd | Optional compression payloads |
-| 14 | dreamvm-bif-asn1 | Protocol/certificate encoding |
-| 15 | dreamvm-bif-os-mon | Periodic host sampling |
-| 16 | dreamvm-ir | Module preparation and loading |
-| 17 | dreamvm-native-statepoint | Native planning and proof consumers |
-| 18 | dreamvm-boot-image | Build/envelope work; production activation detached |
-| 19 | dreamvm-acceptance | Load-driver and harness overhead within measurements |
-| 20 | dreamvm-test | Test VM construction and toolchain path setup |
-| 21 | xtask | Maintainer compilation, oracle and integrity commands |
-| 22 | dreamvm-bif-macro | Attribute expansion during compilation |
+| 6 | rustler | Shared Rustler callback container encode/decode; serde is optional |
+| 7 | dreamvm-nif-derive | Generated typed SDK encode operations at runtime |
+| 8 | dreamvm-nif | Native container encoding and decoding |
+| 9 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
+| 10 | dreamvm-bif-lists | Ordinary list APIs and spine work |
+| 11 | dreamvm-persistent-term | Shared cache/config reads and mutation |
+| 12 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
+| 13 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
+| 14 | dreamvm-bif-zstd | Optional compression payloads |
+| 15 | dreamvm-bif-asn1 | Protocol/certificate encoding |
+| 16 | dreamvm-bif-os-mon | Periodic host sampling |
+| 17 | dreamvm-ir | Module preparation and loading |
+| 18 | dreamvm-native-statepoint | Native planning and proof consumers |
+| 19 | dreamvm-boot-image | Build/envelope work; production activation detached |
+| 20 | dreamvm-acceptance | Load-driver and harness overhead within measurements |
+| 21 | dreamvm-test | Test VM construction and toolchain path setup |
+| 22 | xtask | Maintainer compilation, oracle and integrity commands |
+| 23 | dreamvm-bif-macro | Attribute expansion during compilation |
 
-The newly verified slot-boundary resource-finalizer call locks twice even
-when the queue is empty. F0239 comes first: qualify the existing pending-bit
-gate with populated/multiple-scheduler and late-enqueue/parking controls.
-Relationship-trace existence F0236 follows: the Boolean currently withdraws and
-restores a body, including queue/depth/generation work on false results. A
-shared read must preserve all original structural/refusal checks. Both are
-prospective cost trades and require measurement before selection.
+OS-signal empty-drain work F0254 leads: the ordinary async-I/O delivery
+pass calls it every logical slot, resolving the signal server and locking an
+empty queue. Qualify its existing readiness read with retained/claimed fanout,
+concurrent publication, subscription-arm order and the existing polling bounds;
+its producer does not itself notify a scheduler. Relationship-trace existence
+F0236 follows: the Boolean withdraws/restores a resident, including queue,
+depth and generation work on false results. Preserve every structural/refusal
+check in any shared-read replacement. Routed arrival F0264 then reuses an
+already prepared exact address on the message path. Empty child-request sender
+retention F0248 follows; this drain runs every 64th busy outer-loop slot and
+always on idle/one-shot entries. These are independent hypotheses, not gains
+inferred from a neighboring fix.
+
+Named native sends F0256 join message ownership work. Running-root atom-table
+lending F0267 belongs beside materialization consumers: its current whole-scope
+mutable loan prevents a caller-only borrowing edit. Preserve complete roots,
+native-owner exclusions and atom admission; compare the new atom-aware boundary
+and its ordinary-call adapter. Port-write trap PID borrowing F0272 joins I/O.
 
 Resident hashing F0233 has a constant high-bit fingerprint for ordinary
 sequential PIDs. Source confirms H1 still distributes adjacent IDs, so this
 is not a clustering claim. Dense successful lookups can already find their
-ideal bucket immediately; a finalizer adds arithmetic and changes placement.
+ideal bucket immediately; a final mixing step adds arithmetic and changes placement.
 Its net application benefit is less certain than direct ownership removal,
 so it follows the root-map scaling work rather than jumping ahead merely
 because resident lookups are frequent. Include success/miss/stale/churn and
@@ -71,6 +84,20 @@ stays in loading. Owner-exit duplicate validation and monitored-spawn reference
 transfer remain lifecycle work; the singleton materialization metadata proposal
 remains a migration/custody trade.
 
+Schedule capture F0257 is conditional on schedule tracing: both actual callers
+check effective trace flags before constructing its source. Ordinary disabled
+tracing is not charged with this lower capture's clones. Receive-route filtering
+F0265, rootless Port scratch F0258, existing seq-token defaults F0269 and profile
+front ownership F0247 stay conditional on their real trace/profile operations.
+Prepared-send cursor F0270 helps later trace retries but adds transfer/state work;
+qualify zero/one-route sends and type size before accepting it. IP trace command
+recovery F0251 remains opt-in Port work. New introspection scalar/list scratch
+F0261/F0260 belongs to requested process-info calls, not every instruction.
+Backtrace, emulator-report and loader-text work follows as diagnostics. Registry
+borrowing, native existence/join, fiber desires/monitor cleanup and long spawn-tag
+paths remain lifecycle/entry work; no-callback NIF resource-domain retention
+F0268 remains module initialization.
+
 The bounded system-event FIFO is conditional on system tracing/profiling.
 Custom-tracer descriptor lookup, argument-plan backing and completed-plan
 retirement stay conditional on tracing. Exact-module trace enumeration is a
@@ -80,7 +107,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 35/47/48/25/63 entries in this snapshot.
+The five scheduler bands contain 39/50/54/32/69 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -100,6 +127,15 @@ The low-level VM facade alone has no production Cranelift dependency. Do not
 apply native costs to every interpreted instruction or assume every embedding
 installs that backend.
 
+The new Rustler shim report precedes generated NIF derive encoding: its list
+cursor and map construction are shared runtime callback consumers. Its order is
+list-root traffic, duplicate-map hashing, common fixed-atom return arms, optional
+serde byte/string copies, constructed-map queries, then explicit serialization.
+Sorted-map lookup must keep the dominant wire-origin Bounded-map path linear.
+Fixed-atom caching must prove the admission contract and cold/retained-state
+trade; duplicate detection must preserve exact errors and ownership. These
+ranking observations do not accept proposed fixes or encoding-effect order.
+
 The NIF derive report describes generated runtime encoding, so it precedes
 cold macro expansion. Static atom caching adds retained state and must be
 measured. Sorting emission by field name must preserve encoder side effects
@@ -113,6 +149,6 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0239, F0236, F0188, F0173 and F0009. Every
+The next scheduler findings are F0254, F0236, F0264, F0248 and F0188. Every
 proposed fix still requires independent source verification and its owning
 correctness or matched measurement controls.
