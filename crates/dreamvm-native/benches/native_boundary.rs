@@ -688,8 +688,10 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
             .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
                 let pid = ctx.self_pid();
                 if case == ApplyCase::FirstMfa {
-                    assert!(matches!(ctx.recv_timeout::<()>(Duration::ZERO).await,
-                        Err(dreamvm_native::process::RecvTimeout::Timeout)));
+                    assert!(matches!(
+                        ctx.recv_timeout::<()>(Duration::ZERO).await,
+                        Err(dreamvm_native::process::RecvTimeout::Timeout)
+                    ));
                 }
                 if case != ApplyCase::FirstMfa {
                     let identity = ctx
@@ -749,8 +751,10 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                 let pid = ctx.self_pid();
                 let thread = std::thread::current().id();
                 if case == ApplyCase::FirstMfa {
-                    assert!(matches!(ctx.recv_timeout::<()>(Duration::ZERO),
-                        Err(dreamvm_native::process::RecvTimeout::Timeout)));
+                    assert!(matches!(
+                        ctx.recv_timeout::<()>(Duration::ZERO),
+                        Err(dreamvm_native::process::RecvTimeout::Timeout)
+                    ));
                 }
                 if case != ApplyCase::FirstMfa {
                     let identity = ctx
@@ -833,15 +837,17 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                     }
                     loop {
                         let iterations = loop {
-                        match requests.try_recv() {
-                            Ok(iterations) => break iterations,
-                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                ctx.sleep(Duration::from_millis(1));
+                            match requests.try_recv() {
+                                Ok(iterations) => break iterations,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    return Ok(());
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                    ctx.sleep(Duration::from_millis(1));
+                                }
                             }
-                        }
-                    };
-                    let started = Instant::now();
+                        };
+                        let started = Instant::now();
                         for sequence in 0..iterations {
                             if case == ApplyCase::WarmQueuedReceive {
                                 ctx.send(pid.clone(), (tag.clone(), (pid.clone(), sequence)))
@@ -880,7 +886,10 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
         samples,
     };
     if case == ApplyCase::FirstMfa {
-        process.commands.blocking_send(1).expect("first sample starts after caller accepts readiness");
+        process
+            .commands
+            .blocking_send(1)
+            .expect("first sample starts after caller accepts readiness");
     } else {
         assert_eq!(process.sample(), Duration::ZERO);
     }
