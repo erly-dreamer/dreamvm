@@ -117,6 +117,7 @@ impl ResidentStatelessBifOwner {
             init_get_argument,
             config_fd,
             code_atomic_load,
+            remote_flag,
             system_info_sequential_tracer,
             system_logger_next,
             net_kernel_result,
@@ -141,6 +142,7 @@ impl ResidentStatelessBifOwner {
             || init_get_argument.is_some()
             || config_fd.is_some()
             || code_atomic_load.is_some()
+            || remote_flag.is_some()
             || system_info_sequential_tracer.is_some()
             || system_logger_next.is_some()
             || net_kernel_result.is_some()
@@ -205,6 +207,10 @@ impl ResidentStatelessBifOwner {
                 .code_atomic_load
                 .take()
                 .map(|owner| owner.into_cancellation()),
+            remote_flag: holder
+                .remote_flag
+                .take()
+                .map(selected_process_flag::into_retirement),
             system_info_sequential_tracer: holder.system_info_sequential_tracer.take(),
             system_logger_next: holder.system_logger_next.take(),
             net_kernel_result: holder.net_kernel_result.take(),
@@ -245,6 +251,7 @@ pub(crate) struct StatelessSources {
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd: Option<selected_config_fd::ConfigFdCancellation>,
     code_atomic_load: Option<selected_atomic_load::AtomicLoadCancellation>,
+    remote_flag: Option<selected_process_flag::RemoteFlagInputRetirement>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -328,6 +335,9 @@ impl StatelessRetirement {
                         keep!(Err::<(), _>(incident));
                     }
                 }
+            }
+            if let Some(source) = sources.remote_flag {
+                keep!(source.retire());
             }
             retire!(sources.system_info_sequential_tracer);
             retire!(sources.system_logger_next);
@@ -763,6 +773,7 @@ pub(crate) struct StatelessSourcesOwnerFlight {
     code_atomic_load: crate::resident_owner_transfer::Flight<
         Option<selected_atomic_load::AtomicLoadCancellation>,
     >,
+    remote_flag: Option<selected_process_flag::RemoteFlagInputRetirement>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -872,6 +883,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             init_get_argument,
             config_fd,
             code_atomic_load,
+            remote_flag,
             system_info_sequential_tracer,
             system_logger_next,
             net_kernel_result,
@@ -885,7 +897,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = self;
-        StatelessSourcesOwnerFlight { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::withdraw(yielding, yielding_storage) }
+        StatelessSourcesOwnerFlight { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::withdraw(yielding, yielding_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (config_fd_storage, code_atomic_load_storage, once_terminal_storage, yielding_storage) =
@@ -897,6 +909,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             init_get_argument,
             config_fd,
             code_atomic_load,
+            remote_flag,
             system_info_sequential_tracer,
             system_logger_next,
             net_kernel_result,
@@ -910,7 +923,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = source;
-        StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
+        StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
     }
 }
 

@@ -3439,6 +3439,20 @@ impl PreparedResidentSignalDelivery {
         batch.select_suspension_status(status);
     }
 
+    /// Attach the original flag/value cohort after request allocation completes.
+    #[doc(hidden)]
+    pub fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Signal(batch) => {
+                batch.retain_process_flag_inputs(source)
+            }
+            PreparedResidentDeliveryBatch::SystemTaskReply(batch) => {
+                batch.retain_process_flag_inputs(source)
+            }
+            _ => unreachable!("original flag inputs follow their request and reply"),
+        }
+    }
+
     /// Select the previous save-calls depth in the preadmitted caller reply.
     #[doc(hidden)]
     pub fn select_process_flag_previous(&mut self, previous: usize) {
@@ -7935,6 +7949,32 @@ pub fn enqueue_prepared_time_offset_delivery<O: ResidentOwner>(
 /// Commit one stable selected delivery and its wake as one admission unit.
 #[doc(hidden)]
 pub fn commit_prepared_resident_signal_delivery(
+    owner: &mut impl ResidentOwner,
+    mut delivery: PreparedResidentSignalDelivery,
+) -> std::thread::Result<bool> {
+    // Target execution and exit cleanup restore the original owner before this
+    // publication. Inputs retire even when the requester no longer exists.
+    let mut first = None;
+    if let PreparedResidentDeliveryBatch::SystemTaskReply(batch) = &mut delivery.batch
+        && let Some(inputs) = batch.take_process_flag_inputs()
+    {
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inputs))),
+            &mut first,
+        );
+    }
+    let result = commit_prepared_resident_signal_delivery_after_source(owner, delivery);
+    let accepted = match result {
+        Ok(accepted) => accepted,
+        Err(incident) => {
+            retain_first_selected_incident(Err::<(), _>(incident), &mut first);
+            false
+        }
+    };
+    first.map_or(Ok(accepted), Err)
+}
+
+fn commit_prepared_resident_signal_delivery_after_source(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
 ) -> std::thread::Result<bool> {

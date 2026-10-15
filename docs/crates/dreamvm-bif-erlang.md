@@ -5,12 +5,11 @@ Selected `erts_internal:process_flag/3` admits only the shared OTP
 settlement. Other local PIDs receive a typed ordered request, and the BIF
 returns its canonical reference before the target posts `{Ref, Result}`.
 Invalid remote flag or value inputs remain ordered target requests with a
-`badarg` outcome. Nonlocal or non-PID inputs, and local targets absent at request admission,
-return the internal `badtype` value. The loaded OTP wrapper owns public error framing and selective reply
-receive. The issued signal retains the original flag and value graphs until
+`badarg` outcome. Nonlocal or non-PID inputs, and local targets absent at
+request admission, return the internal `badtype` value. The loaded OTP wrapper
+owns public error framing and selective reply receive. The issued signal retains the original flag and value graphs until
 target service or retirement, including invalid operations and caller exit.
 No generic RPC closure or caller heap word crosses that boundary.
-
 
 Equality BIFs finish synchronously only for a validated Small/Float/Atom/Nil
 pair. That terminal records one semantic pair reduction through the original
@@ -52,7 +51,6 @@ retire after the resident lease. Final magic-owner
 cleanup completes the same source cohort before propagating its first incident
 to the existing outer owner containment.
 
-
 Selected `erts_internal:processes_next/1` admits a Small cursor between zero
 and the calling VM's canonical process limit. Zero snapshots the complete
 all-home LiveSet; the returned terminal cursor ends traversal without a second
@@ -80,7 +78,6 @@ copy of `+A` or the worker count is retained.
 It does not synthesize an OTP platform configuration. The distribution
 buffer busy limit is read in bytes from the calling VM's current Environment
 atomic, including updates through the existing scheduler setter.
-
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 

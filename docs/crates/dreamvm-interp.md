@@ -1,5 +1,14 @@
 # dreamvm-interp
 
+Remote `erts_internal:process_flag/3` materializes its original operands in
+the existing inline process-call holder. The provider executes once, and its
+rootless reference result stays in the existing one-shot terminal while the
+original flag/value cohort detaches in bounded slices. The same running root
+inventory refreshes the session across collection. Replay consumes that
+terminal instead of invoking the provider or minting another reference.
+Cancellation moves the original source and inert detach cancellation into the
+holder's existing retirement owner before the resident lease ends.
+
 Exact-equality instructions complete only bounded Small/Atom/Nil probes and
 class mismatches lexically. These primitive guards charge no reductions, as
 in OTP's JIT immediate comparison and branch. BIF comparison charging remains

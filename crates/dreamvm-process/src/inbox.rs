@@ -1221,6 +1221,7 @@ pub enum ResidentSystemTaskReplyRecipe {
     ProcessFlag {
         reference: dreamvm_term::Ref,
         previous: Option<usize>,
+        inputs: Option<dreamvm_term::OwnedTermCohort>,
     },
 }
 
@@ -4112,14 +4113,21 @@ impl ResidentSystemTaskReplyRecipe {
             Self::ProcessFlag {
                 reference,
                 previous,
-            } => (
-                erly_symbols::Atom::known("system"),
-                ResidentSystemTaskReplyResult::ProcessFlag {
-                    reference: reference.clone(),
-                    previous: *previous,
-                },
-                0,
-            ),
+                inputs,
+            } => {
+                assert!(
+                    inputs.is_none(),
+                    "flag input retirement precedes reply materialization"
+                );
+                (
+                    erly_symbols::Atom::known("system"),
+                    ResidentSystemTaskReplyResult::ProcessFlag {
+                        reference: reference.clone(),
+                        previous: *previous,
+                    },
+                    0,
+                )
+            }
         };
         let plan = match PreparedTermBuildPlan::build(roots_len, |builder, roots| {
             let reply = match &result {
@@ -4192,6 +4200,7 @@ impl ResidentSystemTaskReplyRecipe {
             } => Self::ProcessFlag {
                 reference,
                 previous,
+                inputs: None,
             },
             ResidentSystemTaskReplyResult::SystemTask(result) => Self::SystemTask {
                 request_id: request_ids
@@ -10728,12 +10737,33 @@ impl PreparedResidentSystemTaskReplyBatch {
         let recipe = ResidentSystemTaskReplyRecipe::ProcessFlag {
             reference,
             previous: None,
+            inputs: None,
         };
         let batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
         Ok(Self {
             entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
             batch,
         })
+    }
+
+    pub(crate) fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+        let Some(StagedEntry::ResidentSystemTaskReply(
+            ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
+        )) = self.entry.as_mut()
+        else {
+            unreachable!("flag inputs follow their original reply recipe")
+        };
+        assert!(inputs.is_none());
+        *inputs = Some(source);
+    }
+
+    pub(crate) fn take_process_flag_inputs(&mut self) -> Option<dreamvm_term::OwnedTermCohort> {
+        match self.entry.as_mut() {
+            Some(StagedEntry::ResidentSystemTaskReply(
+                ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
+            )) => inputs.take(),
+            _ => None,
+        }
     }
 
     pub(crate) fn select_process_flag_previous(&mut self, previous: usize) {
@@ -10868,6 +10898,16 @@ impl PreparedResidentSignalBatch {
             entry: Some(entry),
             batch,
         })
+    }
+
+    pub(crate) fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("flag inputs retain their original signal")
+        };
+        let StagedSignalKind::ProcessFlagRequest { reply, .. } = &mut signal.0 else {
+            unreachable!("flag inputs retain their original request")
+        };
+        reply.retain_process_flag_inputs(source);
     }
 
     /// Prepare one rootless identity signal without touching its destination.

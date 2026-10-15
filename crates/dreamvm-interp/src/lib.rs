@@ -212,6 +212,7 @@ pub use selected_native_entry::{
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
+mod selected_process_flag;
 #[doc(hidden)]
 pub use code_service::BootLoadOrigin;
 
@@ -7890,6 +7891,7 @@ struct ResidentStatelessBifCohort {
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd: Option<selected_config_fd::ConfigFdCallOwner>,
     code_atomic_load: Option<selected_atomic_load::AtomicLoadCallOwner>,
+    remote_flag: Option<selected_process_flag::RemoteFlagInputsOwner>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -31728,6 +31730,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             init_get_argument: None,
             config_fd: None,
             code_atomic_load: None,
+            remote_flag: None,
             system_info_sequential_tracer: None,
             system_logger_next: None,
             net_kernel_result: None,
@@ -31871,6 +31874,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             init_get_argument,
             config_fd: None,
             code_atomic_load: None,
+            remote_flag: None,
             system_info_sequential_tracer: None,
             system_logger_next: None,
             net_kernel_result: None,
@@ -34873,12 +34877,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         expected_site: ResidentStatelessBifSite,
         expected_arguments: usize,
     ) -> Result<ResidentProcessBifCall, ResidentStatelessBifFailure> {
-        if !matches!(
-            expected_site,
-            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
-        ) {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
         let holder = self
             .resident_stateless_bif
             .as_ref()
@@ -34886,7 +34884,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.resume_ip != self.ip
             || holder.target != ResidentBifTarget::InlineProcessBif(bif)
             || holder.site != expected_site
-            || holder.tail
             || !holder.literals_ready
             || holder.terminal.is_some()
             || holder.exception.is_some()
@@ -34899,6 +34896,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _thread_bound: core::marker::PhantomData,
         };
         let resume_ip = holder.resume_ip;
+        let tail = holder.tail;
         let destination = holder.destination;
         let fail = holder.fail;
         let site = holder.site;
@@ -34907,9 +34905,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
-        let continuation_ip = resume_ip
-            .checked_add(1)
-            .ok_or(ResidentStatelessBifFailure::DestinationReservation)?;
+        let continuation_ip = if tail {
+            None
+        } else {
+            Some(
+                resume_ip
+                    .checked_add(1)
+                    .ok_or(ResidentStatelessBifFailure::DestinationReservation)?,
+            )
+        };
         let failure_ip = if fail == Label::NO_FAIL {
             None
         } else {
@@ -34921,13 +34925,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(ResidentProcessBifCall {
             bif,
             resume_ip,
-            continuation_ip: Some(continuation_ip),
+            continuation_ip,
             failure_ip,
             site,
             destination,
             prepared_destination,
             fail,
-            tail: false,
+            tail,
             owner,
             argument_count,
             materialized_target: Some(target),
@@ -46119,14 +46123,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     && holder.target == ResidentBifTarget::InlineProcessBif(call.bif)
                     && holder.resume_ip == call.resume_ip
                     && holder.site == call.site
-                    && matches!(
-                        call.site,
-                        ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
-                    )
                     && holder.destination == call.destination
                     && holder.fail == call.fail
-                    && !holder.tail
-                    && !call.tail
+                    && holder.tail == call.tail
                     && holder.owner.same_dispatch_owner(&call.owner)
                     && holder.arguments.len() == call.argument_count
                     && holder.literals_ready
@@ -56206,6 +56205,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
                         });
                     }
+                    if let Some(call) = holder.remote_flag.as_mut() {
+                        call[0].visit_roots_mut(|slot| {
+                            visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
+                        });
+                    }
                 }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
@@ -56626,6 +56630,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                             .code_atomic_load
                                             .as_ref()
                                             .map_or(0, |call| call.root_count()),
+                                    )
+                                })
+                                .and_then(|count| {
+                                    count.checked_add(
+                                        holder
+                                            .remote_flag
+                                            .as_ref()
+                                            .map_or(0, |call| call[0].root_count()),
                                     )
                                 })
                                 .expect("stateless BIF root count overflowed")
@@ -77834,6 +77846,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
         }
+        let remote_flag = self.proc_ctx.as_ref().is_some_and(|ctx| {
+            ctx.process_bif_table
+                .entry_view(bif.slot())
+                .is_some_and(|entry| {
+                    entry.module == "erts_internal"
+                        && entry.function == "process_flag"
+                        && entry.arity == 3
+                })
+        });
+        if remote_flag {
+            let operands =
+                (0..argument_count).map(|index| Operand::Register(Register::X(index as u16)));
+            self.process.prepare_resident_stateless_operand_iter(
+                ResidentBifTarget::InlineProcessBif(bif),
+                site,
+                destination,
+                fail,
+                tail,
+                owner,
+                operands,
+                None,
+            )?;
+            let call =
+                self.process
+                    .materialized_inline_process_bif_call(bif, site, argument_count)?;
+            return self.dispatch_direct_process_bif(call);
+        }
         let call = self
             .process
             .prepare_direct_process_bif_call(
@@ -77870,6 +77909,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     effect: Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(
                         selected,
                     )),
+                },
+            });
+        }
+        if let Some((invocation, effect)) = self
+            .process
+            .take_remote_flag_completion(&call, &current_owner)?
+        {
+            return Err(InterpError::ProcessBifSettlementReady {
+                completion: ResidentProcessBifCompletion {
+                    call,
+                    invocation,
+                    effect: Some(effect),
                 },
             });
         }
@@ -77982,6 +78033,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(InterpError::ProcessBifNotHandled)
             }
             Ok((invocation, effect)) => {
+                if let Some(dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest {
+                    target,
+                    requester,
+                    reference,
+                    save_calls,
+                }) = effect
+                {
+                    let request = self.process.retain_remote_flag_inputs(
+                        &call,
+                        invocation,
+                        selected_process_flag::RemoteFlagRequest {
+                            target,
+                            requester,
+                            reference,
+                            save_calls,
+                        },
+                    )?;
+                    return Err(InterpError::StatelessBifDispatchRequested { request });
+                }
+
                 if let Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(selected)) =
                     &effect
                 {
@@ -96764,6 +96835,9 @@ pub(crate) struct ResidentStatelessBifCohortOwnerFlight {
         crate::resident_owner_transfer::Flight<Option<selected_config_fd::ConfigFdCallOwner>>,
     code_atomic_load:
         crate::resident_owner_transfer::Flight<Option<selected_atomic_load::AtomicLoadCallOwner>>,
+    remote_flag: crate::resident_owner_transfer::Flight<
+        Option<selected_process_flag::RemoteFlagInputsOwner>,
+    >,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -96785,6 +96859,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         crate::resident_owner_transfer::Forward<Option<StatelessRetirement>>,
         crate::resident_owner_transfer::Forward<Option<selected_config_fd::ConfigFdCallOwner>>,
         crate::resident_owner_transfer::Forward<Option<selected_atomic_load::AtomicLoadCallOwner>>,
+        crate::resident_owner_transfer::Forward<
+            Option<selected_process_flag::RemoteFlagInputsOwner>,
+        >,
         crate::resident_owner_transfer::Forward<Option<ResidentInitNotification>>,
         crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifTerminal>>,
         crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifOnceTerminal>>,
@@ -96793,6 +96870,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         crate::resident_owner_transfer::Inverse<Option<StatelessRetirement>>,
         crate::resident_owner_transfer::Inverse<Option<selected_config_fd::ConfigFdCallOwner>>,
         crate::resident_owner_transfer::Inverse<Option<selected_atomic_load::AtomicLoadCallOwner>>,
+        crate::resident_owner_transfer::Inverse<
+            Option<selected_process_flag::RemoteFlagInputsOwner>,
+        >,
         crate::resident_owner_transfer::Inverse<Option<ResidentInitNotification>>,
         crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifTerminal>>,
         crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifOnceTerminal>>,
@@ -96823,6 +96903,11 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             scope,
             lease,
         )?;
+        let (remote_flag_forward, remote_flag_inverse) = <Option<
+            selected_process_flag::RemoteFlagInputsOwner,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.remote_flag, scope, lease
+        )?;
         let (init_notification_forward, init_notification_inverse) =
             <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::prepare(
                 &self.init_notification,
@@ -96840,6 +96925,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
                 retirement_forward,
                 config_fd_forward,
                 code_atomic_load_forward,
+                remote_flag_forward,
                 init_notification_forward,
                 terminal_forward,
                 once_terminal_forward,
@@ -96848,6 +96934,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
                 retirement_inverse,
                 config_fd_inverse,
                 code_atomic_load_inverse,
+                remote_flag_inverse,
                 init_notification_inverse,
                 terminal_inverse,
                 once_terminal_inverse,
@@ -96862,6 +96949,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         let retirement_storage = <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.retirement, scope, lease)?;
         let config_fd_storage = <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.config_fd, scope, lease)?;
         let code_atomic_load_storage = <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.code_atomic_load, scope, lease)?;
+        let remote_flag_storage = <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.remote_flag, scope, lease)?;
         let init_notification_storage = <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.init_notification, scope, lease)?;
         let terminal_storage = <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.terminal, scope, lease)?;
         let once_terminal_storage = <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_terminal, scope, lease)?;
@@ -96869,6 +96957,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             retirement_storage,
             config_fd_storage,
             code_atomic_load_storage,
+            remote_flag_storage,
             init_notification_storage,
             terminal_storage,
             once_terminal_storage,
@@ -96886,6 +96975,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         )?;
         <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.config_fd, scope, lease)?;
         <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.code_atomic_load, scope, lease)?;
+        <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.remote_flag, scope, lease)?;
         <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::validate_restore(&source.init_notification, scope, lease)?;
         <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::validate_restore(&source.terminal, scope, lease)?;
         <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::validate_restore(&source.once_terminal, scope, lease)?;
@@ -96896,6 +96986,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             retirement_storage,
             config_fd_storage,
             code_atomic_load_storage,
+            remote_flag_storage,
             init_notification_storage,
             terminal_storage,
             once_terminal_storage,
@@ -96917,6 +97008,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             init_get_argument,
             config_fd,
             code_atomic_load,
+            remote_flag,
             system_info_sequential_tracer,
             system_logger_next,
             net_kernel_result,
@@ -96932,13 +97024,14 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = self;
-        ResidentStatelessBifCohortOwnerFlight { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::withdraw(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage) }
+        ResidentStatelessBifCohortOwnerFlight { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::withdraw(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::withdraw(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (
             retirement_storage,
             config_fd_storage,
             code_atomic_load_storage,
+            remote_flag_storage,
             init_notification_storage,
             terminal_storage,
             once_terminal_storage,
@@ -96960,6 +97053,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             init_get_argument,
             config_fd,
             code_atomic_load,
+            remote_flag,
             system_info_sequential_tracer,
             system_logger_next,
             net_kernel_result,
@@ -96975,7 +97069,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = source;
-        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage) }
+        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::restore(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage) }
     }
 }
 

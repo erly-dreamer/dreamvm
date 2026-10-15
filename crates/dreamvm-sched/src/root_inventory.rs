@@ -3191,6 +3191,7 @@ pub(crate) enum RunningResidentRustlerCallDetachOutcome {
 pub(crate) enum ResidentCallSourceDetachPurpose {
     ConfigFd { updated_map: bool },
     CodeAtomicLoad,
+    RemoteFlag,
 }
 
 /// Why the exact running inventory could not detach configuration sources.
@@ -4139,6 +4140,9 @@ impl<'roots> RunningRootInventory<'roots> {
             ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
                 interp.code_atomic_load_detach_installed(target)
             }
+            ResidentCallSourceDetachPurpose::RemoteFlag => {
+                interp.remote_flag_detach_installed(target)
+            }
         }
         .map_err(RunningResidentCallSourceDetachFailure::Request)?;
         if !installed {
@@ -4151,6 +4155,9 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
                 ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
                     interp.start_code_atomic_load_detach(target, heap_scope, term_lease)
+                }
+                ResidentCallSourceDetachPurpose::RemoteFlag => {
+                    interp.start_remote_flag_detach(target, heap_scope, term_lease)
                 }
             };
             start
@@ -4174,6 +4181,11 @@ impl<'roots> RunningRootInventory<'roots> {
                 .with_code_atomic_load_detach_mut(target, |detach| {
                     heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
                 }),
+            ResidentCallSourceDetachPurpose::RemoteFlag => {
+                interp.with_remote_flag_detach_mut(target, |detach| {
+                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+                })
+            }
         }
         .map_err(RunningResidentCallSourceDetachFailure::Request)?
         .map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
@@ -4188,6 +4200,10 @@ impl<'roots> RunningRootInventory<'roots> {
                 }),
             ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
                 .with_code_atomic_load_detach_mut(target, |detach| {
+                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                }),
+            ResidentCallSourceDetachPurpose::RemoteFlag => interp
+                .with_remote_flag_detach_mut(target, |detach| {
                     heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
                 }),
         }
@@ -4220,6 +4236,10 @@ impl<'roots> RunningRootInventory<'roots> {
                         }),
                     ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
                         .with_code_atomic_load_detach_mut(target, |detach| {
+                            heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                        }),
+                    ResidentCallSourceDetachPurpose::RemoteFlag => interp
+                        .with_remote_flag_detach_mut(target, |detach| {
                             heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                         }),
                 }
@@ -4257,6 +4277,9 @@ impl<'roots> RunningRootInventory<'roots> {
                     ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
                         interp.with_code_atomic_load_detach_mut(target, &mut semantic)
                     }
+                    ResidentCallSourceDetachPurpose::RemoteFlag => {
+                        interp.with_remote_flag_detach_mut(target, &mut semantic)
+                    }
                 }
                 .map_err(RunningResidentCallSourceDetachFailure::Request)?
                 .map_err(|failure| {
@@ -4277,6 +4300,9 @@ impl<'roots> RunningRootInventory<'roots> {
                     }
                     ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
                         interp.take_code_atomic_load_detach(target)
+                    }
+                    ResidentCallSourceDetachPurpose::RemoteFlag => {
+                        interp.take_remote_flag_detach(target)
                     }
                 }
                 .map_err(RunningResidentCallSourceDetachFailure::Request)?;
@@ -4299,6 +4325,9 @@ impl<'roots> RunningRootInventory<'roots> {
                     }
                     ResidentCallSourceDetachPurpose::CodeAtomicLoad => {
                         interp.finish_code_atomic_load_detach(target, cohort)
+                    }
+                    ResidentCallSourceDetachPurpose::RemoteFlag => {
+                        interp.finish_remote_flag_detach(target, cohort)
                     }
                 };
                 if let Err((failure, cohort)) = finish {

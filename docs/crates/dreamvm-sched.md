@@ -5,9 +5,11 @@ original target signal owner. That owner reserves the replacement history
 before committing the depth and prepares the previous-depth reply before
 publication. Invalid requests and target exit retain the original default
 `badarg` reply. Caller cancellation never retracts an issued mutation; reply
-retirement follows the existing exact destination lifecycle. Current-process
+retirement follows the existing exact destination lifecycle. Original input
+resources move with the request's preadmitted reply owner and retire after
+target owner restoration, before caller publication or reply refusal.
+Current-process
 changes retain their original preparation and scheduling transition.
-
 
 Native child admission distinguishes plain spawn from proc_lib-style startup.
 Plain Async, Thread, Fiber, and scope helpers retain an empty dictionary;
@@ -190,7 +192,6 @@ framework refusal with original custody retained. Fiber and mailbox-await
 expiry use the same recovered-control route, retain Moving FIFO heads, and
 compare the exact armed reference before nomination or timeout settlement.
 
-
 Resident-body boxing and original BEAM Task admission enter the original
 scheduler VM's Processes allocation category, including admission outside a
 VM drive or under another VM's context. Registry attachment qualifies that
@@ -239,7 +240,6 @@ weak locator and future-Port trace defaults before mailbox visibility. Refusal
 retains the same Ready source; accepted reader activation and source retirement
 follow outside all publication guards. OTP driver_create_port uses create_port
 for defaults and links, without the open_port-specific trace_port_open call.
-
 
 A committed system collection retains its original reply cohort until delivery
 preparation succeeds. General service completes those replies under the parked
@@ -409,7 +409,6 @@ receipt. Only an already-busy bang retains the completion trap, so the next
 command can observe actual queue pressure instead of waiting for pipe flush.
 Public masks remain held pending the remaining trace producer acceptance.
 
-
 Natural Port output SEND admission retains the original delivery FIFO source
 and its prepared canonical recipient arrival in the existing cold Home event
 header. One canonical output graph supplies both notification and arrival.
@@ -420,7 +419,6 @@ families suppress SEND when their recipient is absent, while EOF and exit-status
 result families emit `send_to_non_existing_process`. Closed and Connected keep
 their existing accepted lifecycle notifications. Public SEND masks remain held
 until the remaining producer joins and differential evidence are complete.
-
 
 Selected future-process tracing prepares its scalar zero return before taking
 the canonical trace registry guard. Session capacity and the exact association
@@ -5338,7 +5336,6 @@ reduction callback. Success publishes the existing opaque cohort partition;
 allocation refusal retains the request, and an origin miss takes the unchanged
 complete-root import path. No module attachment or additional source owner is
 introduced.
-
 
 Binary matching stages ordered results through the canonical graph transaction
 without constructing a disposable aggregation tuple. The cohort plan seals the

@@ -38332,6 +38332,74 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifOnceTerminal, ResidentStatelessBifStagedTerminal,
         };
 
+        if matches!(
+            request.target(),
+            dreamvm_interp::ResidentBifTarget::InlineProcessBif(_)
+        ) {
+            let target = match task.interp.prepare_resident_stateless_bif(&request) {
+                Ok(target) => target,
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            let pending = match task.interp.remote_flag_source_pending(target) {
+                Ok(pending) => pending,
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            };
+            if pending {
+                use crate::root_inventory::{
+                    ResidentCallSourceDetachPurpose,
+                    RunningResidentCallSourceDetachFailure as Failure,
+                    RunningResidentCallSourceDetachOutcome as Outcome,
+                };
+                let (x, y) = task.interp.suspended_execution_root_extents();
+                let plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x,
+                    y,
+                    task.parked_apply_task(),
+                );
+                let progress =
+                    self.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                        inventory.advance_resident_call_source_detach(
+                            heap_scope,
+                            lease,
+                            target,
+                            ResidentCallSourceDetachPurpose::RemoteFlag,
+                        )
+                    });
+                return match progress {
+                    Ok(Ok(
+                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
+                    )) => {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(Failure::Request(failure))) => {
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
+                    Ok(Err(Failure::Source {
+                        work_charged,
+                        retry_safe,
+                        ..
+                    })) => {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                        if retry_safe {
+                            RunningResidentMaterialization::Retry(request)
+                        } else {
+                            RunningResidentMaterialization::Fatal(
+                                ResidentStatelessBifFailure::Dispatch,
+                            )
+                        }
+                    }
+                    Err(_) => RunningResidentMaterialization::Retry(request),
+                };
+            }
+        }
+
         if request.target() == dreamvm_interp::ResidentBifTarget::CodeAtomicLoad {
             let target = match task.interp.prepare_resident_stateless_bif(&request) {
                 Ok(target) => target,
@@ -48301,9 +48369,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let reply = reply_route
                             .prepare_process_flag_reply(reference)
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let request = route
+                        let mut request = route
                             .prepare_process_flag_request(save_calls, reply)
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        request.retain_process_flag_inputs(
+                            task.interp.take_remote_flag_source(&call)?,
+                        );
                         let effect = PreparedSelectedProcessBifEffect {
                             request: Some(request),
                             failure_reply: None,

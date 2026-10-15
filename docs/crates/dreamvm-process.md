@@ -3,12 +3,13 @@
 Remote save-calls changes use one typed control in the original signal
 queue, alongside the immutable owned cohort of original flag and value
 inputs. Those inputs retain off-heap resources until target callback or
-request retirement, independently of requester exit. Its prepared reply retains the caller reference and defaults
-to `badarg` if the target exits before mutation. The request remains issued
+request retirement, independently of requester exit. The existing prepared reply
+retains those immutable inputs until target execution or exit cleanup restores
+the owner, then retires them before reply publication. It retains the caller
+reference and defaults to `badarg` if the target exits before mutation. The request remains issued
 when its requester exits; only the original reply route may retire. The
 same destination-built reply owner publishes the ordinary `{Ref, Result}`
 message without borrowing a foreign heap or retaining resident words.
-
 
 Fiber completion carries the canonical detached `ProcessApplyResult` from
 `dreamvm-messaging`. This lower pure vocabulary adds no scheduler or I/O
@@ -102,7 +103,6 @@ reuse the installed scheduler queues. Admission failure returns original
 custody; successful admission publishes once before waking the selected home.
 These routing operations grant no resident or timer-wheel ownership.
 
-
 The distributed-spawn option continuation and selected effect share one
 transferable ticket state. Its mutex serializes only the parsing, completed
 and canceled transitions; detached roles leave that guard before publication
@@ -122,7 +122,6 @@ callback and infallible append. Refusal conserves the original message and
 batch storage. The callback must not allocate, retire owners or unwind after
 publishing effects. Closing seals the ingress before subsequent owner cleanup
 snapshots shared Port links.
-
 
 A selected distribution-send admission captures the canonical connected
 connection ID before publication and carries it through the original outbox
@@ -146,7 +145,6 @@ exact message role. Built-in, IP and custom tracer encoders use that same result
 to choose `send` or `send_to_non_existing_process`; Control replies retain their
 existing live-recipient SEND operation.
 
-
 Debugger register, unregister and whereis select source-free PID/session
 operations in the existing process-BIF effect holder. Original call arguments
 remain on its canonical root inventory until the scheduler admits the exact
@@ -162,7 +160,6 @@ Selected process-info links carry typed PID and Port identities in one
 scalar snapshot. Port identities come from the original shared canonical
 link cohort, without a process-side mirror or current-owner approximation.
 
-
 Local asynchronous spawn carries only reply policy and an option-list tag
 ordinal in the existing selected spawn request. Its canonical Ref is both
 request identity and, when requested, monitor identity.
@@ -170,7 +167,6 @@ Selected system-information requests carry only typed capability keys to the
 scheduler owner, including thread, kernel polling, port execution and current
 multi-scheduling mode and the runtime's async worker count. No alternate
 settings registry is retained.
-
 
 The retired arena collector selector is absent; `ProcessHeap` is the sole
 heap authority.
