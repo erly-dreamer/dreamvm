@@ -65,6 +65,69 @@ mod view {
     ) -> (HashMap<Atom, i64>, Vec<u64>);
 }
 
+#[derive(Encode)]
+struct TrackedCounter {
+    count: i64,
+    __changed__: Option<HashMap<Atom, bool>>,
+}
+
+#[beam_module("dreamvm_liveview")]
+mod tracked_view {
+    #[import]
+    pub(super) fn render_dynamics(
+        key: String,
+        assigns: TrackedCounter,
+        track: bool,
+    ) -> Vec<Option<String>>;
+    #[import]
+    pub(super) fn handle_event(
+        key: String,
+        name: String,
+        payload: HashMap<String, i64>,
+        assigns: Counter,
+    ) -> (Option<Vec<(String, String)>>, HashMap<Atom, i64>, Vec<u64>);
+}
+
+#[test]
+fn tracked_render_and_event_outcome_use_elixir_nil() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("minimal VM");
+    let deadline = Duration::from_secs(5);
+    for (changes, expected) in [
+        (Some(HashMap::new()), vec![None]),
+        (None, vec![Some("7".to_owned())]),
+        (
+            Some(HashMap::from([(atom("count"), true)])),
+            vec![Some("7".to_owned())],
+        ),
+    ] {
+        let dynamics = tracked_view::render_dynamics_blocking(
+            vm.node(),
+            "scalar_range".into(),
+            TrackedCounter {
+                count: 7,
+                __changed__: changes,
+            },
+            true,
+            deadline,
+        )
+        .expect("tracked dynamics decode Elixir nil as an absent slot");
+        assert_eq!(dynamics, expected);
+    }
+    let (reply, updates, pushes) = tracked_view::handle_event_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        "noop".into(),
+        HashMap::new(),
+        Counter { count: 7 },
+        deadline,
+    )
+    .expect("NoReply decodes Elixir nil without an empty reply map");
+    assert!(reply.is_none());
+    assert!(updates.is_empty());
+    assert!(pushes.is_empty());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 #[test]
 fn declared_i64_assigns_round_trip_through_real_native_callbacks() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("minimal VM");

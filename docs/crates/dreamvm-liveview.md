@@ -52,7 +52,10 @@ string-keyed scalar pairs, which the companion converts to maps.
 against the assigns type. The template records per-slot dependencies;
 Phoenix's `__changed__` map controls tracked slots. An absent or nil change
 map requests a complete render. The adapter owns the actual BEAM dynamic
-fun; Rust returns only escaped binary dynamics or nil for unchanged slots.
+fun; Rust returns only escaped binary dynamics or the Elixir `nil` atom for
+unchanged slots. The no-reply event result and nil change metadata use that
+same atom. Proper empty lists remain container values, including empty
+pushes and dynamic lists.
 
 ## Boundaries
 

@@ -254,7 +254,7 @@ fn handle_event<'call>(
     call.return_built(args, &[], |builder| {
         let reply = match reply {
             Some(reply) => pairs(builder, reply)?,
-            None => builder.nil()?,
+            None => builder.atom(atom("nil"))?,
         };
         let updates = fields(builder, updates)?;
         let pushes = pushes(builder, ctx.pushes)?;
@@ -336,7 +336,7 @@ fn render_dynamics<'call>(
             .into_iter()
             .map(|text| match text {
                 Some(text) => builder.binary(text.into_bytes()),
-                None => builder.nil(),
+                None => builder.atom(atom("nil")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let result = list(builder, values)?;

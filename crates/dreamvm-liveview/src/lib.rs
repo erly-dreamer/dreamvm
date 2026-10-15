@@ -202,7 +202,11 @@ impl<'call> Payload<'call> {
         self.args
             .with_term_ref(self.index, |map| {
                 map.with_atom_map_value(&atom("__changed__"), MAX_MAP_PAIRS, |changes| {
-                    if changes.is_nil() {
+                    if changes
+                        .as_atom()
+                        .map_err(|_| ViewError::ProjectionRefused)?
+                        .is_some_and(|value| value.as_str() == "nil")
+                    {
                         return Ok(true);
                     }
                     if !changes.is_map().map_err(|_| ViewError::ProjectionRefused)? {
