@@ -7,6 +7,7 @@
          roundtrip/1, run/0, held_callback/1,
          callback_boundary/1, stop_suspended/1, kill_suspended/1, prepare_close/1,
          run_boundary/0, run_stop/0, run_kill/0, run_close/0,
+         timeout_restart/1, run_timeout/0,
          init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start(_, _) -> supervisor:start_link({local, native_sys_supervisor}, ?MODULE, supervisor).
@@ -27,9 +28,13 @@ handle_call({push_call}, _, State) ->
     {reply, {self(), Next}, Next};
 handle_call({hold, Observer}, _, State) ->
     ok = held_callback(Observer),
-    {reply, {self(), State}, State}.
+    {reply, {self(), State}, State};
+handle_call({arm_timeout}, _, State) -> {reply, armed, State, 100}.
 handle_cast(cast, State) -> {noreply, State * 10 + 2}.
-handle_info(info, State) -> {noreply, State * 10 + 3}.
+handle_info(info, State) -> {noreply, State * 10 + 3};
+handle_info(timeout, State) ->
+    native_sys_timer ! {timer_fired, self()},
+    {noreply, State * 10 + 4}.
 
 held_callback(Observer) ->
     Observer ! {callback_entered, self()},
@@ -40,6 +45,7 @@ run_boundary() -> run_case(callback_boundary).
 run_stop() -> run_case(stop_suspended).
 run_kill() -> run_case(kill_suspended).
 run_close() -> run_case(prepare_close).
+run_timeout() -> run_case(timeout_restart).
 run_case(Function) ->
     {ok, _} = application:ensure_all_started(native_sys_probe),
     Pid = target(),
@@ -141,13 +147,40 @@ await_replacement(Old, Deadline) ->
             receive after 1 -> await_replacement(Old, Deadline) end
     end.
 
+timeout_restart(Pid) ->
+    true = register(native_sys_timer, self()),
+    Arm = gen_server:send_request(Pid, {arm_timeout}),
+    %% Both requests come from this sender; suspend is already queued when the
+    %% ordinary callback arms its relative receive timeout.
+    ok = sys:suspend(Pid, 2000),
+    {reply, armed} = gen_server:wait_response(Arm, 2000),
+    receive {timer_fired, Pid} -> error(timeout_while_suspended)
+    after 150 -> ok end,
+    0 = sys:get_state(Pid, 2000),
+    Started = erlang:monotonic_time(millisecond),
+    ok = sys:resume(Pid, 2000),
+    receive {timer_fired, Pid} -> ok
+    after 2000 -> error(timeout_not_restarted) end,
+    true = erlang:monotonic_time(millisecond) - Started >= 100,
+    {Pid, 4} = gen_server:call(Pid, {inspect}),
+    true = unregister(native_sys_timer),
+    {true, true, true}.
+
 status(Pid, Expected) ->
     Parent = whereis(native_sys_supervisor),
     true = is_pid(Parent),
     {dictionary, Dictionary = [_ | _]} = process_info(Pid, dictionary),
-    {status, Pid, {module, Module}, [Dictionary, Expected, Parent, Debug, _Formatted]} =
+    {status, Pid, {module, Module}, [Dictionary, Expected, Parent, Debug, Formatted]} =
         sys:get_status(Pid, 2000),
-    true = is_atom(Module),
-    true = is_list(Dictionary),
-    true = is_list(Debug),
+    State = sys:get_state(Pid, 2000),
+    case Module of
+        gen_server ->
+            [State] = [Value || {data, Data} <- Formatted, {"State", Value} <- Data];
+        dreamvm_native_service ->
+            case application:get_env(native_sys_probe, kind, typed) of
+                typed -> State = Formatted;
+                raw -> '$opaque' = Formatted
+            end
+    end,
+    [] = Debug,
     ok.

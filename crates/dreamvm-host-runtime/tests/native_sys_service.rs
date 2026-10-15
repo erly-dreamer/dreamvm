@@ -53,6 +53,12 @@ impl Request for PushCall {
 }
 #[derive(Decode, Encode)]
 #[term(tuple)]
+struct ArmTimeout;
+impl Request for ArmTimeout {
+    type Reply = Atom;
+}
+#[derive(Decode, Encode)]
+#[term(tuple)]
 struct Hold {
     observer: Atom,
 }
@@ -106,7 +112,7 @@ impl HandleCall<PushCall> for State {
     }
 }
 impl TypedGenServer for State {
-    type Calls = dreamvm_host_runtime::calls![Inspect, PushCall, Hold];
+    type Calls = dreamvm_host_runtime::calls![Inspect, PushCall, Hold, ArmTimeout];
     type Cast = Atom;
     type Info = Atom;
     fn handle_cast(&mut self, msg: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
@@ -114,9 +120,19 @@ impl TypedGenServer for State {
         self.trace = self.trace * 10 + 2;
         TypedAction::Continue
     }
-    fn handle_info(&mut self, msg: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        assert_eq!(msg.as_str(), "info");
-        self.trace = self.trace * 10 + 3;
+    fn handle_info(&mut self, msg: Atom, ctx: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        match msg.as_str() {
+            "info" => self.trace = self.trace * 10 + 3,
+            "timeout" => {
+                self.trace = self.trace * 10 + 4;
+                ctx.send(
+                    Atom::known("native_sys_timer"),
+                    (Atom::known("timer_fired"), ctx.self_pid().clone()),
+                )
+                .unwrap();
+            }
+            _ => panic!("defined ordinary info"),
+        }
         TypedAction::Continue
     }
     fn inspect_state(&self) -> Option<OwnedTerm> {
@@ -124,6 +140,18 @@ impl TypedGenServer for State {
     }
     fn terminate(self, _: OwnedTerm, _: &mut ServiceContext<'_>) {
         TERMINATES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl HandleCall<ArmTimeout> for State {
+    fn handle_call(
+        &mut self,
+        _: ArmTimeout,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::ReplyTimeout {
+            reply: Atom::known("armed"),
+            after: Duration::from_millis(100),
+        }
     }
 }
 
@@ -161,6 +189,9 @@ impl raw::GenServer for Raw {
                 call.reply(reply, state)
             });
         }
+        if tag.as_str() == "arm_timeout" {
+            return call.reply_timeout(Term::Atom(Atom::known("armed")), state, 100);
+        }
         match tag.as_str() {
             "inspect" => {}
             "push_call" => state.trace = state.trace * 10 + 1,
@@ -179,9 +210,22 @@ impl raw::GenServer for Raw {
         state.trace = state.trace * 10 + 2;
         raw::Action::Continue { state }
     }
-    fn handle_info(mut state: State, msg: Term, _: &mut raw::Context<'_>) -> raw::Action<State> {
-        assert_eq!(msg, Term::Atom(Atom::known("info")));
-        state.trace = state.trace * 10 + 3;
+    fn handle_info(mut state: State, msg: Term, ctx: &mut raw::Context<'_>) -> raw::Action<State> {
+        match &msg {
+            Term::Atom(tag) if tag.as_str() == "info" => state.trace = state.trace * 10 + 3,
+            Term::Atom(tag) if tag.as_str() == "timeout" => {
+                state.trace = state.trace * 10 + 4;
+                ctx.send(
+                    Term::Atom(Atom::known("native_sys_timer")),
+                    Term::Tuple(vec![
+                        Term::Atom(Atom::known("timer_fired")),
+                        Term::Pid(ctx.self_pid()),
+                    ]),
+                )
+                .unwrap();
+            }
+            _ => panic!("defined ordinary info"),
+        }
         raw::Action::Continue { state }
     }
     fn handle_sys(
@@ -253,6 +297,10 @@ fn kill_retires_a_suspended_raw_service_and_supervisor_replaces_it() {
 fn public_vm_stop_retires_a_suspended_typed_service() {
     probe(false, "prepare_close");
 }
+#[test]
+fn resume_restarts_the_full_relative_typed_receive_timeout() {
+    probe(false, "timeout_restart");
+}
 
 fn probe(raw: bool, function: &str) {
     let _guard = SERIAL
@@ -284,6 +332,7 @@ fn probe(raw: bool, function: &str) {
         "stop_suspended" => "run_stop",
         "kill_suspended" => "run_kill",
         "prepare_close" => "run_close",
+        "timeout_restart" => "run_timeout",
         _ => unreachable!(),
     };
     let oracle = std::process::Command::new("timeout")
@@ -331,12 +380,22 @@ fn probe(raw: bool, function: &str) {
             other => panic!("ordinary sys control: {other:?}"),
         });
     assert_eq!(result, (true, true, true));
-    if matches!(function, "roundtrip" | "callback_boundary") {
+    if matches!(
+        function,
+        "roundtrip" | "callback_boundary" | "timeout_restart"
+    ) {
         assert_eq!(
             vm.node()
                 .call_blocking(Atom::known("native_sys_policy"), Inspect, TIMEOUT)
                 .unwrap(),
-            (service, if function == "roundtrip" { 123 } else { 0 })
+            (
+                service,
+                match function {
+                    "roundtrip" => 123,
+                    "timeout_restart" => 4,
+                    _ => 0,
+                }
+            )
         );
     }
     let already_stopped = function == "stop_suspended";
@@ -367,7 +426,11 @@ fn probe(raw: bool, function: &str) {
     assert_eq!(TERMINATES.load(Ordering::SeqCst), 1);
     assert_eq!(
         DROPPED_TRACE.load(Ordering::SeqCst),
-        if function == "roundtrip" { 123 } else { 0 }
+        match function {
+            "roundtrip" => 123,
+            "timeout_restart" => 4,
+            _ => 0,
+        }
     );
     assert_eq!(
         HELD_DROPS.load(Ordering::SeqCst),
