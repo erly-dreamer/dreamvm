@@ -19103,3 +19103,7 @@ pub(crate) mod signal_perf;
 #[cfg(all(feature = "child-request-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
 #[path = "child_request_perf.rs"]
 pub(crate) mod child_request_perf;
+
+#[cfg(test)]
+#[path = "port_link_priority_tests.rs"]
+mod port_link_priority_tests;
