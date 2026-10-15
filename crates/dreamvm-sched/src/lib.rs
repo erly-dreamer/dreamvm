@@ -309,6 +309,19 @@ pub fn host_op_capture_benchmark() {
     process_kernel::host_op_capture_perf::run_from_env();
 }
 
+/// Run the private owning mailbox-await comparison.
+///
+/// # Panics
+/// Panics for invalid inputs or violated fixture, identity, or cleanup contracts.
+#[cfg(all(feature = "mailbox-await-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn mailbox_await_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("await timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::mailbox_await_perf::run_from_env();
+}
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

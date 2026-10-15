@@ -111266,6 +111266,15 @@ pub(crate) mod alias_lookup_perf;
 #[path = "process_kernel_host_op_capture_perf.rs"]
 pub(crate) mod host_op_capture_perf;
 
+#[cfg(all(
+    feature = "mailbox-await-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_mailbox_await_perf.rs"]
+pub(crate) mod mailbox_await_perf;
+
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel_ets_binding_tests.rs"]
 mod ets_binding_scope_tests;

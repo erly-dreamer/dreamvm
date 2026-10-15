@@ -1,6 +1,5 @@
 // Genuine bytecode admission and ordinary service for the owning await workload.
-// This source checkpoint is not wired into a benchmark until its boundaries
-// have been reviewed; no selected recipe or inbox authority is fabricated.
+// No selected recipe, inbox, cursor, or cleanup authority is fabricated.
 use super::*;
 use erly_etf::Term;
 use std::collections::HashMap;
@@ -335,4 +334,142 @@ impl Worker {
         self.token_receipts += usize::from(work == Work::Alias);
         nonmatches
     }
+}
+
+fn activate(scheduler: &mut crate::Scheduler, bytes: &[u8]) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+    let parsed = dreamvm_loader::parse_beam(bytes).unwrap();
+    let module = dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+    scheduler.activate_portable_module(Arc::new(module)).unwrap()
+}
+
+fn pin(cpu: usize) {
+    let mut mask = rustix::thread::CpuSet::new();
+    mask.set(cpu);
+    rustix::thread::sched_setaffinity(None, &mask).unwrap();
+    assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), mask);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Phase { Ready, Done, Failed }
+
+pub(crate) fn run_from_env() {
+    let read = |name: &str| std::env::var(name).unwrap();
+    let work = match read("DREAM_AWAIT_WORK").as_str() {
+        "empty" => Work::Empty,
+        "ordinary" => Work::Ordinary,
+        "alias" => Work::Alias,
+        "down" => Work::Down,
+        "nonmatch" => Work::Nonmatch,
+        "timedout" => Work::TimedOut,
+        "deadline-live" => Work::DeadlineLive,
+        "deadline-mismatch" => Work::DeadlineMismatch,
+        "deadline-retired" => Work::DeadlineRetired,
+        _ => panic!("unknown await workload"),
+    };
+    let total: usize = read("DREAM_AWAIT_TOTAL").parse().unwrap();
+    let nonmatches: usize = read("DREAM_AWAIT_NONMATCHES").parse().unwrap();
+    let cpus: Vec<usize> = read("DREAM_AWAIT_CPUS").split(',')
+        .map(|cpu| cpu.parse().unwrap()).collect();
+    assert!(matches!(cpus.len(), 1 | 4));
+    assert!(total > 0 && total <= 16_777_216 && total.is_multiple_of(cpus.len()));
+    assert!(matches!(nonmatches, 0 | 1 | 256));
+    assert_eq!(nonmatches > 0, matches!(work, Work::Nonmatch | Work::TimedOut));
+    assert!(work != Work::TimedOut || nonmatches == 256);
+    if cpus.len() == 4 {
+        assert!(work == Work::Ordinary || (work == Work::Nonmatch && nonmatches == 256));
+    }
+    let allowed = rustix::thread::sched_getaffinity(None).unwrap();
+    for (index, &cpu) in cpus.iter().enumerate() {
+        assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
+        assert!(!cpus[..index].contains(&cpu));
+    }
+    let helper = matches!(work, Work::Empty | Work::DeadlineLive | Work::DeadlineMismatch | Work::DeadlineRetired);
+    println!("ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper}",
+        cfg!(feature = "mailbox-await-borrowed-watch"));
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+    for bytes in [
+        include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice(),
+        include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam").as_slice(),
+        include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam").as_slice(),
+    ] { activate(&mut primary, bytes); }
+    let module = activate(&mut primary,
+        include_bytes!("../../dreamvm-test-fixtures/fixtures/dreamvm_native_get_state_mailbox.beam"));
+    let domain = primary.vm_identity_domain().clone();
+    let schedulers = crate::SchedulerSet::build(primary, cpus.len()).into_schedulers();
+    let (report, events) = std::sync::mpsc::channel();
+    let owners = cpus.len();
+    let digests = std::thread::scope(|scope| {
+        let mut commands = Vec::new();
+        let mut workers = Vec::new();
+        for (owner, (scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
+            let module = Arc::clone(&module);
+            let domain = domain.clone();
+            let report = report.clone();
+            let (send, command) = std::sync::mpsc::channel();
+            commands.push(send);
+            workers.push(scope.spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pin(cpu);
+                    let mut worker = Worker {
+                        scheduler, module, owner, completed: HashMap::new(), service_steps: 0,
+                        observed_caller: None, scanning_timeout_seen: false, expected_normal_exit: None,
+                        reply_receipts: 0, down_receipts: 0, timeout_receipts: 0, token_receipts: 0,
+                    };
+                    worker.scheduler.kernel.claim_resident_home().unwrap();
+                    assert!(worker.scheduler.vm_identity_domain().same_vm(&domain));
+                    report.send((Phase::Ready, owner)).unwrap();
+                    command.recv_timeout(DEADLINE).unwrap();
+                    let rounds = if helper { 1 } else { total / owners };
+                    let calls = if helper { total } else { 0 };
+                    let mut sources = 0;
+                    for round in 0..rounds {
+                        sources += worker.run_round(round, nonmatches, work, calls);
+                    }
+                    assert_eq!(sources, rounds * nonmatches);
+                    assert_eq!(worker.reply_receipts + worker.down_receipts + worker.timeout_receipts, rounds);
+                    assert_eq!(worker.down_receipts, if work == Work::Down { rounds } else { 0 });
+                    assert_eq!(worker.timeout_receipts, if work == Work::TimedOut { rounds } else { 0 });
+                    assert_eq!(worker.token_receipts, if work == Work::Alias { rounds } else { 0 });
+                    assert!(!worker.scheduler.kernel.has_beam_tasks());
+                    let result = format!("owner={owner} home={} awaits={rounds} helper_calls={calls} sources={sources} reply={} down={} busy={} live_token={} service_steps={} logical_slots={}",
+                        worker.scheduler.id.0, worker.reply_receipts, worker.down_receipts,
+                        worker.timeout_receipts, worker.token_receipts, worker.service_steps,
+                        worker.scheduler.logical_slot_clock);
+                    report.send((Phase::Done, owner)).unwrap();
+                    // Every genuine sibling stays alive until all other homes
+                    // have completed their normal target/caller retirement.
+                    command.recv_timeout(DEADLINE).unwrap();
+                    drop(worker);
+                    (if helper { calls } else { rounds }, result)
+                }));
+                match outcome {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        let _ = report.send((Phase::Failed, owner));
+                        std::panic::resume_unwind(panic)
+                    }
+                }
+            }));
+        }
+        for phase in [Phase::Ready, Phase::Done] {
+            let mut seen = vec![false; owners];
+            for _ in 0..owners {
+                let (observed, owner) = events.recv_timeout(DEADLINE).unwrap();
+                assert_eq!(observed, phase);
+                assert!(!seen[owner]);
+                seen[owner] = true;
+            }
+            for command in &commands { command.send(()).unwrap(); }
+        }
+        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+    });
+    let mut digest = 0;
+    for (count, receipt) in digests { digest += count; println!("{receipt}"); }
+    assert_eq!(digest, total);
+    println!("work={work:?} total={total} nonmatches={nonmatches} owners={owners} cpus={cpus:?}");
+    println!("work_digest={digest}");
 }

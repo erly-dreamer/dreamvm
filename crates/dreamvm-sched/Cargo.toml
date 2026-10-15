@@ -54,8 +54,12 @@ ets-binding-bench = ["beam"]
 
 # Owning-crate sender capture qualification; no facade forwarding.
 host-op-capture-bench = ["beam"]
+callback-ancestry-bench = ["beam"]
+callback-ancestry-walk = ["beam"]
+native-caller-reverse = ["beam"]
 # Private owning consumer of the process mailbox scan experiment.
 mailbox-await-borrowed-watch = ["beam", "dreamvm-process/mailbox-await-borrowed-watch"]
+mailbox-await-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
@@ -281,6 +285,11 @@ harness = false
 [[bench]]
 name = "host_op_capture"
 required-features = ["host-op-capture-bench"]
+harness = false
+
+[[bench]]
+name = "mailbox_await"
+required-features = ["mailbox-await-bench"]
 harness = false
 
 [[bench]]
