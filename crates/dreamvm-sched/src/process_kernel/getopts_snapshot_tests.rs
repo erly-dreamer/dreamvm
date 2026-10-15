@@ -143,10 +143,19 @@ fn actual_selected_getopts_query_retains_snapshot_across_direct_publication_refu
     // Reuse the exact canonical provider, cost, capabilities and implementation
     // metadata. The private test name bypasses loaded OTP wrapper dispatch;
     // this test qualifies the selected component, not that wrapper path.
-    bifs.extend_entries([dreamvm_bif_traits::BifRegistration {
-        module: "dream_inet_snapshot_native",
-        ..original
-    }]);
+    let open = *bifs
+        .entry(bifs.lookup("gen_udp", "open", 2).unwrap())
+        .unwrap();
+    bifs.extend_entries([
+        dreamvm_bif_traits::BifRegistration {
+            module: "dream_inet_snapshot_native",
+            ..original
+        },
+        dreamvm_bif_traits::BifRegistration {
+            module: "dream_inet_snapshot_native",
+            ..open
+        },
+    ]);
     bifs.extend_process_bif_resolver();
     let mut scheduler =
         crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();

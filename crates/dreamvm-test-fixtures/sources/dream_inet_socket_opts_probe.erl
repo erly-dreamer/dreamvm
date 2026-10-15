@@ -397,7 +397,8 @@ sibling_home(Parent) ->
 %% Private scheduler component-provider test; main/1 never calls this alias.
 %% The test directly retries the same selected Query after one refusal.
 snapshot_retry() ->
-    {ok, U} = gen_udp:open(0, [binary, {active, false}, {reuseaddr, false}]),
+    {ok, U} = dream_inet_snapshot_native:open(0,
+        [binary, {active, false}, {reuseaddr, false}]),
     {ok, [{reuseaddr, false}, {mode, binary}, {reuseaddr, false}]} =
         dream_inet_snapshot_native:getopts(U, [reuseaddr, mode, reuseaddr]),
     snapshot_retained.
