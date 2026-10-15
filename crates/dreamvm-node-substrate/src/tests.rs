@@ -1056,3 +1056,75 @@ fn rejected_effect_retains_its_move_only_source() {
         .expect_err("closed lane returns the original source");
     assert_eq!(wire(sub.materialize(source)), EtfTerm::Atom(atom("ok")));
 }
+
+#[test]
+fn timer_refusal_preserves_identity_and_payload_error_precedence_without_publication() {
+    use erly_node_substrate::TimerError;
+
+    let domain = VmIdentityDomain::new();
+    let lifetime = VmIdentityRuntimeOwner::new(domain.clone());
+    let valid = domain.mint_pid(1, 0).unwrap().to_erly();
+    let reference = domain.mint_ref([1, 0, 0]).unwrap().to_erly();
+    let foreign = ErlPid::new(atom("peer@timer.test"), 1, 0, 1);
+    let malformed = ErlPid::new(valid.node().clone(), 1 << 28, 0, valid.creation());
+    let (tx, rx) = mpsc::channel();
+    let sender = HostOpSender::without_wake_in_domain(tx, domain);
+    let mut substrate = DreamSubstrateTx::new(sender, Arc::new(PidGenerator::new()));
+
+    for invalid in [foreign, malformed] {
+        assert!(matches!(
+            substrate.start_timer(
+                invalid.clone(),
+                invalid.clone(),
+                1,
+                EtfTerm::Tuple(vec![]),
+                true
+            ),
+            Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner))
+        ));
+        assert!(matches!(
+            substrate.start_timer(
+                valid.clone(),
+                invalid.clone(),
+                1,
+                EtfTerm::Tuple(vec![]),
+                true
+            ),
+            Err(TimerError::Substrate(
+                SubstrateError::InvalidTimerDestination
+            ))
+        ));
+        assert!(matches!(
+            substrate.cancel_timer(invalid, &reference),
+            Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner))
+        ));
+    }
+    assert!(matches!(
+        substrate.start_timer(
+            valid.clone(),
+            valid.clone(),
+            1,
+            EtfTerm::Tuple(vec![]),
+            true
+        ),
+        Err(TimerError::Unsupported)
+    ));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    drop(lifetime);
+    assert!(matches!(
+        substrate.start_timer(
+            valid.clone(),
+            valid.clone(),
+            1,
+            EtfTerm::Tuple(vec![]),
+            true
+        ),
+        Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner))
+    ));
+    assert!(matches!(
+        substrate.cancel_timer(valid, &reference),
+        Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner))
+    ));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
