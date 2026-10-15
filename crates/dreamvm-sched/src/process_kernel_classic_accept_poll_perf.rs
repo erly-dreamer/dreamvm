@@ -602,7 +602,7 @@ pub(crate) fn run_from_env() {
         let mut commands = Vec::new();
         let mut workers = Vec::new();
         for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
-            let (send, receive) = mpsc::channel();
+            let (send, receive) = mpsc::channel::<bool>();
             commands.push(send);
             let report = report.clone();
             let live = Arc::clone(&live);
