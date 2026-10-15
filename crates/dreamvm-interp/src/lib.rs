@@ -29757,14 +29757,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if cursor.remaining != 0 && !page.stopped {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let tid = page.table.continuation_tid();
-        let tid_payload = tid.payload();
-        let terminal = Atom::known("$end_of_table");
         let progress = (|| {
             // Every result role is pushed in scan order. The last extra role,
             // when present, is the exact last key rather than a table snapshot.
             if page.overflow_count == 0 && page.exhausted && page.chunked {
                 if *next == 0 {
+                    let terminal = Atom::known("$end_of_table");
                     let progress = session.apply_bounded(
                         dreamvm_term::SelectedTermBuildStep::Atom(&terminal),
                         budget,
@@ -29792,6 +29790,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Ok((None, 1));
             }
             let offset = *next - count;
+            let terminal;
+            let tid;
+            let tid_payload;
             let step = if offset == 0 {
                 if !page.chunked {
                     session.apply_existing_source_root(count)?;
@@ -29805,7 +29806,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 None
             } else if page.exhausted {
                 match offset {
-                    2 => Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal)),
+                    2 => {
+                        terminal = Atom::known("$end_of_table");
+                        Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal))
+                    }
                     3 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
                     _ => None,
                 }
@@ -29815,10 +29819,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .as_ref()
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 match offset {
-                    2 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
-                        reference: tid.identity(),
-                        payload: &tid_payload,
-                    }),
+                    2 => {
+                        tid = page.table.continuation_tid();
+                        tid_payload = tid.payload();
+                        Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                            reference: tid.identity(),
+                            payload: &tid_payload,
+                        })
+                    }
                     3 => {
                         session.apply_existing_source_root(count)?;
                         *next += 1;
@@ -29928,12 +29936,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !page.hash || (cursor.remaining != 0 && !page.stopped) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let tid = page.table.continuation_tid();
-        let tid_payload = tid.payload();
-        let terminal = Atom::known("$end_of_table");
         let progress = (|| {
             if page.chunked && page.exhausted && count == 0 {
                 if *next == 0 {
+                    let terminal = Atom::known("$end_of_table");
                     return Ok(
                         match session.apply_bounded(
                             dreamvm_term::SelectedTermBuildStep::Atom(&terminal),
@@ -29957,6 +29963,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Ok((None, 1));
             }
             let offset = *next - page_count;
+            let terminal;
+            let tid;
+            let tid_payload;
             let step = if offset == 0 {
                 if !page.chunked {
                     session.apply_existing_source_root(count)?;
@@ -29970,7 +29979,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 None
             } else if page.exhausted {
                 match offset {
-                    2 => Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal)),
+                    2 => {
+                        terminal = Atom::known("$end_of_table");
+                        Some(dreamvm_term::SelectedTermBuildStep::Atom(&terminal))
+                    }
                     3 => Some(dreamvm_term::SelectedTermBuildStep::Tuple(2)),
                     _ => None,
                 }
@@ -29980,10 +29992,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .as_ref()
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 match offset {
-                    2 => Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
-                        reference: tid.identity(),
-                        payload: &tid_payload,
-                    }),
+                    2 => {
+                        tid = page.table.continuation_tid();
+                        tid_payload = tid.payload();
+                        Some(dreamvm_term::SelectedTermBuildStep::MagicReference {
+                            reference: tid.identity(),
+                            payload: &tid_payload,
+                        })
+                    }
                     3 => Some(dreamvm_term::SelectedTermBuildStep::Small(
                         if page.slot == 16 {
                             -1
