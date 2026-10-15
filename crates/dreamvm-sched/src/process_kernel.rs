@@ -28414,6 +28414,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     port,
                     home,
                     request: None,
+                    link_trace: None,
                     demonitor_ack: None,
                     bang: Some(crate::port_home_operation::PortHomeBangCaller {
                         request: Some(request),
@@ -37867,7 +37868,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }));
                 let data = match decoded {
                     Ok(Ok(data)) => data,
-                    Ok(Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup)) => {
+                    Ok(Err(
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup,
+                    )) => {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     }
                     Ok(Err(ResidentPortCallError::SystemLimit)) => {
@@ -38070,9 +38075,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }));
                 match decode {
                     Ok(Ok(decoded)) => Ok(decoded),
-                    Ok(Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup)) => {
-                        Err(ResidentStatelessBifFailure::Dispatch)
-                    }
+                    Ok(Err(
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup,
+                    )) => Err(ResidentStatelessBifFailure::Dispatch),
                     Ok(Err(ResidentPortCallError::SystemLimit)) => {
                         Err(ResidentStatelessBifFailure::TerminalInstall)
                     }
@@ -49656,6 +49663,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             let failure = match &completion.result {
                 ResultSource::Call(Err(error)) => Some(match error {
+                    dreamvm_port::ResidentPortCallError::NoProc => {
+                        dreamvm_bif_traits::ExceptionSpec::ErrorName("noproc")
+                    }
                     dreamvm_port::ResidentPortCallError::Badarg => {
                         dreamvm_bif_traits::ExceptionSpec::Badarg
                     }
@@ -50515,7 +50525,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             None => match &recipe {
-                ResidentPortCallRecipe::Unlink { port }
+                ResidentPortCallRecipe::Link { port }
+                | ResidentPortCallRecipe::Unlink { port }
                 | ResidentPortCallRecipe::Exit { port, .. } => Some(port.clone()),
                 ResidentPortCallRecipe::Demonitor { reference, .. } => self
                     .process()
@@ -50564,6 +50575,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             });
         }
         let source_argument = match &recipe {
+            ResidentPortCallRecipe::Link { .. } => Some(0),
             ResidentPortCallRecipe::BoundCommand { data_argument, .. } => Some(*data_argument),
             ResidentPortCallRecipe::SetData {
                 source_argument, ..
@@ -50643,6 +50655,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
+        let link_trace = if matches!(&recipe, ResidentPortCallRecipe::Link { .. }) {
+            let source = task
+                .interp
+                .take_direct_port_source(pending_request.as_ref())?
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let observer = self.process().pid.clone();
+            let routes = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .selected_proc_routes(&observer)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            Some(
+                prepare_selected_rootless_trace_with_modules(
+                    self.context.state,
+                    Some(port_table),
+                    Some(&observer),
+                    &routes,
+                    |_, route| {
+                        dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+                            observer.clone(),
+                            dreamvm_process::inbox::ResidentRelationshipTraceOperation::Link,
+                            dreamvm_process::inbox::ResidentRelationshipTraceTarget::Owned(
+                                source.clone(),
+                            ),
+                            dreamvm_trace::message::snapshot_timestamp(
+                                dreamvm_trace::flags::ts_type(route.flags),
+                            ),
+                        )
+                    },
+                    self.tracer_scheduler_id,
+                    self.host_op_router.map(|router| router.senders.as_slice()),
+                )
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            )
+        } else {
+            None
+        };
         if let Some((port, home)) = original_home {
             use dreamvm_node_substrate::selected_port_home::{
                 SelectedPortHomeCall, SelectedPortHomeRequest,
@@ -50727,6 +50777,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ResidentPortCallRecipe::Demonitor { reference, options } => {
                     SelectedPortHomeCall::Demonitor { reference, options }
                 }
+                ResidentPortCallRecipe::Link { .. } => {
+                    SelectedPortHomeCall::Call(ResidentPortCall::Link { port: port.clone() })
+                }
                 ResidentPortCallRecipe::Unlink { .. } => {
                     SelectedPortHomeCall::Call(ResidentPortCall::Unlink { port: port.clone() })
                 }
@@ -50766,6 +50819,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     home,
                     request: Some(request),
                     demonitor_ack,
+                    link_trace,
                     bang: None,
                     phase: crate::port_home_operation::PortHomePhase::Admission(source),
                 },
@@ -50835,9 +50889,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentPortCallRecipe::Ready(call) if matches!(&call, ResidentPortCall::Ports) => {
                 dreamvm_port::invoke_resident_port_call(call, port_table, handle).map_err(
                     |error| match error {
-                        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
-                            ResidentStatelessBifFailure::Dispatch
-                        }
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup => ResidentStatelessBifFailure::Dispatch,
                         ResidentPortCallError::SystemLimit => {
                             ResidentStatelessBifFailure::TerminalInstall
                         }
@@ -51506,7 +51560,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_port::decode_owned_port_command_policy,
                 )? {
                     Ok(policy) => policy,
-                    Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup) => {
+                    Err(
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup,
+                    ) => {
                         return self.finish_running_selected_port_error(
                             task,
                             heap_scope,
@@ -51591,7 +51649,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_port::decode_owned_port_iodata,
                 )? {
                     Ok(data) => data,
-                    Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup) => {
+                    Err(
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup,
+                    ) => {
                         return self.finish_running_selected_port_error(
                             task,
                             heap_scope,
@@ -51943,6 +52005,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             port,
                             home,
                             request: Some(request),
+                            link_trace: None,
                             demonitor_ack: None,
                             bang: None,
                             phase: crate::port_home_operation::PortHomePhase::Admission(source),
@@ -52491,9 +52554,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         handle,
                     )
                     .map_err(|error| match error {
-                        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
-                            ResidentStatelessBifFailure::Dispatch
-                        }
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup => ResidentStatelessBifFailure::Dispatch,
                         ResidentPortCallError::SystemLimit => {
                             ResidentStatelessBifFailure::TerminalInstall
                         }
@@ -52519,7 +52582,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     handle,
                 ) {
                     Ok(plan) => plan,
-                    Err(ResidentPortCallError::Badarg) => {
+                    Err(ResidentPortCallError::NoProc | ResidentPortCallError::Badarg) => {
                         // OTP port_get_data raises badarg for a closed Port;
                         // inet_db:lookup_socket catches that original exception.
                         let prepared = (|| {
@@ -87884,6 +87947,7 @@ impl ProcessKernel {
     pub(crate) fn advance_selected_port_home(
         &mut self,
         pid: &DreamPid,
+        port_table: &mut dreamvm_port::PortTable,
     ) -> Option<std::thread::Result<bool>> {
         use crate::port_home_operation::PortHomePhase as Phase;
         use crate::task::PendingResidentMaterialization as Purpose;
@@ -87929,6 +87993,30 @@ impl ProcessKernel {
             let mut first = Some(incident);
             retain_first_panic(pending.retire_after_lease(), &mut first);
             return Some(Err(first.expect("original trace incident is retained")));
+        }
+        if let Some(trace) = &mut pending.link_trace {
+            let progress = self.advance_rootless_trace_postlease(port_table, trace);
+            let complete = match progress {
+                Err(()) => false,
+                Ok((_, Ok(()))) => true,
+                Ok((_, Err(incident))) => {
+                    let mut first = Some(incident);
+                    retain_first_panic(pending.retire_after_lease(), &mut first);
+                    return Some(Err(first.expect("original link trace incident")));
+                }
+            };
+            if !complete {
+                self.with_beam_task_mut(pid, |task| {
+                    task.pending_resident_materialization
+                        .set(Some(Purpose::PortHome(pending)))
+                });
+                return Some(Ok(true));
+            }
+            if let Some(trace) = pending.link_trace.take() {
+                if let Err(incident) = trace.retire() {
+                    return Some(Err(incident));
+                }
+            }
         }
         let home = pending.home;
         let phase = std::mem::replace(&mut pending.phase, Phase::Running);
@@ -102811,6 +102899,7 @@ mod tests {
                                         resume_ip: ip,
                                     }),
                                     phase: crate::port_home_operation::PortHomePhase::Withdrawn,
+                                    link_trace: None,
                                     demonitor_ack: None,
                                 },
                             ),

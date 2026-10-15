@@ -54,7 +54,10 @@ PID link cohort. Birth seeds its admitted owner endpoint. Prepared port_connect
 adds the new endpoint without removing old links; bang connect changes only
 the controlling owner. Caller-qualified unlink removes its exact endpoint.
 Each prepared link reserves capacity in the original row, with source-preserving
-rollback. Process-info links read this same graph across scheduler homes.
+rollback. Selected `link/1` uses that reservation without changing the
+controlling owner. Its Home callback admits a newly inserted endpoint's
+`getting_linked` event before committing the original graph; repeated links
+retain the caller event without duplicating the endpoint. Process-info links read this same graph across scheduler homes.
 Prepared close captures the original link cohort before destructive mutation.
 The scheduler admits every linked exit route before close and publishes the
 complete fanout through existing resident exit tokens. Classic retarget joins

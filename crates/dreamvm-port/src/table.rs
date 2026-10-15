@@ -1216,6 +1216,29 @@ enum PreparedPortOpenSlot {
     Tracer { tracer: IpTracerPort, name: String },
 }
 
+/// An original Live-row link reservation held through trace admission.
+#[doc(hidden)]
+#[must_use = "a prepared link must commit or release its reservation"]
+pub struct PreparedPortLink<'table> {
+    table: &'table mut PortTable,
+    link: crate::port_id::PreparedSelectedPortLink,
+    inserts: bool,
+}
+impl PreparedPortLink<'_> {
+    /// Borrow the original Home table for trace admission.
+    pub fn table_for_traces(&mut self) -> &mut PortTable {
+        self.table
+    }
+    /// Repeated links do not produce another target event.
+    pub fn inserts_link(&self) -> bool {
+        self.inserts
+    }
+    /// Install the reserved endpoint after all fallible preparation.
+    pub fn commit(self) {
+        self.link.commit();
+    }
+}
+
 /// Allocation-complete selected owner-link removal.
 #[doc(hidden)]
 #[must_use = "a prepared port unlink must commit or release its table borrow"]
@@ -8060,6 +8083,30 @@ impl PortTable {
             self.id_gen.unlink_selected_port(id, &owner);
         }
         Ok(())
+    }
+
+    /// Reserve one endpoint in the original Live row without changing ownership.
+    ///
+    /// A missing local Port returns `None`; identity and storage refusals remain
+    /// distinct and leave the original graph untouched.
+    #[doc(hidden)]
+    pub fn prepare_port_link(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+    ) -> Result<Option<PreparedPortLink<'_>>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        self.require_local_pid(caller)?;
+        if !self.port_exists(id) {
+            return Ok(None);
+        }
+        let inserts = !self.id_gen.selected_port_linked_to(id, caller);
+        let link = self.id_gen.prepare_selected_port_link(id, port, caller)?;
+        Ok(Some(PreparedPortLink {
+            table: self,
+            link,
+            inserts,
+        }))
     }
 
     /// Reserve an exact selected owner-link removal before terminal

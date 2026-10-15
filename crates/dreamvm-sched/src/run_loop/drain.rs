@@ -6524,6 +6524,43 @@ impl Scheduler {
                 |_| unreachable!("an observed Home result has no deferred effect"),
             )))
         };
+        if matches!(&call, Call::Call(ResidentPortCall::Link { .. })) {
+            let mut prepared = match self.io.port_table.prepare_port_link(port, actor) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return Ok((ResultSource::Call(Err(Error::NoProc)), None, None)),
+                Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
+                Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
+            };
+            let vm = Arc::clone(&self.env.vm_registries);
+            let sessions = vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut trace = if prepared.inserts_link() {
+                match self.kernel.prepare_port_process_trace(
+                    prepared.table_for_traces(), &sessions, port,
+                    &Atom::known("getting_linked"), actor, self.id.0,
+                ) {
+                    Ok(trace) => Some(trace),
+                    Err(source) => {
+                        drop(sessions); drop(prepared);
+                        if let Some(source) = source {
+                            if let Err(incident) = source.retire() { crate::host_attachment::retire_panic_contained(incident); }
+                        }
+                        return Err(call);
+                    }
+                }
+            } else { None };
+            prepared.commit();
+            drop(sessions);
+            let mut incident = None;
+            if let Some(trace) = &mut trace { if trace.is_builtin() {
+                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                })).and_then(|result| result), &mut incident);
+            }}
+            if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
+                retain_first_panic(trace.take().expect("one builtin link event").retire(), &mut incident);
+            }
+            return Ok((terminal(Plan::Bool(true)), incident, trace));
+        }
         if matches!(&call, Call::Call(ResidentPortCall::Unlink { .. })) {
             let mut prepared = match self.io.port_table.prepare_port_unlink(port, actor) {
                 Ok(prepared) => prepared,
@@ -7373,6 +7410,7 @@ impl Scheduler {
             | SelectedPortHomeCall::Call(
                 dreamvm_port::ResidentPortCall::Info { .. }
                 | dreamvm_port::ResidentPortCall::GetData { .. }
+                | dreamvm_port::ResidentPortCall::Link { .. }
                 | dreamvm_port::ResidentPortCall::Unlink { .. },
             )) => {
                 match self.settle_original_home_port_observation(&port, completion.pid(), call) {

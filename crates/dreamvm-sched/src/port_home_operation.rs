@@ -39,6 +39,7 @@ pub(crate) struct PendingResidentPortHome {
     pub(crate) bang: Option<PortHomeBangCaller>,
     pub(crate) phase: PortHomePhase,
     pub(crate) demonitor_ack: Option<PortHomeDemonitorQualifier>,
+    pub(crate) link_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
 }
 
 impl PendingResidentPortHome {
@@ -119,6 +120,9 @@ impl PendingResidentPortHome {
                 )));
             }
         }
+        if let Some(trace) = self.link_trace.take() {
+            retire!(trace.retire());
+        }
         first.map_or(Ok(()), Err)
     }
 }
@@ -136,6 +140,7 @@ pub(crate) struct PendingResidentPortHomeFlight {
     bang: Option<PortHomeBangCallerFlight>,
     phase: PortHomePhase,
     demonitor_ack: Option<PortHomeDemonitorQualifier>,
+    link_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
 }
 impl PendingResidentPortHome {
     pub(crate) fn into_owner_transfer(
@@ -150,6 +155,7 @@ impl PendingResidentPortHome {
             bang,
             phase,
             demonitor_ack,
+            link_trace,
         } = self;
         let request =
             request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
@@ -170,6 +176,7 @@ impl PendingResidentPortHome {
             bang,
             phase,
             demonitor_ack,
+            link_trace,
         }
     }
 }
@@ -185,6 +192,7 @@ impl PendingResidentPortHomeFlight {
             bang,
             phase,
             demonitor_ack,
+            link_trace,
         } = self;
         let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
         let bang = bang.map(|flight| PortHomeBangCaller {
@@ -203,6 +211,7 @@ impl PendingResidentPortHomeFlight {
             bang,
             phase,
             demonitor_ack,
+            link_trace,
         }
     }
 }

@@ -6988,3 +6988,13 @@ processes domain, while existing_processes leaves them intact. Normal issuer
 signals wait behind Exclusive; terminal VM takeover revokes every later commit
 before the original input retires. This does not activate Port-domain enable or
 legacy all-domain enable.
+
+### Port links
+
+Selected `link(Port)` retains its authored caller trace prefix in the original
+Port Home purpose before enqueue. The target Home reserves the same canonical
+Live-row endpoint and its newly inserted `getting_linked` trace together.
+Completion follows existing accepted trace receipts and the original caller
+generation; cancellation retires only unaccepted sources. Connected ownership
+is independent of the link cohort, including after an unlinked owner exits.
+This boundary concerns `link/1`, not the priority option of `link/2`.

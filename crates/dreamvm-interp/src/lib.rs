@@ -9098,6 +9098,10 @@ pub enum ResidentPortCallRecipe {
         target: ResidentPortTarget,
         source_argument: usize,
     },
+    /// `link(Port)`, retaining the original identity through Home admission.
+    Link {
+        port: dreamvm_term::Port,
+    },
     /// `unlink(Port)`, carrying only the validated port identity.
     Unlink {
         port: dreamvm_term::Port,
@@ -72667,7 +72671,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erlang"
             || !matches!(
                 (func_name, arity),
-                ("unlink", 1) | ("exit", 2) | ("exit_signal", 2)
+                ("link", 1) | ("unlink", 1) | ("exit", 2) | ("exit_signal", 2)
             )
         {
             return None;
@@ -72683,14 +72687,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The Port Home owns only this VM's current local identities.
             // External exit targets retain the selected exit producer's OTP
             // stale-local no-op and foreign-port badarg classification.
-            if func_name != "unlink"
+            if !matches!(func_name, "link" | "unlink")
                 && port
                     .local_parts(process_context.services.identity_domain())
                     .is_none()
             {
                 return None;
             }
-            Some(if func_name == "unlink" {
+            Some(if func_name == "link" {
+                ResidentPortCallRecipe::Link { port }
+            } else if func_name == "unlink" {
                 ResidentPortCallRecipe::Unlink { port }
             } else {
                 ResidentPortCallRecipe::Exit {

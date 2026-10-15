@@ -327,6 +327,7 @@ pub enum ResidentPortControlError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum ResidentPortCallError {
+    NoProc,
     Badarg,
     Notsup,
     SystemLimit,
@@ -1184,7 +1185,9 @@ pub fn decode_owned_port_open(
 
     let map_decode = |error: ResidentPortCallError, invalid| match error {
         ResidentPortCallError::SystemLimit => ResidentPortOpenError::SystemLimit,
-        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => invalid,
+        ResidentPortCallError::NoProc
+        | ResidentPortCallError::Badarg
+        | ResidentPortCallError::Notsup => invalid,
     };
     // OTP parses every setting before it inspects PortName. A malformed
     // option therefore returns badopt even when the name is also invalid.
@@ -1588,6 +1591,9 @@ pub enum ResidentPortCall {
         reference: Ref,
         options: ResidentPortDemonitorOptions,
     },
+    Link {
+        port: Port,
+    },
     Unlink {
         port: Port,
     },
@@ -1663,6 +1669,9 @@ pub enum ResidentPortEffectPlan {
     Demonitor {
         reference: Ref,
         options: ResidentPortDemonitorOptions,
+    },
+    Link {
+        port: Port,
     },
     Unlink {
         port: Port,
@@ -1809,6 +1818,9 @@ pub fn invoke_resident_port_call(
                 ResidentPortEffectPlan::Demonitor { reference, options },
             ))
         }
+        ResidentPortCall::Link { port } => Ok(ResidentPortSettlementPlan::Effect(
+            ResidentPortEffectPlan::Link { port },
+        )),
         ResidentPortCall::Unlink { port } => Ok(ResidentPortSettlementPlan::Effect(
             ResidentPortEffectPlan::Unlink { port },
         )),

@@ -147,7 +147,7 @@ pub use table::{
     PreparedClassicAsyncAcceptWork, PreparedClassicPortAdmission, PreparedInetPortActivity,
     PreparedInetPortControl, PreparedOwnedPortCommand, PreparedPortCommand, PreparedPortConnect,
     PreparedPortConnectedDelivery, PreparedPortDataSet, PreparedPortDemonitor,
-    PreparedPortInfoActivity, PreparedPortMonitor, PreparedPortMonitorNoproc,
+    PreparedPortInfoActivity, PreparedPortLink, PreparedPortMonitor, PreparedPortMonitorNoproc,
     PreparedPortOpenCommit, PreparedPortOpenIdentity, PreparedPortRamCallback,
     PreparedPortRamCommand, PreparedPortTracerCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
     PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, PreparedTracerPortControl,

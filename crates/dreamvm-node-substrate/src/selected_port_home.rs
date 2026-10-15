@@ -353,6 +353,7 @@ impl SelectedPortHomeCall {
                 | ResidentPortCall::GetData { port: original }
                 | ResidentPortCall::SetData { port: original, .. }
                 | ResidentPortCall::Monitor { port: original, .. }
+                | ResidentPortCall::Link { port: original }
                 | ResidentPortCall::Unlink { port: original }
                 | ResidentPortCall::Exit { port: original, .. } => original == port,
                 // Birth and process-owned demonitor have their own original

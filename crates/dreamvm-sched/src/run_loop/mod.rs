@@ -11562,7 +11562,7 @@ impl Scheduler {
                             self.apply_original_home_port_request(source);
                             Some(Ok(false))
                         } else {
-                            self.kernel.advance_selected_port_home(&pid)
+                            self.kernel.advance_selected_port_home(&pid, &mut self.io.port_table)
                         };
                         (pid, progress)
                     }

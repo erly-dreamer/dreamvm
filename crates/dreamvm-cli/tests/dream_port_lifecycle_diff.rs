@@ -1119,9 +1119,10 @@ fn port_link_cohort_and_unlinked_owner_match_otp() {
         &otp_root,
         "port-link-cohort",
         r#"#!/usr/bin/env escript
-%%! -noshell
+%%! +S 2:2 -noshell
 main(_) ->
     process_flag(trap_exit, true),
+    process_flag(scheduler, 1),
     io:format("cohort=~p~n", [result(fun cohort/0)]),
     io:format("orphan=~p~n", [result(fun orphan/0)]).
 result(F) -> try F() catch Class:Reason -> {Class, Reason} end.
@@ -1133,13 +1134,18 @@ cohort() ->
     {links, []} = erlang:port_info(P, links),
     true = link(P),
     true = link(P),
+    {links, OwnLinks} = process_info(self(), links),
+    true = lists:member(P, OwnLinks),
     Parent = self(),
-    {Peer, PeerRef} = spawn_monitor(fun() ->
+    {Peer, PeerRef} = spawn_opt(fun() ->
         process_flag(trap_exit, true),
+        2 = erlang:system_info(scheduler_id),
         true = link(P),
+        {links, PeerLinks} = process_info(self(), links),
+        true = lists:member(P, PeerLinks),
         Parent ! {linked, self()},
         receive {'EXIT', P, {port_failure, 17}} -> Parent ! {fanout, self()} end
-    end),
+    end, [monitor, {scheduler, 2}]),
     receive {linked, Peer} -> ok after 2000 -> error(link_timeout) end,
     {links, Links} = erlang:port_info(P, links),
     true = lists:sort(Links) =:= lists:sort([self(), Peer]),
@@ -1149,11 +1155,12 @@ cohort() ->
     receive {'DOWN', PeerRef, process, Peer, normal} -> ok after 2000 -> error(peer_timeout) end,
     undefined = erlang:port_info(P),
     Q = open(),
-    {Other, OtherRef} = spawn_monitor(fun() ->
+    {Other, OtherRef} = spawn_opt(fun() ->
+        1 = erlang:system_info(scheduler_id),
         true = link(Q),
         Parent ! {linked, self()},
         receive fail -> exit(linked_process_failed) end
-    end),
+    end, [monitor, {scheduler, 1}]),
     receive {linked, Other} -> ok after 2000 -> error(reverse_link_timeout) end,
     PortRef = monitor(port, Q),
     Other ! fail,
