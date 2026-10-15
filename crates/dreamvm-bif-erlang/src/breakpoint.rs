@@ -67,11 +67,12 @@ pub fn is_interpreted(module: &Atom) -> bool {
     if !any_breakpoint_active() {
         return false;
     }
-    let vm = current_or_fallback();
-    vm.breakpoints
-        .read()
-        .expect("breakpoint registry poisoned")
-        .contains(module)
+    with_current_or_fallback(|vm| {
+        vm.breakpoints
+            .read()
+            .expect("breakpoint registry poisoned")
+            .contains(module)
+    })
 }
 
 /// Mark `module` interpreted (its calls reroute). Returns `true` if this was a

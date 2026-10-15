@@ -158,11 +158,12 @@ pub fn whereis() -> Option<Pid> {
 /// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
 /// prior holder of the read or write lock panicked while holding it.
 pub fn registered() -> Option<(Pid, u32)> {
-    let vm = current_or_fallback();
-    vm.debugger
-        .read()
-        .expect("debugger registry poisoned")
-        .clone()
+    with_current_or_fallback(|vm| {
+        vm.debugger
+            .read()
+            .expect("debugger registry poisoned")
+            .clone()
+    })
 }
 
 /// True when at least one line breakpoint is installed.
@@ -189,11 +190,12 @@ pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
     if !any_line_breakpoint() {
         return false;
     }
-    let vm = current_or_fallback();
-    vm.line_breakpoints
-        .read()
-        .expect("debugger registry poisoned")
-        .contains(&(module.clone(), line))
+    with_current_or_fallback(|vm| {
+        vm.line_breakpoints
+            .read()
+            .expect("debugger registry poisoned")
+            .contains(&(module.clone(), line))
+    })
 }
 
 /// Scoped capacity admission for one qualified line-breakpoint mutation.
