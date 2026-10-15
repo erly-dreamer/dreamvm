@@ -3686,13 +3686,6 @@ impl Scheduler {
     /// it does not unwind through the scheduler thread. Reap requests cancel a
     /// pending fiber bootstrap before terminating the unclaimed child.
     pub(super) fn drain_spawn_child_requests(&mut self) {
-        // Collect first in the default profile: a factory takes
-        // `&mut Scheduler`, so the kernel must release its receiver borrow
-        // before the factory runs.
-
-        #[cfg(not(feature = "child-request-lazy-sender"))]
-        let cleanup = self.kernel.spawn_child_sender();
-        #[cfg(feature = "child-request-lazy-sender")]
         let cleanup = std::cell::OnceCell::new();
         loop {
             // A selected source close may install the bounded off-VM build
@@ -3706,7 +3699,6 @@ impl Scheduler {
             else {
                 break;
             };
-            #[cfg(feature = "child-request-lazy-sender")]
             let cleanup = cleanup.get_or_init(|| self.kernel.spawn_child_sender());
             match req.into_kind() {
                 crate::spawn_child::SpawnChildRequestKind::BeamBirthRelease {
