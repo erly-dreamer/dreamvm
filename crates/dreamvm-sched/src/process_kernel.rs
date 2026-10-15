@@ -5032,6 +5032,25 @@ fn prepare_selected_process_display_plan(
     .map_err(|_| ())
 }
 
+#[cfg(feature = "process-info-selected-fields")]
+fn selected_process_info_fields(
+    parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
+) -> dreamvm_process::SelectedProcessInfoFields {
+    let mut fields = dreamvm_process::SelectedProcessInfoFields::default();
+    for key in &parsed.keys {
+        let dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) = key else { continue };
+        match name.as_str() {
+            "links" => fields.links = true,
+            "monitors" => fields.monitors = true,
+            "monitored_by" => fields.monitored_by = true,
+            "suspending" => fields.suspending = true,
+            "last_calls" => fields.last_calls = true,
+            _ => {},
+        }
+    }
+    fields
+}
+
 #[cfg(feature = "beam")]
 #[allow(
     clippy::too_many_arguments,
@@ -38234,9 +38253,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .interp
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+        #[cfg(not(feature = "process-info-selected-fields"))]
         let mut process_snapshot = self
             .process()
             .selected_process_info_snapshot_at(heap_scope.observation(), &observed_status);
+        #[cfg(feature = "process-info-selected-fields")]
+        let mut process_snapshot = self.process().selected_process_info_snapshot_fields_at(
+            heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+        );
         // OTP adds the running slice to the stored tally for process_info.
         // The scheduler still folds that same receipt once at slot completion.
         process_snapshot.reductions = process_snapshot
@@ -93692,9 +93716,14 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    #[cfg(not(feature = "process-info-selected-fields"))]
                     let mut snapshot = process.selected_process_info_snapshot_at(
                         heap_scope.observation(),
                         &observed_status,
+                    );
+                    #[cfg(feature = "process-info-selected-fields")]
+                    let mut snapshot = process.selected_process_info_snapshot_fields_at(
+                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
                     append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -94006,9 +94035,14 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    #[cfg(not(feature = "process-info-selected-fields"))]
                     let mut snapshot = process.selected_process_info_snapshot_at(
                         heap_scope.observation(),
                         &observed_status,
+                    );
+                    #[cfg(feature = "process-info-selected-fields")]
+                    let mut snapshot = process.selected_process_info_snapshot_fields_at(
+                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
                     append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -94293,12 +94327,17 @@ impl ProcessKernel {
                         .interp
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    #[cfg(not(feature = "process-info-selected-fields"))]
                     let mut snapshot = resident
                         .process()
                         .selected_process_info_snapshot_at(
                             heap_scope.observation(),
                             &observed_status,
                         );
+                    #[cfg(feature = "process-info-selected-fields")]
+                    let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
+                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+                    );
                     append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     // A published direct-entry task can be inspected before its

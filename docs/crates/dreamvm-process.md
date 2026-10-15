@@ -248,6 +248,14 @@ The word-free probe retains the exact row snapshot, bounded State comparison
 and document continuation, and completed callback output. These owners stay
 with the request through storage refusal and retire before its acknowledgement.
 
+The hidden selective process-info observation captures the same scalar state
+and request-position lifecycle as the complete snapshot. Its caller supplies
+only requested collection fields; process and Port monitor arrays share the
+`monitors` field. Omitted collections are empty without changing relationships,
+root inventory or reply authority. The original complete observation remains
+unchanged for the scheduler's private, default-off consumer comparison. No
+selection is retained in a Process or snapshot holder.
+
 ## Purpose
 
 `dreamvm-process` owns DREAM's process lifecycle state and the operations that

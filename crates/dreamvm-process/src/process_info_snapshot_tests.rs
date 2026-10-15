@@ -1,0 +1,82 @@
+//! Collection selection under the original immutable Process observation.
+use super::*;
+
+#[test]
+fn requested_snapshot_collections_preserve_order_status_and_live_relationships() {
+    let domain = VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let mut admission = Process::new_in_term_domain(domain.clone(), pid.clone(), SpawnOpts::default(), &lease).unwrap();
+    let heap = admission.heap.observation();
+    let process = admission.process_mut();
+    process.status = ProcessStatus::Running;
+    process.reductions = 137;
+    process.flags.save_calls_depth = Some(8);
+    let earlier = domain.mint_pid(3, 0).unwrap();
+    let later = domain.mint_pid(2, 1).unwrap();
+    let port = domain.mint_port(7).unwrap();
+    let name = AtomIndex::pack(erly_symbols::Atom::known("snapshot_name"), 0, 0);
+    let module = AtomIndex::pack(erly_symbols::Atom::known("snapshot_module"), 0, 0);
+    let function = AtomIndex::pack(erly_symbols::Atom::known("snapshot_function"), 0, 0);
+    let rare = process.rare_mut();
+    rare.links.insert(later.clone());
+    rare.links.insert(earlier.clone());
+    rare.monitors_out.insert(domain.mint_ref([11, 0, 0]).unwrap(), OutgoingMonitorTarget::Name {
+        name: name.clone(), node: name.clone(), resolved_local_pid: Some(earlier.clone()),
+    });
+    rare.monitors_out.insert(domain.mint_ref([12, 0, 0]).unwrap(), OutgoingMonitorTarget::TimeOffset);
+    rare.port_monitors_out.insert(domain.mint_ref([13, 0, 0]).unwrap(), PortMonitorOut {
+        home: 2, port: port.clone(), name: Some(name.clone()),
+    });
+    rare.monitors_in.insert(domain.mint_ref([14, 0, 0]).unwrap(), later.clone());
+    rare.suspending.insert(earlier.clone(), 2);
+    rare.suspending.insert(later.clone(), 3);
+    rare.active_suspends.insert(earlier.clone());
+    rare.last_calls.push_back((module.clone(), function.clone(), 1));
+    rare.last_calls.push_back((module, function, 2));
+    let observed = ProcessStatus::Waiting;
+    let full = process.selected_process_info_snapshot_at(heap, &observed);
+    assert_eq!(full.status, SelectedProcessInfoStatus::Waiting);
+    assert_eq!(full.monitors.len(), 2);
+    assert_eq!(full.port_monitors.len(), 1);
+    assert_eq!(full.monitored_by, [later.clone()]);
+    let linked = full.links.iter().map(|link| match link {
+        SelectedProcessInfoLink::Pid(pid) => pid.clone(),
+        SelectedProcessInfoLink::Port(_) => panic!("Port links are appended by their scheduler owner"),
+    }).collect::<Vec<_>>();
+    assert_eq!(linked, [earlier.clone(), later.clone()]);
+    assert!(full.suspending.contains(&(earlier, 2, 0)));
+    assert!(full.suspending.contains(&(later, 0, 3)));
+    assert_eq!(full.last_calls.iter().map(|call| call.2).collect::<Vec<_>>(), [1, 2]);
+
+    for fields in [
+        SelectedProcessInfoFields::default(),
+        SelectedProcessInfoFields { links: true, ..Default::default() },
+        SelectedProcessInfoFields { monitors: true, ..Default::default() },
+        SelectedProcessInfoFields { monitored_by: true, ..Default::default() },
+        SelectedProcessInfoFields { suspending: true, ..Default::default() },
+        SelectedProcessInfoFields { last_calls: true, ..Default::default() },
+        SelectedProcessInfoFields { links: true, monitors: true, monitored_by: true, suspending: true, last_calls: true },
+    ] {
+        let selected = process.selected_process_info_snapshot_fields_at(heap, &observed, fields);
+        assert_eq!(selected.pid, pid);
+        assert_eq!(selected.status, full.status, "saved request-position status wins over current Running");
+        assert_eq!(selected.reductions, 137);
+        assert_eq!(selected.heap_size, full.heap_size);
+        assert_eq!(selected.total_heap_size, full.total_heap_size);
+        assert_eq!(selected.memory_bytes, full.memory_bytes);
+        let links = selected.links.iter().map(|link| match link {
+            SelectedProcessInfoLink::Pid(pid) => pid.clone(),
+            SelectedProcessInfoLink::Port(_) => panic!("no Port owner consulted"),
+        }).collect::<Vec<_>>();
+        assert_eq!(links.as_slice(), if fields.links { linked.as_slice() } else { &[] });
+        assert_eq!(selected.monitors.as_slice(), if fields.monitors { full.monitors.as_slice() } else { &[] });
+        assert_eq!(selected.port_monitors.as_slice(), if fields.monitors { full.port_monitors.as_slice() } else { &[] });
+        assert_eq!(selected.monitored_by.as_slice(), if fields.monitored_by { full.monitored_by.as_slice() } else { &[] });
+        assert_eq!(selected.suspending.as_slice(), if fields.suspending { full.suspending.as_slice() } else { &[] });
+        assert_eq!(selected.last_calls.as_slice(), if fields.last_calls { full.last_calls.as_slice() } else { &[] });
+        assert!(matches!(process.status, ProcessStatus::Running));
+        assert_eq!(process.rare_opt().unwrap().links.len(), 2, "immutable observation leaves the real relationships intact");
+    }
+}

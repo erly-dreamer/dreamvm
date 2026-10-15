@@ -1,5 +1,18 @@
 # dreamvm-sched
 
+The private direct `process-info-selected-fields` comparator derives five
+collection fields from already parsed introspection keys only in its candidate
+callers. Running and parked BEAM, taskless and RustHost target observations use
+the same request-position lifecycle. Default and explicit key lists select
+only their requested collections; `monitors` includes process and Port rows.
+Backtrace and process-display requests select none of these collections, and
+trace-info keeps its earlier dedicated return. The original default call sites
+perform no field-selection work. Scalar state, sensitivity, execution and heap
+snapshots, message/sequence pins, port-link appending, ordered signal barrier,
+result allocation and retry semantics remain with their original owners. This
+unselected policy requires normal-library measurement including full-request
+controls; it adds no retained holder or process layout.
+
 A remote `process_flag/3` request changes save-calls state only under the
 original target signal owner. That owner reserves the replacement history
 before committing the depth and prepares the previous-depth reply before

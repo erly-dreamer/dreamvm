@@ -1412,6 +1412,21 @@ pub struct SelectedProcessInfoSnapshot {
     pub gc_info: GcInfoSnapshot,
 }
 
+/// Requested owned collections in a selected process-info snapshot.
+///
+/// Scalar fields are always captured. An unrequested collection is empty;
+/// `monitors` includes both process and Port monitor targets. The caller derives
+/// these fields from its already validated request keys before this observation.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct SelectedProcessInfoFields {
+    pub links: bool,
+    pub monitors: bool,
+    pub monitored_by: bool,
+    pub suspending: bool,
+    pub last_calls: bool,
+}
+
 /// Target-local selected sequential-trace snapshot with one pinned label.
 
 #[derive(Clone, Debug)]
@@ -5230,6 +5245,91 @@ impl Process {
                 .unwrap_or_default(),
             save_calls_enabled: self.flags.save_calls_depth.is_some(),
             last_calls: rare
+                .map(|rare| rare.last_calls.iter().cloned().collect())
+                .unwrap_or_default(),
+            group_leader: self.group_leader.clone(),
+            trace_flags: self.flags.trace_flags,
+            min_bin_vheap_current: heap.bin_vheap_size,
+            message_queue_data_off_heap: self.flags.message_queue_data_off_heap,
+            parent: self.parent.clone(),
+            async_dist: self.flags.async_dist,
+            gc_info: GcInfoSnapshot::from_gc(heap),
+        }
+    }
+
+    /// Capture scalar state and only the requested owned collections.
+    ///
+    /// This immutable observation uses the same request-position lifecycle and
+    /// heap observation as the full snapshot. Omitted collections are empty;
+    /// no relationship, root, status, or reduction state is changed.
+    #[doc(hidden)]
+    pub fn selected_process_info_snapshot_fields_at(
+        &self,
+        heap: dreamvm_gc::ProcessHeapObservation,
+        observed_status: &ProcessStatus,
+        fields: SelectedProcessInfoFields,
+    ) -> SelectedProcessInfoSnapshot {
+        let rare = self.rare_opt();
+        let status = SelectedProcessInfoStatus::from_process_status(observed_status);
+        SelectedProcessInfoSnapshot {
+            pid: self.pid.clone(),
+            sensitive: self.flags.sensitive,
+            links: rare.filter(|_| fields.links)
+                .map(|rare| {
+                    rare.links
+                        .sorted_values()
+                        .into_iter()
+                        .map(SelectedProcessInfoLink::Pid)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            monitors: rare.filter(|_| fields.monitors)
+                .map(|rare| rare.monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            port_monitors: rare.filter(|_| fields.monitors)
+                .map(|rare| rare.port_monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            suspending: rare.filter(|_| fields.suspending)
+                .map(|rare| {
+                    rare.suspending
+                        .iter()
+                        .map(|(pid, count)| {
+                            if rare.active_suspends.contains(pid) {
+                                (pid.clone(), *count, 0)
+                            } else {
+                                (pid.clone(), 0, *count)
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            priority: self.flags.priority,
+            trap_exit: self.flags.trap_exit,
+            status,
+            message_queue_len: self.inbox.message_len(),
+            heap_size: heap.young_limit,
+            total_heap_size: heap.young_limit.saturating_add(heap.old_limit),
+            reductions: self.reductions,
+            memory_bytes: heap
+                .young_limit
+                .saturating_add(heap.old_limit)
+                .saturating_mul(core::mem::size_of::<usize>())
+                .saturating_add(self.inbox.message_len().saturating_mul(8)),
+            minor_gcs: heap.minor_gcs,
+            fullsweep_after: heap.max_minor_gcs,
+            min_heap_size: self.flags.min_heap_size,
+            min_bin_vheap_size: heap.min_bin_vheap_size,
+            max_heap_size: self.flags.max_heap_size,
+            max_heap_size_kill: self.flags.max_heap_size_kill,
+            max_heap_size_error_logger: self.flags.max_heap_size_error_logger,
+            max_heap_size_include_shared_binaries: self.flags.max_heap_size_include_shared_binaries,
+            error_handler: self.flags.error_handler.clone(),
+            initial_call: self.initial_call.clone(),
+            monitored_by: rare.filter(|_| fields.monitored_by)
+                .map(|rare| rare.monitors_in.values().cloned().collect())
+                .unwrap_or_default(),
+            save_calls_enabled: self.flags.save_calls_depth.is_some(),
+            last_calls: rare.filter(|_| fields.last_calls)
                 .map(|rare| rare.last_calls.iter().cloned().collect())
                 .unwrap_or_default(),
             group_leader: self.group_leader.clone(),
@@ -10611,6 +10711,10 @@ impl ProcessOwnerTransfer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "process_info_snapshot_tests.rs"]
+mod process_info_snapshot_tests;
 
 #[cfg(test)]
 mod migration_tests {

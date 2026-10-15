@@ -303,7 +303,7 @@ pub use process::{
     SelectedMailboxAwaitAdmissionTransfer, SelectedMailboxAwaitCleanup,
     SelectedMailboxAwaitCleanupSnapshot, SelectedMailboxAwaitPhase,
     SelectedMailboxAwaitResumeEvent, SelectedProcessInfoLink, SelectedProcessInfoSnapshot,
-    SelectedProcessInfoStatus,
+    SelectedProcessInfoStatus, SelectedProcessInfoFields,
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
