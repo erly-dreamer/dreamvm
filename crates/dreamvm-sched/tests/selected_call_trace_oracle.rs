@@ -1209,3 +1209,12 @@ fn long_reverse_preserves_the_otp_wrapper_nested_call_trace() {
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("reverse_wrapper"), expected);
 }
+
+#[test]
+fn suffix_preserves_the_otp_wrapper_nested_nthtail_trace() {
+    let expected = "selected_suffix_wrapper_trace";
+    let otp = run_pinned_otp("suffix_wrapper")
+        .expect("pinned OTP is required for the suffix wrapper trace oracle");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("suffix_wrapper"), expected);
+}

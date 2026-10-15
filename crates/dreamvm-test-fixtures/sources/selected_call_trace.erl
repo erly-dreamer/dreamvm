@@ -7,6 +7,8 @@
 -compile({no_inline, [return_to_unmarked_leaf/0]}).
 -export([
     run/0,
+    suffix_wrapper/0,
+    suffix_wrapper_worker/1,
     reverse_wrapper/0,
     reverse_wrapper_worker/1,
     return_to/0,
@@ -745,4 +747,35 @@ reverse_wrapper_worker(Parent) ->
     [d, c, b, a] = lists:reverse([a, b, c, d]),
     once = get(reverse_wrapper_body),
     Parent ! {self(), reversed_once},
+    receive stop -> ok end.
+
+%% The real suffix/2 wrapper selects the tail through lists:nthtail/2.
+suffix_wrapper() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, suffix_wrapper_worker, [Parent]),
+    1 = erlang:trace_pattern({lists, suffix, 2}, true, [local]),
+    1 = erlang:trace_pattern({lists, nthtail, 2}, true, [local]),
+    1 = erlang:trace(Worker, true, [call, arity, return_to, {tracer, Tracer}]),
+    Worker ! go,
+    receive {Worker, suffix_once} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    [
+        {trace, Worker, call, {lists, suffix, 2}},
+        {trace, Worker, call, {lists, nthtail, 2}},
+        {trace, Worker, return_to, {lists, suffix, 2}},
+        {trace, Worker, return_to, {?MODULE, suffix_wrapper_worker, 1}}
+    ] = Messages,
+    Worker ! stop,
+    Tracer ! stop,
+    selected_suffix_wrapper_trace.
+
+suffix_wrapper_worker(Parent) ->
+    receive go -> ok end,
+    undefined = put(suffix_wrapper_body, once),
+    true = lists:suffix([c, d], [a, b, c, d]),
+    once = get(suffix_wrapper_body),
+    Parent ! {self(), suffix_once},
     receive stop -> ok end.
