@@ -106,7 +106,7 @@ their A/A CPU median changes were −4.121%, +0.450% and +1.285%. Whole wall
 ranges are also disjoint for these rows (−93.517%, −99.224% and −48.684%).
 Other CPU and wall ranges overlap, including the adverse 1/4 control; its
 CPU A/A change was +1.559%, and wall A/A was −13.195%. The 0/1 wall increase
-of 2.600% also overlaps, against A/A +5.600%.
+of about 2.6% also overlaps, against A/A +5.602%.
 
 The accepted trade is 16/4 cycles: 91.283 → 92.134 million, +0.932%, with all
 seven pairs adverse but overlapping ranges (90.147–92.107 versus
