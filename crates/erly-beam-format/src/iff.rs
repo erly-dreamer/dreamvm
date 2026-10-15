@@ -18,6 +18,7 @@ use md5::{Digest, Md5};
 
 use crate::chunk::{
     decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_litt, decode_loct,
+    validate_executable_index_table,
 };
 use crate::error::{BeamError, EncodeError};
 use erly_etf::Term;
@@ -292,6 +293,14 @@ impl<'a> ParsedBeam<'a> {
             {
                 return Err(BeamError::MandatoryChunkMissing { id: *required });
             }
+        }
+        for (id, imports) in [(b"ImpT", true), (b"ExpT", false)] {
+            let data = chunks
+                .iter()
+                .find(|chunk| &chunk.id == id)
+                .expect("required selected table")
+                .data;
+            validate_executable_index_table(data, atoms.len(), imports)?;
         }
         Ok(Self {
             chunks,

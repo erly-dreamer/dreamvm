@@ -203,6 +203,45 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
     Ok(out)
 }
 
+/// Validate the executable table in place, keeping only its lookup bound.
+/// ERTS ignores trailing bytes after the declared entries and incompatible
+/// versions. The tooling decoder above retains its exhaustion contract.
+pub(crate) fn validate_executable_type_table(
+    raw: Option<&[u8]>,
+) -> Result<Option<u32>, DisasmError> {
+    let bad = |what| DisasmError::MalformedTypeChunk { what };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() < 4 {
+        return Err(bad("version shorter than 4 bytes"));
+    }
+    let version = u32::from_be_bytes(raw[..4].try_into().expect("version word"));
+    if !matches!(version, 3 | 4) {
+        return Ok(None);
+    }
+    if raw.len() < 8 {
+        return Err(bad("header shorter than 8 bytes"));
+    }
+    let count = u32::from_be_bytes(raw[4..8].try_into().expect("count word"));
+    if count == 0 || count > i32::MAX as u32 || count as usize > raw[8..].len() / 2 {
+        return Err(bad("declared type count exceeds remaining chunk bytes"));
+    }
+    let mut cursor = TypeCursor {
+        bytes: &raw[8..],
+        pos: 0,
+        version,
+    };
+    let first = cursor.decode_entry()?;
+    if !first_entry_is_any_sentinel(version, std::slice::from_ref(&first)) {
+        return Err(bad("first type table entry is not the any-type sentinel"));
+    }
+    for _ in 1..count {
+        cursor.decode_entry()?;
+    }
+    Ok(Some(count))
+}
+
 /// The BEAM `Type` chunk's format version, or `None` when the module carries no
 /// `Type` chunk. Reads the chunk's 4-byte version header, the same word
 /// [`decode_type_table`] validates against `VERSION_26 | VERSION_27 |

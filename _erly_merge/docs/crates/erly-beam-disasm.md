@@ -543,3 +543,18 @@ indices is not a disassembly -- resolution is the product, and it needs
 the sibling chunks. This keeps the crate at layer 3 (over
 `erly-beam-format`) and matches `beam_disasm:file/1`'s whole-file
 shape.
+
+### Executable structural validation
+
+`validate_executable_structure(&ParsedBeam, &[Term])` validates the selected
+Code header, FunT, Type and DbgB structure without decoding Code instructions
+or interpreting compile metadata. The caller lends the already decoded literal
+table from the same selected module. This serves ERTS module-digest queries,
+whose admission precedes instruction validation and metadata ETF decoding.
+
+DbgB version 1 is a bounded traversal of the existing compact operand reader.
+It validates the original call-2 entry grammar, frame boundaries, ordered
+variable and call records, declared counts and referenced atoms and literals.
+It does not construct a debugger AST or retain a second metadata authority.
+Other DbgB versions are ignored after their version word, as in ERTS.
+Tooling continues to preserve DbgB as opaque bytes.

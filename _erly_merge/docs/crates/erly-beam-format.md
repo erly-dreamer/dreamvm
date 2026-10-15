@@ -604,3 +604,11 @@ used in tests are reused from `erly-symbols` where they fit and
 supplemented with new compiled-on-pinned-toolchain BEAMs where
 the existing set does not exercise a needed shape (notably the
 OTP-27/OTP-28 `LitT` compression boundary).
+
+### Executable index-table structure
+
+Executable admission validates import and export wire indices without resolving
+atom index zero into a symbol. The index must fit the selected atom table;
+arities are bounded by ERTS's argument limit and export labels are nonnegative.
+This shares the existing index-table reader and does not change tooling table
+resolution, which still requires a real name atom.

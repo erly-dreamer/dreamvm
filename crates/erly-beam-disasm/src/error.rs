@@ -163,6 +163,11 @@ pub enum DisasmError {
         /// Human-readable description of the layout fault.
         what: &'static str,
     },
+    /// An executable DbgB chunk violates its versioned record grammar.
+    MalformedDebugChunk {
+        /// Description of the rejected record or operand.
+        what: &'static str,
+    },
     /// The `Type` chunk was present with a version this decoder does
     /// not understand.
     UnsupportedTypeChunkVersion {
@@ -287,6 +292,7 @@ impl fmt::Display for DisasmError {
             DisasmError::TypeIndexOutOfRange { index } => {
                 write!(f, "type index {index} out of range")
             }
+            DisasmError::MalformedDebugChunk { what } => write!(f, "malformed DbgB chunk: {what}"),
             DisasmError::MalformedFunT { what } => write!(f, "malformed FunT chunk: {what}"),
             DisasmError::UnsupportedTypeChunkVersion { version } => {
                 write!(f, "unsupported Type chunk version {version}")

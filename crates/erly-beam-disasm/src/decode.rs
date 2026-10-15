@@ -167,19 +167,7 @@ fn disassemble_inner(
     // Bytes 0..4 SubSize, 12..16 NumLabels, 16..20 NumFunctions are
     // skipped exactly as beam_disasm_code does (it binds them with `_`).
     let stream_start = if tables.is_some() {
-        let declared = be_u32(code, 0);
-        let end = usize::try_from(declared)
-            .ok()
-            .and_then(|size| size.checked_add(4));
-        match end {
-            Some(end) if declared >= 16 && declared <= i32::MAX as u32 && end <= code.len() => end,
-            _ => {
-                return Err(DisasmError::InvalidCodeHeaderSize {
-                    declared,
-                    available: code.len(),
-                });
-            }
-        }
+        crate::structure::executable_code_header(code)?.0
     } else {
         20
     };

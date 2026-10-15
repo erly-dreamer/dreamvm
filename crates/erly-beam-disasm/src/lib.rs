@@ -106,6 +106,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod structure;
+pub use structure::validate_executable_structure;
+
 mod decode;
 mod error;
 mod opcodes;

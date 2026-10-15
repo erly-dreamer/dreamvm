@@ -258,6 +258,27 @@ fn read_index_table(
     Ok((count, entries))
 }
 
+/// Validate ERTS's wire index-table constraints without resolving atom zero.
+pub(crate) fn validate_executable_index_table(
+    data: &[u8],
+    atoms: usize,
+    imports: bool,
+) -> Result<(), BeamError> {
+    let (_, entries) = read_index_table(data)?;
+    for (first, second, third) in entries {
+        let atom_ok = |index: u32| index as usize <= atoms;
+        let valid = if imports {
+            atom_ok(first) && atom_ok(second) && third <= 255
+        } else {
+            atom_ok(first) && second <= 255 && third <= i32::MAX as u32
+        };
+        if !valid {
+            return Err(BeamError::IndexTableMalformed);
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a 1-based atom index against the pre-decoded atom table.
 ///
 /// Returns a reference rather than a clone; call sites that store the
@@ -932,5 +953,28 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
             backend: backend_atom.clone(),
             data: data_term.clone(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod executable_index_tests {
+    use super::*;
+
+    #[test]
+    fn raw_indices_allow_zero_without_fabricating_names() {
+        let table = |values: [u32; 3]| {
+            [1_u32]
+                .into_iter()
+                .chain(values)
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>()
+        };
+        validate_executable_index_table(&table([0, 0, 255]), 1, true).expect("raw sentinels");
+        assert!(decode_impt(&table([0, 0, 255]), &[Atom::known("module")]).is_err());
+        assert!(validate_executable_index_table(&table([0, 0, 256]), 1, true).is_err());
+        assert!(validate_executable_index_table(&table([2, 0, 0]), 1, true).is_err());
+        validate_executable_index_table(&table([0, 255, 0]), 1, false)
+            .expect("zero label and atom");
+        assert!(validate_executable_index_table(&table([0, 255, u32::MAX]), 1, false).is_err());
     }
 }

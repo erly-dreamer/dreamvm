@@ -207,6 +207,19 @@ pub(crate) struct Cursor<'a> {
     types: TypeTable<'a>,
 }
 
+/// A borrowed executable debug operand. Lists expose their count so the
+/// record validator consumes each operand once without constructing an AST.
+#[derive(Clone, Copy)]
+pub(crate) enum DebugOperand<'a> {
+    U(u64),
+    Integer,
+    Atom(Option<&'a Atom>),
+    Register,
+    Literal { binary: bool },
+    List(u64),
+    Other,
+}
+
 impl<'a> Cursor<'a> {
     pub(crate) fn new(
         bytes: &'a [u8],
@@ -272,6 +285,157 @@ impl<'a> Cursor<'a> {
                 self.tag_to_operand(tag, raw, start)
             }
         }
+    }
+
+    /// Read one ERTS debug argument using the same compact integer reader.
+    /// `labels` and `types` belong to the already validated selected module.
+    pub(crate) fn decode_debug_operand(
+        &mut self,
+        labels: u32,
+        types: Option<u32>,
+    ) -> Result<DebugOperand<'a>, DisasmError> {
+        let bad = || DisasmError::MalformedDebugChunk {
+            what: "invalid compact debug operand",
+        };
+        let start = self.pos;
+        let byte = self.next_byte()?;
+        let tag = byte & 7;
+        if tag != 7 {
+            let raw = self.decode_int(tag, byte, start)?;
+            if tag == 1 {
+                let small = match raw {
+                    IntValue::Small(_) => true,
+                    IntValue::Wide { bytes, negative } if bytes.len() <= 8 => {
+                        let mut value = if negative { -1_i64 } else { 0 };
+                        for b in bytes {
+                            value = value.wrapping_shl(8) | i64::from(*b);
+                        }
+                        (-(1_i64 << 59)..(1_i64 << 59)).contains(&value)
+                    }
+                    _ => false,
+                };
+                if !small && let IntValue::Wide { bytes, negative } = raw {
+                    // marshal_integer rejects a nonnormalized magnitude. For
+                    // negatives, inspect the two leading magnitude bytes after
+                    // two's-complement negation without allocating a bignum.
+                    let mut carry = u16::from(negative);
+                    let mut leading = [0_u8; 2];
+                    for byte in bytes.iter().rev() {
+                        let value = if negative {
+                            u16::from(!byte) + carry
+                        } else {
+                            u16::from(*byte)
+                        };
+                        carry = value >> 8;
+                        leading = [leading[1], value as u8];
+                    }
+                    if leading == [0, 0] {
+                        return Err(bad());
+                    }
+                }
+                return Ok(if small {
+                    DebugOperand::Integer
+                } else {
+                    DebugOperand::Literal { binary: false }
+                });
+            }
+            // ERTS keeps overflowing noninteger operands as TAG_o. They may
+            // occur in an ignored record, but cannot satisfy a known role.
+            let value = match raw.into_u64("debug operand", start) {
+                Ok(value) if value <= i64::MAX as u64 => value,
+                _ => return Ok(DebugOperand::Other),
+            };
+            return match tag {
+                0 => Ok(DebugOperand::U(value)),
+                2 if value == 0 => Ok(DebugOperand::Atom(None)),
+                2 => self
+                    .atoms
+                    .get(value as usize - 1)
+                    .map(|atom| DebugOperand::Atom(Some(atom)))
+                    .ok_or_else(bad),
+                3 | 4 if value < 1024 => Ok(DebugOperand::Register),
+                5 if value == 0 || value < u64::from(labels) => Ok(DebugOperand::Other),
+                _ => Err(bad()),
+            };
+        }
+        let sub = self
+            .decode_int(tag, byte, start)?
+            .into_u64("debug extended tag", start)?;
+        match sub {
+            1 => Ok(DebugOperand::List(
+                self.decode_debug_u("debug argument count")?,
+            )),
+            2 => {
+                let register = self.decode_debug_u("debug floating register")?;
+                if register >= 1024 {
+                    return Err(bad());
+                }
+                Ok(DebugOperand::Other)
+            }
+            3 => {
+                let count = self.decode_debug_u("debug allocation count")?;
+                if count > 3 {
+                    return Err(bad());
+                }
+                let mut words = 0_u64;
+                for _ in 0..count {
+                    let kind = self.decode_debug_u("debug allocation kind")?;
+                    let number = self.decode_debug_u("debug allocation size")?;
+                    // OTP's allocation-list fields have signed 32-bit bounds.
+                    if kind > 2 || number > i32::MAX as u64 / 3 {
+                        return Err(bad());
+                    }
+                    let factor = match kind {
+                        0 => 1,
+                        _ => 2,
+                    };
+                    words = words
+                        .checked_add(number * factor)
+                        .filter(|sum| *sum <= i32::MAX as u64)
+                        .ok_or_else(bad)?;
+                }
+                Ok(DebugOperand::U(words))
+            }
+            4 => {
+                let index = self.decode_debug_u("debug literal index")?;
+                let literal = self
+                    .literals
+                    .get(usize::try_from(index).map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+                Ok(DebugOperand::Literal {
+                    binary: matches!(literal, Term::Binary(_))
+                        || matches!(literal, Term::BitBinary(bits) if bits.bits_in_last_byte() == 8),
+                })
+            }
+            5 => {
+                let register = self.next_byte()?;
+                let tag = register & 7;
+                if !matches!(tag, 3 | 4) {
+                    return Err(bad());
+                }
+                let register = self
+                    .decode_int(tag, register, start)?
+                    .into_u64("debug typed register", start)?;
+                let index = self.decode_debug_u("debug type index")?;
+                if register > i64::MAX as u64
+                    || types.is_some_and(|count| index >= u64::from(count))
+                {
+                    return Err(bad());
+                }
+                Ok(DebugOperand::Register)
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    fn decode_debug_u(&mut self, position: &'static str) -> Result<u64, DisasmError> {
+        let value = self.decode_nested_u(position)?;
+        if value > i64::MAX as u64 {
+            return Err(DisasmError::MalformedDebugChunk {
+                what: "overflowing unsigned operand",
+            });
+        }
+        Ok(value)
     }
 
     /// Convert a decoded `(tag, magnitude)` into the typed operand.
@@ -486,6 +650,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// An intermediate integer magnitude that may exceed the inline range.
+#[derive(Clone, Copy)]
 enum IntValue<'a> {
     Small(u64),
     Wide { bytes: &'a [u8], negative: bool },

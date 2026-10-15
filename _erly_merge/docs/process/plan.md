@@ -44,8 +44,12 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No erly implementation slice is active. The parent PM owns the
-next Audrey finding and the DREAM-side OTP-parity queue.
+The parent PM's isolated executable BEAM consumer is adding structural
+validation for module-digest queries. Keep tooling parsing and disassembly
+unchanged; validate selected raw index tables, headers and DbgB through existing
+readers without constructing an executable module or debugger metadata owner.
+Owning tests and real DREAM/OTP query controls qualify the boundary before
+shared dependency selection. The shared selected checkout remains unchanged.
 
 ## Up next
 

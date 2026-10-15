@@ -443,3 +443,62 @@ fn executable_ignored_types_do_not_relax_other_table_references() {
         );
     }
 }
+
+fn executable_structure(bytes: &[u8]) -> Result<(), erly_beam_disasm::DisasmError> {
+    let beam = ParsedBeam::parse_executable(bytes).expect("executable chunk index");
+    let literals = beam
+        .literals()
+        .transpose()
+        .expect("fixture literals")
+        .unwrap_or_default();
+    erly_beam_disasm::validate_executable_structure(&beam, &literals)
+}
+
+#[test]
+fn executable_structure_does_not_decode_instructions_or_compile_metadata() {
+    let beam = ParsedBeam::parse(CORPUS_CORE).expect("compiler module");
+    let mut code = beam.chunk(b"Code").expect("Code").data.to_vec();
+    code[20] = 0;
+    let bytes = with_named_chunk_payload(CORPUS_CORE, b"Code", &code);
+    let bytes = with_named_chunk_payload(&bytes, b"CInf", &[131]);
+    executable_structure(&bytes).expect("structure precedes instruction and ETF admission");
+    assert!(disassemble(&ParsedBeam::parse(&bytes).expect("tooling index")).is_err());
+}
+
+#[test]
+fn executable_debug_records_preserve_unknown_entries_and_validate_known_roles() {
+    // Real compiler siblings; only the debug record payload is constructed to
+    // pin role invariants that ordinary compiler output cannot violate.
+    let with_debug = |payload: &[u8]| {
+        let mut chunks = ParsedBeam::parse(CORPUS_CORE)
+            .expect("compiler chunks")
+            .to_chunks();
+        chunks.push(erly_beam_format::Chunk {
+            id: *b"DbgB",
+            data: payload.to_vec(),
+        });
+        erly_beam_format::encode_chunks(&chunks).expect("debug mutation")
+    };
+    let payload = |tail: &[u8]| {
+        let mut bytes: Vec<u8> = [1_u32, 1, 2]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        bytes.extend_from_slice(&[4, 0, 0]); // frame of size zero
+        bytes.extend_from_slice(tail);
+        bytes
+    };
+    // Unknown kind3 consumes its declared arguments but gives them no roles.
+    let unknown = payload(&[4, 0x30, 0x17, 0x20, 0x02, 0x10]);
+    executable_structure(&with_debug(&unknown))
+        .expect("unknown records are ignored after compact operand validation");
+    // Kind1 has the same pair, but nil is not an integer/binary variable name.
+    let invalid = payload(&[4, 0x10, 0x17, 0x20, 0x02, 0x10]);
+    assert!(matches!(
+        executable_structure(&with_debug(&invalid)),
+        Err(erly_beam_disasm::DisasmError::MalformedDebugChunk { .. })
+    ));
+    // A literal index must exist even in an otherwise ignored record.
+    let invalid = payload(&[4, 0x30, 0x17, 0x20, 0x47, 0xF8, 0xFF, 0x10]);
+    assert!(executable_structure(&with_debug(&invalid)).is_err());
+}
