@@ -645,9 +645,11 @@ impl PrimBufferWriteContinuation {
                 #[cfg(not(feature = "prim-buffer-owned-chunks"))]
                 self.chunk.push(Arc::from(std::mem::take(&mut self.active)));
                 #[cfg(feature = "prim-buffer-owned-chunks")]
-                self.chunk.push(dreamvm_resources::prim_buffer::OwnedBufferAppendChunk::Bytes(
-                    std::mem::take(&mut self.active),
-                ));
+                self.chunk.push(
+                    dreamvm_resources::prim_buffer::OwnedBufferAppendChunk::Bytes(std::mem::take(
+                        &mut self.active,
+                    )),
+                );
                 self.head = None;
                 self.binary = None;
                 self.elements += 1;
