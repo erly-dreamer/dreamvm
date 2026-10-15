@@ -7,6 +7,8 @@
 -behaviour(gen_server).
 -export([start/2, stop/1, init/1, start_worker/0, run/0, probe/0,
          handle_call/3, handle_cast/2, handle_info/2, terminate/2,
+         run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
+         shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
 
 start(_, _) -> supervisor:start_link({local, hosted_policy_supervisor}, ?MODULE, supervisor).
@@ -33,7 +35,11 @@ snapshot() ->
     {self(), group_leader(), get('$ancestors'), get('$initial_call')}.
 
 handle_call(probe, _, State) -> {reply, probe(), State};
-handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner().
+handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
+handle_call(abnormal_exit, _, _) -> abnormal_exit();
+handle_call(normal_exit, _, _) -> normal_exit();
+handle_call(shutdown_exit, _, _) -> shutdown_exit();
+handle_call(shutdown_tuple_exit, _, _) -> shutdown_tuple_exit().
 handle_cast(_, State) -> {noreply, State}.
 handle_info(_, State) -> {noreply, State}.
 terminate(_, _) -> ok.
@@ -109,4 +115,87 @@ await_replacement(Old, Deadline) ->
         _ ->
             true = erlang:monotonic_time(millisecond) < Deadline,
             receive after 1 -> await_replacement(Old, Deadline) end
+    end.
+
+%% These are actual exit/1 exceptions, not externally delivered kill signals.
+%% The linked Rust callback catches and re-raises the child's original stack.
+abnormal_exit() -> nested_exit_outer(hosted_exit).
+normal_exit() -> nested_exit_outer(normal).
+shutdown_exit() -> nested_exit_outer(shutdown).
+shutdown_tuple_exit() -> nested_exit_outer({shutdown, hosted_detail}).
+nested_exit_outer(Reason) ->
+    put(hosted_exit_reason, Reason),
+    nested_exit_bridge().
+nested_exit_bridge() -> exit_inner().
+exit_inner() -> exit(get(hosted_exit_reason)).
+
+run_exit_reports() ->
+    ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),
+    ok = logger:error(#{label => {?MODULE, handler_ready}}),
+    receive
+        {hosted_report, #{msg := {report, #{label := {?MODULE, handler_ready}}}}} -> ok
+    after 5000 -> error(logger_handler_not_ready)
+    end,
+    Abnormal = exit_case(abnormal_exit, hosted_exit, report),
+    %% Preserve the original supervisor restart budget. The exclusions run in
+    %% a fresh real application, with no longer timeout or relaxed intensity.
+    ok = application:stop(convergence_hosted_application),
+    {ok, _} = application:ensure_all_started(convergence_hosted_application),
+    Normal = exit_case(normal_exit, normal, silent),
+    Shutdown = exit_case(shutdown_exit, shutdown, silent),
+    ShutdownTuple = exit_case(shutdown_tuple_exit, {shutdown, hosted_detail}, silent),
+    ok = logger:remove_handler(hosted_report_probe),
+    ok = application:stop(convergence_hosted_application),
+    {Abnormal, Normal, Shutdown, ShutdownTuple}.
+
+exit_case(Request, Reason, Reporting) ->
+    Old = whereis(hosted_report_policy),
+    {Old, {Old, GL, Ancestors, Initial}} = gen_server:call(Old, probe),
+    {ok, convergence_hosted_application} = application:get_application(Old),
+    true = valid_initial(Initial),
+    Monitor = monitor(process, Old),
+    _ = try gen_server:call(Old, Request) of
+            Reply -> error({unexpected_exit_reply, Reply})
+        catch exit:CallReason -> CallReason end,
+    receive {'DOWN', Monitor, process, Old, Reason} -> ok
+    after 5000 -> error(missing_original_exit_down)
+    end,
+    New = await_replacement(Old, erlang:monotonic_time(millisecond) + 5000),
+    {New, {New, GL, Ancestors, Initial}} = gen_server:call(New, probe),
+    case Reporting of
+        report -> await_exit_report(Old, GL, Ancestors, Initial, Reason, [],
+                                    erlang:monotonic_time(millisecond) + 5000);
+        silent ->
+            %% On DREAM this consumer uses one owning scheduler: its original
+            %% post-close publication precedes replacement execution. OTP's
+            %% proc_lib publishes before DOWN. The real logger proxy processes
+            %% its earlier event before this system-message acknowledgement.
+            _ = sys:get_state(logger),
+            receive {hosted_report, #{meta := #{pid := Old}}} -> false
+            after 0 -> true
+            end
+    end.
+
+await_exit_report(Pid, GL, Ancestors, Initial, Reason, Seen, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {hosted_report, #{meta := #{pid := Pid, gl := GL},
+                          msg := {report, #{label := {proc_lib, crash},
+                                            report := [Info, _]}}}} ->
+            {pid, Pid} = lists:keyfind(pid, 1, Info),
+            {ancestors, Ancestors} = lists:keyfind(ancestors, 1, Info),
+            {M, F, Arity} = Initial,
+            {initial_call, {M, F, Arguments}} = lists:keyfind(initial_call, 1, Info),
+            Arity = length(Arguments),
+            {error_info, {exit, Reason, Stacktrace = [_ | _]}} =
+                lists:keyfind(error_info, 1, Info),
+            [{?MODULE, exit_inner, _, _} | _] = Stacktrace,
+            true;
+        {hosted_report, #{meta := #{pid := Pid}, msg := Message}} ->
+            await_exit_report(Pid, GL, Ancestors, Initial, Reason,
+                              [report_label(Message) | Seen], Deadline);
+        {hosted_report, #{msg := Message}} ->
+            await_exit_report(Pid, GL, Ancestors, Initial, Reason,
+                              [{other_process, report_label(Message)} | Seen], Deadline)
+    after Remaining -> {missing_exit_report, lists:reverse(Seen)}
     end.
