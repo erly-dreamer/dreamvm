@@ -30648,10 +30648,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let ResidentAccess::Current(resident) = &mut self.context.residents else {
                     unreachable!("a mailbox-await service owns its current resident")
                 };
-                match term_context.prepare_next_selected_mailbox_await(
-                    resident.process_mut(),
-                    generation,
-                ) {
+                match term_context
+                    .prepare_next_selected_mailbox_await(resident.process_mut(), generation)
+                {
                     Ok((prepared, timed_out)) => (Ok(prepared), timed_out),
                     // The scalar is unused on the unchanged fatal path.
                     Err(failure) => (Err(failure), false),
