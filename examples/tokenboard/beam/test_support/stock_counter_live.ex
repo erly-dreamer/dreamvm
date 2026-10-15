@@ -12,20 +12,28 @@ defmodule Tokenboard.StockCounterLive do
   end
 
   def handle_event("increment", _, socket) do
+    assert_owner(socket)
     {:noreply, update(socket, :count, &(&1 + 1))}
   end
 
   def handle_event("rename", %{"label" => label}, socket) do
+    assert_owner(socket)
     {:noreply, assign(socket, :label, label)}
   end
 
   def handle_event("push", _, socket) do
+    assert_owner(socket)
     {:noreply, push_event(socket, "counter-push", %{"count" => socket.assigns.count})}
   end
 
   def handle_info(:tick, socket) do
+    assert_owner(socket)
     socket = update(socket, :count, &(&1 + 1))
     {:noreply, push_event(socket, "server-push", %{"count" => socket.assigns.count})}
+  end
+
+  defp assert_owner(socket) do
+    true = socket.assigns.owner == List.to_string(:erlang.pid_to_list(self()))
   end
 
   def render(assigns) do

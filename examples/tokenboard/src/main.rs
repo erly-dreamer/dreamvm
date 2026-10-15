@@ -61,6 +61,9 @@ impl LiveView for Counter {
         assigns: &mut CounterAssigns,
         ctx: &mut ViewCtx<'_>,
     ) -> Result<EventOutcome, ViewError> {
+        if assigns.owner != ctx.pid().to_string() {
+            return Err(ViewError::InvalidField);
+        }
         match event {
             CounterEvent::Increment => assigns.count += 1,
             CounterEvent::Rename { label } => assigns.label = label,
@@ -75,6 +78,9 @@ impl LiveView for Counter {
         assigns: &mut CounterAssigns,
         ctx: &mut ViewCtx<'_>,
     ) -> Result<(), ViewError> {
+        if assigns.owner != ctx.pid().to_string() {
+            return Err(ViewError::InvalidField);
+        }
         assigns.count += 1;
         ctx.push_event("server-push", [("count", assigns.count.into())]);
         Ok(())
