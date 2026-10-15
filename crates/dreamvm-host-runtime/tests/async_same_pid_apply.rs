@@ -2458,6 +2458,7 @@ enum CachedPolicyFinish {
     Return,
     Cancel,
     VmClose,
+    HardPurge,
 }
 
 fn assert_cached_policy_result(result: dreamvm_term::OwnedTerm, pid: &dreamvm_term::Pid) {
@@ -2744,6 +2745,38 @@ fn assert_cached_policy_home_lifecycle(
                 dreamvm_host_runtime::ShutdownOutcome::Drained
             );
         }
+        CachedPolicyFinish::HardPurge => {
+            executor
+                .block_on(node.with_process(async |controller| {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let _monitor = controller.monitor(parent.pid().clone()).await.unwrap();
+                        let purged = controller
+                            .apply(
+                                atom("convergence_apply_identity"),
+                                atom("nested_purge"),
+                                vec![],
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(purged).unwrap(),
+                            erly_etf::Term::Atom(atom("true"))
+                        );
+                        let Some(dreamvm_messaging::Delivery::Down { reason, .. }) =
+                            controller.recv::<Atom>().await
+                        else {
+                            panic!("the original Fiber monitor observes its hard-purge terminal");
+                        };
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            erly_etf::Term::Atom(atom("killed"))
+                        );
+                    })
+                    .await
+                    .expect("hard purge discovers, kills and retires the old-code Fiber");
+                }))
+                .unwrap();
+        }
     }
     assert_eq!(
         down_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -2833,6 +2866,15 @@ fn vm_close_retires_cached_owned_fun_and_original_fiber_capture() {
 #[test]
 fn cached_owned_fun_identical_reload_preserves_original_fiber_generation_identity() {
     assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::Return, false);
+}
+
+#[test]
+fn hard_purge_retires_cached_owned_fun_and_original_fiber_callback_ancestry() {
+    assert_cached_policy_home_lifecycle(
+        CachedPolicyHome::Fiber,
+        CachedPolicyFinish::HardPurge,
+        true,
+    );
 }
 
 #[test]

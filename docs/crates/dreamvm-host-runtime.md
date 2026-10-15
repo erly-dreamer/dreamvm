@@ -981,6 +981,10 @@ checks, forced collection, captured roots, unread mail and original-thread
 callback and non-Send home-capture retirement remain under the same original
 PID. Normal return resumes the original coroutine; monitored external kill and
 VM close retire both callback captures and that coroutine without resuming it.
+A real code-purger request also discovers the active old defining generation
+through this parked ancestry, kills the original Fiber, and waits for its
+terminal before completing purge. Resource owner-down and final-reference
+destruction remain separate observations.
 Isolated evaluation remains a separate operation.
 
 Every home also exposes a VM-scoped resource-owner capability through

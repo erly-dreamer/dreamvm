@@ -22,7 +22,8 @@
     echo_self/1, captured_fun/1, external_fun/0, bif_fun/0, error_fun/0, unloaded_external_fun/0,
     receiving_fun/0, mixed_fun/0, binary_from_mail/0, load_fun_generation/1,
     soft_purge_fun_generation/0, purge_fun_generation/0, delete_fun_generation/0,
-    nested_load_binary/1, nested_check_process_code/0, nested_soft_purge/0]).
+    nested_load_binary/1, nested_check_process_code/0, nested_soft_purge/0,
+    nested_purge/0]).
 
 %% Native callers retain these actual closures outside an interpreter bank,
 %% then import and invoke them as the original process after collection.
@@ -156,3 +157,5 @@ nested_check_process_code() ->
         erlang:check_process_code(Pid, convergence_mixed_target)
     end.
 nested_soft_purge() -> code:soft_purge(convergence_mixed_target).
+
+nested_purge() -> code:purge(convergence_mixed_target).
