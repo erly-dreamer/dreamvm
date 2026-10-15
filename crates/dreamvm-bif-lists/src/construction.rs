@@ -402,6 +402,8 @@ impl YieldingBifContinuation for SubtractContinuation {
                                 value,
                                 YieldingEquality::Exact,
                             )? {
+                                #[cfg(feature = "subtract-retire-roots")]
+                                context.release_root(value)?;
                                 entry.remaining += 1;
                                 found = true;
                                 break;
@@ -463,6 +465,10 @@ impl YieldingBifContinuation for SubtractContinuation {
                                         YieldingEquality::Exact,
                                     )?
                                 {
+                                    #[cfg(feature = "subtract-retire-roots")]
+                                    if entry.remaining == 1 {
+                                        context.release_root(self.rhs_values[entry.rhs_index])?;
+                                    }
                                     entry.remaining -= 1;
                                     self.removals_remaining -= 1;
                                     removed = true;

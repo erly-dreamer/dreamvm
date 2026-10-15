@@ -83,6 +83,14 @@ root seeds and grouped-loop charges remain unchanged. Extra branches and
 projection work on general inputs require measured controls. It adds no public
 API or retained state, and is not a selected policy.
 
+The independent private `subtract-retire-roots` comparator releases a duplicate
+RHS head seat after its exact-equality match and releases a representative seat
+before its last removal count reaches zero. Stable RHS indices and the existing
+positive-count guard preserve later lookup. Original argument roots still own
+the input graph, and slab capacity does not shrink; this is a root-occupancy
+tradeoff with extra release/branch work, not a graph-memory saving claim. It is
+not a selected policy.
+
 ## Verification
 
 The selected library tests enumerate the lexical inventory and

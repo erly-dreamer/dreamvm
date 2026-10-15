@@ -9,6 +9,8 @@ description = "Native implementations of Erlang list BIFs for DREAM"
 [features]
 # Private completed all-small sequence admission; no facade forwarding.
 small-seq-admission = []
+# Private subtraction root-seat retirement comparator.
+subtract-retire-roots = []
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
