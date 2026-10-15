@@ -76,8 +76,9 @@ passes between decode, callback completion, and mailbox publication.
   cons children share fallibly grown scratch storage; each frame consumes only
   its own checked suffix before publishing its completed value to its parent.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.
-  Its default size bound is 32 MiB. Depth has no default ceiling, but a
-  caller can set one.
+  Size and depth have no default policy ceiling. Callers can select either
+  bound explicitly; per-resume work, checked lengths, fallible storage and
+  individual ETF wire widths remain enforced.
 - `EtfError` reports malformed input, size and depth bounds, unsupported
   values, identity errors, and allocation or projection failures.
 

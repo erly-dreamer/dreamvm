@@ -1617,8 +1617,11 @@ The post-decode safe-export check uses an explicit borrowed continuation
 worklist. It checks an external fun before its captured environment and visits
 tuple, list, map, and record children in the same short-circuit order as the
 recursive definition, without consuming native stack per nesting level. Direct
-BIF and NIF decoding retains the 32 MiB default size bound but has no default
-depth ceiling. `erlang:binary_to_term/2` can select an explicit
+BIF and NIF decoding has no default size or depth policy ceiling. The ordinary
+BIF's semantic term and scalar envelopes follow its selected byte bound, with
+checked arithmetic, bounded work and fallible storage unchanged. Real plain
+and compressed inputs beyond the former size cap preserve exact binary bytes
+and safe/used behavior. `erlang:binary_to_term/2` can select an explicit
 `{max_term_depth, N}` or `{max_term_size, M}` bound *only* on a VM constructed
 with the `dream_extensions` capability (ADR 0037). OTP's option list is exactly
 `safe | used` and rejects anything else, so a default VM rejects these two the

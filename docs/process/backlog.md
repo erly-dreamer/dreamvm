@@ -454,13 +454,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
-- **Default BEAM ETF decode-size ceiling.** The selected yielding decoder still
-  defaults max_term_size to 32 MiB, while OTP accepts larger valid binaries.
-  Remove an unrequested policy ceiling from the ordinary BEAM contract while
-  retaining explicit caller-selected limits, bounded work, checked arithmetic,
-  allocation failure, and atom safety. Qualify the boundary on real ETF input;
-  the old 16-to-32-MiB observation is not a current threshold measurement.
-
 - **Bounded diagnostic rendering.** Large failing ETF values can amplify into
   enormous stderr and expensive Common Test failure processing. Qualify current
   diagnostic output separately from decode/collection, and bound rendering

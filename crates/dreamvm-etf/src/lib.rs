@@ -161,6 +161,7 @@ pub struct DecodeLimits {
     /// Maximum container nesting depth.
     pub max_depth: u32,
     /// Maximum encoded or declared inflated size in bytes.
+    /// Defaults to `usize::MAX`, with no caller-selected size ceiling.
     pub max_size_bytes: usize,
 }
 
@@ -173,7 +174,7 @@ impl Default for DecodeLimits {
     fn default() -> Self {
         Self {
             max_depth: Self::UNLIMITED_DEPTH,
-            max_size_bytes: 32 * 1024 * 1024,
+            max_size_bytes: usize::MAX,
         }
     }
 }

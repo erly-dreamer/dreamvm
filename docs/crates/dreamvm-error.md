@@ -76,6 +76,10 @@ resident holder and detached cohort.
 
 ## Suspended native work
 
+The yielding ETF decode options retain explicit caller size and depth bounds
+as scalar metadata. Their defaults impose no policy ceiling; the decoder
+retains its checked wire lengths, storage refusal and per-resume work limits.
+
 `TrapCompletion` has one completion shape:
 
 ```text

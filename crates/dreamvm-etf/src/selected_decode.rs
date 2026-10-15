@@ -3673,6 +3673,57 @@ mod tests {
     }
 
     #[test]
+    fn explicit_size_limit_rejects_plain_and_declared_inflated_terms() {
+        use std::io::Write as _;
+
+        let body = [direct_tag::BINARY, 0, 0, 0, 4, 1, 2, 3, 4];
+        let mut plain = vec![131];
+        plain.extend_from_slice(&body);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&body).unwrap();
+        let mut compressed = vec![131, direct_tag::COMPRESSED];
+        compressed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        compressed.extend_from_slice(&encoder.finish().unwrap());
+
+        for bytes in [plain, compressed] {
+            let mut session = SelectedEtfDecodeSession::new_bounded(
+                bytes.into_boxed_slice(),
+                SelectedEtfDecodeOptions::new(false, false),
+                VmIdentityDomain::new(),
+                limits(),
+                DecodeLimits {
+                    max_depth: DecodeLimits::UNLIMITED_DEPTH,
+                    max_size_bytes: 8,
+                },
+            );
+            loop {
+                match session.resume(3) {
+                    SelectedEtfDecodeProgress::Pending {
+                        session: next,
+                        work_charged,
+                    } => {
+                        assert!(work_charged <= 3);
+                        session = next;
+                    }
+                    SelectedEtfDecodeProgress::Failed {
+                        error:
+                            SelectedEtfDecodeFailure::Badarg(EtfError::SizeLimitExceeded {
+                                size,
+                                max: 8,
+                            }),
+                        ..
+                    } => {
+                        assert!(size > 8);
+                        break;
+                    }
+                    _ => panic!("the explicit byte limit must reject the original input"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn uncompressed_scalar_and_deep_parse_are_sliced_by_the_exact_budget() {
         const BUDGET: usize = 31;
         let mut bytes = vec![131];

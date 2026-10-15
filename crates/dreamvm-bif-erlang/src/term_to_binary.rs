@@ -2383,7 +2383,7 @@ impl SelectedEtfContinuation {
                 // rejecting valid, compact lists at an unrelated node count.
                 let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(
                     self.decode.max_term_size,
-                    32 * 1024 * 1024,
+                    self.decode.max_term_size,
                 );
                 let decode_limits = dreamvm_etf::DecodeLimits {
                     max_depth: self.decode.max_term_depth,
@@ -2704,7 +2704,10 @@ pub fn bif_term_to_binary_2_selected<'call>(
     ))
 }
 
-/// Selected `erlang:binary_to_term/1` through the resident yielding owner.
+/// Decode one ETF term without a default size or nesting-depth policy limit.
+///
+/// Work yields in bounded slices. ETF wire widths, checked arithmetic and
+/// fallible allocation still constrain what the VM can represent.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -3269,6 +3272,24 @@ mod selected_tests {
         }
         bytes.extend_from_slice(leaf);
         bytes
+    }
+
+    #[test]
+    fn selected_nif_binary_root_has_no_default_size_ceiling() {
+        let size = 32 * 1024 * 1024 + 1;
+        let mut bytes = vec![131, 109];
+        bytes.extend_from_slice(&(size as u32).to_be_bytes());
+        bytes.resize(size + 6, 0x5a);
+        let used = bytes.len();
+        bytes.extend_from_slice(&[0xde, 0xad]);
+        let domain = VmIdentityDomain::new();
+        let atoms = AtomTable::default();
+        for safe in [false, true] {
+            let (document, actual_used) =
+                decode_nif_external_term_selected(&bytes, safe, &atoms, None, &domain).unwrap();
+            assert_eq!(actual_used, used);
+            assert_eq!(document.binary_bytes(), Some(&bytes[6..used]));
+        }
     }
 
     #[test]

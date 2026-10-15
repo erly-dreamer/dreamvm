@@ -2726,7 +2726,7 @@ impl Default for YieldingEtfDecodeOptions {
             safe: false,
             used: false,
             max_term_depth: u32::MAX,
-            max_term_size: 32 * 1024 * 1024,
+            max_term_size: usize::MAX,
         }
     }
 }
