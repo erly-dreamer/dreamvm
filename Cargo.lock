@@ -1332,6 +1332,7 @@ dependencies = [
  "dreamvm-bif-file",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
+ "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-gc",

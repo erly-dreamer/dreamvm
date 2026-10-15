@@ -25,6 +25,7 @@ Run the frozen executable with these variables:
 | Variable | Meaning |
 | --- | --- |
 | `DREAM_BUFFER_CASE` | One case from the table below. |
+| `DREAM_BUFFER_TOPOLOGY` | `independent` for separate VMs/resources, or `shared` for four homes of one VM and one buffer. |
 | `DREAM_BUFFER_ROUNDS` | Positive aggregate batches, at most 65536, divisible by worker count. |
 | `DREAM_BUFFER_CPUS` | One or four distinct allowed Linux CPU numbers, comma separated. |
 
@@ -38,10 +39,23 @@ Run the frozen executable with these variables:
 | `large` | One 65536-byte binary, spanning bounded collection slices. |
 | `partial` | 65 eight-byte binaries, crossing the 64-element commit boundary. |
 
-Workers own independent VMs and resources. They pin and validate singleton
+Independent controls own separate VMs and resources. Workers pin and validate singleton
 affinity, use the scheduler's interpreter stack size, and retain their owned
 input roots through every execution bank. Batches divide the aggregate count;
 four-worker results do not establish shared-VM or application throughput.
+
+The separate shared controls accept only `direct` and `large`, with four real
+`SchedulerSet` homes sharing one original resource. Every home is first driven
+on its final pinned thread. The leader activates the fixture there and lends
+its actual activated owner to the other homes before all workers become ready.
+They construct their own same-VM input roots and run the same registered write
+provider. They never discard the shared buffer while writing. After every
+worker reports completion, the parent verifies the entire all-7-byte FIFO,
+global length and exact commit generation, then discards and lets workers
+retire their input and execution owners on their homes. Retained output is
+capped at 64 MiB; planned rows retain 32 MiB, with the same retention on both peers.
+This measures the direct-freeze mutex boundary and makes no memory-saving
+claim from its different cleanup topology.
 
 Every batch verifies the complete FIFO byte pattern, length and mutation
 generation before invoking the resource's original `discard_prefix` primitive.
@@ -54,6 +68,8 @@ are separate functional tests, not simulated benchmark outcomes.
 The whitespace-free `work_digest` includes aggregate target write count, target
 byte count and each worker's complete byte fingerprint. Seed writes are common
 setup work in the seeded case; their bytes and generation are also checked.
+Shared controls instead emit one actual final global FIFO fingerprint, after
+all writers have stopped. They do not fabricate per-worker buffer projections.
 Counters include VM setup, process/input/result publication, actual continuation
 execution, byte verification, resource cleanup and destruction. The benchmark
 does not isolate freezing or establish an allocation, memory or application

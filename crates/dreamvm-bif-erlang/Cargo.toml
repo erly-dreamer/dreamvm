@@ -109,6 +109,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-sched = { path = "../dreamvm-sched" }
