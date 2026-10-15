@@ -1,22 +1,33 @@
-//! Private exact target cohorts for inbound registered-name monitor cleanup.
+//! Private numeric target buckets for inbound registered-name monitor cleanup.
 //!
 //! Forward bindings remain authoritative. Every mutation holds the original
 //! shared write guard; reverse keys retain the original transport peer and
 //! reference wrapper, never a node reconstructed from the reference or PID.
+//! Bound forward keys retain the original HashMap Hash/Eq stability contract;
+//! distribution teardown clears them before retiring the old incarnation.
+//! Targets are values and may change wire equality: numeric collisions are
+//! filtered against their current full forward value, never treated as identity.
 use std::collections::{HashMap, HashSet};
 
 use super::{DreamRef, NodeName, Pid, PreparedDistNameMonitorBindFailure};
 
 type BindingKey = (NodeName, DreamRef);
+// Equal PIDs necessarily have equal numbers. This is only a candidate filter:
+// current full PID equality, including changing wire identity, stays authoritative.
+type TargetBucket = (u32, u32);
+
+fn target_bucket(target: &Pid) -> TargetBucket {
+    (target.id(), target.serial())
+}
 
 pub(super) struct InboundDistNameMonitors {
     forward: HashMap<BindingKey, Pid>,
-    by_target: HashMap<Pid, HashSet<BindingKey>>,
+    by_bucket: HashMap<TargetBucket, HashSet<BindingKey>>,
 }
 
 impl InboundDistNameMonitors {
     pub(super) fn new() -> Self {
-        Self { forward: HashMap::new(), by_target: HashMap::new() }
+        Self { forward: HashMap::new(), by_bucket: HashMap::new() }
     }
 
     pub(super) fn get(&self, key: &BindingKey) -> Option<&Pid> {
@@ -31,25 +42,25 @@ impl InboundDistNameMonitors {
     // existing cohort may grow its capacity on refusal, but gains no key.
     fn try_prepare_target(
         &mut self,
-        target: &Pid,
+        bucket: TargetBucket,
     ) -> Result<Option<HashSet<BindingKey>>, std::collections::TryReserveError> {
-        if let Some(keys) = self.by_target.get_mut(target) {
+        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
             keys.try_reserve(1)?;
             Ok(None)
         } else {
-            self.by_target.try_reserve(1)?;
+            self.by_bucket.try_reserve(1)?;
             let mut keys = HashSet::new();
             keys.try_reserve(1)?;
             Ok(Some(keys))
         }
     }
 
-    fn prepare_target(&mut self, target: &Pid) -> Option<HashSet<BindingKey>> {
-        if let Some(keys) = self.by_target.get_mut(target) {
+    fn prepare_target(&mut self, bucket: TargetBucket) -> Option<HashSet<BindingKey>> {
+        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
             keys.reserve(1);
             None
         } else {
-            self.by_target.reserve(1);
+            self.by_bucket.reserve(1);
             Some(HashSet::with_capacity(1))
         }
     }
@@ -57,24 +68,25 @@ impl InboundDistNameMonitors {
     fn install_target_key(
         &mut self,
         key: BindingKey,
-        target: &Pid,
+        bucket: TargetBucket,
         prepared: Option<HashSet<BindingKey>>,
     ) {
         if let Some(keys) = prepared {
-            self.by_target.insert(target.clone(), keys);
+            self.by_bucket.insert(bucket, keys);
         }
-        self.by_target.get_mut(target)
+        self.by_bucket.get_mut(&bucket)
             .expect("an admitted binding retains its target cohort")
             .insert(key);
     }
 
     fn detach_target_key(&mut self, key: &BindingKey) {
         let Some(target) = self.forward.get(key) else { return };
-        let keys = self.by_target.get_mut(target)
+        let bucket = target_bucket(target);
+        let keys = self.by_bucket.get_mut(&bucket)
             .expect("every forward binding retains its target cohort");
         assert!(keys.remove(key), "the cohort contains the exact original binding key");
         if keys.is_empty() {
-            self.by_target.remove(target);
+            self.by_bucket.remove(&bucket);
         }
     }
 
@@ -89,20 +101,27 @@ impl InboundDistNameMonitors {
         if self.forward.contains_key(&key) {
             return Err(PreparedDistNameMonitorBindFailure::Occupied);
         }
-        let prepared = self.try_prepare_target(&target)
+        let bucket = target_bucket(&target);
+        let prepared = self.try_prepare_target(bucket)
             .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
-        self.install_target_key(key.clone(), &target, prepared);
+        self.install_target_key(key.clone(), bucket, prepared);
         self.forward.insert(key, target);
         Ok(())
     }
 
     pub(super) fn insert(&mut self, key: BindingKey, target: Pid) -> Option<Pid> {
         self.forward.reserve(1);
-        let prepared = self.prepare_target(&target);
-        if self.forward.get(&key) != Some(&target) {
+        let bucket = target_bucket(&target);
+        let prepared = self.prepare_target(bucket);
+        let old_bucket = self.forward.get(&key).map(target_bucket);
+        if old_bucket != Some(bucket) {
             self.detach_target_key(&key);
         }
-        self.install_target_key(key.clone(), &target, prepared);
+        // HashMap overwrite retains its original key. Keep that exact peer/ref
+        // wrapper in the reverse bucket too, not an equal incoming carrier.
+        let stored_key = self.forward.get_key_value(&key)
+            .map_or_else(|| key.clone(), |(stored, _)| stored.clone());
+        self.install_target_key(stored_key, bucket, prepared);
         self.forward.insert(key, target)
     }
 
@@ -112,27 +131,37 @@ impl InboundDistNameMonitors {
     }
 
     pub(super) fn remove_target(&mut self, target: &Pid) {
-        if let Some(keys) = self.by_target.remove(target) {
-            for key in keys {
-                assert_eq!(self.forward.get(&key), Some(target),
-                    "the original binding still belongs to this target");
-                self.forward.remove(&key);
+        let bucket = target_bucket(target);
+        let forward = &mut self.forward;
+        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
+            keys.retain(|key| {
+                let bound = forward.get(key)
+                    .expect("every bucket key retains its original forward binding");
+                if bound == target {
+                    forward.remove(key);
+                    false
+                } else {
+                    true
+                }
+            });
+            if keys.is_empty() {
+                self.by_bucket.remove(&bucket);
             }
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.forward.clear();
-        self.by_target.clear();
+        self.by_bucket.clear();
     }
 
     #[cfg(test)]
     pub(super) fn assert_consistent(&self) {
-        let mut expected: HashMap<Pid, HashSet<BindingKey>> = HashMap::new();
+        let mut expected: HashMap<TargetBucket, HashSet<BindingKey>> = HashMap::new();
         for (key, target) in &self.forward {
-            expected.entry(target.clone()).or_default().insert(key.clone());
+            expected.entry(target_bucket(target)).or_default().insert(key.clone());
         }
-        assert_eq!(self.by_target, expected);
+        assert_eq!(self.by_bucket, expected);
     }
 }
 
@@ -142,12 +171,14 @@ mod tests {
     use dreamvm_term::VmIdentityDomain;
 
     #[test]
-    fn target_cohorts_preserve_transport_keys_full_pid_identity_and_overwrites() {
+    fn target_buckets_preserve_transport_keys_full_pid_equality_and_overwrites() {
         let domain = VmIdentityDomain::new();
         let foreign = VmIdentityDomain::new();
         let first = domain.mint_pid(8, 0).unwrap();
         let second = domain.mint_pid(9, 0).unwrap();
         let foreign_first = foreign.mint_pid(8, 0).unwrap();
+        assert_eq!(first, foreign_first,
+            "different non-distributed VM origins can have equal current wire identities");
         let wire = erly_symbols::Atom::known("wire@other");
         let reference = DreamRef::external(erly_symbols::Ref::new(wire.clone(), 1, &[73]).unwrap());
         let other_ref = DreamRef::external(erly_symbols::Ref::new(wire, 1, &[74]).unwrap());
@@ -169,7 +200,7 @@ mod tests {
         index.assert_consistent();
         index.remove_target(&first);
         assert_eq!(index.get(&key_a), Some(&second));
-        assert_eq!(index.get(&key_foreign), Some(&foreign_first));
+        assert_eq!(index.get(&key_foreign), None, "full current equality governs removal");
         index.remove_target(&foreign_first);
         assert_eq!(index.get(&key_foreign), None);
         assert_eq!(index.get(&key_b), Some(&second));
@@ -180,5 +211,77 @@ mod tests {
         index.insert(key_a, first);
         index.clear();
         index.assert_consistent();
+    }
+
+    #[test]
+    fn target_wire_equality_may_split_and_merge_without_changing_binding_keys() {
+        use dreamvm_term::{NodeIdentityReservation, VmIdentityRuntimeOwner};
+        let first_vm = VmIdentityDomain::new();
+        let _first_owner = VmIdentityRuntimeOwner::new(first_vm.clone());
+        let second_vm = VmIdentityDomain::new();
+        let _second_owner = VmIdentityRuntimeOwner::new(second_vm.clone());
+        let first = first_vm.mint_pid(8, 0).unwrap();
+        let second = second_vm.mint_pid(8, 0).unwrap();
+        assert_eq!(first, second, "initial non-distributed wire identities match");
+        // Neither key belongs to either target VM, so publishing/resetting a
+        // target cannot alter the original forward map's key equality.
+        let reference = DreamRef::external(erly_symbols::Ref::new(
+            erly_symbols::Atom::known("stable_wire@other"), 1, &[80],
+        ).unwrap());
+        let key_a = (NodeName::parse("stable_peer_a@host").unwrap(), reference.clone());
+        let key_b = (NodeName::parse("stable_peer_b@host").unwrap(), reference);
+        let mut index = InboundDistNameMonitors::new();
+        index.insert(key_a.clone(), first.clone());
+        index.insert(key_b.clone(), second.clone());
+        let mut incarnation = first_vm.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
+            NodeName::parse("f208_target_identity@host").unwrap(), 4,
+        );
+        first_vm.activate_distribution(&incarnation, &mut reservation).unwrap();
+        assert_ne!(first, second, "target equality split after real publication");
+        index.remove_target(&first);
+        assert_eq!(index.get(&key_a), None);
+        assert_eq!(index.get(&key_b), Some(&second), "numeric-collision nonmatch survives");
+        index.assert_consistent();
+
+        index.insert(key_a.clone(), first.clone());
+        first_vm.finish_distribution_stop(&mut incarnation).unwrap();
+        assert_eq!(first, second, "target equality merged after real incarnation stop");
+        index.remove_target(&second);
+        assert_eq!(index.get(&key_a), None);
+        assert_eq!(index.get(&key_b), None);
+        index.assert_consistent();
+    }
+
+    #[test]
+    fn overwrite_reverse_key_keeps_the_original_forward_reference_origin() {
+        use dreamvm_term::{NodeIdentityReservation, VmIdentityRuntimeOwner};
+        let original_vm = VmIdentityDomain::new();
+        let _original_owner = VmIdentityRuntimeOwner::new(original_vm.clone());
+        let incoming_vm = VmIdentityDomain::new();
+        let _incoming_owner = VmIdentityRuntimeOwner::new(incoming_vm.clone());
+        let peer = NodeName::parse("original_transport@host").unwrap();
+        let original_key = (peer.clone(), original_vm.mint_ref([1, 0, 80]).unwrap());
+        let incoming_key = (peer, incoming_vm.mint_ref([1, 0, 80]).unwrap());
+        assert_eq!(original_key, incoming_key, "equal incoming references have distinct VM origins");
+        let first = original_vm.mint_pid(8, 0).unwrap();
+        let second = original_vm.mint_pid(9, 0).unwrap();
+        let mut index = InboundDistNameMonitors::new();
+        index.insert(original_key.clone(), first.clone());
+        assert_eq!(index.insert(incoming_key.clone(), second.clone()), Some(first));
+        let mut incarnation = incoming_vm.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
+            NodeName::parse("f208_unbound_incoming_identity@host").unwrap(), 4,
+        );
+        incoming_vm.activate_distribution(&incarnation, &mut reservation).unwrap();
+        assert_ne!(original_key, incoming_key);
+        assert_eq!(index.get(&original_key), Some(&second));
+        assert_eq!(index.get(&incoming_key), None);
+        index.assert_consistent();
+        index.remove_target(&second);
+        assert_eq!(index.get(&original_key), None,
+            "reverse removal uses the original stable forward reference wrapper");
+        index.assert_consistent();
+        incoming_vm.finish_distribution_stop(&mut incarnation).unwrap();
     }
 }
