@@ -21,6 +21,9 @@ process and retains it through every traversal. `mutated` starts with exactly
 representation. A companion qualification law must run the exact same `source/3`
 builder, inspect its original live dictionary root through the existing owner
 source-kind service, drive traversal and real major GC, and classify it again.
+For both scalar-key 1024-entry builders, that law also requires identical full
+association order from to_list, next and zipped keys/values on the same map,
+before and after collection, retaining the original sequence across collection.
 That separate source-specific proof is required before describing a row as HAMT
 or flat. Timing contains no representation observer and never exports/reimports
 its map through Rust. No synthetic equivalent map substitutes for that law.

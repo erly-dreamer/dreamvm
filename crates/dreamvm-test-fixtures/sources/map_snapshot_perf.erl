@@ -52,19 +52,32 @@ proof(Builder, Kind, Size) ->
     Map = source(Builder, Kind, Size),
     Expected = lists:sort(pairs(1, Size, Kind)),
     Expected = lists:sort(traversal(Map, to_list)),
+    Order = proof_order(Map, Kind, Size),
     put(snapshot_source, Map),
     put(snapshot_stage, 0),
-    proof_wait(Map, Expected).
-proof_wait(Map, Expected) ->
+    proof_wait(Map, Expected, Kind, Size, Order).
+
+%% Compare every association in order on this same live map. Carry the original
+%% sequence across collection; no separately rebuilt map is an order witness.
+proof_order(Map, scalar, 1024) ->
+    Order = traversal(Map, to_list),
+    Order = traversal(Map, next),
+    Order = traversal(Map, keys_values),
+    Order;
+proof_order(_, _, _) -> unchecked.
+
+proof_wait(Map, Expected, Kind, Size, Order) ->
     receive
         collect ->
             true = erts_internal:garbage_collect(major),
             Expected = lists:sort(traversal(Map, to_list)),
+            Order = proof_order(Map, Kind, Size),
             put(snapshot_stage, 1),
-            proof_wait(Map, Expected);
+            proof_wait(Map, Expected, Kind, Size, Order);
         traverse ->
             Expected = lists:sort(traversal(Map, to_list)),
+            Order = proof_order(Map, Kind, Size),
             put(snapshot_stage, 2),
-            proof_wait(Map, Expected);
+            proof_wait(Map, Expected, Kind, Size, Order);
         stop -> erase(snapshot_source), erase(snapshot_stage), ok
     end.
