@@ -64273,7 +64273,7 @@ impl ProcessKernel {
                 break ResidentStagedDrainOutcome::Parked;
             };
             let term_lease = state.term_domain_lease();
-            let atom_table = state.arc_atom_table();
+            let atom_table = state.atom_table();
             let state_roots = state.gc_root_authorities();
             let step = lease.with_native_selected_action_gc_scope(
                 |process, mut heap_scope, store_roots, mut action| {
@@ -64332,7 +64332,7 @@ impl ProcessKernel {
                         process,
                         &mut heap_scope,
                         term_lease,
-                        &atom_table,
+                        atom_table,
                         state_roots,
                         store_roots,
                         holder,
@@ -89109,7 +89109,7 @@ impl ProcessKernel {
             return ResidentSignalFoldSliceOutcome::Retry;
         };
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let state_roots = state.gc_root_authorities();
         let result = lease.with_native_selected_action_gc_scope(
             |process, mut heap_scope, store_roots, _action| {
@@ -98666,7 +98666,7 @@ impl ProcessKernel {
         )
         .expect("a completed fiber retains its exact holder root proof");
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let state_roots = state.gc_root_authorities();
         let settled = lease.with_native_selected_action_gc_scope(
             |process, mut heap_scope, store_roots, _action| {
@@ -98677,7 +98677,7 @@ impl ProcessKernel {
                             process,
                             &mut heap_scope,
                             term_lease,
-                            &atom_table,
+                            atom_table,
                             state_roots,
                             store_roots,
                             holder,
@@ -99862,7 +99862,7 @@ impl ProcessKernel {
         )
         .expect("a parked selected fiber retains its exact holder root proof");
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let state_roots = state.gc_root_authorities();
         let built = lease.with_native_selected_action_gc_scope(
             |process, mut heap_scope, store_roots, _action| {
