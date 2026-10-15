@@ -56,6 +56,7 @@ impl TypedGenServer for Policy {
         let (module, function) = match request.as_str() {
             "probe" => ("convergence_hosted_application", "probe"),
             "crash" => ("convergence_mixed_target", "nested_error_outer"),
+            "uncaught_throw" => ("convergence_hosted_application", "throw_outer"),
             "abnormal_exit" | "normal_exit" | "shutdown_exit" | "shutdown_tuple_exit" => {
                 ("convergence_hosted_application", request.as_str())
             }
@@ -155,6 +156,32 @@ fn nested_exit_bridge<'call>(
         .unwrap()
 }
 
+#[dreamvm_bif_macro::bif(
+    module = "convergence_hosted_application",
+    name = "nested_throw_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_throw_bridge<'call>(
+    _: &Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = CallbackCapture(std::thread::current().id());
+    process
+        .apply(
+            call,
+            args,
+            Atom::known("convergence_hosted_application"),
+            Atom::known("throw_inner"),
+            vec![],
+            move |result| raise_original(result, dreamvm_error::Class::Throw, capture),
+        )
+        .unwrap()
+}
+
 fn raise_original(
     result: Result<OwnedTerm, dreamvm_host_runtime::ProcessApplyError>,
     expected_class: dreamvm_error::Class,
@@ -196,6 +223,11 @@ fn raise_original(
 #[test]
 fn application_owned_native_failure_reports_original_startup_identity() {
     application_report_probe("run", 3, 2, 1);
+}
+
+#[test]
+fn application_uncaught_throw_reports_raw_class_and_normalizes_original_terminal() {
+    application_report_probe("run_throw", 3, 2, 1);
 }
 
 #[test]

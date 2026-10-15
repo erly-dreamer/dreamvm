@@ -7,6 +7,7 @@
 -behaviour(gen_server).
 -export([start/2, stop/1, init/1, start_worker/0, run/0, probe/0,
          handle_call/3, handle_cast/2, handle_info/2, terminate/2,
+         run_throw/0, throw_outer/0, nested_throw_bridge/0, throw_inner/0,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
@@ -36,6 +37,7 @@ snapshot() ->
 
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
+handle_call(uncaught_throw, _, _) -> throw_inner();
 handle_call(abnormal_exit, _, _) -> abnormal_exit();
 handle_call(normal_exit, _, _) -> normal_exit();
 handle_call(shutdown_exit, _, _) -> shutdown_exit();
@@ -48,6 +50,16 @@ removing_handler(_) -> ok.
 log(Event, #{config := #{observer := Observer}}) -> Observer ! {hosted_report, Event}, ok.
 
 run() ->
+    run_failure(crash, error, nested_error, convergence_mixed_target, nested_error_inner).
+
+run_throw() ->
+    run_failure(uncaught_throw, throw, hosted_throw, ?MODULE, throw_inner).
+
+throw_outer() -> ?MODULE:nested_throw_bridge().
+nested_throw_bridge() -> throw_inner().
+throw_inner() -> throw(hosted_throw).
+
+run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),
     ok = logger:error(#{label => {?MODULE, handler_ready}}),
     receive
@@ -61,14 +73,15 @@ run() ->
     [hosted_policy_supervisor | _] = Ancestors,
     true = valid_initial(Initial),
     Monitor = monitor(process, Old),
-    _ = try gen_server:call(Old, crash) of
+    _ = try gen_server:call(Old, Request) of
             Reply -> error({unexpected_crash_reply, Reply})
         catch exit:CallReason -> CallReason end,
     Reason = receive {'DOWN', Monitor, process, Old, DownReason} -> DownReason
              after 5000 -> error(missing_original_down) end,
-    {nested_error, Stacktrace = [_ | _]} = Reason,
-    [{convergence_mixed_target, nested_error_inner, _, _} | _] = Stacktrace,
-    Report = await_report(Old, GL, Ancestors, Initial, Stacktrace, [],
+    {ExitReason, Stacktrace = [_ | _]} = Reason,
+    ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
+    [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
+    Report = await_report(Old, GL, Ancestors, Initial, Class, RawReason, Stacktrace, [],
                           erlang:monotonic_time(millisecond) + 5000),
     New = await_replacement(Old, erlang:monotonic_time(millisecond) + 5000),
     {New, {New, GL, Ancestors, Initial}} = gen_server:call(New, probe),
@@ -84,7 +97,7 @@ valid_initial({dreamvm_native, gen_server, 0}) -> true;
 valid_initial({?MODULE, init, 1}) -> true;
 valid_initial(_) -> false.
 
-await_report(Pid, GL, Ancestors, Initial, Stacktrace, Seen, Deadline) ->
+await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Seen, Deadline) ->
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
         {hosted_report, #{meta := #{pid := Pid, gl := GL},
@@ -95,12 +108,12 @@ await_report(Pid, GL, Ancestors, Initial, Stacktrace, Seen, Deadline) ->
             {M, F, Arity} = Initial,
             {initial_call, {M, F, DummyArguments}} = lists:keyfind(initial_call, 1, Info),
             Arity = length(DummyArguments),
-            {error_info, {error, nested_error, Stacktrace}} = lists:keyfind(error_info, 1, Info),
+            {error_info, {Class, Reason, Stacktrace}} = lists:keyfind(error_info, 1, Info),
             true;
         {hosted_report, #{meta := #{pid := Pid}, msg := Message}} ->
-            await_report(Pid, GL, Ancestors, Initial, Stacktrace, [report_label(Message) | Seen], Deadline);
+            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, [report_label(Message) | Seen], Deadline);
         {hosted_report, #{msg := Message}} ->
-            await_report(Pid, GL, Ancestors, Initial, Stacktrace,
+            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace,
                          [{other_process, report_label(Message)} | Seen], Deadline)
     after Remaining -> {missing_structured_report, lists:reverse(Seen)}
     end.
