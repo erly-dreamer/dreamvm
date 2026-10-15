@@ -23,8 +23,6 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
-use dreamvm_atom_table::AtomTable;
-
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateQuery};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
@@ -119,7 +117,7 @@ impl SupervisedGlobalHost {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
-            atom_table,
+            atom_table: _,
             query_tx,
         } = wiring;
 
@@ -143,9 +141,7 @@ impl SupervisedGlobalHost {
             runtime,
             "global_name_server",
             exit_route,
-            drive(
-                inbound.rx, host_op_tx, query_tx, pid_gen, atom_table, drive_pid,
-            ),
+            drive(inbound.rx, host_op_tx, query_tx, pid_gen, drive_pid),
         );
     }
 }
@@ -304,7 +300,6 @@ async fn drive(
     host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
 ) {
     // Build the Tx with the authoritative-read hatch when wired (the global host

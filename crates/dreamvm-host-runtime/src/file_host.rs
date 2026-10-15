@@ -89,10 +89,9 @@ pub struct FileHostInbound {
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to submit resident
-/// effects, PID generation, and the atom authority used by the drive task, in
-/// one bundle. The drive task builds its `DreamSubstrateTx` from the effect
-/// sender, PID generator, and resident supervisor PID, and retains the atom
-/// authority for term conversion. [`SupervisedFileHost::start`] reuses
+/// effects and share VM inputs with native host adapters. The drive task
+/// builds its `DreamSubstrateTx` from the effect sender, PID generator, and
+/// resident supervisor PID. [`SupervisedFileHost::start`] reuses
 /// `host_op_tx` to push the authoritative
 /// `file_server_2` name registration.
 ///

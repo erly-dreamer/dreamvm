@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 #[cfg(test)]
+use dreamvm_atom_table::AtomTable;
+#[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SubstrateError};
 

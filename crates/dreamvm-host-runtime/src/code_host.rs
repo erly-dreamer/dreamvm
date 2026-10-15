@@ -26,8 +26,6 @@ use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use erly_etf::Term;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_atom_table::AtomTable;
-
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
@@ -123,7 +121,7 @@ impl SupervisedCodeHost {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
-            atom_table,
+            atom_table: _,
             // Object-code queries use the snapshot; all-loaded uses the live registry.
             query_tx: _,
         } = wiring;
@@ -153,7 +151,6 @@ impl SupervisedCodeHost {
                 inbound.rx,
                 host_op_tx,
                 pid_gen,
-                atom_table,
                 drive_pid,
                 modules,
                 code_server,
@@ -274,7 +271,6 @@ async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
     modules: Vec<ModuleEntry>,
     code_server: Arc<Mutex<CodeServer>>,

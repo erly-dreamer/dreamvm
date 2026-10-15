@@ -25,7 +25,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
@@ -154,7 +153,7 @@ impl SupervisedErpcHost {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
-            atom_table,
+            atom_table: _,
             // The erpc host is push-only (no authoritative-read hatch).
             query_tx: _,
         } = wiring;
@@ -174,7 +173,6 @@ impl SupervisedErpcHost {
                 inbound.rx,
                 host_op_tx,
                 pid_gen,
-                atom_table,
                 drive_pid,
                 ErpcHost::build(handler),
             ),
@@ -296,7 +294,6 @@ async fn drive(
     mut inbound_rx: UnboundedReceiver<InboundSpawnRequest>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
     mut host: ErpcHost,
 ) {

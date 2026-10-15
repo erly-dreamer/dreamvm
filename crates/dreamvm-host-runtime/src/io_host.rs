@@ -16,8 +16,6 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
-
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
@@ -119,9 +117,9 @@ impl SupervisedIoHost {
     /// on the mint-then-Register window). `inbound` is the receiver half from
     /// [`Self::new`].
     ///
-    /// `wiring` bundles the three scheduler-side inputs (`host_op_tx` /
-    /// `pid_gen` / `atom_table`); the drive task builds its `DreamSubstrateTx`
-    /// from them and this fn reuses `host_op_tx` for the authoritative name
+    /// The drive task builds its `DreamSubstrateTx` from the effect sender and
+    /// PID generator in `wiring`, bound to the resident supervisor PID. This
+    /// function reuses `host_op_tx` for the authoritative name
     /// registration. `sink` is the consumer's device backend -- the renderer
     /// each decoded io request is handed to (e.g. a stdout writer in production,
     /// a capturing buffer in tests). `runtime` is the tokio handle the drive
@@ -143,7 +141,7 @@ impl SupervisedIoHost {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
-            atom_table,
+            atom_table: _,
             // The io device host is push-only (ADR 0015 C10 query hatch unused).
             query_tx: _,
         } = wiring;
@@ -170,7 +168,7 @@ impl SupervisedIoHost {
             runtime,
             "group_leader",
             exit_route,
-            drive(inbound.rx, host_op_tx, pid_gen, atom_table, drive_pid, sink),
+            drive(inbound.rx, host_op_tx, pid_gen, drive_pid, sink),
         );
     }
 }
@@ -259,7 +257,6 @@ async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
     sink: Box<dyn IoSink>,
 ) {
