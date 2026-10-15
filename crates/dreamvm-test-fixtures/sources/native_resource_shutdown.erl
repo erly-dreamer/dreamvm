@@ -1,6 +1,6 @@
 %% Live resources retained by the same native caller until VM shutdown.
 -module(native_resource_shutdown).
--export([open/0, open/1]).
+-export([open/0, open/1, hold/2]).
 
 open() ->
     receive
@@ -32,3 +32,14 @@ open({PeerPort, MarkerBytes}) ->
         erlang:port_info(P, connected) =:= {connected, Owner}
     end, [Listener, Socket, Datagram, Port]),
     {ready, Owner, ListenerPort, DatagramPort, Owned}.
+
+%% The direct scheduler driver observes readiness over the existing socket.
+hold(PeerPort, Marker) ->
+    Ready = open({PeerPort, atom_to_binary(Marker, utf8)}),
+    {_, Socket, _, _} = get(native_shutdown_resources),
+    Packet = term_to_binary(Ready),
+    ok = gen_tcp:send(Socket, <<(byte_size(Packet)):32, Packet/binary>>),
+    self() ! resource_close_waiting,
+    receive
+        finish -> ok
+    end.
