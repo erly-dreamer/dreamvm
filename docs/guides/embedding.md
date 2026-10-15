@@ -106,6 +106,12 @@ children, and the VM waits for processes to finish. `Drained` is the only
 outcome meaning everything exited on its own — see
 [Errors and process lifecycle](errors-and-lifecycle.md) for the others.
 
+Finish application-level protocol shutdown while the VM is running. For OTP
+TLS, await `ssl:close/1` when the peer needs a `close_notify` alert. Ordinary
+owner exit also follows OTP's established-connection close path. VM teardown
+releases the transport without promising that graceful exchange; TCP EOF alone
+does not establish receipt of a TLS alert.
+
 When `stop` returns, a borrowed Tokio runtime is still running. Your
 application continues, or shuts down on its own schedule. That is the whole
 point of embedding: DREAM's lifetime is a span inside your program, not the

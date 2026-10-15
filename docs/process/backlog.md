@@ -485,21 +485,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   The historical dump and retired collector profile do not establish today's
   owner or cost.
 
-- **Live-resource close outside an entered Tokio runtime.** The public SDK
-  consumer covers embedded stop and normal/abnormal Thread owner exit for live
-  OS ports, classic TCP and UDP, retaining host handles until EOF, rebind and
-  original-thread capture retirement are observed. Owner-exit controls keep the
-  VM alive through separate terminal and physical-release observations.
-  Direct parked-owner exit, owner exit with an actual queued send reply and
-  scheduler destruction have separate no-entered-runtime controls. Late socket
-  delivery uses the existing resident lifecycle to retire notices for exiting
-  owners before an active-BEAM borrow. Qualify TLS separately when the embedding
-  thread has no current runtime handle.
-  Use stored resource runtimes or an explicit forced-close terminal;
-  synchronous close should not require ambient Tokio. Keep TLS close_notify
-  and final release explicit. This is a lifecycle requirement, not a
-  workload-triggered optimization.
-
 - **Remaining SCTP helper boundaries.** Close supported address-list and
   connectx_init behavior with the required OS/library interfaces and live-peer
   controls. Classic peeloff already uses the Linux getsockopt path. Preserve

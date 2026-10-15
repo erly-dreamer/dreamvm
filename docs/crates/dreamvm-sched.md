@@ -6797,4 +6797,5 @@ resident lifecycle, so a still-present exiting owner cannot acquire an active
 BEAM loan. The original dead-recipient branch retires that notice and completes
 any closed-notice receipt before continuing; it does not close the socket again.
 The same EOF, rebind and OS-child observations remain required before runtime
-teardown. TLS close_notify qualification remains separate.
+teardown. The separate SDK TLS consumer checks graceful close_notify and
+forced transport release through the original OTP SSL implementation.

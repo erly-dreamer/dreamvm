@@ -470,7 +470,17 @@ handles. Owner-exit controls retain the VM until every resource observation
 completes and check the exact original monitor reason. Process DOWN and
 physical descriptor release are separate observations: linked Port exit may
 be queued, so rebind and OS-port EOF use bounded state observations. Directly
-driven scheduler teardown and TLS close_notify remain separate contracts.
+driven scheduler teardown has its own original-resource controls.
+
+The `live_tls_shutdown` consumer starts the pinned OTP SSL application from a
+synchronous host and runs its original Thread through a committed TLS client
+fixture. A synchronous rustls loopback peer authenticates the close_notify
+alert separately from physical TCP EOF. Explicit SSL close and ordinary owner
+exit require both before VM stop; VM stop requires transport EOF without
+promising the graceful alert. Node and process handles remain live through
+those observations, and the original body retires on its Thread. Stock OTP
+controls establish the same explicit-close, owner-down and halt distinction.
+No new runtime, TLS owner or close implementation is introduced.
 
 ## Same-pid apply measurement boundary
 
