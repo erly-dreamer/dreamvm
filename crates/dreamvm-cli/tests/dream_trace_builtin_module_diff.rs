@@ -384,7 +384,11 @@ main([Path]) ->
     undefined = put(name_trace_body, once),
     true = register(file_trace_registered_owner, Owner),
     Owner = whereis(file_trace_registered_owner),
+    ok = name_badarg(fun() -> register(file_trace_registered_owner, Owner) end),
+    Owner = whereis(file_trace_registered_owner),
     true = unregister(file_trace_registered_owner),
+    undefined = whereis(file_trace_registered_owner),
+    ok = name_badarg(fun() -> unregister(file_trace_registered_owner) end),
     undefined = whereis(file_trace_registered_owner),
     once = get(name_trace_body),
     Owner = get(name_trace_owner),
@@ -408,6 +412,10 @@ install_names(Owner, Path) ->
      {trace, Owner, unregister, file_trace_registered_owner}] = name_frames(Bytes, []),
     true = port_close(Port),
     Owner ! {names_stopped, self()}.
+name_badarg(Fun) ->
+    try Fun() of Value -> error({expected_badarg, Value})
+    catch error:badarg -> ok
+    end.
 name_frames(<<>>, Acc) -> lists:reverse(Acc);
 name_frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->
     name_frames(Rest, [binary_to_term(Event) | Acc]).

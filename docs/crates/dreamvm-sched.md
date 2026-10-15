@@ -4629,8 +4629,8 @@ The existing caller holder retains the original operation, expected target,
 IP and generation through argument preparation and final registry
 revalidation. After mutation, its postlease cursor submits each routed frame
 and waits for the original driver receipt before publishing the next route or
-returning to the caller. Refused admission cannot mutate the name or emit an
-old target's event; an accepted frame is neither rebuilt nor replayed.
+returning to the caller. Preparation refusal cannot mutate the name or emit
+an old target's event; an accepted frame is neither rebuilt nor replayed.
 
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original
