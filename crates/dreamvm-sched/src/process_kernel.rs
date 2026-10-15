@@ -4364,6 +4364,7 @@ enum SelectedSeqTraceDestination<'trace> {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
+    CallbackApply(dreamvm_process::SelectedProcessApply),
     NameRegistry(crate::task::PendingResidentNameRegistry),
     LocalSpawn(crate::task::PendingResidentLocalSpawn),
     NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
@@ -47803,6 +47804,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let (invocation, effect) = match (invocation, effect) {
             (
                 ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
+            ) if retained_pins.is_empty() => {
+                task.interp
+                    .arm_direct_process_bif_trap(call)
+                    .map_err(|(failure, _)| failure)?;
+                self.process_mut().status = ProcessStatus::Waiting;
+                return Ok(RunningSelectedProcessBifSettlement::CallbackApply(request));
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
                     retained_pins,
                 },
@@ -54558,7 +54572,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         match effect {
-            dreamvm_process::SelectedProcessBifEffect::RustlerCall(_) => {
+            dreamvm_process::SelectedProcessBifEffect::Apply(_)
+            | dreamvm_process::SelectedProcessBifEffect::RustlerCall(_) => {
                 // A callback purpose must consume its control terminal in its
                 // owning settlement path. Never publish that marker as a NIF
                 // result or invoke a callback from generic effect preparation.
@@ -55787,14 +55802,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .old_code_scan_identity(module.atom());
             let (result, cost) = match old {
                 Some(old) => {
-                    let current_ip_matches_old = task
-                        .interp
-                        .current_dispatch_matches_old_code(&task.module, &old);
-                    let scan = dreamvm_interp::scan_process_code(
-                        &task.interp,
-                        current_ip_matches_old,
-                        &old,
-                    );
+                    let scan = task.scan_process_code(&old);
                     (scan.has_live_frame, scan.reductions)
                 }
                 None => (false, dreamvm_interp::process_code_lookup_reductions()),
@@ -55809,14 +55817,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .old_code_scan_identity(module.atom());
             let (result, cost) = match old {
                 Some(old) => {
-                    let current_ip_matches_old = task
-                        .interp
-                        .current_dispatch_matches_old_code(&task.module, &old);
-                    let scan = dreamvm_interp::scan_process_code(
-                        &task.interp,
-                        current_ip_matches_old,
-                        &old,
-                    );
+                    let scan = task.scan_process_code(&old);
                     (scan.has_live_frame, scan.reductions)
                 }
                 None => (false, dreamvm_interp::process_code_lookup_reductions()),
@@ -56665,11 +56666,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.terminal.is_none(),
             "one BEAM slot selects terminal once"
         );
+        let original_rust = task.original_rust_apply_parent().is_some();
         if let Some(parent) = task
             .process_apply_parent
             .as_mut()
             .map(|parent| &mut parent[0])
-            .filter(|parent| parent.rust_home_key().is_some())
+            .filter(|_| original_rust)
         {
             let (reason, force_immediate) = match reason {
                 ActiveSelectedExitReason::Normal => (
@@ -56814,11 +56816,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let _ = task.interp.abort_parked_direct_process_bif_trap();
         }
         task.interp.cancel_direct_process_bif_tail_return();
+        let original_rust = task.original_rust_apply_parent().is_some();
         if let Some(parent) = task
             .process_apply_parent
             .as_mut()
             .map(|parent| &mut parent[0])
-            .filter(|parent| parent.rust_home_key().is_some())
+            .filter(|_| original_rust)
         {
             assert!(
                 parent.result.is_none(),
@@ -77506,10 +77509,13 @@ impl ProcessKernel {
             let result = lease
                 .with_active_beam(|scope| {
                     let (task, mut heap, store, mut resident) = scope.into_parts();
-                    if !resident.process().flags.is_fiber
-                        || resident.process().pending_trap.is_none()
-                        || task.process_apply_parent.is_some()
-                    {
+                    let fiber = resident.process().flags.is_fiber
+                        && resident.process().pending_trap.is_some()
+                        && task.process_apply_parent.is_none();
+                    let callback = !resident.process().flags.is_fiber
+                        && resident.process().pending_trap.is_none()
+                        && task.interp.has_parked_direct_process_bif_trap();
+                    if !fiber && !callback {
                         return Err(ProcessApplyAdmissionFailure::Closed);
                     }
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -78001,6 +78007,123 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn enter_callback_apply(
+        &mut self,
+        pid: &DreamPid,
+        task: crate::Task<crate::LatencyPolicy>,
+        resume: dreamvm_process::SelectedProcessApplyContinuation,
+    ) -> Result<
+        (),
+        (
+            dreamvm_messaging::ProcessApplyError,
+            dreamvm_process::SelectedProcessApplyContinuation,
+        ),
+    > {
+        use dreamvm_messaging::ProcessApplyError;
+        let mut task_storage = Vec::new();
+        let mut parent_storage = Vec::new();
+        if task_storage.try_reserve_exact(1).is_err()
+            || parent_storage.try_reserve_exact(1).is_err()
+            || task_storage.capacity() != 1
+            || parent_storage.capacity() != 1
+        {
+            return Err((ProcessApplyError::Resources, resume));
+        }
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return Err((ProcessApplyError::Closed, resume));
+        };
+        let eligible = !lease.process().flags.is_fiber
+            && lease.process().pending_trap.is_none()
+            && lease
+                .with_active_beam(|scope| {
+                    let (caller, _, _, _) = scope.into_parts();
+                    caller.interp.has_parked_direct_process_bif_trap()
+                })
+                .unwrap_or(false);
+        if !eligible {
+            lease.finish_parked();
+            return Err((ProcessApplyError::Closed, resume));
+        }
+        lease.enter_callback_apply(task, task_storage, parent_storage, resume);
+        assert!(lease.finish_queued(false));
+        Ok(())
+    }
+
+    /// Invoke an owned native continuation only after original task restoration.
+    #[cfg(feature = "beam")]
+    pub(crate) fn finish_process_callback_apply(
+        &mut self,
+        pid: &DreamPid,
+        result: dreamvm_messaging::ProcessApplyResult,
+        resume: dreamvm_process::SelectedProcessApplyContinuation,
+    ) {
+        let recipe = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resume(result)))
+        {
+            Ok(recipe) => recipe,
+            Err(incident) => {
+                let selected = self
+                    .select_resident_exit_with_mode(
+                        pid,
+                        ExitReason::SystemLimit,
+                        ResidentExitMode::Ordinary,
+                        Some(incident),
+                        None,
+                    )
+                    .expect("an original native callback retains its terminal owner");
+                match selected {
+                    ResidentTerminalStart::Ready(selected) => {
+                        self.finish_selected_resident_terminal(selected)
+                    }
+                    ResidentTerminalStart::Prepared(prepared) => {
+                        self.finish_prepared_selected_resident_terminal(prepared)
+                    }
+                    ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+                }
+                return;
+            }
+        };
+        let future: dreamvm_error::TrapFuture =
+            Box::pin(async move { dreamvm_error::TrapCompletion::Resume(recipe) });
+        let installed = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            context.install_pending_direct_process_bif_trap(pid, future)
+        };
+        if let Err(future) = installed {
+            let mut future = Some(future);
+            if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
+                let installed = lease
+                    .with_active_beam(|scope| {
+                        let (task, _, _, _) = scope.into_parts();
+                        if !task.interp.has_parked_direct_process_bif_trap() {
+                            return false;
+                        }
+                        assert!(task.pending_resident_materialization.is_none());
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::CallbackResume(
+                                future.take().expect("one completed callback recipe"),
+                            ),
+                        ));
+                        true
+                    })
+                    .unwrap_or(false);
+                if installed {
+                    lease.process_mut().status = ProcessStatus::Runnable;
+                    assert!(lease.finish_queued(false));
+                } else {
+                    lease.finish_parked();
+                }
+            }
+            if let Some(incident) = retire_selected_send_values(future) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn enter_rust_apply(
         &mut self,
         pid: &DreamPid,
@@ -78061,11 +78184,8 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> Result<Option<RestoredRustApplyTerminal>, ()> {
         let applied = matches!(
-            self.residents.with_beam_task(pid, |task| {
-                task.process_apply_parent
-                    .as_ref()
-                    .is_some_and(|parent| parent[0].rust_home_key().is_some())
-            }),
+            self.residents
+                .with_beam_task(pid, |task| { task.original_rust_apply_parent().is_some() }),
             Ok(Some(true))
         );
         if !applied {
@@ -78127,6 +78247,9 @@ impl ProcessKernel {
                 retain_first_panic(Err(later), &mut incident);
             }
         }
+        if let Some(later) = task.retire_apply_continuations() {
+            retain_first_panic(Err(later), &mut incident);
+        }
         if let Some(later) = retire_selected_send_values(task) {
             retain_first_panic(Err(later), &mut incident);
         }
@@ -78161,7 +78284,12 @@ impl ProcessKernel {
             }),
             Ok(Some(true))
         );
-        let uncaught = rust_parent
+        let original_rust = matches!(
+            self.residents
+                .with_beam_task(pid, |task| task.original_rust_apply_parent().is_some()),
+            Ok(Some(true))
+        );
+        let uncaught = original_rust
             && matches!(
                 self.residents.with_beam_task(pid, |task| {
                     task.process_apply_parent.as_ref().is_some_and(|parent| {
@@ -78244,6 +78372,48 @@ impl ProcessKernel {
                 crate::host_attachment::retire_panic_contained(incident);
             }
             ack.complete(result);
+        } else if lease
+            .with_active_beam(|scope| {
+                let (task, _, _, _) = scope.into_parts();
+                matches!(
+                    task.process_apply_parent
+                        .as_ref()
+                        .map(|parent| &parent[0].home),
+                    Some(crate::task::ProcessApplyHome::Callback { .. })
+                )
+            })
+            .unwrap_or(false)
+        {
+            let (task, result, resume) = lease.leave_callback_apply();
+            lease.finish_parked();
+            if let Some(incident) = retire_selected_send_values(task) {
+                if let Some(later) = retire_selected_send_values(result) {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
+                if let Some(later) = retire_selected_send_values(resume) {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
+                let selected = self
+                    .select_resident_exit_with_mode(
+                        pid,
+                        ExitReason::SystemLimit,
+                        ResidentExitMode::Ordinary,
+                        Some(incident),
+                        None,
+                    )
+                    .expect("a restored callback retains its original terminal");
+                match selected {
+                    ResidentTerminalStart::Ready(selected) => {
+                        self.finish_selected_resident_terminal(selected)
+                    }
+                    ResidentTerminalStart::Prepared(prepared) => {
+                        self.finish_prepared_selected_resident_terminal(prepared)
+                    }
+                    ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+                }
+            } else {
+                self.finish_process_callback_apply(pid, result, resume);
+            }
         } else {
             let (task, result) = lease.leave_fiber_apply();
             lease
@@ -78265,9 +78435,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_rust_apply(&mut self, pid: &DreamPid, generation: u64) {
         let matches = self.residents.with_beam_task(pid, |task| {
-            task.process_apply_parent
-                .as_ref()
-                .map(|parent| &parent[0])
+            task.original_rust_apply_parent()
                 .is_some_and(|parent| matches!(&parent.home, crate::task::ProcessApplyHome::Rust {generation: active, ..} if *active == generation))
         });
         if matches!(matches, Ok(Some(true)))
@@ -93920,10 +94088,7 @@ impl ProcessKernel {
             .old_code_scan_identity(module);
         let (result, reductions) = self.with_beam_task(pid, |task| match old.as_ref() {
             Some(old) => {
-                let current = task
-                    .interp
-                    .current_dispatch_matches_old_code(&task.module, old);
-                let scan = dreamvm_interp::scan_process_code(&task.interp, current, old);
+                let scan = task.scan_process_code(old);
                 (scan.has_live_frame, scan.reductions)
             }
             None => (false, dreamvm_interp::process_code_lookup_reductions()),
@@ -93993,14 +94158,7 @@ impl ProcessKernel {
                         .old_code_scan_identity(module.atom());
                     let (result, cost) = match old {
                         Some(old) => {
-                            let current_ip_matches_old = task
-                                .interp
-                                .current_dispatch_matches_old_code(&task.module, &old);
-                            let scan = dreamvm_interp::scan_process_code(
-                                &task.interp,
-                                current_ip_matches_old,
-                                &old,
-                            );
+                            let scan = task.scan_process_code(&old);
                             (scan.has_live_frame, scan.reductions)
                         }
                         None => (false, dreamvm_interp::process_code_lookup_reductions()),
@@ -94015,14 +94173,7 @@ impl ProcessKernel {
                         .old_code_scan_identity(module.atom());
                     let (result, cost) = match old {
                         Some(old) => {
-                            let current_ip_matches_old = task
-                                .interp
-                                .current_dispatch_matches_old_code(&task.module, &old);
-                            let scan = dreamvm_interp::scan_process_code(
-                                &task.interp,
-                                current_ip_matches_old,
-                                &old,
-                            );
+                            let scan = task.scan_process_code(&old);
                             (scan.has_live_frame, scan.reductions)
                         }
                         None => (false, dreamvm_interp::process_code_lookup_reductions()),

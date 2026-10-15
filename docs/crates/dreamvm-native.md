@@ -478,3 +478,9 @@ These are boundary measurements. Mixed linked-Rust work, collection, tails
 and scaling require their own qualification. The
 [public performance reference](../reference/rust-sdk/performance.md) explains
 what each row includes; measured runs belong under `docs/perf/runs/`.
+
+Process-aware `bif` declarations use the facade's `bif::ProcessBifContext` and
+can select an owned same-pid application. `bif::ProcessApplyResult`,
+`bif::ResumeRecipe`, and `bif::resume` name the caught result and existing
+completion vocabulary without requiring application dependencies on lower
+runtime crates. The facade adds no execution authority.

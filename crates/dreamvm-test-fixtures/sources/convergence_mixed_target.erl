@@ -27,6 +27,12 @@
     work_with_beam_sibling/1,
     fairness_sibling/0,
     mixed_linked/0,
+    nested_outer/0,
+    nested_bridge/0,
+    nested_inner/0,
+    nested_error_outer/0,
+    nested_error_bridge/0,
+    nested_error_inner/0,
     linked_identity/1,
     sum_to/1,
     collect/1,
@@ -204,3 +210,28 @@ mixed_linked() ->
     Retained = get(retained_key),
     Failure = try erlang:error(mixed_failure) catch error:Reason -> Reason end,
     {Pid, ?MODULE:linked_identity(Chosen), Retained, Failure}.
+
+%% The stock implementation and linked process-aware Rust implementation both
+%% enter the same inner function in the original process.
+nested_outer() ->
+    Retained = {outer_root, lists:seq(1, 256)},
+    put(nested_state, before),
+    Inner = ?MODULE:nested_bridge(),
+    {self(), Inner, get(nested_state), Retained}.
+
+nested_bridge() -> nested_inner().
+
+nested_inner() ->
+    _ = erlang:garbage_collect(),
+    true = erlang:yield(),
+    put(nested_state, after_inner),
+    {self(), get(retained_key)}.
+
+nested_error_outer() -> {self(), ?MODULE:nested_error_bridge(), get(nested_state)}.
+
+nested_error_bridge() ->
+    try nested_error_inner() catch error:Reason -> Reason end.
+
+nested_error_inner() ->
+    put(nested_state, error_child),
+    erlang:error(nested_error).

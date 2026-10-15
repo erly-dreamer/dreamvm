@@ -284,6 +284,7 @@ enum SelectedClassicPostlease {
 #[allow(clippy::large_enum_variant)]
 enum PendingResidentMaterializationAttempt {
     Installed,
+    CallbackTrapInstalled,
     MailboxAwaitStarted,
     BeamYield,
     RustlerNifComplete,
@@ -1382,6 +1383,10 @@ impl PendingEmulatorErrorReport {
 )]
 pub(crate) enum PostBeamSlotEffect {
     None,
+    CallbackApply {
+        pid: DreamPid,
+        request: dreamvm_process::SelectedProcessApply,
+    },
     ApplyResult {
         pid: DreamPid,
 
@@ -1551,6 +1556,10 @@ impl PendingActiveBeamCompletionFlight {
 )]
 pub(crate) enum PostBeamSlotEffectFlight {
     None,
+    CallbackApply {
+        pid: DreamPid,
+        request: dreamvm_process::SelectedProcessApply,
+    },
     ApplyResult {
         pid: DreamPid,
         result: OwnedTerm,
@@ -1581,6 +1590,7 @@ impl PostBeamSlotEffect {
     pub(crate) fn into_owner_transfer(self) -> PostBeamSlotEffectFlight {
         match self {
             Self::None => PostBeamSlotEffectFlight::None,
+            Self::CallbackApply { pid, request } => PostBeamSlotEffectFlight::CallbackApply { pid, request },
             Self::ApplyResult { pid, result } => {
                 PostBeamSlotEffectFlight::ApplyResult { pid, result }
             }
@@ -1619,6 +1629,7 @@ impl PostBeamSlotEffectFlight {
     pub(crate) fn restore(self) -> PostBeamSlotEffect {
         match self {
             Self::None => PostBeamSlotEffect::None,
+            Self::CallbackApply { pid, request } => PostBeamSlotEffect::CallbackApply { pid, request },
             Self::ApplyResult { pid, result } => PostBeamSlotEffect::ApplyResult { pid, result },
             Self::ApplyException {
                 pid,
@@ -1809,11 +1820,12 @@ impl BeamSlotDriver<'_> {
         // Native owners must receive their ordinary exit notification. Their
         // exact dictionary and original attachment return before that hook;
         // the suspended apply continuation never receives this settlement.
+        let original_rust = task.original_rust_apply_parent().is_some();
         if let Some(parent) = task
             .process_apply_parent
             .as_mut()
             .map(|parent| &mut parent[0])
-            .filter(|parent| parent.rust_home_key().is_some())
+            .filter(|_| original_rust)
         {
             parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
                 force_immediate: false,
@@ -2539,6 +2551,12 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::CallbackResume(future) => {
+            match active_kernel.install_pending_direct_process_bif_trap(&task.pid, future) {
+                Ok(()) => PendingResidentMaterializationAttempt::CallbackTrapInstalled,
+                Err(future) => PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::CallbackResume(future)),
+            }
+        }
         PendingResidentMaterialization::MailboxAwaitStart(pending) => {
             match active_kernel.prepare_running_selected_mailbox_await_start(pending) {
                 crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Send(
@@ -2715,6 +2733,9 @@ impl Scheduler {
         let (result, post_effect) = completion;
         match post_effect {
             PostBeamSlotEffect::None => {}
+            PostBeamSlotEffect::CallbackApply { .. } => {
+                unreachable!("an owner-exit completion cannot retain a callback application start")
+            }
             PostBeamSlotEffect::ApplyResult { pid, result } => {
                 self.route_transient_apply_result(&pid, result);
             }
@@ -6946,6 +6967,9 @@ impl Scheduler {
                                         task, &mut heap_scope, containment, completion);
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
+                                PendingResidentMaterializationAttempt::CallbackTrapInstalled => {
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::Retry(request) => {
                                     if matches!(&request, PendingResidentMaterialization::LocalSpawn(_)) {
                                         selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
@@ -8944,6 +8968,10 @@ impl Scheduler {
                                         finish_slot!(RunResult::Waiting(erl_pid));
                                     }
                                 }
+                            }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::CallbackApply(request)) => {
+                                post_effect = PostBeamSlotEffect::CallbackApply { pid: erl_pid.clone(), request };
+                                finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::MailboxAwait {
                                 call,
@@ -11746,6 +11774,10 @@ impl Scheduler {
                         slot_result = RunResult::Yielded(pid);
                     }
                 }
+            }
+
+            PostBeamSlotEffect::CallbackApply { pid, request } => {
+                self.start_process_callback_apply(pid, request);
             }
 
             PostBeamSlotEffect::FiberEvalStart { fiber, request } => {

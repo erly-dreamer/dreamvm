@@ -2058,6 +2058,14 @@ tracer's heap, or lends the same owned message to the local Port ETF encoder. Th
 holder retires only after the complete route cohort commits or the receiver
 closes.
 
+`ProcessBifContext::apply` selects one owned MFA application and a one-shot
+result transform. The lexical nil return is only a private admission marker;
+the scheduler converts the original call into its existing direct trap before
+any synchronous result becomes visible. No borrowed argument or context enters
+the retained effect. The transform receives the caught owned child result only
+after the original task and dictionary are restored, outside the heap lease,
+and supplies the original call's existing `ResumeRecipe` completion.
+
 `SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
 Its higher-ranked body
 receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a

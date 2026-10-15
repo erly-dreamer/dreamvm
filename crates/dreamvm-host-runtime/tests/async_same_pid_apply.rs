@@ -1521,3 +1521,180 @@ async fn thread_apply_waits_for_original_ready_claim_before_uncaught_exit() {
         "uncaught application does not return a normal result"
     );
 }
+
+static NESTED_CALLBACK_RETURNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let original_thread = std::thread::current().id();
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_mixed_target"),
+            atom("nested_inner"),
+            vec![],
+            move |result| {
+                assert_eq!(std::thread::current().id(), original_thread);
+                NESTED_CALLBACK_RETURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                dreamvm_error::resume::return_owned(result.expect("nested BEAM call returns"))
+            },
+        )
+        .expect("one owned process-aware call is admitted")
+}
+
+#[test]
+fn linked_process_callback_reenters_beam_on_the_original_async_process() {
+    NESTED_CALLBACK_RETURNS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let _ = context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![name("retained_key"), name("rust_parent")],
+                )
+                .await
+                .unwrap();
+            context.send(context.self_pid(), 73_u64).unwrap();
+            let result = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("nested_outer"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let pid = erly_etf::Term::Pid(context.self_pid().to_erly());
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    pid.clone(),
+                    erly_etf::Term::Tuple(vec![pid, erly_etf::Term::Atom(atom("rust_parent"))]),
+                    erly_etf::Term::Atom(atom("after_inner")),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(atom("outer_root")),
+                        erly_etf::Term::List {
+                            elements: (1..=256)
+                                .map(|value| if value < 256 {
+                                    erly_etf::Term::SmallInteger(value as u8)
+                                } else {
+                                    erly_etf::Term::Integer(value)
+                                })
+                                .collect(),
+                            tail: Box::new(erly_etf::Term::Nil)
+                        }
+                    ]),
+                ])
+            );
+            assert!(matches!(
+                context.recv::<u64>().await,
+                Some(dreamvm_messaging::Delivery::Info(73))
+            ));
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("nested callback restores every original caller");
+    assert_eq!(
+        NESTED_CALLBACK_RETURNS.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_error_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_error_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_mixed_target"),
+            atom("nested_error_inner"),
+            vec![],
+            |result| {
+                let Err(dreamvm_host_runtime::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                }) = result
+                else {
+                    panic!("the child raises its ordinary error")
+                };
+                assert_eq!(class, atom("error"));
+                let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
+                let erly_etf::Term::List { ref elements, .. } = stack else {
+                    panic!("BEAM stacktrace list")
+                };
+                let erly_etf::Term::Tuple(frame) = &elements[0] else {
+                    panic!("BEAM stacktrace frame")
+                };
+                assert_eq!(
+                    frame[0],
+                    erly_etf::Term::Atom(atom("convergence_mixed_target"))
+                );
+                assert_eq!(frame[1], erly_etf::Term::Atom(atom("nested_error_inner")));
+                dreamvm_error::resume::return_owned(reason)
+            },
+        )
+        .expect("one owned caught child is admitted")
+}
+
+#[test]
+fn linked_process_callback_receives_the_exact_caught_child_exception() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let result = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("nested_error_outer"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Pid(context.self_pid().to_erly()),
+                    erly_etf::Term::Atom(atom("nested_error")),
+                    erly_etf::Term::Atom(atom("error_child"))
+                ])
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("caught child restores its caller and dictionary");
+}

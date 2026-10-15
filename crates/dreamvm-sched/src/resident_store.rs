@@ -798,6 +798,40 @@ impl ResidentExecution {
                     crate::task::ProcessApplyHome::Fiber { .. } => {
                         Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
                     }
+                    crate::task::ProcessApplyHome::Callback { caller, .. } => {
+                        if let Some(parent) = caller.original_rust_apply_parent() {
+                            Some(crate::spawn_child::ChildExecutionKind::RustHost(
+                                parent.rust_home_key().expect("original Rust home"),
+                            ))
+                        } else {
+                            let mut current = &**caller;
+                            loop {
+                                match current
+                                    .process_apply_parent
+                                    .as_ref()
+                                    .map(|parent| &parent[0].home)
+                                {
+                                    Some(crate::task::ProcessApplyHome::Fiber { .. }) => {
+                                        break Some(
+                                            crate::spawn_child::ChildExecutionKind::BeamFiber,
+                                        );
+                                    }
+                                    Some(crate::task::ProcessApplyHome::Callback {
+                                        caller,
+                                        ..
+                                    }) => current = caller,
+                                    None => {
+                                        break Some(
+                                            crate::spawn_child::ChildExecutionKind::BeamIntent,
+                                        );
+                                    }
+                                    Some(crate::task::ProcessApplyHome::Rust { .. }) => {
+                                        unreachable!()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             #[cfg(feature = "beam")]
@@ -932,9 +966,8 @@ impl ResidentExecution {
             ResidentExecutionView::Active(ActiveExecution::Taskless) => true,
             #[cfg(feature = "beam")]
             ResidentExecutionView::Active(ActiveExecution::Beam(task)) => task
-                .process_apply_parent
-                .as_ref()
-                .is_none_or(|parent| parent[0].rust_home_key().is_none_or(host)),
+                .original_rust_apply_parent()
+                .is_none_or(|parent| parent.rust_home_key().is_none_or(host)),
         }
     }
 
@@ -8614,6 +8647,99 @@ impl<'store> RunLease<'store> {
         (task, result)
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_callback_apply(
+        &mut self,
+        task: Task<crate::LatencyPolicy>,
+        storage: Vec<Task<crate::LatencyPolicy>>,
+        mut parent_storage: Vec<crate::task::ProcessApplyParent>,
+        resume: dreamvm_process::SelectedProcessApplyContinuation,
+    ) {
+        assert!(!self.process().flags.is_fiber && self.process().pending_trap.is_none());
+        assert_eq!(task.pid, self.process().pid);
+        let child = BeamTaskOwner::refill(storage, task);
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(child)),
+        );
+        let ResidentExecution::Active(ActiveExecution::Beam(mut caller)) = prior else {
+            unreachable!("a callback application retains its actual BEAM caller")
+        };
+        assert!(caller.interp.has_parked_direct_process_bif_trap());
+        let dictionary = caller.interp.take_process_dictionary_for_home();
+        parent_storage.push(crate::task::ProcessApplyParent {
+            home: crate::task::ProcessApplyHome::Callback {
+                caller,
+                resume: Some(resume),
+            },
+            caught: true,
+            result: None,
+        });
+        let parent = parent_storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("one preadmitted callback parent"));
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) =
+            &mut self.body_mut().execution
+        else {
+            unreachable!()
+        };
+        child.interp.install_process_dictionary_for_home(dictionary);
+        child.process_apply_parent = Some(parent);
+        self.process_mut().status = ProcessStatus::Runnable;
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn leave_callback_apply(
+        &mut self,
+    ) -> (
+        Task<crate::LatencyPolicy>,
+        dreamvm_messaging::ProcessApplyResult,
+        dreamvm_process::SelectedProcessApplyContinuation,
+    ) {
+        assert!(self.process().pending_trap.is_none());
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) =
+            &mut self.body_mut().execution
+        else {
+            unreachable!()
+        };
+        let [mut parent] = *child
+            .process_apply_parent
+            .take()
+            .expect("one original callback parent");
+        let crate::task::ProcessApplyHome::Callback {
+            mut caller,
+            mut resume,
+        } = parent.home
+        else {
+            unreachable!()
+        };
+        caller
+            .interp
+            .install_process_dictionary_for_home(child.interp.take_process_dictionary_for_home());
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(caller)),
+        );
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) = prior else {
+            unreachable!()
+        };
+        let (task, _storage) = child.into_original_storage();
+        self.process_mut().status = ProcessStatus::Waiting;
+        let crate::task::ProcessApplySettlement::Returned(result) = parent
+            .result
+            .take()
+            .expect("one callback application terminal")
+        else {
+            unreachable!("a fatal callback child selects the original process terminal")
+        };
+        (
+            task,
+            result,
+            resume.take().expect("one original callback continuation"),
+        )
+    }
+
     /// Attach the ordinary interpreter after withdrawing the exact native host.
     #[cfg(feature = "beam")]
     pub(crate) fn enter_rust_apply(
@@ -8643,7 +8769,7 @@ impl<'store> RunLease<'store> {
     #[cfg(feature = "beam")]
     pub(crate) fn requires_rust_apply_terminal_restore(&self) -> bool {
         matches!(&self.body().execution, ResidentExecution::Active(ActiveExecution::Beam(task))
-            if task.process_apply_parent.as_ref().is_some_and(|parent| parent[0].rust_home_key().is_some()))
+            if task.original_rust_apply_parent().is_some())
     }
 
     /// Restore the original native execution association after child loans end.
@@ -8653,9 +8779,7 @@ impl<'store> RunLease<'store> {
     ) -> (Task<crate::LatencyPolicy>, crate::task::ProcessApplyParent) {
         let key = match &self.body().execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => task
-                .process_apply_parent
-                .as_ref()
-                .map(|parent| &parent[0])
+                .original_rust_apply_parent()
                 .expect("same-pid child retains its parent")
                 .rust_home_key()
                 .expect("a Rust application retains its original host key"),
@@ -8669,10 +8793,18 @@ impl<'store> RunLease<'store> {
             unreachable!()
         };
         let (mut task, _storage) = task.into_original_storage();
-        let [parent] = *task
+        let result = task
             .process_apply_parent
-            .take()
-            .expect("one original parent restores once");
+            .as_mut()
+            .expect("one applied child")[0]
+            .result
+            .take();
+        let mut parent = task.take_original_rust_apply_parent();
+        assert!(
+            parent.result.is_none(),
+            "only the innermost child selects a terminal"
+        );
+        parent.result = result;
         self.process_mut().status = ProcessStatus::Runnable;
         (task, parent)
     }

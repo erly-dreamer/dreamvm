@@ -10,8 +10,10 @@ and supported Rustler normal/dirty callbacks.
 
 Use a Rust process for retained state, asynchronous work, or blocking operations;
 see [Process homes](process-homes.md). Synchronous native functions run on a
-scheduler thread and must remain bounded. General process-aware callback reentry
-into BEAM as the same pid remains unfinished.
+scheduler thread and must remain bounded. A process-aware declaration can
+select an owned BEAM call and finish through a one-shot Rust continuation.
+The runtime preserves the caller pid, mailbox, dictionary, and original BEAM
+frames while the child runs. Heap borrows stay inside the lexical callback.
 
 The external linked-Rustler consumer loads a committed wrapper through the
 public VM builder and checks exceptions, dirty CPU/I/O resource identity,
@@ -20,3 +22,18 @@ reload rejection, and independent VM activation. See
 for the focused evidence. The source in
 [examples/ported-nif](../../examples/ported-nif/) remains a broader stock OTP
 oracle.
+
+## Call BEAM from a process-aware function
+
+Use `wants_process = true` when a native function needs an owned same-process
+call. Return the result of `ProcessBifContext::apply` as the callback outcome;
+its continuation receives a caught result after the original caller is restored.
+The continuation returns a completion recipe, for example
+`dreamvm_native::bif::resume::return_owned(value)` for a successful owned value.
+Neither the lexical arguments nor either scoped context can escape into it.
+
+Target loading and custom error handlers follow ordinary BEAM rules. The
+selected call may yield, receive, or collect without blocking a scheduler
+thread. Exit, enclosing-call abandonment, and VM shutdown retire the pending
+continuation without invoking it. This owned operation does not provide a
+blocking call from a synchronous Rust callback.

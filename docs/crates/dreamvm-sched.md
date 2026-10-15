@@ -6664,3 +6664,26 @@ requires interleaved key/value pairs and forbids duplicate keys, but does not
 assign a pair order. The test-only atom-key map helper validates unique atom
 keys before sorting for structural comparison. Error class, reason, argument
 and numeric representation remain exact; runtime map production is unchanged.
+
+## Owned process callback application
+
+A selected process-aware callback can park its actual caller `Task` while an
+ordinary child interpreter runs on the same process heap. The cold callback
+parent owns that task and its one-shot result transform; the single dictionary
+moves to the child and back. It adds no helper pid, copied register bank, or
+second apply resolver. Child execution uses the existing same-pid admission,
+loader, exception and continuation authorities.
+
+Complete root count, work admission, mutable collection visitation, and
+process-code scanning walk the actual ancestor task chain. Each bank retains
+its suspended extents, detached-field audit, and public-call zero-authority
+proof. Any parked parent prevents migration before extraction. Cancellation
+and fatal selection find the original Rust home through the same ancestry,
+retire callback transforms outside the lease, and retain the original terminal
+notification and acknowledgement ordering.
+
+Normal return restores the original caller before transforming the caught
+owned result. The resulting recipe enters the original direct native trap.
+If pending-trap publication refuses capacity, the caller's existing preadmitted
+materialization seat retains the completion for retry, without replaying the
+callback or retaining a shared pending-index reservation across child work.

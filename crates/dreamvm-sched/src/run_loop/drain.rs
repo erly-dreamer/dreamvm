@@ -8610,6 +8610,33 @@ impl Scheduler {
     }
 
     /// Enter an ordinary interpreter child under its original opaque Rust home.
+    #[cfg(feature = "beam")]
+    pub(crate) fn start_process_callback_apply(&mut self, pid: DreamPid, request: dreamvm_process::SelectedProcessApply) {
+        let dreamvm_process::SelectedProcessApply { target, arguments, resume } = request;
+        match self.prepare_same_pid_apply_task(&pid, target, dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments)) {
+            Ok(task) => match self.kernel.enter_callback_apply(&pid, task, resume) {
+                Ok(()) => {}
+                Err((dreamvm_messaging::ProcessApplyError::Closed, resume)) => {
+                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume))) { crate::host_attachment::retire_panic_contained(incident); }
+                }
+                Err((error, resume)) => self.kernel.finish_process_callback_apply(&pid, Err(error), resume),
+            },
+            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
+                let retirement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume))).err();
+                let incident = match (incident, retirement) {
+                    (Some(first), Some(later)) => { crate::host_attachment::retire_panic_contained(later); Some(first) }
+                    (first, later) => first.or(later),
+                };
+                if let Some(incident) = incident {
+                    self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident);
+                } else {
+                    self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                }
+            }
+            Err(failure) => self.kernel.finish_process_callback_apply(&pid, Err(failure.into_public_error()), resume),
+        }
+    }
+
     fn apply_in_process(
         &mut self,
         pid: DreamPid,

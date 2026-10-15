@@ -145,6 +145,7 @@ pub(crate) enum PendingResidentMaterialization {
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
     MailboxAwaitStart(PendingResidentMailboxAwaitSeed),
+    CallbackResume(dreamvm_error::TrapFuture),
     Send(PendingResidentSend),
     InetControl(PendingResidentInetControl),
     ReceiveRemoval(PendingResidentReceiveRemoval),
@@ -4272,6 +4273,10 @@ pub(crate) enum ProcessApplyHome {
         boot: crate::resident_store::BeamTaskOwner,
         future: dreamvm_error::TrapFuture,
     },
+    Callback {
+        caller: crate::resident_store::BeamTaskOwner,
+        resume: Option<dreamvm_process::SelectedProcessApplyContinuation>,
+    },
 }
 
 /// Move-only published-effect custody retired after original-home restoration.
@@ -4307,7 +4312,7 @@ impl ProcessApplyParent {
     pub(crate) fn rust_home_key(&self) -> Option<crate::host_attachment::HostAttachmentKey> {
         match &self.home {
             ProcessApplyHome::Rust { home, .. } => Some(home.key()),
-            ProcessApplyHome::Fiber { .. } => None,
+            ProcessApplyHome::Fiber { .. } | ProcessApplyHome::Callback { .. } => None,
         }
     }
 }
@@ -4477,8 +4482,75 @@ impl<P: SchedulingPolicy> Task<P> {
             .as_ref()
             .and_then(|parent| match &parent[0].home {
                 ProcessApplyHome::Fiber { boot, .. } => Some(&**boot),
+                ProcessApplyHome::Callback { caller, .. } => Some(&**caller),
                 ProcessApplyHome::Rust { .. } => None,
             })
+    }
+
+    /// Scan the current bank and every actual caller retained by native entry.
+    pub(crate) fn scan_process_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> dreamvm_interp::ProcessCodeScan {
+        let current = self.interp.current_dispatch_matches_old_code(&self.module, old);
+        let mut scan = dreamvm_interp::scan_process_code(&self.interp, current, old);
+        let mut parked = self.parked_apply_task();
+        while !scan.has_live_frame {
+            let Some(caller) = parked else { break; };
+            let current = caller.interp.current_dispatch_matches_old_code(&caller.module, old);
+            let parent = dreamvm_interp::scan_process_code(&caller.interp, current, old);
+            scan.has_live_frame = parent.has_live_frame;
+            scan.reductions = scan.reductions.saturating_add(parent.reductions);
+            parked = caller.parked_apply_task();
+        }
+        scan
+    }
+
+    pub(crate) fn original_rust_apply_parent(&self) -> Option<&ProcessApplyParent> {
+        let mut node = &self.process_apply_parent;
+        loop {
+            let parent = node.as_ref().map(|parent| &parent[0])?;
+            node = match &parent.home {
+                ProcessApplyHome::Rust { .. } => return Some(parent),
+                ProcessApplyHome::Fiber { boot, .. } => &boot.process_apply_parent,
+                ProcessApplyHome::Callback { caller, .. } => &caller.process_apply_parent,
+            };
+        }
+    }
+
+    pub(crate) fn take_original_rust_apply_parent(&mut self) -> ProcessApplyParent {
+        let mut node = &mut self.process_apply_parent;
+        loop {
+            if matches!(node.as_ref().map(|parent| &parent[0].home), Some(ProcessApplyHome::Rust { .. })) {
+                let [parent] = *node.take().expect("one original Rust parent");
+                return parent;
+            }
+            node = match &mut node.as_mut().expect("an applied task retains its original home")[0].home {
+                ProcessApplyHome::Fiber { boot, .. } => &mut boot.process_apply_parent,
+                ProcessApplyHome::Callback { caller, .. } => &mut caller.process_apply_parent,
+                ProcessApplyHome::Rust { .. } => unreachable!(),
+            };
+        }
+    }
+
+    /// Retire independent callback captures after the execution lease ends.
+    pub(crate) fn retire_apply_continuations(&mut self) -> Option<crate::host_attachment::HostPanic> {
+        let mut first = None;
+        let mut node = &mut self.process_apply_parent;
+        while let Some(parent) = node.as_mut() {
+            node = match &mut parent[0].home {
+                ProcessApplyHome::Rust { .. } => break,
+                ProcessApplyHome::Fiber { boot, .. } => &mut boot.process_apply_parent,
+                ProcessApplyHome::Callback { caller, resume } => {
+                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume.take()))) {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    &mut caller.process_apply_parent
+                }
+            };
+        }
+        first
     }
 
     /// Split this task at the scheduler's process-GC ownership seam.
@@ -4531,6 +4603,10 @@ impl<P: SchedulingPolicy> Task<P> {
                 // is separately walked by the complete root schema.
                 let _original_future: &dreamvm_error::TrapFuture = future;
                 Some(&mut **boot)
+            }
+            Some(ProcessApplyHome::Callback { caller, resume }) => {
+                let _: &Option<dreamvm_process::SelectedProcessApplyContinuation> = resume;
+                Some(&mut **caller)
             }
             Some(ProcessApplyHome::Rust {
                 home,
@@ -5504,6 +5580,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     FiberGenCall(PendingResidentFiberGenCallFlight),
     FiberMultiCall(PendingResidentFiberMultiCallFlight),
     MailboxAwaitStart(PendingResidentMailboxAwaitSeedFlight),
+    CallbackResume(dreamvm_error::TrapFuture),
     Send(PendingResidentSendFlight),
     InetControl(PendingResidentInetControlFlight),
     ReceiveRemoval(PendingResidentReceiveRemovalFlight),
@@ -5639,6 +5716,7 @@ impl PendingResidentMaterialization {
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
+            Self::CallbackResume(future) => PendingResidentMaterializationFlight::CallbackResume(future),
             Self::Send(value) => {
                 let (value, inverse) = value.into_owner_transfer(
                     containment_forward.take(),
@@ -5771,6 +5849,7 @@ impl PendingResidentMaterializationFlight {
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
+            Self::CallbackResume(future) => PendingResidentMaterialization::CallbackResume(future),
             Self::Send(value) => PendingResidentMaterialization::Send(value.restore(
                 mailbox.take(),
                 containment_inverse.take(),

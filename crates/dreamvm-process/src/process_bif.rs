@@ -35,6 +35,24 @@ pub struct SelectedRustlerCall {
     pub arity: u32,
 }
 
+/// Owned continuation for one process-aware native call into BEAM.
+///
+/// The runtime invokes this once after restoring the original caller task and
+/// dictionary. Its recipe completes the original native call in that process.
+#[doc(hidden)]
+pub type SelectedProcessApplyContinuation = Box<
+    dyn FnOnce(dreamvm_messaging::ProcessApplyResult) -> Box<dyn dreamvm_error::ResumeRecipe>
+        + Send,
+>;
+
+/// One owned application selected by a lexical process-aware callback.
+#[doc(hidden)]
+pub struct SelectedProcessApply {
+    pub target: dreamvm_messaging::ProcessApplyTarget,
+    pub arguments: Vec<dreamvm_term::OwnedTerm>,
+    pub resume: SelectedProcessApplyContinuation,
+}
+
 /// Closed rejection from selected process-scoped atom interning.
 ///
 /// Atom names are validated by the lexical BIF before this capability runs.
@@ -737,6 +755,8 @@ pub enum SelectedDebuggerOperation {
 /// inventory. Rootless scalar effects require no carrier preparation.
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Suspend the original native call while an ordinary BEAM child runs.
+    Apply(SelectedProcessApply),
     /// Settle a debugger registration through the original lexical call.
     Debugger(SelectedDebuggerOperation),
     /// Duplicate an admitted socket writer's actual file resource off scheduler.
@@ -1600,6 +1620,52 @@ pub struct ProcessBifContext<'resident> {
 }
 
 impl<'resident> ProcessBifContext<'resident> {
+    /// Call an exported BEAM function under this callback's original pid.
+    ///
+    /// Arguments and the one-shot continuation are owned. The callback returns
+    /// this outcome immediately; it does not borrow its lexical arguments or
+    /// process context across suspension. After BEAM returns, the continuation
+    /// receives its owned result or caught exception and supplies a recipe for
+    /// the original native call's return or exception. The runtime restores the
+    /// original task and dictionary before invoking it.
+    ///
+    /// Ordinary target loading and error-handler rules apply. Process exit,
+    /// cancellation of an enclosing call, and VM shutdown suppress completion.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a second selected effect or a refused lexical return marker.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the exact lexical call, MFA, owned arguments and one-shot continuation are distinct callback admission inputs"
+    )]
+    pub fn apply<'call>(
+        &mut self,
+        call: &mut NativeCall<'call>,
+        lexical_arguments: BifArgs<'call>,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+        resume: impl FnOnce(
+            dreamvm_messaging::ProcessApplyResult,
+        ) -> Box<dyn dreamvm_error::ResumeRecipe>
+        + Send
+        + 'static,
+    ) -> Result<SelectedNativeOutcome<'call>, dreamvm_bif_traits::NativeCallInstallRejection> {
+        if self.effect.is_some() {
+            return Err(dreamvm_bif_traits::NativeCallInstallRejection::BackendInvariant);
+        }
+        // This private proof is intercepted before synchronous publication.
+        // The child recipe, rather than nil, completes the original call.
+        let outcome = call.return_nil(lexical_arguments)?;
+        self.effect = Some(SelectedProcessBifEffect::Apply(SelectedProcessApply {
+            target: dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            resume: Box::new(resume),
+        }));
+        Ok(outcome)
+    }
+
     /// Select one process-group host request with an optional arbitrary group.
     ///
     /// The group is detached later by the scheduler under the complete running
@@ -2771,7 +2837,8 @@ impl<'resident> ProcessBifContext<'resident> {
             (None, _) => true,
             (
                 Some(
-                    SelectedProcessBifEffect::Yield
+                    SelectedProcessBifEffect::Apply(_)
+                    | SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::SystemFlag(_)

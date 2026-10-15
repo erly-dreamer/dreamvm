@@ -308,8 +308,10 @@ pub mod bif {
     //! explicitly. The body checks projected arguments and uses
     //! `NativeCall` to return a value or raise a BEAM exception.
     //!
-    //! The scoped `NativeCall` is the only callback environment. Dirty BIF
-    //! registration is unavailable.
+    //! Process-aware declarations add a scoped `ProcessBifContext`. Its
+    //! owned `apply` operation can suspend the call and return through a
+    //! one-shot completion recipe. Borrowed arguments and contexts remain
+    //! confined to the original callback. Dirty BIF registration is unavailable.
     //!
     //! ```
     //! use dreamvm_native::bif::{BifArgs, NativeCall, NativeOutcome, bif};
@@ -336,6 +338,9 @@ pub mod bif {
         TermRefListItem, TermRefListVisit,
     };
     pub use dreamvm_code_server::register_nif_interception;
+    pub use dreamvm_error::{ResumeRecipe, resume};
+    pub use dreamvm_messaging::ProcessApplyResult;
+    pub use dreamvm_process::ProcessBifContext;
     pub use dreamvm_resources::cancel::CancelToken;
 }
 
