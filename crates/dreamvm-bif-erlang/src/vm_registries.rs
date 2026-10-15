@@ -120,9 +120,6 @@ impl SelectedTraceSessionRetirementReservation {
         assert!(retirements.reserved > 0);
         assert!(retirements.pending.len() < retirements.pending.capacity());
         retirements.pending.push(id);
-        #[cfg(feature = "perf-trace-retirement-empty")]
-        vm.selected_trace_session_retirement_pending
-            .store(true, Ordering::Release);
         retirements.reserved -= 1;
         self.queued.store(true, Ordering::Release);
         drop(retirements);
@@ -528,9 +525,6 @@ pub struct VmRegistries {
     /// trace registry lock from a term destructor. Admission reserves one
     /// queue cell per armed handle before publishing the session.
     selected_trace_session_retirements: std::sync::Mutex<SelectedTraceSessionRetirements>,
-    // Derived from the original queue under its lock, never a retirement owner.
-    #[cfg(feature = "perf-trace-retirement-empty")]
-    selected_trace_session_retirement_pending: AtomicBool,
 
     selected_trace_session_retirement_wakers: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     /// The EPMD-assigned node creation counter.
@@ -1077,24 +1071,11 @@ impl VmRegistries {
     /// Pop one final-handle retirement. The caller drops this queue lock
     /// before acquiring the trace registry write lock.
     pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
-        #[cfg(feature = "perf-trace-retirement-empty")]
-        if !self
-            .selected_trace_session_retirement_pending
-            .load(Ordering::Acquire)
-        {
-            // A racing enqueue publishes under the queue lock before waking
-            // every scheduler, including one that observes this earlier empty cut.
-            return None;
-        }
         let mut retirements = self
             .selected_trace_session_retirements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = retirements.pending.pop();
-        #[cfg(feature = "perf-trace-retirement-empty")]
-        self.selected_trace_session_retirement_pending
-            .store(!retirements.pending.is_empty(), Ordering::Release);
-        id
+        retirements.pending.pop()
     }
 
     /// Whether a later bounded scheduler pass still owes finalizer cleanup.
@@ -1495,8 +1476,6 @@ impl VmRegistries {
                     selected_trace_session_retirements: std::sync::Mutex::new(
                         SelectedTraceSessionRetirements::default(),
                     ),
-                    #[cfg(feature = "perf-trace-retirement-empty")]
-                    selected_trace_session_retirement_pending: AtomicBool::new(false),
 
                     selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
                     node_creation: std::sync::atomic::AtomicU32::new(0),

@@ -41,17 +41,6 @@ cleanup completes the same source cohort before propagating its first incident
 to the existing outer owner containment.
 
 
-The private default-off direct-crate `perf-trace-retirement-empty` experiment
-skips the retirement queue lock only when a derived atomic hint observes an
-empty queue. Enqueue publishes the hint while holding the original queue lock
-before the existing scheduler wakes. Pop clears it under that same lock only
-when the original queue becomes empty. Reservation, final-owner cleanup and
-the bounded scheduler drain remain unchanged; no facade forwards the feature.
-Compare the complete original gen_server consumer and real trace retirement
-controls. Stop if queue custody, wake or refusal laws need weakening, or the
-change does not justify its code and retained state.
-
-
 Selected `erts_internal:processes_next/1` admits a Small cursor between zero
 and the calling VM's canonical process limit. Zero snapshots the complete
 all-home LiveSet; the returned terminal cursor ends traversal without a second
