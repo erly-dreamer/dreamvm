@@ -977,3 +977,68 @@ fn port_exit_reaches_only_a_live_link_like_otp() {
          ",
     );
 }
+
+/// Each scheduler's caller observes both original live port identities, not
+/// just the descriptors in its local table. Explicit owners keep both ports
+/// alive until all snapshots and real echo operations have completed.
+#[test]
+fn ports_lists_live_identities_across_scheduler_homes() {
+    let Some(otp_root) = mise_otp_root() else {
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "node-wide-enumeration",
+        r#"#!/usr/bin/env escript
+%%! -noshell +S 2:2
+main(_) ->
+    Parent = self(),
+    {Runner, Ref} = spawn_opt(fun() -> run(Parent) end, [{scheduler, 1}, monitor]),
+    receive
+        {result, Runner, Result} -> io:format("ports=~p~n", [Result]);
+        {'DOWN', Ref, process, Runner, Reason} -> error({runner_failed, Reason})
+    after 5000 -> error(result_timeout)
+    end,
+    receive {'DOWN', Ref, process, Runner, normal} -> ok
+    after 5000 -> error(runner_timeout)
+    end.
+
+run(Parent) ->
+    Self = self(),
+    A = spawn_opt(fun() -> owner(Self) end, [{scheduler, 1}]),
+    B = spawn_opt(fun() -> owner(Self) end, [{scheduler, 2}]),
+    PA = receive {opened, A, PortA} -> PortA after 2000 -> error(open_a_timeout) end,
+    PB = receive {opened, B, PortB} -> PortB after 2000 -> error(open_b_timeout) end,
+    Before = membership(PA, PB),
+    A ! {inspect, PA, PB},
+    B ! {inspect, PA, PB},
+    RA = receive {inspected, A, ValueA} -> ValueA after 2000 -> error(inspect_a_timeout) end,
+    RB = receive {inspected, B, ValueB} -> ValueB after 2000 -> error(inspect_b_timeout) end,
+    A ! close,
+    receive {closed, A} -> ok after 2000 -> error(close_a_timeout) end,
+    AfterA = membership(PA, PB),
+    B ! close,
+    receive {closed, B} -> ok after 2000 -> error(close_b_timeout) end,
+    AfterB = membership(PA, PB),
+    Parent ! {result, Self, {is_port(PA), is_port(PB), PA =/= PB,
+                             Before, RA, RB, AfterA, AfterB}}.
+
+membership(A, B) ->
+    Ports = erlang:ports(),
+    {lists:member(A, Ports), lists:member(B, Ports)}.
+
+owner(Parent) ->
+    P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+    Parent ! {opened, self(), P},
+    receive
+        {inspect, A, B} ->
+            Members = membership(A, B),
+            true = port_command(P, <<"original-port">>),
+            Echo = receive {P, {data, Data}} -> Data =:= <<"original-port">>
+                   after 2000 -> error(echo_timeout) end,
+            Parent ! {inspected, self(), {Members, Echo}}
+    end,
+    receive close -> true = port_close(P), Parent ! {closed, self()} end.
+"#,
+    );
+}
