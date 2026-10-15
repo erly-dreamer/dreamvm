@@ -5151,8 +5151,7 @@ impl PreparedClassicUdpCommand {
             let result = match self.payload {
                 ClassicUdpPayloadState::Rejected(reason) => Err(reason),
                 ClassicUdpPayloadState::Ready(payload) => {
-                    let mut command = self.command;
-                    drop(command.drain(..payload.body_start));
+                    let command = &self.command[payload.body_start..];
                     run_classic_udp_payload(&self.inner, payload, command).await
                 }
                 ClassicUdpPayloadState::Pending => Err(atom_einval()),
@@ -5280,7 +5279,7 @@ fn parse_classic_udp_payload(
 async fn run_classic_udp_payload(
     inner: &UdpInner,
     payload: ClassicUdpPayload,
-    command: Vec<u8>,
+    command: &[u8],
 ) -> Result<(), erly_symbols::Atom> {
     let _io = inner.lock_descriptor_io().await;
     let guard = inner.socket.lock().await;
@@ -5294,17 +5293,17 @@ async fn run_classic_udp_payload(
         let destination = inner.connected_peer().unwrap_or(payload.destination);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         inner.stats.record_send(command.len());
-        send_classic_udp_controls(socket.as_ref(), &destination, &command, payload.controls).await
+        send_classic_udp_controls(socket.as_ref(), &destination, command, payload.controls).await
     } else if inner.connected_peer().is_some() {
         inner.stats.record_send(command.len());
         match socket.as_ref() {
-            DatagramSocket::Inet(socket) => socket.send(&command).await,
-            DatagramSocket::Unix(socket) => socket.send(&command).await,
+            DatagramSocket::Inet(socket) => socket.send(command).await,
+            DatagramSocket::Unix(socket) => socket.send(command).await,
             DatagramSocket::Sctp(_) => return Err(atom_einval()),
         }
     } else {
         inner.stats.record_send(command.len());
-        socket.send_to(&command, &payload.destination).await
+        socket.send_to(command, &payload.destination).await
     };
     match result {
         Ok(_) => Ok(()),
