@@ -59,6 +59,8 @@ ets-binding-bench = ["beam"]
 host-op-capture-bench = ["beam"]
 # Private real-owner consumer for inet exit component controls.
 socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
+# Private real scheduler consumer; decision stays direct in dreamvm-port.
+classic-accept-poll-bench = ["beam"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
@@ -336,4 +338,9 @@ missing_panics_doc = "warn"
 [[bench]]
 name = "socket_exit"
 required-features = ["socket-exit-consumer-bench"]
+harness = false
+
+[[bench]]
+name = "classic_accept_poll"
+required-features = ["classic-accept-poll-bench"]
 harness = false

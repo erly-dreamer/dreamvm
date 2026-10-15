@@ -1,0 +1,73 @@
+# Classic accept polling zero gate
+
+This private component workload compares the original classic-socket scans with
+one table-local count of installed accept operations. The direct default-off
+`dreamvm-port/classic-accept-zero-gate` feature changes the owning PortTable.
+The scheduler's `classic-accept-poll-bench` feature enables only the consumer.
+It does not forward or activate the decision. Both owning libraries must be
+normal release artifacts (`profile.test=false`, opt3, debug0, assertions and
+overflow checks off), without optional observers. Freeze each actual linked
+runner immediately after building, together with source/assets, erly, toolchain,
+features, profiles, environment and fixture bindings.
+
+The fourteen rows in `inputs.json` are prospective fixed work. Idle rows drive
+exactly the stated number of ordinary `Scheduler::run_one` calls, divided over
+one or four actual SchedulerSet owners. The global socket population is
+0/1/64/4096, distributed across those homes, not multiplied by four. Owners
+claim their real Store on their final pinned worker threads, verify shared VM
+LiveSet and PID-directory allocations, and use an explicitly local-bound
+interpreted `fun_call_test:tail_park/0` controller. Canonical UDP birth uses the
+existing public ClassicBirthPlan with genuine heap-projected inputs, original
+VM routes and admitted Port slots; no mock listener, second close observer,
+fabricated identity, process-table sibling constructor or replacement authority
+is used. Default UDP options are retained, including their ordinary reader
+activation. Readiness and completion barriers check exact global Port counts.
+
+Pending rows install an actual infinite TCP accept on each home, perform fixed
+production drain calls, cancel the real interpreted caller, and close the same
+listener. Positive rows retain 64 unrelated UDP descriptors. Ready rows connect
+a real loopback TCP peer and let the ordinary drain publish `inet_async`.
+The actual committed `dreamvm_native_get_state_mailbox:collect2/0` consumer
+waits for a second `done` message, allowing qualification of the accepted Port's
+exact owner, VM and home while it is Live. Its normal interpreter result must
+contain the original listener/reference, exact accepted Port, and `done`.
+Caller exit closes that accepted Port, and the original listener is then closed.
+Canceled rows halt the actual caller before a connection and let the normal
+drain cancel its original admission. The compute control executes the committed
+`jit_tailchain:run/1` fixture and checks its actual numeric result.
+
+The refused row is explicitly a structural owning-component law. Listener close
+places its original `closed` result in the existing FIFO; its actual
+`commit_ready_with` closure refuses once, and the exact source returns to that
+FIFO before ordinary scheduler delivery and the real receive consumer. This
+neither injects a production destination failure nor claims runtime automatic
+retry. It is priced as its own whole-command control.
+
+All commands include construction, descriptor birth, host I/O, barriers,
+validation and teardown. No result is an isolated scan/kernel cost, loaded OTP
+wrapper result, application throughput, scheduler scaling ratio or memory gain.
+The one background Tokio worker and final-thread scheduler destruction are
+included. Controllers finish through the real `stop` receive and normal exit;
+the original Port observer, link cleanup and physical retirement must leave no
+live descriptor or resident. `port_table_bytes` reports actual type size, not
+allocated socket memory. Record RSS and actual ELF sizes separately.
+
+Bounds are fixed before measurement: 4096 descriptors globally, 65536 work
+units, at most 256 positive accept iterations, distinct pinned CPUs 2 or 2–5,
+60-second readiness/command/completion waits and positive-work deadlines.
+`RLIMIT_NOFILE` must have soft limit 8192, with the same retained hard limit for
+both peers. There is no 65536-descriptor claim. The digest is completed fixed
+drain calls, compute steps or accept cases as specified by the row, independent
+of wall-clock service iterations while host readiness settles.
+
+Run both reduced semantic smokes first. Root grants a separate quiet window
+for seven A/A and seven interleaved A/B comparisons, collecting usable
+instructions, cycles, total child user+system CPU and max RSS. Include all
+positive controls and table-size cost in selection. Stop if any exact lifecycle
+or source-conservation law fails, or if the zero-operation gain does not pay
+for positive accept work, storage and readability. Owning unit laws additionally
+cover capacity-only reservation, Pending detach/restore, wrong-table refusal,
+close while detached, mixed callers, failed preparation and terminal Drop.
+The existing real `port_bif_wiring` accept oracle independently checks loaded
+OTP consumer semantics. No benchmark or test has yet qualified this candidate.
+Documentation effect: private maintainer qualification only.

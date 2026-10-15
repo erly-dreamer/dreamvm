@@ -382,3 +382,16 @@ pub fn socket_exit_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::socket_exit_perf::run_from_env();
 }
+
+/// Run the private canonical socket-birth and production-drain comparison.
+///
+/// # Panics
+/// Panics for invalid inputs or violated workload contracts.
+#[cfg(all(feature = "classic-accept-poll-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn classic_accept_poll_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("classic accept polling requires normal libraries without observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::classic_accept_poll_perf::run_from_env();
+}
