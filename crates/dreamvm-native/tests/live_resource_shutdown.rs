@@ -90,8 +90,10 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
     assert!(tokio::runtime::Handle::try_current().is_err());
     let otp = dreamvm_test::otp_root().expect("pinned OTP installation");
     let scratch = tempfile::tempdir().expect("on-disk fixture directory");
+    let ebin = scratch.path().join("native_resource_shutdown-1/ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
     std::fs::write(
-        scratch.path().join("native_resource_shutdown.beam"),
+        ebin.join("native_resource_shutdown.beam"),
         dreamvm_test_fixtures::fixture_bytes("native_resource_shutdown"),
     )
     .expect("install the committed resource fixture");
@@ -113,14 +115,11 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
             let original_thread = std::thread::current().id();
             assert!(tokio::runtime::Handle::try_current().is_err());
             ctx.ready();
-            let Some(Delivery::Info(arguments)) = ctx.recv::<OwnedTerm>() else {
-                panic!("the host sends the resource setup argument");
-            };
             let source = ctx
                 .apply(
                     Atom::from_utf8(b"native_resource_shutdown").unwrap(),
                     Atom::from_utf8(b"open").unwrap(),
-                    vec![arguments],
+                    Vec::new(),
                 )
                 .expect("open actual resources as this admitted thread process");
             let ready = decode_ready(source);

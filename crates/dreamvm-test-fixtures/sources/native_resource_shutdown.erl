@@ -1,6 +1,11 @@
 %% Live resources retained by the same native caller until VM shutdown.
 -module(native_resource_shutdown).
--export([open/1]).
+-export([open/0, open/1]).
+
+open() ->
+    receive
+        Arguments -> open(Arguments)
+    end.
 
 open({PeerPort, MarkerBytes}) ->
     {ok, Listener} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}},

@@ -459,6 +459,15 @@ examples and feature choices start at the
 [Rust interop guide](../reference/rust-sdk/README.md); current constraints live in
 [Known limitations](../reference/known-limitations.md).
 
+The `live_resource_shutdown` consumer starts an embedded VM from a synchronous
+host without an entered Tokio runtime. Its original Thread process receives
+the setup message in committed BEAM code and opens live classic TCP, UDP and
+an OS port. It checks live descriptors before `Vm::stop_blocking`, then TCP
+EOF, socket rebind, OS-child command EOF and original-thread capture
+retirement while retaining the Node and process handles. Port EOF uses the
+existing bounded asynchronous close observation. This qualifies embedded VM
+stop, not ordinary owner exit, TLS close_notify or a directly driven scheduler.
+
 ## Same-pid apply measurement boundary
 
 The existing `native_boundary` benchmark covers loaded MFA apply from the

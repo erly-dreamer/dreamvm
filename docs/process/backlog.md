@@ -485,12 +485,15 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   The historical dump and retired collector profile do not establish today's
   owner or cost.
 
-- **Live-resource close outside an entered Tokio runtime.** Qualify owner exit
-  and VM halt for live ports, classic TCP, UDP, and TLS when the embedding
-  thread has no current runtime handle. Use stored resource runtimes or an
-  explicit forced-close terminal; synchronous close should not require ambient
-  Tokio. Keep TLS close_notify and final release explicit. This is a lifecycle
-  requirement, not a workload-triggered optimization.
+- **Live-resource close outside an entered Tokio runtime.** The public SDK
+  embedded-stop consumer covers live OS ports, classic TCP and UDP, retaining
+  host handles until EOF, rebind and original-thread capture retirement are
+  observed. Qualify ordinary owner exit, directly driven scheduler teardown
+  and TLS separately when the embedding thread has no current runtime handle.
+  Use stored resource runtimes or an explicit forced-close terminal;
+  synchronous close should not require ambient Tokio. Keep TLS close_notify
+  and final release explicit. This is a lifecycle requirement, not a
+  workload-triggered optimization.
 
 - **Remaining SCTP helper boundaries.** Close supported address-list and
   connectx_init behavior with the required OS/library interfaces and live-peer
