@@ -86694,7 +86694,11 @@ impl ProcessKernel {
                         .expect("owned host completion retains exact terminal authority")
                     {
                         ResidentTerminalStart::Prepared(prepared) => {
-                            self.finish_prepared_selected_resident_terminal(prepared)
+                            self.park_prepared_selected_owner_exit_retry(
+                                prepared,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                         ResidentTerminalStart::Missing => {}
                         ResidentTerminalStart::Ready(_) | ResidentTerminalStart::Deferred => {

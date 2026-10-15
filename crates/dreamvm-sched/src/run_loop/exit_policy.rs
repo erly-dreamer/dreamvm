@@ -445,7 +445,9 @@ impl Scheduler {
             }
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => prepared,
         };
-        let _ = self.finish_prepared_selected_process_immediately(prepared);
+        if let Some(completion) = self.finish_prepared_selected_process_immediately(prepared) {
+            let _ = self.settle_active_beam_completion(completion);
+        }
     }
 
     /// Finish a supervised host task which stopped without its ordinary FIFO
