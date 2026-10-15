@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "scope": "Real normal Rustler callback over actual retained BEAM arguments; whole-command component cost",
+  "prep_seconds": 600,
+  "work_seconds": 600,
+  "teardown_seconds": 600,
+  "outer_term_seconds": 2100,
+  "outer_kill_seconds": 10,
+  "rows": [
+    {
+      "name": "scalar-equal-one",
+      "case": "scalar_equal",
+      "homes": 1,
+      "total_callbacks": 32768,
+      "reduced_callbacks": 4,
+      "width": 0,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "constructed-tuple4-equal-one",
+      "case": "constructed_tuple4_equal",
+      "homes": 1,
+      "total_callbacks": 32768,
+      "reduced_callbacks": 4,
+      "width": 4,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple0-equal-one",
+      "case": "tuple0_equal",
+      "homes": 1,
+      "total_callbacks": 32768,
+      "reduced_callbacks": 4,
+      "width": 0,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple1-equal-one",
+      "case": "tuple1_equal",
+      "homes": 1,
+      "total_callbacks": 32768,
+      "reduced_callbacks": 4,
+      "width": 1,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple1024-equal-one",
+      "case": "tuple1024_equal",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple1024-equal-four",
+      "case": "tuple1024_equal",
+      "homes": 4,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple1024-first-one",
+      "case": "tuple1024_first",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-tuple1024-last-one",
+      "case": "tuple1024_last",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-map1024-iterate-one",
+      "case": "map1024_iterate",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-map1024-iterate-four",
+      "case": "map1024_iterate",
+      "homes": 4,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-map1024-first-one",
+      "case": "map1024_first",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 1
+    },
+    {
+      "name": "bounded-map1024-last-miss-one",
+      "case": "map1024_last_miss",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 2
+    },
+    {
+      "name": "bounded-map1024-equal-one",
+      "case": "map1024_equal",
+      "homes": 1,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    },
+    {
+      "name": "bounded-map1024-equal-four",
+      "case": "map1024_equal",
+      "homes": 4,
+      "total_callbacks": 256,
+      "reduced_callbacks": 4,
+      "width": 1024,
+      "lookups_per_callback": 0
+    }
+  ]
+}
