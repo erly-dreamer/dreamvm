@@ -24,8 +24,10 @@ is used. Default UDP options are retained, including their ordinary reader
 activation. Readiness and completion barriers check exact global Port counts.
 
 Pending rows install an actual infinite TCP accept on each home, perform fixed
-production drain calls, cancel the real interpreted caller, and close the same
-listener. Positive rows retain 64 unrelated UDP descriptors. Ready rows connect
+production drain calls while the real caller remains live, then close the same
+listener. The actual collect2 result must contain the exact original reference
+and `{error,closed}`, followed by `done`, proving that Pending work survived
+the fixed polls. Positive rows retain 64 unrelated UDP descriptors. Ready rows connect
 a real loopback TCP peer and let the ordinary drain publish `inet_async`.
 The actual committed `dreamvm_native_get_state_mailbox:collect2/0` consumer
 waits for a second `done` message, allowing qualification of the accepted Port's
@@ -33,7 +35,9 @@ exact owner, VM and home while it is Live. Its normal interpreter result must
 contain the original listener/reference, exact accepted Port, and `done`.
 Caller exit closes that accepted Port, and the original listener is then closed.
 Canceled rows halt the actual caller before a connection and let the normal
-drain cancel its original admission. The compute control executes the committed
+drain cancel its original admission. This row prices halt/drain/close and final
+conservation; the separate owning unit law checks cancellation before close.
+The compute control executes the committed
 `jit_tailchain:run/1` fixture and checks its actual numeric result.
 
 The refused row is explicitly a structural owning-component law. Listener close
@@ -46,8 +50,10 @@ retry. It is priced as its own whole-command control.
 All commands include construction, descriptor birth, host I/O, barriers,
 validation and teardown. No result is an isolated scan/kernel cost, loaded OTP
 wrapper result, application throughput, scheduler scaling ratio or memory gain.
-The one background Tokio worker and final-thread scheduler destruction are
-included. Controllers finish through the real `stop` receive and normal exit;
+The one background Tokio worker is created after primary pinning and inherits
+CPU2, sharing that CPU with the primary home and startup work; it is not a
+fifth isolated CPU. Each scheduler worker uses the standard 16 MiB BEAM
+interpreter stack and final-thread destruction is included. Controllers finish through the real `stop` receive and normal exit;
 the original Port observer, link cleanup and physical retirement must leave no
 live descriptor or resident. `port_table_bytes` reports actual type size, not
 allocated socket memory. Record RSS and actual ELF sizes separately.

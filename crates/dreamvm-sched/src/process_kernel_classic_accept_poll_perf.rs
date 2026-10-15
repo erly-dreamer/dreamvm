@@ -202,12 +202,15 @@ fn work(scheduler: &mut crate::Scheduler, controller: &DreamPid, which: Work, to
         }
         Work::Pending => {
             let listener = birth(scheduler, controller, true);
-            let caller = parked(scheduler, "fun_call_test", "tail_park");
-            accept(scheduler, &listener, &caller);
+            let caller = parked(scheduler, "dreamvm_native_get_state_mailbox", "collect2");
+            let reference = accept(scheduler, &listener, &caller);
             for _ in 0..total { assert!(Instant::now()<deadline); step(scheduler); }
-            remove(scheduler, &caller);
-            step(scheduler); // real Closing selection cancels the same operation.
+            // Keep the real caller alive through all fixed polls. Its exact
+            // closed result now proves the original Pending accept survived.
             close(scheduler, &listener);
+            step(scheduler);
+            send_atom(scheduler, controller, &caller, "done");
+            receipt(scheduler, &caller, &listener, reference, None);
         }
         Work::Ready | Work::Canceled | Work::Refused => for _ in 0..total {
             assert!(Instant::now()<deadline, "positive accept fixed-work deadline");
@@ -215,6 +218,8 @@ fn work(scheduler: &mut crate::Scheduler, controller: &DreamPid, which: Work, to
             let caller = parked(scheduler, "dreamvm_native_get_state_mailbox", "collect2");
             let reference = accept(scheduler, &listener, &caller);
             if which == Work::Canceled {
+                // The owning unit law checks cancellation before close. This
+                // row prices actual halt/drain/close and final conservation.
                 remove(scheduler, &caller);
                 step(scheduler);
                 close(scheduler, &listener);
@@ -294,7 +299,7 @@ pub(crate) fn run_from_env() {
     let ids = primary.port_id_generator();
     let schedulers = crate::SchedulerSet::build(primary,cpus.len()).into_schedulers();
     println!("ordinary_library=true test=false observers=false topology=canonical-birth-production-drain owners={} port_table_bytes={} total_sockets={sockets}",cpus.len(),std::mem::size_of::<dreamvm_port::PortTable>());
-    println!("scope=whole-command runtime_workers=1 nofile_soft=8192 work={which:?} total={total} cpus={cpus:?}");
+    println!("scope=whole-command runtime_workers=1 runtime_driver_inherits_cpu={} nofile_soft=8192 work={which:?} total={total} cpus={cpus:?}", cpus[0]);
     let digest = std::thread::scope(|scope| {
         let (report, reports) = mpsc::channel();
         let mut commands = Vec::new();
@@ -303,7 +308,7 @@ pub(crate) fn run_from_env() {
             let (send,receive) = mpsc::channel(); commands.push(send);
             let report = report.clone(); let live = Arc::clone(&live); let directory = Arc::clone(&directory); let runtime = &runtime;
             let owners=cpus.len();
-            workers.push(scope.spawn(move || {
+            workers.push(std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn_scoped(scope, move || {
                 pin(cpu); let _entered = runtime.handle().enter();
                 scheduler.kernel.claim_resident_home().unwrap();
                 assert_eq!(scheduler.kernel.residents.home(),index);
@@ -336,7 +341,7 @@ pub(crate) fn run_from_env() {
                 // Canonical scheduler teardown occurs on its final claimed home
                 // while its original admitting runtime is still alive.
                 drop(scheduler);
-            }));
+            }).unwrap());
         }
         drop(report);
         let mut ready=vec![false;cpus.len()];
