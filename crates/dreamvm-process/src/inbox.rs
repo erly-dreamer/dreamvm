@@ -12850,18 +12850,27 @@ impl Inbox {
         if !(1..=2).contains(&root_count) {
             return Err(());
         }
-        let Some(index) = self.entries.iter().position(|entry| {
+        #[cfg(feature = "signal-fold-floor")]
+        let index = (self.signal_floor..self.entries.len()).find(|&index| {
+            matches!(
+                &self.entries[index],
+                InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
+                        generation: installed
+                    } if *installed == generation)
+            )
+        });
+        #[cfg(not(feature = "signal-fold-floor"))]
+        let index = self.entries.iter().position(|entry| {
             matches!(
                 entry,
                 InboxEntry::Signal(signal)
-                    if matches!(
-                        signal.as_ref(),
-                        Signal::ResidentSignalFold {
-                            generation: installed
-                        } if *installed == generation
-                    )
+                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
+                        generation: installed
+                    } if *installed == generation)
             )
-        }) else {
+        });
+        let Some(index) = index else {
             return Err(());
         };
         let monitor_down = match monitor_ref {
@@ -13010,7 +13019,18 @@ impl Inbox {
         &mut self,
         generation: core::num::NonZeroU64,
     ) -> bool {
-        let Some(index) = self.entries.iter().position(|entry| {
+        #[cfg(feature = "signal-fold-floor")]
+        let index = (self.signal_floor..self.entries.len()).find(|&index| {
+            matches!(
+                &self.entries[index],
+                InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
+                        generation: installed
+                    } if *installed == generation)
+            )
+        });
+        #[cfg(not(feature = "signal-fold-floor"))]
+        let index = self.entries.iter().position(|entry| {
             matches!(
                 entry,
                 InboxEntry::Signal(signal)
@@ -13021,7 +13041,8 @@ impl Inbox {
                         } if *installed == generation
                     )
             )
-        }) else {
+        });
+        let Some(index) = index else {
             return false;
         };
         let removed = self.remove_entry(index);
@@ -16350,7 +16371,11 @@ impl Inbox {
         generation: core::num::NonZeroU64,
         signal: Signal,
     ) -> Result<(), Signal> {
-        let Some(slot) = self.entries.iter_mut().find_map(|entry| match entry {
+        #[cfg(not(feature = "signal-fold-floor"))]
+        let mut entries = self.entries.iter_mut();
+        #[cfg(feature = "signal-fold-floor")]
+        let mut entries = self.entries.iter_mut().skip(self.signal_floor);
+        let Some(slot) = entries.find_map(|entry| match entry {
             InboxEntry::Signal(slot)
                 if matches!(
                     slot.as_ref(),
