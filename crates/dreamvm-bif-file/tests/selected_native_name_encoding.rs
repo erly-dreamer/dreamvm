@@ -66,9 +66,9 @@ impl NativeCallBackend for RecordingCall {
         false
     }
 
-    fn install_return_atom(&mut self, value: Atom) -> bool {
+    fn install_return_atom(&mut self, value: Atom) -> Result<(), Atom> {
         self.atom = Some(value);
-        true
+        Ok(())
     }
 
     fn install_return_build(

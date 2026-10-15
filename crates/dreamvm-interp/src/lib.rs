@@ -8714,12 +8714,12 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
         true
     }
 
-    fn install_return_atom(&mut self, value: erly_symbols::Atom) -> bool {
+    fn install_return_atom(&mut self, value: erly_symbols::Atom) -> Result<(), erly_symbols::Atom> {
         if !self.direct_fixed_atoms || self.terminal.is_some() {
-            return false;
+            return Err(value);
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnAtom(value));
-        true
+        Ok(())
     }
 
     fn install_prepared_return_atom(&mut self, value: erly_symbols::Atom) -> bool {

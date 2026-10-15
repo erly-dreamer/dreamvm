@@ -2014,10 +2014,14 @@ pub trait NativeCallBackend {
     fn install_return_term(&mut self, value: RegionSetPinnedTerm) -> bool;
     /// Stage one canonical atom through an owner-local immediate terminal.
     ///
-    /// Backends without an immediate path return `false` without mutation;
-    /// [`NativeCall::return_atom`] then uses the ordinary semantic build plan.
-    fn install_return_atom(&mut self, _value: Atom) -> bool {
-        false
+    /// Backends without an immediate path return the unchanged atom without
+    /// mutation; [`NativeCall::return_atom`] moves it into the ordinary semantic
+    /// build plan. Acceptance consumes the original owner.
+    ///
+    /// # Errors
+    /// Returns the original atom when the immediate terminal is declined.
+    fn install_return_atom(&mut self, value: Atom) -> Result<(), Atom> {
+        Err(value)
     }
     /// Stage a representable small integer from this call's qualified term view
     /// or a brand-checked scalar return.
@@ -2342,12 +2346,15 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, args.scope.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
-        if self.backend.install_return_atom(value.clone()) {
-            self.terminal_installed = true;
-            return Ok(NativeOutcome::Return(InstalledReturn {
-                _brand: PhantomData,
-            }));
-        }
+        let value = match self.backend.install_return_atom(value) {
+            Ok(()) => {
+                self.terminal_installed = true;
+                return Ok(NativeOutcome::Return(InstalledReturn {
+                    _brand: PhantomData,
+                }));
+            }
+            Err(value) => value,
+        };
         self.return_built(args, &[], move |builder| {
             let value = builder.atom(value)?;
             builder.select(value)
@@ -4023,9 +4030,15 @@ mod tests {
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
 
         let mut atom = RecordingCall::default();
+        let original = Atom::from_utf8(b"native_return_atom_owned_decline").unwrap();
+        let original_bytes = original.as_str().as_ptr();
+        let declined = atom.install_return_atom(original).unwrap_err();
+        assert_eq!(declined.as_str().as_ptr(), original_bytes);
+        assert_eq!(declined.as_str(), "native_return_atom_owned_decline");
+        assert!(!atom.built);
         assert_returned(
             NativeCall::from_backend(&brand, &mut atom)
-                .return_atom(args, Atom::known("ok"))
+                .return_atom(args, declined)
                 .unwrap(),
         );
 
@@ -4224,7 +4237,7 @@ mod tests {
                 ..RecordingCall::default()
             };
             let mut call = NativeCall::from_backend(&brand, &mut rejected);
-            assert_eq!(call.return_nil(empty_args).unwrap_err(), expected);
+            assert_eq!(call.return_atom(empty_args, Atom::known("ok")).unwrap_err(), expected);
             assert!(matches!(
                 call.raise(ExceptionSpec::RustPanic),
                 Ok(NativeOutcome::Except(_))

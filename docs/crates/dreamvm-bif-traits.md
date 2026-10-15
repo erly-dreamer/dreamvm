@@ -16,6 +16,11 @@ prepared owner after validating the borrowed identity. The default clones into
 the original owned installer. The borrowed reference never becomes a result
 or retained call owner.
 
+The hidden owned-atom installer consumes the original atom on immediate
+acceptance and returns that same owner on decline. The ordinary semantic-build
+fallback therefore needs no speculative atom clone; call branding, terminal
+preflight and destination refusal remain at their original boundaries.
+
 The ordinary BIF inventory contains only this selected callback form. The
 old owning `Term` and `Exception` callback, `Env` and `BifProcess` callback
 registries, and native-spawn environment forwarder are retired. Process
