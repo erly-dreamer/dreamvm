@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Native owner service completes 10K, 2026-10-15](native-owner-service-population-2026-10-15.md)
+
 - [Retained native gen_server activation rejected, 2026-10-15](native-retained-gen-server-2026-10-15.md)
 
 - [Native host signal selection and bounded population, 2026-10-15](native-host-signal-selection-2026-10-15.md)

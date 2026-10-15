@@ -38,6 +38,14 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [native owner-service population observation](runs/native-owner-service-population-2026-10-15.md)
+completes the original Rust-only 10,000-process receiving, capture retirement,
+live-VM reclamation and drained shutdown inside the unchanged bound. Admission
+still takes approximately 47 seconds, and RSS remains near its receiving level
+after logical reclamation. The 100,000-process attempt reaches only baseline
+before its bound and becomes load-contended after workers resume. Density,
+physical backing return, mixed population and scaling remain unqualified.
+
 The [retained native gen_server comparison](runs/native-retained-gen-server-2026-10-15.md)
 rejects default activation of scoped term-control execution on its frozen
 source. All thirty original 300,000-call runs return the expected result, but
