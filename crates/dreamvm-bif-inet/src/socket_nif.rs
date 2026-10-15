@@ -5144,9 +5144,6 @@ fn selected_set_controller<'call>(
     // A dead-before-transfer target closes here; a death after this read
     // waits for this lock and closes the newly published controller instead.
     let target_alive = process_liveness(&target);
- else {
-        None
-    };
     let outcome = call
         .return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|failure| {
