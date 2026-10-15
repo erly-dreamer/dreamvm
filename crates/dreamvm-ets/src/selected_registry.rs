@@ -1652,7 +1652,7 @@ pub struct ResidentEtsPreparedFixation {
 #[must_use = "exit fixation identities must be consumed or retired"]
 pub struct ResidentEtsFixationExitScan {
     caller: Pid,
-    snapshot: ResidentEtsDirectorySnapshot,
+    snapshot: Box<[TableId]>,
     next: usize,
 }
 
@@ -1669,7 +1669,7 @@ impl ResidentEtsFixationExitScan {
         self.snapshot.is_empty()
     }
 
-    /// Retire admitted public handle shells after the resident lease ends.
+    /// Retire the admitted identity cohort after the resident lease ends.
     ///
     /// # Errors
     /// Returns a contained backing-owner cleanup incident.
@@ -3289,12 +3289,18 @@ impl ResidentEtsRegistry {
         if caller.local_parts(&self.vm).is_none() {
             return Err(ResidentEtsFixationRejection::Badarg);
         }
-        let snapshot = self
-            .snapshot_all()
+        let tables = self.tables();
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(tables.len())
             .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+        if snapshot.capacity() != tables.len() {
+            return Err(ResidentEtsFixationRejection::Allocation);
+        }
+        snapshot.extend(tables.keys().copied());
+        snapshot.sort_unstable_by_key(|id| id.0);
         Ok(ResidentEtsFixationExitScan {
             caller,
-            snapshot,
+            snapshot: snapshot.into_boxed_slice(),
             next: 0,
         })
     }
@@ -3311,7 +3317,7 @@ impl ResidentEtsRegistry {
         budget: usize,
     ) -> Result<ResidentEtsFixationExitStep, ResidentEtsFixationRejection> {
         for _ in 0..budget {
-            let Some(id) = scan.snapshot.table_id(scan.next) else {
+            let Some(id) = scan.snapshot.get(scan.next).copied() else {
                 return Ok(ResidentEtsFixationExitStep::Complete);
             };
             scan.next = scan
@@ -5448,6 +5454,9 @@ mod tests {
         )
         .unwrap();
         let frozen = registry.snapshot_all().unwrap();
+        let mut exit_scan = registry.begin_fixation_exit(anonymous.owner()).unwrap();
+        let admitted_ids = [anonymous.id(), named.id()];
+        assert_eq!(&*exit_scan.snapshot, &admitted_ids);
         assert_eq!(frozen.generation(), 2);
         assert_eq!(frozen.len(), 2);
         assert!(matches!(
@@ -5466,6 +5475,15 @@ mod tests {
             2,
             "a frozen all/0 cohort is not replayed after directory mutation"
         );
+        let replacement = create_table(&registry, atom("named_handle"), anonymous.owner(),
+            ResidentEtsCreateOptions { named_table: true, ..Default::default() }).unwrap();
+        assert!(!exit_scan.snapshot.contains(&replacement.id()),
+            "a reused public name cannot replace an admitted internal identity");
+        assert_eq!(&*exit_scan.snapshot, &admitted_ids);
+        assert!(matches!(registry.advance_fixation_exit(&mut exit_scan, 64),
+            Ok(ResidentEtsFixationExitStep::Complete)));
+        assert_eq!(exit_scan.next, admitted_ids.len());
+        exit_scan.retire().unwrap();
     }
 
     #[test]

@@ -379,7 +379,7 @@ navigation origin. Bounded fixation-info builders encode the canonical
 snapshot through the existing inventoried result tail. Ordinary unfixed
 mutations retain their existing behavior.
 
-Exit fixation preparation admits the existing live directory handle snapshot
+Exit fixation preparation admits the sorted existing live directory identity cohort
 before irreversible cleanup. Subsequent steps resolve nonreused internal
 identities, so rename or atom reuse cannot redirect the release. Each retained
 receipt removes the exiting caller's whole nested count through the same
