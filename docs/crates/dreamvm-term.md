@@ -979,7 +979,8 @@ lifecycle snapshots retain the same directory membership as external carriers.
 Naming releases the bootstrap entry, and stopping releases the former named
 entry into the existing idle deletion policy. A coordinator token reserves
 bootstrap re-admission before activation; stop consumes that original
-reservation without allocation. Abort preserves the original membership.
+reservation without a new fallible directory admission. Abort preserves the
+original membership.
 Preparation refusal leaves the current wire identity and membership unchanged.
 Old lifecycle leases retire after the transition guard is released. Immediate
 known-node visibility is qualified against OTP; this does not claim identical
