@@ -46084,9 +46084,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready
                 ) {
                     request.disposition =
-                        dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(
-                            None,
-                        );
+                        dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
+                            incident: None,
+                            outcome: None,
+                        };
                 }
                 return Ok((
                     ResidentStatelessBifInvocation::Synchronous {

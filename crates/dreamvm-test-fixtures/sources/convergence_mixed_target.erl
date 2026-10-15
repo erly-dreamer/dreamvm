@@ -36,6 +36,8 @@
     nested_rejected_outer/0,
     nested_rejected_bridge/0,
     nested_forbidden/0,
+    nested_wait_outer/0,
+    nested_wait_bridge/0,
     linked_identity/1,
     sum_to/1,
     collect/1,
@@ -242,3 +244,11 @@ nested_error_inner() ->
 nested_rejected_outer() -> ?MODULE:nested_rejected_bridge().
 nested_rejected_bridge() -> erlang:error(native_only).
 nested_forbidden() -> true.
+
+nested_wait_outer() ->
+    Retained = {waiting_parent, lists:seq(300, 302)},
+    self() ! nested_started,
+    Reply = ?MODULE:nested_wait_bridge(),
+    {self(), Reply, Retained}.
+
+nested_wait_bridge() -> convergence_apply_mailbox:take_wait(nested_release).

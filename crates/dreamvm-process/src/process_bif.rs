@@ -58,7 +58,18 @@ pub struct SelectedProcessApply {
 #[doc(hidden)]
 pub enum SelectedProcessApplyDisposition {
     Ready,
-    Rejected(Option<Box<dyn std::any::Any + Send>>),
+    Rejected {
+        incident: Option<Box<dyn std::any::Any + Send>>,
+        outcome: Option<RejectedProcessApplyOutcome>,
+    },
+}
+
+/// An owned asynchronous outcome rejected alongside the private apply marker.
+#[doc(hidden)]
+pub enum RejectedProcessApplyOutcome {
+    Trap(dreamvm_error::TrapFuture),
+    Yielding(dreamvm_error::YieldingBifStartTransfer),
+    Mailbox(dreamvm_error::MailboxAwaitStart),
 }
 
 /// Closed rejection from selected process-scoped atom interning.
@@ -2842,6 +2853,7 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn retain_owned_apply_failure(
         &mut self,
         incident: Option<Box<dyn std::any::Any + Send>>,
+        outcome: Option<SelectedNativeOutcome<'_>>,
     ) -> bool {
         let Some(SelectedProcessBifEffect::Apply(request)) = self.effect.as_mut() else {
             return false;
@@ -2850,7 +2862,25 @@ impl<'resident> ProcessBifContext<'resident> {
             request.disposition,
             SelectedProcessApplyDisposition::Ready
         ));
-        request.disposition = SelectedProcessApplyDisposition::Rejected(incident);
+        let outcome = match outcome {
+            Some(SelectedNativeOutcome::TrapFuture(future)) => {
+                Some(RejectedProcessApplyOutcome::Trap(future))
+            }
+            Some(SelectedNativeOutcome::YieldingBifStart(start)) => {
+                Some(RejectedProcessApplyOutcome::Yielding(start.into_transfer()))
+            }
+            Some(SelectedNativeOutcome::MailboxAwaitStart(start)) => {
+                Some(RejectedProcessApplyOutcome::Mailbox(start))
+            }
+            Some(
+                SelectedNativeOutcome::NotHandled
+                | SelectedNativeOutcome::Return(_)
+                | SelectedNativeOutcome::Except(_)
+                | SelectedNativeOutcome::ExitBuild(_),
+            )
+            | None => None,
+        };
+        request.disposition = SelectedProcessApplyDisposition::Rejected { incident, outcome };
         true
     }
 

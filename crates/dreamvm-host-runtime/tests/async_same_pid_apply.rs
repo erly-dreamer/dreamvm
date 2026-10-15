@@ -35,6 +35,14 @@ fn runtime_with_loaded_modules(
     otp: &[&str],
     path: Option<std::path::PathBuf>,
 ) -> SchedulerRuntime {
+    SchedulerRuntime::spawn(scheduler_with_loaded_modules(local, otp, path)).unwrap()
+}
+
+fn scheduler_with_loaded_modules(
+    local: &[&str],
+    otp: &[&str],
+    path: Option<std::path::PathBuf>,
+) -> dreamvm_sched::Scheduler {
     let mut scheduler = common::scheduler_on_node(
         AtomTable::default(),
         BifTable::new(),
@@ -62,7 +70,7 @@ fn runtime_with_loaded_modules(
     if let Some(path) = path {
         scheduler.code_path_mut().add_pathz(path);
     }
-    SchedulerRuntime::spawn(scheduler).unwrap()
+    scheduler
 }
 
 #[test]
@@ -1709,6 +1717,18 @@ static CALLBACK_FORBIDDEN_CALLS: std::sync::atomic::AtomicUsize =
 static CALLBACK_INCIDENT_DROPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+static CALLBACK_FUTURE_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CALLBACK_FUTURE_POLLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+struct CallbackFutureCapture;
+impl Drop for CallbackFutureCapture {
+    fn drop(&mut self) {
+        CALLBACK_FUTURE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("rejected native future retirement");
+    }
+}
+
 struct CallbackCapture;
 impl Drop for CallbackCapture {
     fn drop(&mut self) {
@@ -1768,17 +1788,29 @@ fn nested_rejected_bridge<'call>(
     if CALLBACK_FAULT_MODE.load(std::sync::atomic::Ordering::Relaxed) == 1 {
         std::panic::panic_any(CallbackIncident);
     }
+    if CALLBACK_FAULT_MODE.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        let capture = CallbackFutureCapture;
+        return dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+            CALLBACK_FUTURE_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(capture);
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_owned(
+                dreamvm_term::OwnedTerm::portable_nil(),
+            ))
+        }));
+    }
     dreamvm_bif_traits::NativeOutcome::NotHandled
 }
 
 #[test]
 fn rejected_owned_callback_effect_retires_outside_the_lease_without_reentry() {
-    for mode in [0, 1] {
+    for mode in [0, 1, 2] {
         CALLBACK_FAULT_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
         CALLBACK_CAPTURE_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
         CALLBACK_FAULT_RESUMES.store(0, std::sync::atomic::Ordering::Relaxed);
         CALLBACK_FORBIDDEN_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
         CALLBACK_INCIDENT_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_FUTURE_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        CALLBACK_FUTURE_POLLS.store(0, std::sync::atomic::Ordering::Relaxed);
         let runtime = runtime();
         let (done, received) = std::sync::mpsc::channel();
         let process = runtime
@@ -1823,7 +1855,15 @@ fn rejected_owned_callback_effect_retires_outside_the_lease_without_reentry() {
         );
         assert_eq!(
             CALLBACK_INCIDENT_DROPS.load(std::sync::atomic::Ordering::Relaxed),
-            mode
+            usize::from(mode == 1)
+        );
+        assert_eq!(
+            CALLBACK_FUTURE_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(mode == 2)
+        );
+        assert_eq!(
+            CALLBACK_FUTURE_POLLS.load(std::sync::atomic::Ordering::Relaxed),
+            0
         );
         let (live, live_rx) = std::sync::mpsc::channel();
         runtime
@@ -1848,5 +1888,210 @@ fn rejected_owned_callback_effect_retires_outside_the_lease_without_reentry() {
         live_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("contained capture panic leaves the scheduler usable");
+    }
+}
+
+static NESTED_WAIT_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NESTED_WAIT_RESUMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NESTED_WAIT_WRONG_THREAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static NESTED_WAIT_PANIC_DROP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static NESTED_FIBER_HOME_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static NESTED_FIBER_HOME_WRONG_THREAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct NestedFiberHomeDrop {
+    thread: std::thread::ThreadId,
+    _local: std::rc::Rc<()>,
+}
+impl Drop for NestedFiberHomeDrop {
+    fn drop(&mut self) {
+        NESTED_FIBER_HOME_WRONG_THREAD.store(
+            std::thread::current().id() != self.thread,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        NESTED_FIBER_HOME_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct NestedWaitCapture(std::thread::ThreadId);
+impl Drop for NestedWaitCapture {
+    fn drop(&mut self) {
+        NESTED_WAIT_WRONG_THREAD.store(
+            std::thread::current().id() != self.0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        NESTED_WAIT_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if NESTED_WAIT_PANIC_DROP.load(std::sync::atomic::Ordering::Relaxed) {
+            panic!("unused callback completion capture");
+        }
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_wait_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_wait_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = NestedWaitCapture(std::thread::current().id());
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_apply_mailbox"),
+            atom("take_wait"),
+            vec![name("nested_release")],
+            move |result| {
+                NESTED_WAIT_RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                drop(capture);
+                dreamvm_error::resume::return_owned(result.unwrap())
+            },
+        )
+        .unwrap()
+}
+
+fn reset_nested_wait(panic_drop: bool) {
+    NESTED_WAIT_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NESTED_WAIT_RESUMES.store(0, std::sync::atomic::Ordering::Relaxed);
+    NESTED_WAIT_WRONG_THREAD.store(false, std::sync::atomic::Ordering::Relaxed);
+    NESTED_WAIT_PANIC_DROP.store(panic_drop, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn assert_nested_wait_retired() {
+    assert_eq!(
+        NESTED_WAIT_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        NESTED_WAIT_RESUMES.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(!NESTED_WAIT_WRONG_THREAD.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn abandoning_nested_callback_apply_revokes_the_original_async_home() {
+    reset_nested_wait(false);
+    let runtime = runtime();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let (done, received) = std::sync::mpsc::channel();
+    let process=runtime.node().spawn_process_blocking(ProcessSpec::async_task(move|mut context|async move {
+        tokio::select! {
+            _=context.apply(atom("convergence_mixed_target"),atom("nested_wait_outer"),vec![])=>panic!("receiving child cannot return without release mail"),
+            _=release_rx=>{}
+        }
+        assert!(matches!(context.send(context.self_pid(),7_u64),Err(dreamvm_messaging::ProcessEffectError::ProcessGone)));
+        assert!(context.recv::<u64>().await.is_none());
+        assert!(matches!(context.apply(atom("convergence_apply_identity"),atom("target_self"),vec![]).await,Err(dreamvm_host_runtime::ProcessApplyError::Closed)));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    wait_until_applied_fun_receives(&process);
+    release.send(()).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("nested abandonment revokes the original context");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process.summary_blocking().unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nested abandoned process remained live"
+        );
+        std::thread::yield_now();
+    }
+    assert_nested_wait_retired();
+}
+
+#[test]
+fn vm_close_retires_nested_fiber_callback_capture_on_the_original_thread() {
+    for panic_drop in [false, true] {
+        reset_nested_wait(panic_drop);
+        NESTED_FIBER_HOME_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        NESTED_FIBER_HOME_WRONG_THREAD.store(false, std::sync::atomic::Ordering::Relaxed);
+        let runtime = runtime();
+        let process = runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let _original = NestedFiberHomeDrop {
+                    thread: std::thread::current().id(),
+                    _local: std::rc::Rc::new(()),
+                };
+                // Fiber startup is acknowledged by its first receive. Complete
+                // that existing handshake before entering a blocking child.
+                assert!(fiber.try_recv::<u8>().is_none());
+                let _ = fiber.apply(
+                    atom("convergence_mixed_target"),
+                    atom("nested_wait_outer"),
+                    vec![],
+                );
+                panic!("VM close must not resume the original coroutine");
+            }))
+            .unwrap();
+        wait_until_applied_fun_receives(&process);
+        assert_eq!(
+            runtime.shutdown(),
+            if panic_drop {
+                dreamvm_host_runtime::ShutdownOutcome::SchedulerPanicked
+            } else {
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            }
+        );
+        assert_nested_wait_retired();
+        assert_eq!(
+            NESTED_FIBER_HOME_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(!NESTED_FIBER_HOME_WRONG_THREAD.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+#[test]
+fn vm_close_retires_callback_captures_without_a_native_parent() {
+    for panic_drop in [false, true] {
+        reset_nested_wait(panic_drop);
+        let mut scheduler = scheduler_with_loaded_modules(
+            &["convergence_apply_mailbox"],
+            &["lists", "erlang"],
+            None,
+        );
+        let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "convergence_mixed_target",
+        ))
+        .unwrap();
+        let module = dreamvm_ir::lower(&parsed, &BifTable::new()).unwrap();
+        let function = scheduler.atom_table().intern("nested_wait_outer").unwrap();
+        let pid = scheduler
+            .try_spawn(
+                module,
+                dreamvm_sched::EntryPoint {
+                    function,
+                    args: vec![],
+                },
+                Default::default(),
+            )
+            .unwrap();
+        let runtime = SchedulerRuntime::spawn(scheduler).unwrap();
+        let process = runtime.node().try_assume_pid_scope(pid.to_erly()).unwrap();
+        wait_until_applied_fun_receives(&process);
+        assert_eq!(
+            runtime.shutdown(),
+            if panic_drop {
+                dreamvm_host_runtime::ShutdownOutcome::SchedulerPanicked
+            } else {
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            }
+        );
+        assert_nested_wait_retired();
     }
 }

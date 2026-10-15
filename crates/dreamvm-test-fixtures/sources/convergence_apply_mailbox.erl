@@ -19,7 +19,7 @@
 %%     move the save pointer; an apply does not touch it.
 %%   erts/emulator/beam/erl_bif_info.c  process_info_aux (am_message_queue_len)
 -module(convergence_apply_mailbox).
--export([run/0, take/1, post_send/0, queue_len/0, send_three/0]).
+-export([run/0, take/1, take_wait/1, post_send/0, queue_len/0, send_three/0]).
 
 run() ->
     Self = self(),
@@ -120,3 +120,6 @@ drain_sel(Acc) ->
     after 0 ->
         lists:reverse(Acc)
     end.
+
+%% A receiving target for an owned callback's live parent-close controls.
+take_wait(Tag) -> receive {Tag, Value} -> Value end.

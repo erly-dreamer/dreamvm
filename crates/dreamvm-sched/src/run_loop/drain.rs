@@ -8613,8 +8613,9 @@ impl Scheduler {
     #[cfg(feature = "beam")]
     pub(crate) fn start_process_callback_apply(&mut self, pid: DreamPid, request: dreamvm_process::SelectedProcessApply) {
         let dreamvm_process::SelectedProcessApply { target, arguments, resume, disposition } = request;
-        if let dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected(mut incident) = disposition {
+        if let dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {mut incident,outcome} = disposition {
             for retirement in [
+                crate::process_kernel::retire_selected_send_values(outcome),
                 crate::process_kernel::retire_selected_send_values(target),
                 crate::process_kernel::retire_selected_send_values(arguments),
                 crate::process_kernel::retire_selected_send_values(resume),

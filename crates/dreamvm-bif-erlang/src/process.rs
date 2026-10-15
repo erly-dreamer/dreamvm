@@ -6426,13 +6426,13 @@ impl ProcessBifTable {
         match outcome {
             Ok(outcome) => {
                 if let Err(fault) = Self::selected_outcome_contract(idx, call, &outcome) {
-                    if !process.retain_owned_apply_failure(None) {
+                    if !process.retain_owned_apply_failure(None, Some(outcome)) {
                         let _ = process.take_effect();
                     }
                     return Err(fault);
                 }
                 if !process.effect_matches_outcome(&outcome) {
-                    if !process.retain_owned_apply_failure(None) {
+                    if !process.retain_owned_apply_failure(None, Some(outcome)) {
                         let _ = process.take_effect();
                     }
                     return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
@@ -6444,7 +6444,7 @@ impl ProcessBifTable {
                 Ok(outcome)
             }
             Err(incident) if !call.terminal_installed() => {
-                if !process.retain_owned_apply_failure(Some(incident)) {
+                if !process.retain_owned_apply_failure(Some(incident), None) {
                     let _ = process.take_effect();
                 }
                 call.raise(ExceptionSpec::RustPanic).map_err(|rejection| {
@@ -6455,7 +6455,7 @@ impl ProcessBifTable {
                 })
             }
             Err(incident) => {
-                if !process.retain_owned_apply_failure(Some(incident)) {
+                if !process.retain_owned_apply_failure(Some(incident), None) {
                     let _ = process.take_effect();
                 }
                 Err(
