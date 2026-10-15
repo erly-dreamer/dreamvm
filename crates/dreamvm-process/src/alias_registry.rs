@@ -988,8 +988,13 @@ impl AliasRegistry {
         let prepared_owner = self
             .try_prepare_process_owner(owner_key)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
-        if priority {
+        // The total overwrite APIs can retain a priority marker after a
+        // channel target is removed. Credit follows that actual marker too,
+        // matching publication and removal of the new process target.
+        if priority || self.priority_aliases.contains(&key) {
             self.reserve_priority_owner(owner_key)?;
+        }
+        if priority {
             self.priority_aliases.insert(key.clone());
         }
         if reply {
@@ -1648,6 +1653,48 @@ mod tests {
         drop(cancelled);
         assert!(!registry.read().unwrap().has_priority_aliases(&owner));
         assert!(registry.read().unwrap().priority_owners.is_empty());
+    }
+
+    #[test]
+    fn priority_owner_credit_preserves_marker_after_channel_reuse() {
+        for publish in [false, true] {
+            let domain = VmIdentityDomain::new();
+            let first = pid(&domain, 240);
+            let second = pid(&domain, 241);
+            let alias = alias_ref(&domain, 240);
+            let registry = new_shared(domain);
+            {
+                let mut aliases = registry.write().unwrap();
+                aliases.insert_priority(alias.clone(), first.clone());
+                aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+                assert!(!aliases.has_priority_aliases(&first));
+                assert!(aliases.take_channel(&alias).is_some());
+            }
+            let reservation = reserve_selected_process_alias_options(
+                &registry,
+                alias.clone(),
+                second.clone(),
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(!registry.read().unwrap().has_priority_aliases(&second));
+            if publish {
+                assert!(reservation.commit());
+                let mut aliases = registry.write().unwrap();
+                // Total overwrite preserves this preexisting marker. Readback
+                // must agree with the actual live target and its marker.
+                assert!(aliases.is_priority(&alias));
+                assert!(aliases.has_priority_aliases(&second));
+                aliases.remove(&alias);
+            } else {
+                drop(reservation);
+            }
+            let aliases = registry.read().unwrap();
+            assert!(!aliases.has_priority_aliases(&first));
+            assert!(!aliases.has_priority_aliases(&second));
+            assert!(aliases.priority_owners.is_empty());
+        }
     }
 
     #[test]
