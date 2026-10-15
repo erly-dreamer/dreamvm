@@ -1,0 +1,159 @@
+{
+  "status": "prospective; unmeasured; fixture generation and all execution pending root lease",
+  "topology": "one or four explicitly independent VMs on pinned final owner threads",
+  "decision": "only ets-binding-root-scope; no literal projection selector",
+  "library": "normal release; test=false; test-observability absent",
+  "baseline_features": [
+    "ets-binding-bench"
+  ],
+  "candidate_features": [
+    "ets-binding-bench",
+    "ets-binding-root-scope"
+  ],
+  "rows": [
+    {
+      "label": "one-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "1",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 8192
+    },
+    {
+      "label": "one-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "1",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 8192
+    },
+    {
+      "label": "batch-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "batch-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "retained-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "64",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "retained-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "64",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "collecting-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "64",
+        "DREAM_ETS_BINDING_GC": "1",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "collecting-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "16",
+        "DREAM_ETS_BINDING_RETAINED": "64",
+        "DREAM_ETS_BINDING_GC": "1",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 131072
+    },
+    {
+      "label": "wide-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "64",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 524288
+    },
+    {
+      "label": "wide-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "match",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "64",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 524288
+    },
+    {
+      "label": "control-1",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "control",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "1",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2"
+      },
+      "expected_digest": 8192
+    },
+    {
+      "label": "control-4",
+      "env": {
+        "DREAM_ETS_BINDING_WORK": "control",
+        "DREAM_ETS_BINDING_ROUNDS": "8192",
+        "DREAM_ETS_BINDING_ROWS": "1",
+        "DREAM_ETS_BINDING_RETAINED": "0",
+        "DREAM_ETS_BINDING_GC": "0",
+        "DREAM_ETS_BINDING_CPUS": "2,3,4,5"
+      },
+      "expected_digest": 8192
+    }
+  ]
+}
