@@ -55,26 +55,36 @@ fn full_lane() -> (SelectedBoundedHostOpSender, tokio::sync::mpsc::Receiver<Host
 
 struct Publisher {
     before_park: mpsc::Receiver<()>,
-    proceed: mpsc::SyncSender<()>,
+    proceed: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
     result: mpsc::Receiver<Result<(), SelectedHostOpRejected>>,
     thread: std::thread::JoinHandle<()>,
 }
 impl Publisher {
     fn start(sender: SelectedBoundedHostOpSender, op: HostOp) -> Self {
         let (ready, before_park) = mpsc::sync_channel(1);
-        let (proceed, proceed_rx) = mpsc::sync_channel(1);
+        let proceed = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let proceed_rx = Arc::clone(&proceed);
         let (result_tx, result) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             let _hook = Hook::install(move || {
                 ready.send(()).unwrap();
-                proceed_rx.recv_timeout(DEADLINE).expect("test releases the pending poll");
+                // A channel receive may itself use Thread::park and consume
+                // the exact unpark token this test is proving. This independent
+                // Condvar rendezvous must leave that token untouched.
+                let tickets = proceed_rx.0.lock().unwrap();
+                let (mut tickets, _) = proceed_rx.1.wait_timeout_while(tickets, DEADLINE, |tickets| *tickets == 0).unwrap();
+                assert!(*tickets > 0, "test releases the pending poll");
+                *tickets -= 1;
             });
             result_tx.send(sender.blocking_send(op)).unwrap();
         });
         Self { before_park, proceed, result, thread }
     }
     fn ready(&self) { self.before_park.recv_timeout(DEADLINE).expect("real reservation reached Pending"); }
-    fn release(&self) { self.proceed.send(()).unwrap(); }
+    fn release(&self) {
+        *self.proceed.0.lock().unwrap() += 1;
+        self.proceed.1.notify_one();
+    }
     fn finish(self) -> Result<(), SelectedHostOpRejected> {
         let result = self.result.recv_timeout(DEADLINE).expect("parked publisher settles after its wake");
         self.thread.join().unwrap();
