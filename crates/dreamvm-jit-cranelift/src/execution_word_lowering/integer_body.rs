@@ -722,13 +722,13 @@ pub(crate) fn lower_integer_body(
     let mut external_successors = BTreeSet::new();
     for (instruction, &ip) in instructions.iter().zip(source_ips) {
         if sites.contains_key(&ip)
-            && (matches!(
+            && matches!(
                 instruction,
                 Instruction::CallExt { .. }
                     | Instruction::BsStartMatch3 { .. }
                     | Instruction::BsStartMatch4 { .. }
                     | Instruction::BsMatch { .. }
-            ) || exact_atom_guard(instruction))
+            )
         {
             let successor = ip
                 .checked_add(1)
@@ -768,7 +768,6 @@ pub(crate) fn lower_integer_body(
                 | Instruction::IsGe { .. }
                 | Instruction::IsLt { .. }
                 | Instruction::SelectVal { .. }
-                | Instruction::Badmatch { .. }
                 | Instruction::BsStartMatch3 { .. }
                 | Instruction::BsStartMatch4 { .. }
                 | Instruction::BsMatch { .. }
@@ -782,12 +781,8 @@ pub(crate) fn lower_integer_body(
     }
     publication_sources.extend(external_successors.iter().copied());
     for instruction in instructions {
-        let fail = match instruction {
-            Instruction::BsMatch { fail, .. } => Some(fail),
-            Instruction::IsEqExact { fail, .. } if exact_atom_guard(instruction) => Some(fail),
-            _ => None,
-        };
-        if let Some(ip) = fail.and_then(|fail| label_ips.get(fail))
+        if let Instruction::BsMatch { fail, .. } = instruction
+            && let Some(ip) = label_ips.get(fail)
             && sites.contains_key(ip)
         {
             publication_sources.insert(*ip);
@@ -869,8 +864,7 @@ pub(crate) fn lower_integer_body(
                     | Instruction::BsStartMatch3 { .. }
                     | Instruction::BsStartMatch4 { .. }
                     | Instruction::BsMatch { .. }
-            ) || exact_atom_guard(instruction)
-                || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
+            ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
                     if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
         }),
         x: std::array::from_fn(|_| builder.declare_var(I64)),
@@ -1098,26 +1092,6 @@ pub(crate) fn lower_integer_body(
                 builder.def_var(a, original_b);
                 builder.def_var(b, original_a);
                 jump_next(&mut builder, next)?;
-            }
-            Instruction::IsEqExact { .. } if exact_atom_guard(instruction) => {
-                // The current-VM lexical provider resolves the atom identity
-                // under this invocation's loan and selects the exact successor.
-                let handoff = exit_block(
-                    &mut builder,
-                    site,
-                    IntegerBodyExit::Deopt,
-                    &mut pending_exits,
-                )?;
-                builder.ins().jump(handoff, &[]);
-            }
-            Instruction::Badmatch { .. } => {
-                let handoff = exit_block(
-                    &mut builder,
-                    site,
-                    IntegerBodyExit::Deopt,
-                    &mut pending_exits,
-                )?;
-                builder.ins().jump(handoff, &[]);
             }
             Instruction::IsEqExact { fail, a, b }
             | Instruction::IsGe { fail, a, b }
@@ -1669,8 +1643,6 @@ pub(crate) fn validate_integer_instruction(
             (1..=3).contains(arity)
         }
         Instruction::IsInteger { src, .. } => valid_operand(src),
-        Instruction::IsEqExact { .. } if exact_atom_guard(instruction) => true,
-        Instruction::Badmatch { src } => valid_word_operand(src),
         Instruction::IsEqExact { a, b, .. }
         | Instruction::IsGe { a, b, .. }
         | Instruction::IsLt { a, b, .. } => valid_operand(a) && valid_operand(b),
@@ -1743,19 +1715,6 @@ fn constant_arithmetic_checks(a: &Operand, b: &Operand, subtract: bool) -> (bool
 fn valid_register(register: Register) -> bool {
     matches!(register, Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS)
         || matches!(register, Register::Y(index) if usize::from(index) < INTEGER_CURRENT_Y_WORDS)
-}
-fn exact_atom_guard(instruction: &Instruction) -> bool {
-    let Instruction::IsEqExact { a, b, .. } = instruction else {
-        return false;
-    };
-    match (a, b) {
-        (Operand::Register(Register::X(index)), Operand::Literal(value))
-        | (Operand::Literal(value), Operand::Register(Register::X(index))) => {
-            usize::from(*index) < INTEGER_RUNNING_X_WORDS
-                && matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_))
-        }
-        _ => false,
-    }
 }
 fn valid_word_operand(operand: &Operand) -> bool {
     valid_operand(operand)

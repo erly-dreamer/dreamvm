@@ -38,6 +38,15 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [atom-guard admission screen](runs/native-atom-guard-rejection-2026-10-15.md)
+rejects and deletes an extension that admits atom assertions and terminal
+Badmatch while preserving the per-call handoff. The complete 300K client
+returns the right result on default, prior scoped and candidate scoped
+products, but the one-round screen gives no reason to keep the extra work.
+Qualified semantic controls and rejected source remain in history. Scoped
+default activation remains rejected; no small-gain or regression-size claim
+is made from this screen.
+
 The [expanded CPU screen](runs/runtime-expanded-basket-2026-10-15.md) refreshes
 the retained basket and restores full authored parser, mutual-recursion,
 tail-call, external-call and append inputs. All outputs agree across current,

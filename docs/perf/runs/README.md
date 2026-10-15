@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Atom-guard admission rejected, 2026-10-15](native-atom-guard-rejection-2026-10-15.md)
+
 - [Integrated authored CPU screen, 2026-10-15](runtime-expanded-basket-2026-10-15.md)
 
 - [Rust and mixed populations complete 100K, 2026-10-15](native-owner-service-integrated-population-2026-10-15.md)

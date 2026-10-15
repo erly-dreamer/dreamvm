@@ -59,25 +59,6 @@ Non-tail external calls admit three arguments through the same publication
 boundary. An atom literal move exits before its instruction for ordinary
 literal activation.
 
-An exact X-register assertion against a source atom can use the current-VM
-reader during the same native invocation. Native text retains the original
-source coordinate rather than an atom registry rank. The reader resolves the
-activated module atom and projects the current rooted operand without changing
-X or Y. Success and failure select their original zero-debit reload sites;
-unsupported shapes retain before-instruction bytecode. The immediate assertion
-has no reduction debit, matching OTP's `is_eq_exact` in
-`erts/emulator/beam/emu/instrs.tab`. Existing budget and epoch fences remain.
-A cold Badmatch still transfers before its original instruction, preserving the
-original value and exception construction.
-
-The unchanged `ping_pong_bench:run/1` client runs against the complete facade
-and pinned OTP modules in the existing integration target. A companion atom
-assertion consumer observes actual native projections, requires a runnable
-BEAM sibling to complete and forces full collection after native entry. It
-checks original mismatch values, error class and source MFA independently
-against bytecode and pinned OTP. This is execution capability qualification,
-not a performance claim or broader nomination policy.
-
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy and existing entry refusal. Passthrough entries and leading
 atom-literal handoffs cannot perform native computation before returning to
