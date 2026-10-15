@@ -1,22 +1,22 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "f551e4b12d99a175969124e4c3e42537117fa223",
+  "base_source": "8a651162a40ec4bf9fec99c2a57cd2ab8baf8ff4",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 404,
+  "pending_findings": 415,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "1aa716f8c33551f314e87f4806417638cef864c3c27d70372158cbcf15c0ed69",
+      "input_sha256": "eb181429139fa250e9994c7cd5344d07e66dc5e20c43f61fe546fe546c9abf50",
       "findings": [
         {
-          "id": "F-0123",
-          "title": "Send destination preparation forces callers to duplicate the current sender PID"
+          "id": "F-0239",
+          "title": "Every logical slot locks an empty resource-finalizer queue twice"
         },
         {
-          "id": "F-0134",
-          "title": "Exact-current receive operations copy a PID already retained by their operation scope"
+          "id": "F-0236",
+          "title": "A relationship-trace Boolean query withdraws and restores the resident"
         },
         {
           "id": "F-0188",
@@ -57,6 +57,10 @@
         {
           "id": "F-0216",
           "title": "Increasing root maps run quadratic duplicate-prefix checks"
+        },
+        {
+          "id": "F-0233",
+          "title": "Resident identity hashing leaves the table fingerprint constant"
         },
         {
           "id": "F-0114",
@@ -149,6 +153,10 @@
         {
           "id": "F-0089",
           "title": "Socket message draining clones the delivery's PID for exclusively borrowed consumers"
+        },
+        {
+          "id": "F-0240",
+          "title": "Trap existence walks the entire arena after finding a trap"
         },
         {
           "id": "F-0186",
@@ -391,6 +399,10 @@
           "title": "Plain ready acceptance constructs and discards a link witness"
         },
         {
+          "id": "F-0237",
+          "title": "Successful local spawn clones the monitor reference before dropping its source"
+        },
+        {
           "id": "F-0026",
           "title": "Ready linking clones the routed parent PID for borrowed local checks"
         },
@@ -433,6 +445,10 @@
         {
           "id": "F-0230",
           "title": "Untraced process close retains an unused completed-slot PID"
+        },
+        {
+          "id": "F-0234",
+          "title": "Owner-exit schedule queries validate their selected address twice"
         },
         {
           "id": "F-0109",
@@ -501,6 +517,10 @@
         {
           "id": "F-0037",
           "title": "Migration reseating scans past the unique pending address it has already restamped"
+        },
+        {
+          "id": "F-0235",
+          "title": "Single-purpose materialization transfers reserve parallel one-element vectors"
         },
         {
           "id": "F-0217",
@@ -583,6 +603,10 @@
           "title": "Off-VM match-spec builders clone the atom-table handle for synchronous resolution"
         },
         {
+          "id": "F-0238",
+          "title": "The bounded system-event FIFO shifts all retained entries on every pop"
+        },
+        {
           "id": "F-0107",
           "title": "Sequence-traced spawn reserves reply-event storage when success replies are disabled"
         },
@@ -639,6 +663,10 @@
           "title": "Code publication retains current owners only to compare their pointers"
         },
         {
+          "id": "F-0244",
+          "title": "Portable batch duplicate checking compares every preceding module name"
+        },
+        {
           "id": "F-0223",
           "title": "On-load completion clones fields that its consumed candidates already own"
         },
@@ -655,6 +683,10 @@
           "title": "Boot path bindings force borrowed path text into fresh Strings"
         },
         {
+          "id": "F-0245",
+          "title": "Boot waiter queries retain every resident PID before discarding most of them"
+        },
+        {
           "id": "F-0228",
           "title": "Boot script capacity excludes its optional leading status item"
         },
@@ -663,8 +695,20 @@
           "title": "Live crashdump copies function strings out of a disposable index"
         },
         {
+          "id": "F-0242",
+          "title": "Process snapshot rendering searches two PID vectors for each row"
+        },
+        {
+          "id": "F-0243",
+          "title": "Caller-frame rendering allocates strings only to join them"
+        },
+        {
           "id": "F-0213",
           "title": "Break-menu process enumeration replaces each already canonical PID with another owner"
+        },
+        {
+          "id": "F-0241",
+          "title": "Virtual timer queries compute a real-clock work census they discard"
         },
         {
           "id": "F-0219",
@@ -843,8 +887,8 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0123",
-            "F-0134",
+            "F-0239",
+            "F-0236",
             "F-0188",
             "F-0173",
             "F-0009",
@@ -855,6 +899,7 @@
             "F-0171",
             "F-0001",
             "F-0216",
+            "F-0233",
             "F-0114",
             "F-0174",
             "F-0040",
@@ -883,6 +928,7 @@
           "priority_band": "I/O, distribution, parking and control routing",
           "ids": [
             "F-0089",
+            "F-0240",
             "F-0186",
             "F-0227",
             "F-0202",
@@ -948,6 +994,7 @@
             "F-0033",
             "F-0058",
             "F-0024",
+            "F-0237",
             "F-0026",
             "F-0027",
             "F-0007",
@@ -959,6 +1006,7 @@
             "F-0108",
             "F-0229",
             "F-0230",
+            "F-0234",
             "F-0109",
             "F-0112",
             "F-0169",
@@ -976,6 +1024,7 @@
             "F-0199",
             "F-0200",
             "F-0037",
+            "F-0235",
             "F-0217",
             "F-0170"
           ]
@@ -1001,6 +1050,7 @@
             "F-0110",
             "F-0042",
             "F-0122",
+            "F-0238",
             "F-0107",
             "F-0106",
             "F-0148",
@@ -1020,13 +1070,18 @@
             "F-0231",
             "F-0226",
             "F-0222",
+            "F-0244",
             "F-0223",
             "F-0224",
             "F-0206",
             "F-0215",
+            "F-0245",
             "F-0228",
             "F-0208",
+            "F-0242",
+            "F-0243",
             "F-0213",
+            "F-0241",
             "F-0219",
             "F-0005",
             "F-0192",
@@ -2199,6 +2254,6 @@
       "report_rank": 22
     }
   ],
-  "refresh_rule": "This is the frozen current input snapshot, with scheduler through F0232, interpreter through F0084 and xtask through F0018. Reconcile arrivals/resolutions before changing finding blocks; preserve prior unresolved relative order within report bands unless current reachability evidence changes it. Future arrivals are included in the active goal, not silently assumed processed.",
-  "previous_snapshot_sha256": "800a32183aca5261ccdc08368020ac2f163accd12086a4a175b20029af0f1b5d"
+  "refresh_rule": "This is the frozen current input snapshot, with scheduler through F0245, interpreter through F0084 and xtask through F0018. Reconcile arrivals/resolutions before changing finding blocks; preserve prior unresolved relative order within report bands unless current reachability evidence changes it. Future arrivals are included in the active goal, not silently assumed processed.",
+  "previous_snapshot_sha256": "1baed798f546cfc6ec0b5ff2d8bcf14be58341e67ba90826581580da32305264"
 }

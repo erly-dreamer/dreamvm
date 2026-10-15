@@ -1,7 +1,7 @@
 # Application-impact execution order
 
-The current frozen input snapshot contains 404 unresolved findings across
-22 reports: 207 scheduler findings through F0232, 84 interpreter findings
+The current frozen input snapshot contains 415 unresolved findings across
+22 reports: 218 scheduler findings through F0245, 84 interpreter findings
 through F0084, and eighteen xtask findings through F0018. The complete IDs,
 titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
@@ -40,25 +40,47 @@ it; work each report end to end before advancing to the next report.
 | 21 | xtask | Maintainer compilation, oracle and integrity commands |
 | 22 | dreamvm-bif-macro | Attribute expansion during compilation |
 
+The newly verified slot-boundary resource-finalizer call locks twice even
+when the queue is empty. F0239 comes first: qualify the existing pending-bit
+gate with populated/multiple-scheduler and late-enqueue/parking controls.
+Relationship-trace existence F0236 follows: the Boolean currently withdraws and
+restores a body, including queue/depth/generation work on false results. A
+shared read must preserve all original structural/refusal checks. Both are
+prospective cost trades and require measurement before selection.
+
+Resident hashing F0233 has a constant high-bit fingerprint for ordinary
+sequential PIDs. Source confirms H1 still distributes adjacent IDs, so this
+is not a clustering claim. Dense successful lookups can already find their
+ideal bucket immediately; a finalizer adds arithmetic and changes placement.
+Its net application benefit is less certain than direct ownership removal,
+so it follows the root-map scaling work rather than jumping ahead merely
+because resident lookups are frequent. Include success/miss/stale/churn and
+pointer-width controls; do not accept fingerprint entropy as timing evidence.
+
 Scheduler root-map validation F0216 joins instruction preparation: actual
 producers supply increasing ordinal arrays, while the canonical constructor
 searches every preceding prefix. The proposed increasing-prefix shortcut adds
 a branch and needs small/unordered/error-precedence controls. It does not
-remove backing storage or qualify a new root authority. Port DOWN identity
-borrowing joins I/O; native child output/worker ownership joins lifecycle;
+remove backing storage or qualify a new root authority. Trap-existence short-circuiting joins idle I/O/parking queries, not every slot.
+Port DOWN identity borrowing joins I/O; native child output/worker ownership joins lifecycle;
 scheduler-online acknowledgements remain infrequent control work. Process-close
 eval-runner scans scale with the active eval population and belong beside
 other teardown fanout, followed by the untraced-close PID retain. Child receipt
 activation ownership belongs to lifecycle; its autoload candidate counterpart
-stays in loading.
+stays in loading. Owner-exit duplicate validation and monitored-spawn reference
+transfer remain lifecycle work; the singleton materialization metadata proposal
+remains a migration/custody trade.
 
+The bounded system-event FIFO is conditional on system tracing/profiling.
 Custom-tracer descriptor lookup, argument-plan backing and completed-plan
 retirement stay conditional on tracing. Exact-module trace enumeration is a
 query, not every event. Code-status snapshots and mutex-held filesystem work,
 metadata-path copies, activation retries and queue partitioning remain loading
-or code-query work. Boot token/path/capacity changes, crashdump and break-menu
-rendering follow. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 34/46/45/24/58 entries in this snapshot.
+or code-query work. Portable-batch duplicate checking and qualified boot-waiter
+folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
+rendering follow, including process-owner classification and caller text.
+Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
+The five scheduler bands contain 35/47/48/25/63 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -91,7 +113,6 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0123, F0134, F0188, F0173 and F0009: send and
-receive identity borrowing, native signal/arrival construction and host driving.
-Every proposed fix still requires independent source verification and its
-owning correctness or matched measurement controls.
+The next scheduler findings are F0239, F0236, F0188, F0173 and F0009. Every
+proposed fix still requires independent source verification and its owning
+correctness or matched measurement controls.
