@@ -4,3 +4,4 @@ target = "erlang"
 
 [dependencies]
 dream_gleam_dep = { path = "../dep" }
+gleam_stdlib = ">= 1.0.5 and < 2.0.0"

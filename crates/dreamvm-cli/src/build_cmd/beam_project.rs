@@ -2917,7 +2917,7 @@ mod tests {
                 .iter()
                 .map(|application| application.name.as_str())
                 .collect::<Vec<_>>(),
-            ["dream_gleam_dep", "dream_gleam_fixture"]
+            ["dream_gleam_dep", "dream_gleam_fixture", "gleam_stdlib"]
         );
         assert_canonical_packer_accepts(&applications);
         assert!(

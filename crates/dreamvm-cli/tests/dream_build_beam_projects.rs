@@ -139,6 +139,65 @@ fn host_path_with_beam_tool_traps(workspace: &Path, producer_tools: &Path) -> st
 
 #[cfg(unix)]
 #[test]
+fn gleam_stdlib_shipment_matches_otp() {
+    let workspace = tempdir("gleam-stdlib-shipment");
+    copy_tree(&fixture_root().join("gleam"), &workspace);
+    let project = workspace.join("app");
+    let lock_before = std::fs::read(project.join("manifest.toml")).unwrap();
+    let exported = assert_cmd::Command::new(pinned_gleam())
+        .args(["export", "erlang-shipment"])
+        .current_dir(&project)
+        .timeout(Duration::from_secs(90))
+        .output()
+        .expect("export locked Gleam shipment");
+    assert!(
+        exported.status.success(),
+        "Gleam export failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&exported.stdout),
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert_eq!(
+        std::fs::read(project.join("manifest.toml")).unwrap(),
+        lock_before
+    );
+
+    // Exact values make the differential independent of either VM's printer.
+    let eval = r#"{{42,<<"hello from Gleam\n">>},{[8,6],<<72,195,137,76,76,195,150>>,[<<"one">>,<<"two">>],1}} = {dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe()}, io:format("gleam_stdlib_ok~n"), halt(0)."#;
+    let mut stock = assert_cmd::Command::new(mise_output(&["which", "erl"]));
+    let mut dream = assert_cmd::Command::new(dream_bin());
+    dream.arg("erl");
+    let mut results = Vec::new();
+    for (label, command) in [("OTP", &mut stock), ("DREAM", &mut dream)] {
+        command.args(["+S", "2:2", "-noshell"]);
+        for application in ["dream_gleam_dep", "dream_gleam_fixture", "gleam_stdlib"] {
+            let ebin = project
+                .join("build/erlang-shipment")
+                .join(application)
+                .join("ebin");
+            assert!(ebin.is_dir(), "missing shipment application {application}");
+            command.arg("-pa").arg(ebin);
+        }
+        let output = command
+            .args(["-eval", eval])
+            .current_dir(&workspace)
+            .timeout(Duration::from_secs(30))
+            .output()
+            .expect("run real Gleam shipment");
+        assert!(
+            output.status.success(),
+            "{label} Gleam probe failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"gleam_stdlib_ok\n", "{label} probe output");
+        results.push(output.stdout);
+    }
+    assert_eq!(results[0], results[1]);
+    std::fs::remove_dir_all(workspace).expect("remove Gleam shipment");
+}
+
+#[cfg(unix)]
+#[test]
 #[ignore = "builds one release executable with the pinned BEAM toolchains and Hex cache"]
 fn every_application_source_builds_one_executable_without_build_inputs() {
     let workspace = tempdir("beam-projects-build");
@@ -199,7 +258,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     std::fs::copy(&output, &binary).expect("copy only assembled executable");
     std::fs::remove_dir_all(&workspace).expect("remove every source, tool, and build input");
 
-    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nMIX=~p~nRUST=~p~nEXTERNAL_TOOLS=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7}),{os:find_executable(\"rebar3\"),os:find_executable(\"gleam\")}]), halt(0).";
+    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nGLEAM_STDLIB=~p~nMIX=~p~nRUST=~p~nEXTERNAL_TOOLS=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7}),{os:find_executable(\"rebar3\"),os:find_executable(\"gleam\")}]), halt(0).";
     let mut runtime = assert_cmd::Command::new(&binary);
     runtime
         .args(["erl", "-noshell", "-eval", eval])
@@ -224,6 +283,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         "dream_rebar_fixture",
         "dream_gleam_dep",
         "dream_gleam_fixture",
+        "gleam_stdlib",
         "mix_producer_dependency",
         "mix_producer_probe",
     ] {
@@ -247,6 +307,10 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     assert!(
         stdout.contains("GLEAM={42,<<\"hello from Gleam\\n\">>}"),
         "Gleam app did not call its dependency and read bundled priv: {stdout}"
+    );
+    assert!(
+        stdout.contains("GLEAM_STDLIB={[8,6],"),
+        "Gleam stdlib dependency did not run from the bundle: {stdout}"
     );
     assert!(
         stdout.contains("MIX={mix_producer_probe,<<\"bundled-from-mix\\n\">>,true}"),

@@ -950,7 +950,11 @@ programs remain host-tool requirements. The checked Gleam workflow creates the
 assembled executable's compatibility entries, invokes the external native
 compiler with only those entries on `PATH`, and loads two changed shipments
 ahead of the bundle. Gleam's package cache, network access, credentials, and
-project-specific external tools remain build-host inputs.
+project-specific external tools remain build-host inputs. The locked Gleam
+producer fixture includes a path dependency, `gleam_stdlib`, and application
+`priv` data. Its exported shipment runs stdlib list transformations and Unicode
+string FFI under both DREAM and pinned OTP; this does not establish coverage of
+the complete stdlib API.
 
 Each producer command has a 30-minute default deadline. A `beam_projects`
 entry can set `timeout_seconds` for slower or deliberately shorter builds.
