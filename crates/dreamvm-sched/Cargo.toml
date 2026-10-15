@@ -47,6 +47,9 @@ alias-lookup-bench = ["beam"]
 # Private finalizer qualification; no facade forwarding.
 resource-finalizer-bench = ["beam"]
 os-signal-bench = ["beam"]
+# Private owning-crate qualification; no facade forwarding.
+relationship-trace-bench = ["beam"]
+relationship-trace-read = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
@@ -257,6 +260,11 @@ harness = false
 [[bench]]
 name = "os_signal_drain"
 required-features = ["os-signal-bench"]
+harness = false
+
+[[bench]]
+name = "relationship_trace_query"
+required-features = ["relationship-trace-bench"]
 harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this

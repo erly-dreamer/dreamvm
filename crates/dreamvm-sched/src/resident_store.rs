@@ -7008,12 +7008,25 @@ impl ResidentStore {
         pid: &Pid,
     ) -> Result<bool, ResidentSeatError> {
         self.claim_current_thread()?;
-        let Some(lease) = self.lease_pid(pid)? else {
-            return Ok(false);
-        };
-        let pending = lease.body().pending_relationship_trace.is_some();
-        lease.restore_origin()?;
-        Ok(pending)
+        #[cfg(feature = "relationship-trace-read")]
+        {
+            let Some(address) = self.observe(pid)? else {
+                return Ok(false);
+            };
+            // Retain the lease's complete admission and error order without
+            // withdrawing the body or changing its run-lane membership.
+            self.prevalidate_lease(address)?;
+            Ok(self.resident_body(address).pending_relationship_trace.is_some())
+        }
+        #[cfg(not(feature = "relationship-trace-read"))]
+        {
+            let Some(lease) = self.lease_pid(pid)? else {
+                return Ok(false);
+            };
+            let pending = lease.body().pending_relationship_trace.is_some();
+            lease.restore_origin()?;
+            Ok(pending)
+        }
     }
 
     /// Whether one exact live resident already has a service retry authority.
@@ -7422,6 +7435,12 @@ impl ResidentStore {
         &mut self,
         address: ResidentAddress,
     ) -> Result<RunLease<'_>, ResidentSeatError> {
+        self.prevalidate_lease(address)?;
+        Ok(self.lease_prevalidated(address))
+    }
+
+    /// Qualify an ordinary lease without withdrawing its resident body.
+    fn prevalidate_lease(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
@@ -7447,7 +7466,7 @@ impl ResidentStore {
         if let LeaseOrigin::Queued(gap) = origin {
             self.prevalidate_gap(address.slot, gap)?;
         }
-        Ok(self.lease_prevalidated(address))
+        Ok(())
     }
 
     /// Validate a Closing claim retained by the completed slot outside the Store.
@@ -12655,6 +12674,10 @@ impl ResidentBodyOwnerTransfer {
     }
 }
 
+
+#[cfg(all(feature = "relationship-trace-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+pub(crate) mod relationship_trace_perf;
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "beam")]
@@ -12689,6 +12712,102 @@ mod tests {
             fixture.store.take_pending(PendingResidentKind::Action),
             vec![address]
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn relationship_trace_query_preserves_every_lane_position_and_parked_body() {
+        let mut fixture = Fixture::new();
+        let mut residents = Vec::new();
+        for priority in [ProcessPriority::Max, ProcessPriority::High, ProcessPriority::Normal, ProcessPriority::Low] {
+            for _ in 0..3 {
+                residents.push(fixture.seat(priority, InitialMembership::Queued));
+            }
+        }
+        residents.push(fixture.seat(ProcessPriority::Normal, InitialMembership::Parked));
+        let before = fixture.queue_state();
+        let depth = fixture.store.queued_depth.load(Ordering::Acquire);
+        let generation = fixture.store.next_lease_generation;
+        for (pid, address) in &residents {
+            assert!(!fixture.store.resident_has_pending_relationship_trace(pid).unwrap());
+            assert_eq!(fixture.store.observe(pid).unwrap(), Some(*address));
+            assert_eq!(fixture.queue_state(), before);
+            assert_eq!(fixture.store.queued_depth.load(Ordering::Acquire), depth);
+        }
+        #[cfg(feature = "relationship-trace-read")]
+        assert_eq!(fixture.store.next_lease_generation, generation);
+        #[cfg(not(feature = "relationship-trace-read"))]
+        assert_eq!(fixture.store.next_lease_generation.0, generation.0 + residents.len() as u64);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn relationship_trace_query_keeps_the_original_retained_source() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let mut source = Some(crate::process_kernel::PreparedSelectedRelationshipTrace::qualification_empty());
+        fixture.store.retain_pending_relationship_trace(&pid, &mut source).unwrap();
+        assert!(source.is_none());
+        let before = fixture.queue_state();
+        for _ in 0..8 {
+            assert!(fixture.store.resident_has_pending_relationship_trace(&pid).unwrap());
+            assert_eq!(fixture.queue_state(), before);
+        }
+        let trace = fixture.store.take_pending_relationship_trace(&pid).unwrap_or_else(|_| panic!("the original source remains withdrawable")).unwrap();
+        assert!(trace.retire().is_ok());
+        assert!(!fixture.store.resident_has_pending_relationship_trace(&pid).unwrap());
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn relationship_trace_query_retains_lease_error_order_without_mutation() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let original_gap = fixture.store.arena[address.slot.index()].membership;
+        let original_generation = fixture.store.next_lease_generation;
+        fixture.corrupt_normal_endpoint(true);
+        let corrupt_queue = fixture.queue_state();
+        fixture.store.next_lease_generation = LeaseGeneration(u64::MAX);
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::LeaseGenerationExhausted)));
+        fixture.store.next_lease_generation = original_generation;
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::StaleDirectory)));
+        assert_eq!(fixture.queue_state(), corrupt_queue);
+        fixture.store.arena[address.slot.index()].membership = original_gap;
+        let lease = fixture.store.lease(address).unwrap();
+        drop(lease);
+        let recovery_queue = fixture.queue_state();
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::RecoveryPending)));
+        assert_eq!(fixture.queue_state(), recovery_queue);
+        assert!(fixture.store.restore_one_recovery().unwrap());
+        let foreign_home = std::thread::spawn(|| std::thread::current().id()).join().unwrap();
+        let original_home = fixture.store.home_thread.replace(foreign_home);
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::WrongHome)));
+        fixture.store.home_thread = original_home;
+        assert!(!fixture.store.resident_has_pending_relationship_trace(&pid).unwrap());
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn relationship_trace_query_distinguishes_absent_foreign_and_invalid_seats() {
+        let mut fixture = Fixture::new();
+        let (absent, _, unused_body) = fixture.body(ProcessPriority::Normal);
+        assert!(!fixture.store.resident_has_pending_relationship_trace(&absent).unwrap());
+        drop(unused_body);
+        let mut foreign = Fixture::new();
+        let (foreign_pid, _) = foreign.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&foreign_pid), Err(ResidentSeatError::ForeignPid)));
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let original = fixture.store.arena[address.slot.index()].membership;
+        for invalid in [Membership::Vacant { free_next: SlotId::NONE }, Membership::Closing { lease: LeaseGeneration(1), origin: LeaseOrigin::Parked }] {
+            fixture.store.arena[address.slot.index()].membership = invalid;
+            assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::StaleDirectory)));
+        }
+        fixture.store.arena[address.slot.index()].membership = original;
+        let original_route = fixture.store.arena[address.slot.index()].route_epoch;
+        fixture.store.arena[address.slot.index()].directory_generation = None;
+        assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::StaleDirectory)));
+        fixture.store.arena[address.slot.index()].directory_generation = Some(address.directory);
+        fixture.store.arena[address.slot.index()].route_epoch = original_route;
     }
 
     struct Fixture {

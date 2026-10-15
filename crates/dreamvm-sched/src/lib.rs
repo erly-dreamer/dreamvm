@@ -144,6 +144,22 @@ pub fn alias_reply_lookup_benchmark() {
         process_kernel::alias_lookup_perf::run_from_env();
     }
 }
+/// Run the private fixed-work relationship-trace observation comparison.
+///
+/// # Panics
+/// Panics when workload inputs or resident ownership checks are invalid.
+#[cfg(all(feature = "relationship-trace-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn relationship_trace_query_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("relationship query timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    {
+        println!("library_test_cfg=false test_observability=false");
+        resident_store::relationship_trace_perf::run_from_env();
+    }
+}
+
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.
 mod resident_store;

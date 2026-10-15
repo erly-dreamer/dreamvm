@@ -1,0 +1,99 @@
+{
+  "finding": "F-0236",
+  "documentation_effect": "maintainer-only; no public behavior/API change",
+  "workload": "normal owning-crate library, real admitted BEAM tasks over committed jit_tailchain.beam; structural query controls, not application throughput",
+  "interpretation": [
+    "Whole-command metrics include VM/module/resident setup and verification; fixed queries dominate selected helper rows.",
+    "Queued queries rotate target among original first/middle/last residents without dispatching their fixture bytecode.",
+    "Present trace is the real empty retained header, not callback work.",
+    "Absent removes only the original Store index row during the loop and restores it before teardown; exhaustion and recovery use original authorities.",
+    "Compute control runs the committed fixture through actual scheduler entry and contains no targeted query.",
+    "No resident fields, queue owner, allocation policy, or notification behavior added."
+  ],
+  "rows": [
+    {
+      "name": "parked-1-retained0",
+      "mode": "parked",
+      "population": 1,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "parked-1-retained1",
+      "mode": "parked",
+      "population": 1,
+      "retained": 1,
+      "total": 262144
+    },
+    {
+      "name": "queued-1-retained0",
+      "mode": "queued",
+      "population": 1,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "queued-1-retained1",
+      "mode": "queued",
+      "population": 1,
+      "retained": 1,
+      "total": 262144
+    },
+    {
+      "name": "parked-129-retained0",
+      "mode": "parked",
+      "population": 129,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "parked-129-retained1",
+      "mode": "parked",
+      "population": 129,
+      "retained": 1,
+      "total": 262144
+    },
+    {
+      "name": "queued-129-retained0",
+      "mode": "queued",
+      "population": 129,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "queued-129-retained1",
+      "mode": "queued",
+      "population": 129,
+      "retained": 1,
+      "total": 262144
+    },
+    {
+      "name": "absent",
+      "mode": "absent",
+      "population": 129,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "exhausted",
+      "mode": "exhausted",
+      "population": 129,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "recovery",
+      "mode": "recovery",
+      "population": 129,
+      "retained": 0,
+      "total": 262144
+    },
+    {
+      "name": "compute-control",
+      "mode": "compute",
+      "population": 1,
+      "retained": 0,
+      "total": 1048576
+    }
+  ]
+}

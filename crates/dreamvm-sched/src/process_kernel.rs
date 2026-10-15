@@ -2491,6 +2491,12 @@ pub(crate) struct PreparedSelectedRelationshipTraceState {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedRelationshipTrace {
+    // Structural retained-source control; it does not execute tracer callbacks.
+    #[cfg(any(test, feature = "relationship-trace-bench"))]
+    pub(crate) fn qualification_empty() -> Self {
+        Self::try_empty().expect("qualification trace header admission")
+    }
+
     /// Reserve the retained header before any event or port seat is prepared.
     fn try_empty() -> Result<Self, ()> {
         let mut storage = Vec::new();
