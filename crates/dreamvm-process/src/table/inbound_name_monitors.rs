@@ -284,7 +284,7 @@ mod tests {
         let mut index = InboundDistNameMonitors::new();
         index.insert(key_a.clone(), first.clone());
         index.insert(key_b.clone(), second.clone());
-        let mut incarnation = first_vm.begin_distribution_incarnation().unwrap();
+        let incarnation = first_vm.begin_distribution_incarnation().unwrap();
         let mut reservation = NodeIdentityReservation::select(
             NodeName::parse("f208_target_identity@host").unwrap(),
             4,
@@ -306,7 +306,7 @@ mod tests {
         index.assert_consistent();
 
         index.insert(key_a.clone(), first.clone());
-        first_vm.finish_distribution_stop(&mut incarnation).unwrap();
+        first_vm.finish_distribution_stop(incarnation).unwrap();
         assert_eq!(
             first, second,
             "target equality merged after real incarnation stop"
@@ -347,7 +347,7 @@ mod tests {
             index.insert(incoming_key.clone(), second.clone()),
             Some(first)
         );
-        let mut incarnation = incoming_vm.begin_distribution_incarnation().unwrap();
+        let incarnation = incoming_vm.begin_distribution_incarnation().unwrap();
         let mut reservation = NodeIdentityReservation::select(
             NodeName::parse("f208_unbound_incoming_identity@host").unwrap(),
             4,
@@ -367,7 +367,7 @@ mod tests {
         );
         index.assert_consistent();
         incoming_vm
-            .finish_distribution_stop(&mut incarnation)
+            .finish_distribution_stop(incarnation)
             .unwrap();
     }
 }
