@@ -56,7 +56,9 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
                 Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
                     test_observation::record_call_ext_completed(debit);
                 }
-                Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => {
+                Ok(Ok(
+                    NativeTermControlStep::AfterEffectHandoff | NativeTermControlStep::Pending,
+                )) => {
                     test_observation::record_call_ext_handoff(debit);
                 }
                 _ => {}
@@ -77,6 +79,17 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
             },
             _ => {}
         }
+    }
+    #[cfg(test)]
+    if let TermControlFlow::Operation { operation, .. } = site.flow
+        && matches!(
+            &invoked,
+            Ok(Ok(
+                NativeTermControlStep::Success { .. } | NativeTermControlStep::Pending
+            ))
+        )
+    {
+        test_observation::record_mailbox_operation(operation);
     }
     match invoked {
         Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
@@ -196,6 +209,9 @@ pub(crate) mod test_observation {
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
+        pub(crate) sends: u64,
+        pub(crate) receive_waits: u64,
+        pub(crate) removed_messages: u64,
         pub(crate) call_ext_completed: u64,
         pub(crate) call_ext_handoffs: u64,
         pub(crate) call_ext_opcode_debits: u64,
@@ -206,6 +222,9 @@ pub(crate) mod test_observation {
 
     std::thread_local! {
         static COUNTS: Cell<Counts> = const { Cell::new(Counts {
+            sends: 0,
+            receive_waits: 0,
+            removed_messages: 0,
             call_ext_completed: 0,
             call_ext_handoffs: 0,
             call_ext_opcode_debits: 0,
@@ -221,6 +240,20 @@ pub(crate) mod test_observation {
 
     pub(crate) fn snapshot() -> Counts {
         COUNTS.get()
+    }
+
+    pub(super) fn record_mailbox_operation(
+        operation: dreamvm_native_statepoint::TermControlOperation,
+    ) {
+        use dreamvm_native_statepoint::TermControlOperation as Operation;
+        let mut counts = COUNTS.get();
+        match operation {
+            Operation::Send => counts.sends += 1,
+            Operation::Wait => counts.receive_waits += 1,
+            Operation::RemoveMessage => counts.removed_messages += 1,
+            _ => return,
+        }
+        COUNTS.set(counts);
     }
 
     pub(super) fn record_call_ext_completed(debit: u32) {

@@ -59702,6 +59702,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             _ => false,
         };
+        if retain_dispatch_owner && self.cur_module.0.is_none() {
+            // Ordinary Return can already park the actual restored caller
+            // before requesting native reentry. Move that same owner back
+            // into this Dispatcher for its lexical loan, without cloning it.
+            self.cur_module = ActiveExecutionModule::new(
+                self.process
+                    .dispatch_module
+                    .take()
+                    .expect("native return retains its original dispatch owner"),
+            );
+        }
         if !retain_dispatch_owner {
             self.save_dispatch_module();
         }
@@ -83162,6 +83173,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     arity,
                     DispatchOutcome::UserModule,
                 );
+                #[cfg(feature = "scoped-term-control-jit")]
+                let native_caller = self.process.commit_native_external_caller(
+                    self.cur_module.owner(),
+                    self.process.ip,
+                    site.is_tail(),
+                );
                 if site.is_tail() {
                     if let Some(words) = dealloc {
                         self.process.retire_atomic_tail_y_slots(words as usize);
@@ -83182,10 +83199,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         resident_ets_fold: None,
                         retained_y_ceiling: 0,
                         debugger_saved_x: None,
+                        #[cfg(feature = "scoped-term-control-jit")]
+                        native_caller,
+                        #[cfg(not(feature = "scoped-term-control-jit"))]
                         native_caller: None,
                     });
                 }
                 self.process.ip = entry_ip;
+                #[cfg(feature = "scoped-term-control-jit")]
+                return self.selected_native_local_call_entry(
+                    arity,
+                    entry_ip,
+                    if site.is_tail() {
+                        NativeLocalCallKind::Only
+                    } else {
+                        NativeLocalCallKind::Call
+                    },
+                );
+                #[cfg(not(feature = "scoped-term-control-jit"))]
                 return Ok(DispatchStep::Continue);
             }
 

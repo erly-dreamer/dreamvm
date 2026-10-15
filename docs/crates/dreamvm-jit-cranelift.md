@@ -153,24 +153,28 @@ Generated code reads or writes no termword bank. The original interpreter
 lender owns canonical operations, grouped tuple reads, debit and poll receipts,
 and move-only pending and Return requests. The scheduler lends its existing
 workspace, term lease, identity, atoms and epoch through that same scope.
-The combined real map fixture qualifies source and physical emission; actual
-scheduled invocation and measured performance acceptance remain open.
+Real tuple/map fixtures exercise source and physical emission together with
+original scheduled operations. Complete transaction qualification and measured
+performance acceptance remain separate gates.
 
 The real `native_gen_server_transaction` callback retains a compound request
 through self-send, an externally released receive, forced collection, a linked
-Rustler function and dictionary update before replying. The complete callback
-is not yet qualified for native execution. Its scoped extension must join
-original frame and receive outcomes to source-bound native reentry after each
-effect, including returning bytecode calls, while retaining the original
-register bank and scheduler task. Compiler admission alone cannot qualify the
-remaining callback suffix as native work. The in-progress runtime consumer
-loads the real linked Rustler wrapper in that same execution and observes the
-server's actual waiting status before releasing its receive. Returning calls
-use the existing original caller-frame attachment; rootless scoped coordinates
-do not manufacture an executable retirement owner. Before-instruction budget
-stops yield through the original interpreter source and reborrow a fresh
-Dispatcher rather than retaining a context-free effect continuation. These
-paths remain unqualified until the live consumer and refusal laws pass.
+Rustler function and dictionary update before replying. Its consumer runs both
+an independent interpreter and scoped native execution, loads the real Rustler
+wrapper in that same execution, and observes the server's actual waiting state
+before releasing its receive. The native proof joins the original mailbox
+operations, each returning-call debit and the callback's final native Return.
+Compiler admission alone cannot qualify an interpreted callback suffix.
+
+Returning calls use the existing original caller-frame attachment. Rootless
+scoped coordinates do not manufacture an executable retirement owner. Ordinary
+Return moves the actual restored caller owner back into its Dispatcher before
+the lexical loan. Before-instruction budget stops yield at their original
+source and reborrow a fresh Dispatcher rather than retaining a context-free
+effect continuation. The exact opcode predicate is shared by preflight and
+ordinary operation dispatch so the sealed producer and consumer cannot disagree
+about AllocateHeap or message operations. The product remains default off;
+resource refusal, tracing, terminal and performance qualification are open.
 
 The ABI 3.3 mixed scalar and canonical CallExt experiment and the ABI 3.4
 complete borrowed-loop candidate were rejected after their complete-row CPU

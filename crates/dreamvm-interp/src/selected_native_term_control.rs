@@ -1484,31 +1484,15 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     opcode_debit,
                     poll_before_operation,
                 )?;
-                let expected = matches!(
-                    (operation, binding.resolve_instruction(site.source)),
-                    (TermControlOperation::Move, Some(Instruction::Move { .. }))
-                        | (
-                            TermControlOperation::Allocate,
-                            Some(Instruction::Allocate { .. })
-                        )
-                        | (
-                            TermControlOperation::Deallocate,
-                            Some(Instruction::Deallocate { .. })
-                        )
-                        | (
-                            TermControlOperation::IsInteger,
-                            Some(Instruction::IsInteger { .. })
-                        )
-                        | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
-                        | (
-                            TermControlOperation::GcBif2,
-                            Some(Instruction::GcBif2 { .. })
-                        )
-                        | (
-                            TermControlOperation::CallOnly,
-                            Some(Instruction::CallOnly { .. })
-                        )
-                );
+                let expected =
+                    binding
+                        .resolve_instruction(site.source)
+                        .is_some_and(|instruction| {
+                            selected_native_entry::native_term_operation_matches_instruction(
+                                operation,
+                                instruction,
+                            )
+                        });
                 if !expected {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }

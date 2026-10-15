@@ -220,6 +220,34 @@ impl<T: NativeExternalCallerRetirement> NativeExternalCallerRetirement for [T; 1
         self[0].returned();
     }
 }
+pub(super) fn native_term_operation_matches_instruction(
+    operation: dreamvm_native_statepoint::TermControlOperation,
+    instruction: &Instruction,
+) -> bool {
+    use dreamvm_native_statepoint::TermControlOperation as Operation;
+    matches!(
+        (operation, instruction),
+        (Operation::Move, Instruction::Move { .. })
+            | (
+                Operation::Allocate,
+                Instruction::Allocate { .. } | Instruction::AllocateHeap { .. }
+            )
+            | (Operation::Deallocate, Instruction::Deallocate { .. })
+            | (Operation::IsInteger, Instruction::IsInteger { .. })
+            | (Operation::IsGe, Instruction::IsGe { .. })
+            | (Operation::GcBif2, Instruction::GcBif2 { .. })
+            | (Operation::CallOnly, Instruction::CallOnly { .. })
+            | (Operation::InitYregs, Instruction::InitYregs { .. })
+            | (Operation::Bif0, Instruction::Bif0 { .. })
+            | (Operation::Send, Instruction::Send)
+            | (Operation::LoopRec, Instruction::LoopRec { .. })
+            | (Operation::LoopRecEnd, Instruction::LoopRecEnd { .. })
+            | (Operation::RemoveMessage, Instruction::RemoveMessage)
+            | (Operation::Wait, Instruction::Wait { .. })
+            | (Operation::Badmatch, Instruction::Badmatch { .. })
+    )
+}
+
 #[derive(Debug)]
 pub(super) struct NativeExternalCallerAttachmentBox(Box<[NativeExternalCallerAttachment; 1]>);
 impl std::ops::Deref for NativeExternalCallerAttachmentBox {
@@ -1990,6 +2018,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         state.source = successor;
         state.resume = successor.offset.index() as u64 + 1;
+        #[cfg(feature = "scoped-term-control-jit")]
+        if state.entry_mode == NativeLocalCallEntryMode::TermControl {
+            // A returned scoped source offers one fresh Dispatcher loan.
+            // Declining it must continue ordinary bytecode without reoffering.
+            state.resume = 0;
+        }
         state.paid = None;
         state.returned_x_clobber = true;
         let request = NativeLocalCallEntryRequest {
@@ -3835,27 +3869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if P::CostModel::cost(instruction) != opcode_debit {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let matches_operation = matches!(
-            (operation, instruction),
-            (Operation::Move, Instruction::Move { .. })
-                | (
-                    Operation::Allocate,
-                    Instruction::Allocate { .. } | Instruction::AllocateHeap { .. }
-                )
-                | (Operation::Deallocate, Instruction::Deallocate { .. })
-                | (Operation::IsInteger, Instruction::IsInteger { .. })
-                | (Operation::IsGe, Instruction::IsGe { .. })
-                | (Operation::GcBif2, Instruction::GcBif2 { .. })
-                | (Operation::CallOnly, Instruction::CallOnly { .. })
-                | (Operation::InitYregs, Instruction::InitYregs { .. })
-                | (Operation::Bif0, Instruction::Bif0 { .. })
-                | (Operation::Send, Instruction::Send)
-                | (Operation::LoopRec, Instruction::LoopRec { .. })
-                | (Operation::LoopRecEnd, Instruction::LoopRecEnd { .. })
-                | (Operation::RemoveMessage, Instruction::RemoveMessage)
-                | (Operation::Wait, Instruction::Wait { .. })
-                | (Operation::Badmatch, Instruction::Badmatch { .. })
-        );
+        let matches_operation = native_term_operation_matches_instruction(operation, instruction);
         if !matches_operation {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }

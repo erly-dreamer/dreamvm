@@ -4757,13 +4757,16 @@ mod tests {
             module: Arc<DreamModule>,
             bifs: Arc<BifTable>,
             entry: usize,
+            builds: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl dreamvm_sched::SelectedNativeServiceBackendFactory for TransactionFactory {
             fn build(
                 &self,
                 plan: VmNativeTextPlan,
             ) -> dreamvm_sched::SelectedNativeServiceConstruction {
-                let limits = plan.limits().clone();
+                self.builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let limits = plan.limits();
                 let (construction, provider) = execution_word_invocation::build_selected(plan);
                 let service = provider.upgrade().expect("original service");
                 let waiter = pending(service.request_term_head(
@@ -4800,83 +4803,135 @@ mod tests {
             BeamSourceIdentity::RawBeam(source) => source,
             _ => panic!("real source"),
         };
-        let expected = dreamvm_native_code::RuntimeIdentity {
-            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
-            runtime_profile: "minimal".to_owned(),
-            runtime_archives: BTreeMap::new(),
-            features: BTreeSet::new(),
-            capabilities: BTreeSet::new(),
-            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
-            bif_abi: dreamvm_native_code::Fingerprint::new(
-                *bifs.abi_fingerprint().unwrap().as_bytes(),
-            ),
-        };
-        let input =
-            dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, BTreeSet::new())
-                .bind_runtime(
-                    dreamvm_interp::pinned_otp_version(),
-                    "minimal",
-                    BTreeMap::new(),
+        for native in [false, true] {
+            let expected = dreamvm_native_code::RuntimeIdentity {
+                otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+                runtime_profile: "minimal".to_owned(),
+                runtime_archives: BTreeMap::new(),
+                features: BTreeSet::new(),
+                capabilities: BTreeSet::new(),
+                helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+                bif_abi: dreamvm_native_code::Fingerprint::new(
+                    *bifs.abi_fingerprint().unwrap().as_bytes(),
+                ),
+            };
+            let input =
+                dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, BTreeSet::new())
+                    .bind_runtime(
+                        dreamvm_interp::pinned_otp_version(),
+                        "minimal",
+                        BTreeMap::new(),
+                    );
+            let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut vm = dreamvm::Vm::new();
+            vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
+                otp.ebin_dirs().unwrap(),
+            ));
+            if native {
+                vm.configure_native_code_service(
+                    input,
+                    dreamvm_sched::SelectedNativeServiceFactory::new(TransactionFactory {
+                        module: Arc::clone(&module),
+                        bifs: Arc::clone(&bifs),
+                        entry,
+                        builds: Arc::clone(&builds),
+                    }),
                 );
-        let mut vm = dreamvm::Vm::new();
-        vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
-            otp.ebin_dirs().unwrap(),
-        ));
-        vm.configure_native_code_service(
-            input,
-            dreamvm_sched::SelectedNativeServiceFactory::new(TransactionFactory {
-                module: Arc::clone(&module),
-                bifs,
-                entry,
-            }),
-        );
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
-            "native_gen_server_transaction",
-        ))
-        .unwrap();
-        execution_word_invocation::observation::begin_term(source, entry, 3);
-        crate::execution_word_lowering::term_invocation::test_observation::begin();
-        let payload = erly_etf::Term::Tuple(vec![
-            erly_etf::Term::List {
-                elements: (0..4096).map(erly_etf::Term::Integer).collect(),
-                tail: Box::new(erly_etf::Term::Nil),
-            },
-            erly_etf::Term::Binary(vec![0x5a; 192]),
-        ]);
-        let result = vm
-            .run_scheduled_etf(
-                "native_gen_server_transaction",
-                "load_and_run",
-                &[
-                    erly_etf::Term::Binary(
-                        dreamvm_test_fixtures::fixture_bytes("linked_rustler_probe").to_vec(),
-                    ),
-                    payload.clone(),
-                ],
-            )
-            .expect("complete original request/reply");
-        assert_eq!(
-            dreamvm_etf::owned_to_etf(result).unwrap(),
-            erly_etf::Term::Tuple(vec![
-                erly_etf::Term::SmallInteger(0),
-                erly_etf::Term::SmallInteger(1),
-                payload,
-            ])
-        );
-        let calls = execution_word_invocation::observation::snapshot();
-        let effects = crate::execution_word_lowering::term_invocation::test_observation::snapshot();
-        assert!(
-            calls.term_calls > 0,
-            "actual callback enters native: {calls:?}"
-        );
-        assert_eq!(
-            calls.term_returns, 1,
-            "actual callback suffix returns from native: {calls:?}"
-        );
-        assert!(
-            effects.call_ext_completed > 0,
-            "actual returning effect: {effects:?}"
-        );
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let mut scheduler = vm
+                .build_persistent_scheduler()
+                .expect("actual original scheduler");
+            assert_eq!(
+                builds.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(native),
+                "only the native control assembles a selected service"
+            );
+            let activated = scheduler
+                .activate_portable_module(Arc::clone(&module))
+                .expect("actual callback module");
+            let function = scheduler.atom_table().intern("load_and_run").unwrap();
+            execution_word_invocation::observation::begin_term(source, entry, 3);
+            crate::execution_word_lowering::term_invocation::test_observation::begin();
+            let payload = erly_etf::Term::Tuple(vec![
+                erly_etf::Term::List {
+                    elements: (0..4096)
+                        .map(|value| match u8::try_from(value) {
+                            Ok(byte) => erly_etf::Term::SmallInteger(byte),
+                            Err(_) => erly_etf::Term::Integer(value),
+                        })
+                        .collect(),
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+                erly_etf::Term::Binary(vec![0x5a; 192]),
+            ]);
+            let invocation = scheduler
+                .prepare_selected_direct_entry(
+                    function,
+                    &[
+                        erly_etf::Term::Binary(
+                            include_bytes!(
+                                "../../dreamvm-test-fixtures/fixtures/linked_rustler_probe.beam"
+                            )
+                            .to_vec(),
+                        ),
+                        payload.clone(),
+                    ],
+                )
+                .expect("actual original argument import");
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, invocation)
+                .expect("actual original entry");
+            let result = scheduler
+                .run_entry(&pid)
+                .expect("complete original request/reply");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::SmallInteger(0),
+                    erly_etf::Term::SmallInteger(1),
+                    payload,
+                ])
+            );
+            let calls = execution_word_invocation::observation::snapshot();
+            let effects =
+                crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+            if !native {
+                assert_eq!(calls.term_calls, 0, "independent interpreter control");
+                continue;
+            }
+            assert!(
+                calls.term_calls > 0,
+                "actual callback enters native: {calls:?}"
+            );
+            assert_eq!(
+                calls.term_returns, 1,
+                "actual callback suffix returns from native: {calls:?}"
+            );
+            assert_eq!(
+                effects.call_ext_completed + effects.call_ext_handoffs,
+                3,
+                "each original returning call executes once: {effects:?}"
+            );
+            assert_eq!(
+                effects.call_ext_opcode_debits, 3,
+                "one original debit per returning call: {effects:?}"
+            );
+            assert_eq!(effects.sends, 2, "both original native sends: {effects:?}");
+            assert!(
+                effects.receive_waits > 0,
+                "original native receive suspends: {effects:?}"
+            );
+            assert_eq!(
+                effects.removed_messages, 2,
+                "each selected mailbox message commits once: {effects:?}"
+            );
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

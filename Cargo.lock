@@ -2028,6 +2028,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror",
+ "tokio",
  "wasmtime-internal-jit-icache-coherence",
 ]
 

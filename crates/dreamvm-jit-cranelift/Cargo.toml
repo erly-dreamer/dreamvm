@@ -50,6 +50,7 @@ dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 linked-rustler-consumer = { path = "../../tests/external-consumers/linked-rustler" }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [[example]]
 name = "code_lifetime_tournament_packet"
