@@ -13,6 +13,7 @@ struct Counter {
 #[derive(LiveEvent)]
 enum Event {
     Noop,
+    EmptyReply,
     Invalid { count: i64 },
 }
 struct ScalarView;
@@ -38,6 +39,9 @@ impl LiveView for ScalarView {
         assigns: &mut Counter,
         _: &mut ViewCtx<'_>,
     ) -> Result<EventOutcome, ViewError> {
+        if matches!(event, Event::EmptyReply) {
+            return Ok(EventOutcome::Reply(Vec::new()));
+        }
         if let Event::Invalid { count } = event {
             assigns.count = count;
         }
@@ -66,9 +70,10 @@ mod view {
 }
 
 #[derive(Encode)]
-struct TrackedCounter {
+struct TrackedCounter<C> {
     count: i64,
-    __changed__: Option<HashMap<Atom, bool>>,
+    #[term(rename = "__changed__")]
+    changes: C,
 }
 
 #[beam_module("dreamvm_liveview")]
@@ -76,43 +81,110 @@ mod tracked_view {
     #[import]
     pub(super) fn render_dynamics(
         key: String,
-        assigns: TrackedCounter,
+        assigns: TrackedCounter<HashMap<Atom, bool>>,
         track: bool,
-    ) -> Vec<Option<String>>;
+    ) -> Vec<Atom>;
     #[import]
     pub(super) fn handle_event(
         key: String,
         name: String,
         payload: HashMap<String, i64>,
         assigns: Counter,
-    ) -> (Option<Vec<(String, String)>>, HashMap<Atom, i64>, Vec<u64>);
+    ) -> (Atom, HashMap<Atom, i64>, Vec<u64>);
+}
+
+#[beam_module("dreamvm_liveview")]
+mod nil_view {
+    #[import]
+    pub(super) fn render_dynamics(
+        key: String,
+        assigns: TrackedCounter<Atom>,
+        track: bool,
+    ) -> Vec<String>;
+}
+
+#[beam_module("dreamvm_liveview")]
+mod invalid_view {
+    #[import]
+    pub(super) fn render_dynamics(
+        key: String,
+        assigns: TrackedCounter<Vec<bool>>,
+        track: bool,
+    ) -> Vec<String>;
+}
+
+#[beam_module("dreamvm_liveview")]
+mod changed_view {
+    #[import]
+    pub(super) fn render_dynamics(
+        key: String,
+        assigns: TrackedCounter<HashMap<Atom, bool>>,
+        track: bool,
+    ) -> Vec<String>;
+    #[import]
+    pub(super) fn handle_event(
+        key: String,
+        name: String,
+        payload: HashMap<String, i64>,
+        assigns: Counter,
+    ) -> (Vec<(String, String)>, HashMap<Atom, i64>, Vec<u64>);
 }
 
 #[test]
 fn tracked_render_and_event_outcome_use_elixir_nil() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("minimal VM");
     let deadline = Duration::from_secs(5);
-    for (changes, expected) in [
-        (Some(HashMap::new()), vec![None]),
-        (None, vec![Some("7".to_owned())]),
-        (
-            Some(HashMap::from([(atom("count"), true)])),
-            vec![Some("7".to_owned())],
-        ),
-    ] {
-        let dynamics = tracked_view::render_dynamics_blocking(
-            vm.node(),
-            "scalar_range".into(),
-            TrackedCounter {
-                count: 7,
-                __changed__: changes,
-            },
-            true,
-            deadline,
-        )
-        .expect("tracked dynamics decode Elixir nil as an absent slot");
-        assert_eq!(dynamics, expected);
-    }
+    let dynamics = tracked_view::render_dynamics_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        TrackedCounter {
+            count: 7,
+            changes: HashMap::new(),
+        },
+        true,
+        deadline,
+    )
+    .expect("unchanged dynamics contain the Elixir nil atom");
+    assert_eq!(dynamics, vec![atom("nil")]);
+    let dynamics = changed_view::render_dynamics_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        TrackedCounter {
+            count: 7,
+            changes: HashMap::from([(atom("count"), true)]),
+        },
+        true,
+        deadline,
+    )
+    .expect("a tracked changed field renders its value");
+    assert_eq!(dynamics, vec!["7"]);
+    let dynamics = nil_view::render_dynamics_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        TrackedCounter {
+            count: 7,
+            changes: atom("nil"),
+        },
+        true,
+        deadline,
+    )
+    .expect("Elixir nil change metadata requests a full render");
+    assert_eq!(dynamics, vec!["7"]);
+    let error = invalid_view::render_dynamics_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        TrackedCounter {
+            count: 7,
+            changes: Vec::new(),
+        },
+        true,
+        deadline,
+    )
+    .expect_err("an empty list is not nil change metadata");
+    let dreamvm_native::imports::ImportError::Raised(exception) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(exception.to_string(), "error:'badarg'");
     let (reply, updates, pushes) = tracked_view::handle_event_blocking(
         vm.node(),
         "scalar_range".into(),
@@ -121,10 +193,19 @@ fn tracked_render_and_event_outcome_use_elixir_nil() {
         Counter { count: 7 },
         deadline,
     )
-    .expect("NoReply decodes Elixir nil without an empty reply map");
-    assert!(reply.is_none());
-    assert!(updates.is_empty());
-    assert!(pushes.is_empty());
+    .expect("NoReply is the Elixir nil atom");
+    assert_eq!(reply, atom("nil"));
+    assert!(updates.is_empty() && pushes.is_empty());
+    let (reply, updates, pushes) = changed_view::handle_event_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        "empty_reply".into(),
+        HashMap::new(),
+        Counter { count: 7 },
+        deadline,
+    )
+    .expect("a present empty reply remains an empty list of pairs");
+    assert!(reply.is_empty() && updates.is_empty() && pushes.is_empty());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
