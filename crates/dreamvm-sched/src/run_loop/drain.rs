@@ -6575,16 +6575,16 @@ impl Scheduler {
                 return Ok((terminal(Plan::Bool(true)), incident, None));
             }
             let mut incident = None;
-            if let Some(trace) = &mut trace {
-                if trace.is_builtin() {
-                    retain_first_panic(
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
-                        }))
-                        .and_then(|result| result),
-                        &mut incident,
-                    );
-                }
+            if let Some(trace) = &mut trace
+                && trace.is_builtin()
+            {
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                    }))
+                    .and_then(|result| result),
+                    &mut incident,
+                );
             }
             if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
                 retain_first_panic(

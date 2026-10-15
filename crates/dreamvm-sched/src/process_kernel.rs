@@ -88076,10 +88076,10 @@ impl ProcessKernel {
                 });
                 return Some(Ok(true));
             }
-            if let Some(trace) = pending.link_trace.take() {
-                if let Err(incident) = trace.retire() {
-                    return Some(Err(incident));
-                }
+            if let Some(trace) = pending.link_trace.take()
+                && let Err(incident) = trace.retire()
+            {
+                return Some(Err(incident));
             }
         }
         if let Phase::Completed(completion) = &pending.phase {
