@@ -243,10 +243,10 @@ impl SupervisedFileHost {
 /// installs the [`FileDeviceDriver`] so the `{open, ...}` streaming-device path
 /// works (a `file:open/2` -> device-pid caller can `file:read/2` /
 /// `file:read_line/1` / `io:get_line/2` against the returned pid). The
-/// scheduler drives the supervisor's mailbox each slot (its `drive_rust_hosts`
-/// pass), forwarding each inbound `'$gen_call'` envelope to the drive task, and
-/// drives the nonresident device service each slot, which gives each spawned
-/// device pid a mailbox and routes its `io_request`s to the host.
+/// scheduler services the supervisor's nominated resident work, forwarding
+/// each inbound `'$gen_call'` envelope to the drive task. The nonresident device
+/// service still runs each slot, giving each spawned device pid a mailbox and
+/// routing its `io_request`s to the host.
 ///
 /// # The `dreamvm-sched` edge
 ///
