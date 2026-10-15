@@ -1792,7 +1792,12 @@ impl CipherData {
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, CipherFailure> {
-    let binary_len = args.with_term_ref(index, |value| value.with_binary_bytes(<[u8]>::len))
+    let binary_len = args.with_term_ref(index, |value| {
+        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+            return Ok(None);
+        }
+        value.with_binary_bytes(<[u8]>::len)
+    })
         .map_err(access_failure)?.map_err(projection_failure)?;
     match binary_len {
         Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherData::DirectBinary { len }),
@@ -1813,6 +1818,15 @@ fn with_cipher_data(
         CipherData::DirectBinary { .. } => args.with_term_ref(index, |value| value.with_binary_bytes(read))
             .map_err(access_failure)?.map_err(projection_failure)?.ok_or_else(bad_data)?,
     }
+}
+
+#[cfg(all(test, feature = "borrow-direct-binary-data"))]
+#[test]
+fn direct_cipher_data_retains_original_match_context_refusal() {
+    crate::direct_data_test_source::with_match_context(|args| {
+        assert!(matches!(read_iodata(args, 0), Err(CipherFailure::Invariant)));
+        assert!(matches!(read_cipher_data(args, 0), Err(CipherFailure::Invariant)));
+    });
 }
 
 fn read_atom(args: BifArgs<'_>, index: usize) -> Result<Option<Atom>, CipherFailure> {

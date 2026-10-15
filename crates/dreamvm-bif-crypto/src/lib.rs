@@ -83,6 +83,8 @@ mod backend;
 mod certificate_result;
 
 mod cipher_selected;
+#[cfg(all(test, feature = "borrow-direct-binary-data"))]
+mod direct_data_test_source;
 mod der;
 
 mod exor;

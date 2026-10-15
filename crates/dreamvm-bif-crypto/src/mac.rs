@@ -169,7 +169,12 @@ impl MacData {
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn read_mac_data(args: BifArgs<'_>, index: usize) -> Result<MacData, MacFailure> {
-    let binary_len = args.with_term_ref(index, |value| value.with_binary_bytes(<[u8]>::len))
+    let binary_len = args.with_term_ref(index, |value| {
+        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+            return Ok(None);
+        }
+        value.with_binary_bytes(<[u8]>::len)
+    })
         .map_err(access_error)?.map_err(projection_error)?;
     match binary_len {
         Some(len) if len <= DIRECT_TEXT_MAX => Ok(MacData::DirectBinary { len }),
@@ -189,6 +194,15 @@ fn with_mac_data(
         MacData::DirectBinary { .. } => args.with_term_ref(index, |value| value.with_binary_bytes(read))
             .map_err(access_error)?.map_err(projection_error)?.ok_or(MacFailure::Badarg)?,
     }
+}
+
+#[cfg(all(test, feature = "borrow-direct-binary-data"))]
+#[test]
+fn direct_mac_data_retains_original_match_context_refusal() {
+    crate::direct_data_test_source::with_match_context(|args| {
+        assert!(matches!(read_iodata(args, 0), Err(MacFailure::Cancelled)));
+        assert!(matches!(read_mac_data(args, 0), Err(MacFailure::Cancelled)));
+    });
 }
 
 fn return_binary<'call>(
