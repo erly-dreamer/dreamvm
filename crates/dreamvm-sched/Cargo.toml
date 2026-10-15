@@ -54,6 +54,8 @@ ets-binding-bench = ["beam"]
 
 # Owning-crate sender capture qualification; no facade forwarding.
 host-op-capture-bench = ["beam"]
+# Private real-owner consumer for inet exit component controls.
+socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
@@ -327,3 +329,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
+
+[[bench]]
+name = "socket_exit"
+required-features = ["socket-exit-consumer-bench"]
+harness = false

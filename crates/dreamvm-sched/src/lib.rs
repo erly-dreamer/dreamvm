@@ -335,3 +335,16 @@ pub use process_kernel::{RunResult, Scheduler, fiber};
     not(any(test, feature = "test-observability"))
 ))]
 mod resource_finalizer_perf;
+
+/// Run the private inet component comparison with genuine scheduler siblings.
+///
+/// # Panics
+/// Panics for invalid inputs or violated workload contracts.
+#[cfg(all(feature = "socket-exit-consumer-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn socket_exit_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("socket exit timing requires normal libraries without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::socket_exit_perf::run_from_env();
+}

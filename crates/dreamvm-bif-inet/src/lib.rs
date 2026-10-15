@@ -160,6 +160,10 @@ mod socket_nif;
 pub fn socket_exit_benchmark() {
     socket_nif::socket_exit_perf::run_from_env();
 }
+// Qualification-only opaque component adapter; production builds expose none.
+#[cfg(all(feature = "socket-exit-bench", target_os = "linux"))]
+#[doc(hidden)]
+pub use socket_nif::socket_exit_perf::ParallelSocketExitFixture;
 mod tcp;
 mod trap;
 pub(crate) mod udp;

@@ -3,17 +3,22 @@
 This private workload compares the original socket-registry exit scan with the
 default-off `socket-exit-associations` candidate. It uses the owning inet
 registry, real UDP descriptors, real operation queues, and actual
-`ProcessTable` publication and retirement. It does not execute loaded BEAM
-code or measure production scheduler or application throughput.
+`ProcessTable` publication and retirement for ten controls. The two four-owner
+unrelated-exit controls use real sibling schedulers and their production
+registry observer. No row executes loaded BEAM code or measures application
+throughput.
 
 `inputs.json` specifies the complete twelve-row workload. Build the ordinary
-library benchmark with `cargo bench -p dreamvm-bif-inet --bench socket_exit
---no-run --features socket-exit-bench` for the baseline and add
-`,socket-exit-associations` to the feature argument for the candidate. Freeze
+consumer benchmark with `cargo bench -p dreamvm-sched --bench socket_exit
+--no-run --features socket-exit-consumer-bench` for the baseline and add
+`,dreamvm-bif-inet/socket-exit-associations` for the candidate. The consumer
+feature enables only the existing owning inet benchmark interface; the
+candidate remains a direct inet dependency feature. Freeze
 each executable immediately after building it. Neither peer enables
 `test-observability`, which the benchmark rejects at compile time. Bind the
-compiler artifact for the owning library with `profile.test = false`; a test
-binary is not an eligible peer. The four
+compiler artifacts for both sched and inet libraries with `profile.test =
+false`, release optimization and debug/assertion/overflow settings; a test
+library is not an eligible peer. The four
 `DREAM_SOCKET_EXIT_*` environment variables in each input select one row.
 The final `work_digest` must equal that row's `expected_digest`, and all
 internal semantic assertions must pass.
@@ -36,21 +41,33 @@ real `LiveSet::contains` callback. Retiring a real published process invokes
 the observer, which calls `close_owned_by`; receipts count actual callbacks
 and descriptors closed. There is no always-live admission substitute.
 
-For four-worker unrelated exits, each pinned worker constructs and drops its
-own documented reference owner on that same thread. These owners share the
-original PID directory, domain, LiveSet, close observer, and socket registry;
-the workload asserts the LiveSet allocation is shared. The primary owner stays
-alive until all workers join. Four-worker I/O uses four actual sockets and
-four published requestors against that shared registry and LiveSet. Every
-worker signals readiness after construction and waits for an explicit start
-message; readiness and start waits have thirty-second bounds. These are
-reference-component siblings, not production scheduler siblings.
+For four-worker unrelated exits, `SchedulerSet::build` supplies four genuine
+sibling schedulers. Their normal construction binds one shared PID directory,
+VM domain and LiveSet, and the registry's original close observer and actual
+liveness callback. The workload asserts the shared directory/LiveSet allocation.
+A qualification-only opaque inet adapter creates the original descriptor slots
+in that actual registry; it adds no observer, substitute liveness authority, or
+explicit cleanup call during measured exits. Each pinned owner admits an actual
+taskless resident and runs the common selected halt/removal/physical-retirement
+path. All four owners stay alive while the unchanged socket population is
+checked. The original controller then retires on its actual owner, every
+original descriptor and retained closed record is checked, and each scheduler
+drops on its final worker thread. The whole command includes runtime/scheduler
+setup, admission, halt, barriers and teardown; it does not isolate exit latency.
+
+Four-worker I/O retains the original reference-component setup: four actual
+sockets and four published requestor PIDs from the one reference table, with
+four operation threads sharing its registry and LiveSet. Those operation threads
+are not four scheduler homes. Every worker signals readiness before an explicit
+start message; readiness, start and command waits have thirty-second bounds.
 
 ## Work and semantic controls
 
 The unrelated-exit rows retain zero, one, 64, or 4096 sockets. They verify every
-published process becomes non-live, each observer fires exactly once, and no
-unrelated descriptor closes. The four-worker rows retain zero or 4096 sockets
+published process becomes non-live and no unrelated descriptor closes.
+Reference-table rows also count every observer call. Four-scheduler rows use
+the existing production observer and check actual final descriptor/closed-record
+state without installing a second counting observer. The four-worker rows retain zero or 4096 sockets
 and expose shared process-publication and exit-index contention.
 
 The I/O rows admit a real writer, send a sixteen-byte datagram through the
@@ -107,7 +124,9 @@ controls must remain in a decision even if negative exits improve.
 Separate focused crate tests qualify deterministic Closing/admission and
 controller-transfer races, reservation and snapshot failure, shared-read and
 sendfile admission, and complete cleanup fallback when liveness is unbound.
-Those tests do not establish throughput. This component workload cannot
-establish production Store scaling, loaded application gain, isolated exit
-latency, or a memory saving. Documentation effect is private qualification
+Those tests do not establish throughput. The four-scheduler rows qualify this
+fixed admission/halt/observer component, including shared Store/LiveSet work;
+the remaining rows retain reference-owner limits. No row establishes general
+scheduler scaling, loaded application gain, isolated callback/exit latency,
+or a memory saving. Documentation effect is private qualification
 only; no public API or behavior changes.
