@@ -134,9 +134,7 @@ pub use ets_store::{
     ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotFailure,
     ResidentEtsHashSlotStep, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
     ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
-    ResidentEtsSetErase, ResidentEtsSetLookupFailure, ResidentEtsSetMutation,
-    ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot,
-    ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection, ResidentEtsSetStoreVersion,
+    ResidentEtsSetStoreRejection,
 };
 #[cfg(any(test, feature = "test-observability"))]
 #[doc(hidden)]

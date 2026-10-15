@@ -95,8 +95,8 @@ ownership protocols. They name concrete source mechanisms, implementation
 seams, workload controls and acceptance gates. Prioritize multiplicative graph
 work and unbounded fixed-ETS snapshot work through the existing
 [OTP performance gap plan](../plans/otp-performance-gap-closure.md). Coordinated
-module extraction, proof telemetry gating and deletion of the unused attachment
-and replaced ETS owners remain separate coherent chunks. No timing gain is
+module extraction, proof telemetry gating and deletion of unused attachment
+ownership remain separate coherent chunks. No timing gain is
 claimed before a matched measurement.
 
 Current-runtime corpus qualification and remaining coverage are owned by the

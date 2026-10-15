@@ -1318,6 +1318,11 @@ Imported Fragment roots use the same canonical installed window observation.
 The observation returns only a scalar and introduces no payload copy, owner,
 representation metadata or byte-length classification rule.
 
+Selected ETS storage exposes callback-free hash versions, opaque mutation
+routes and retained object cursors. The ETS layer owns table publication;
+ordered versions retain their separate sorted-key owner. Persistent-term Store
+versions remain specific to persistent-term consumers.
+
 Selected ETS hash statistics borrow the same immutable version used by canonical
 slot traversal. A fixed scalar histogram partitions retained key seats by the
 low hash nibble across the sixteen physical HAMT head slots. Live objects

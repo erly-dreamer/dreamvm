@@ -5,8 +5,7 @@ while preserving the sole process heap, Fragment manifests and exact BEAM
 semantics. The [OTP performance gap plan](otp-performance-gap-closure.md)
 owns workload priority; this page owns the bounded term changes below.
 The [backlog](../process/backlog.md) separately owns the resource diagnostic
-crash, and the [parity register](../reference/otp-parity-gaps.md) owns repeated
-native-record field hashing.
+crash.
 
 The costs below are verified source mechanisms, not measured product gains.
 Code paths are relative to `crates/dreamvm-term/` unless another crate is named.
@@ -51,7 +50,6 @@ rustdoc, guides or references if an accepted change alters a user contract.
 | Priority | Current evidence | Change and verification |
 | --- | --- | --- |
 | High | `src/execution_word/region_set/storage.rs` combines the audited raw kernel with safe continuation clusters and roughly 43,000 lines of tests. Portable-hash state, advancement and transfer are far apart. | Move tests to `storage/tests.rs`, preserving `execution_word::region_set::storage::tests` and adjusting its `include_str!` path. Extract portable hashing into a safe child module with `forbid(unsafe_code)` and existing reexports, then binary-match and source-free builder/session clusters. Keep shared placement DTOs at the seam, one checked reader/writer, and raw detach projection in the audited kernel. Qualify direct-crate, feature and current Miri filters after each move. |
-| Medium | `src/execution_word/ets_store.rs` old persistent-map-backed Set wrappers have no runtime consumer except the equally unused callback publisher in `dreamvm-ets/src/selected_store.rs`. Current registry and interpreter storage select Hash/Ordered only. | Delete both replaced implementations, obsolete tests and reexports across term/ETS. Preserve shared rejection enums and publication-lock helpers used by Hash, Ordered tables, and persistent-term `put_new`/cohort APIs with real callers. Check term/ETS tests and interpreter consumers together. |
 
 ## Binary preparation
 

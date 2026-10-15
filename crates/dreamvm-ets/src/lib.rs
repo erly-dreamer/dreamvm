@@ -73,9 +73,7 @@ pub use selected_store::{
     ResidentEtsHashCommitFailure, ResidentEtsHashCommitOutcome, ResidentEtsHashMutationKind,
     ResidentEtsHashPreparedTableMutation, ResidentEtsHashTable, ResidentEtsHashTablePrepareFailure,
     ResidentEtsHashTableQueryRoute, ResidentEtsHashTableRemovalFailure,
-    ResidentEtsHashTableSelectedRoute, ResidentEtsHashTableSnapshot, ResidentEtsSetCommitFailure,
-    ResidentEtsSetCommitOutcome, ResidentEtsSetCommitRejection, ResidentEtsSetMutationKind,
-    ResidentEtsSetPreparedMutation, ResidentEtsSetTable, ResidentEtsSetTableSnapshot,
+    ResidentEtsHashTableSelectedRoute, ResidentEtsHashTableSnapshot, ResidentEtsSetCommitRejection,
 };
 
 pub use selected_trace_match::{
