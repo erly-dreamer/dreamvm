@@ -208,7 +208,6 @@ fn count(table: &PortTable, expected: usize) {
         })
         .sum();
     assert_eq!(actual, expected);
-    #[cfg(feature = "classic-accept-zero-gate")]
     assert_eq!(table.installed_classic_accepts, expected);
 }
 

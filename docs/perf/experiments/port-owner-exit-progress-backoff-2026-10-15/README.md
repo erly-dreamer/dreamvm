@@ -10,8 +10,8 @@ The existing `classic_accept_poll` normal-library consumer supplies the actual
 work. For current-source replay, enable only `classic-accept-poll-bench`:
 progress reset is ordinary code. The frozen historical comparison used that
 feature alone for baseline and also enabled the now-removed private
-`port-exit-progress-backoff` feature for candidate. The independent Port
-`classic-accept-zero-gate` decision stays **off in both peers**. Both owning
+`port-exit-progress-backoff` feature for candidate. The historical peers both used the original ungated accept scans. Current
+replay uses the ordinary selected zero-accept gate in both input feature lists. Both owning
 scheduler and Port libraries must have `profile.test=false`, opt3, debug0,
 assertions and overflow checks off, with no optional observers. Freeze each
 linked ELF immediately after building and bind exact source/assets, erly,

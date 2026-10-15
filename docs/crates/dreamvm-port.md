@@ -241,6 +241,15 @@ whether an already pending or delivered DOWN could be found.
 
 ## Runtime model
 
+Each table counts accept operations installed in its original live listener
+seats. Zero installed operations skips the classic accept scans; capacity-only
+reservations, detached operations and completed delivery FIFO entries do not
+contribute. Installation and restoration increment the count; detachment, close
+and shutdown withdraw the same operations. Pending message and delivery FIFO
+checks precede the gate, preserving other drivers' wake and close work. This
+costs one `usize` per table and adds no membership or delivery authority.
+
+
 Each scheduler owns a `PortTable` and mutates it without a lock. Sibling tables
 share a `PortIdGenerator`, so every port receives a VM-wide unique numeric key
 without putting ordinary table access behind a global mutex. The table retains

@@ -1,16 +1,18 @@
 # Classic accept polling zero gate
 
-This private component workload compares the original classic-socket scans with
-one table-local count of installed accept operations. The direct default-off
-`dreamvm-port/classic-accept-zero-gate` feature changes the owning PortTable.
-The scheduler's `classic-accept-poll-bench` feature enables only the consumer.
-It does not forward or activate the decision. Both owning libraries must be
-normal release artifacts (`profile.test=false`, opt3, debug0, assertions and
-overflow checks off), without optional observers. Freeze each actual linked
-runner immediately after building, together with source/assets, erly, toolchain,
-features, profiles, environment and fixture bindings.
+The ordinary PortTable retains a table-local count of installed accept
+operations. A zero count skips the two classic-socket scans; reservations,
+detached polls and completed delivery FIFO entries are excluded. The historical
+private comparator is removed. Current-source replay enables only the scheduler's
+`classic-accept-poll-bench` consumer; both input feature lists now name that same
+ordinary policy. Historical matched source and binaries remain in the external
+measurement packet, and cannot be rebuilt through a current feature selector.
+Both owning libraries must be normal release artifacts (`profile.test=false`,
+opt3, debug0, assertions and overflow checks off), without optional observers.
+Freeze each actual linked runner immediately after building, together with
+source/assets, erly, toolchain, features, profiles, environment and fixture bindings.
 
-The fourteen rows in `inputs.json` are prospective fixed work. Idle rows drive
+The fourteen rows in `inputs.json` declare fixed work. Idle rows drive
 exactly the stated number of ordinary `Scheduler::run_one` calls, divided over
 one or four actual SchedulerSet owners. The global socket population is
 0/1/64/4096, distributed across those homes, not multiplied by four. Owners
@@ -83,5 +85,5 @@ for positive accept work, storage and readability. Owning unit laws additionally
 cover capacity-only reservation, Pending detach/restore, wrong-table refusal,
 close while detached, mixed callers, failed preparation and terminal Drop.
 The existing real `port_bif_wiring` accept oracle independently checks loaded
-OTP consumer semantics. No benchmark or test has yet qualified this candidate.
+OTP consumer semantics. The [current-runtime comparison](../../runs/port-classic-accept-zero-gate-2026-10-15.md) records the measured tradeoffs; canonical-source qualification is separate.
 Documentation effect: private maintainer qualification only.

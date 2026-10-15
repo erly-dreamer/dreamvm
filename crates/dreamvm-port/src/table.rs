@@ -3876,7 +3876,6 @@ pub struct PortTable {
     classic_ports: HashMap<u64, ClassicPortSeat>,
     // Derived only from operations installed in original Live listener seats.
     // Detached polls, reserved capacity and completed FIFO work are excluded.
-    #[cfg(feature = "classic-accept-zero-gate")]
     installed_classic_accepts: usize,
     /// Retained selected port-worker edges, shared with admitted OS workers.
     profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
@@ -3994,7 +3993,6 @@ impl Drop for PortTable {
         }
         // Terminal withdrawal leaves no installed listener seats, including
         // canceled operations still retained by the original closing carrier.
-        #[cfg(feature = "classic-accept-zero-gate")]
         {
             self.installed_classic_accepts = 0;
         }
@@ -4747,7 +4745,6 @@ impl PortTable {
 
             inet_drivers: HashMap::new(),
             classic_ports: HashMap::new(),
-            #[cfg(feature = "classic-accept-zero-gate")]
             installed_classic_accepts: 0,
 
             profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
@@ -5848,7 +5845,6 @@ impl PortTable {
         );
         let nominated = operation.is_nominated();
         accepts.operations.push(operation);
-        #[cfg(feature = "classic-accept-zero-gate")]
         {
             self.installed_classic_accepts += 1;
         }
@@ -5863,7 +5859,6 @@ impl PortTable {
     /// A dead caller also selects its source for exact cancellation.
     #[doc(hidden)]
     pub fn take_classic_async_accept_work(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
-        #[cfg(feature = "classic-accept-zero-gate")]
         if self.installed_classic_accepts == 0 {
             return None;
         }
@@ -5879,7 +5874,6 @@ impl PortTable {
                 continue;
             };
             let operation = accepts.operations.remove(index);
-            #[cfg(feature = "classic-accept-zero-gate")]
             {
                 self.installed_classic_accepts -= 1;
             }
@@ -8178,7 +8172,6 @@ impl PortTable {
             else {
                 unreachable!("selected classic close retains a live seat");
             };
-            #[cfg(feature = "classic-accept-zero-gate")]
             {
                 self.installed_classic_accepts -= accepts.operations.len();
             }
@@ -8421,7 +8414,6 @@ impl PortTable {
             else {
                 unreachable!("same original classic seat");
             };
-            #[cfg(feature = "classic-accept-zero-gate")]
             {
                 self.installed_classic_accepts -= accepts.operations.len();
             }
@@ -9558,7 +9550,6 @@ impl PortTable {
         self.pending_messages.load(Ordering::Relaxed) != 0
             || !self.pending_port_deliveries.is_empty()
             || {
-                #[cfg(feature = "classic-accept-zero-gate")]
                 if self.installed_classic_accepts == 0 {
                     return false;
                 }
