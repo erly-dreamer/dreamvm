@@ -2194,6 +2194,9 @@ static CONVERGENCE_FUN_GEN_V2_BEAM: &[u8] =
 // crossed a wire. Drives the two convergence_fun_gen generations above from
 // both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
 static CONVERGENCE_FUN_DIST_BEAM: &[u8] = include_bytes!("../fixtures/convergence_fun_dist.beam");
+// Real OTP application, compiled Rust child and structured logger consumer.
+static CONVERGENCE_HOSTED_APPLICATION_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_hosted_application.beam");
 // The application-shaped mixed-loop target: yielding, collecting, receiving
 // and served-process entry points called both by the pure-BEAM differential
 // and by the Rust-side native loop. Source:
@@ -2811,6 +2814,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_fun_gen_v1" => CONVERGENCE_FUN_GEN_V1_BEAM,
         "convergence_fun_gen_v2" => CONVERGENCE_FUN_GEN_V2_BEAM,
         "convergence_fun_dist" => CONVERGENCE_FUN_DIST_BEAM,
+        "convergence_hosted_application" => CONVERGENCE_HOSTED_APPLICATION_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
         "native_boundary_mixed" => include_bytes!("../fixtures/native_boundary_mixed.beam"),
         "convergence_mixed_target_v2" => CONVERGENCE_MIXED_TARGET_V2_BEAM,
@@ -2995,6 +2999,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "convergence_fun_dist",
         "convergence_fun_identity",
         "convergence_fun_lifecycle",
+        "convergence_hosted_application",
         "convergence_mixed_target",
         "convergence_priority_messages",
         "counters_magic_ref_etf",

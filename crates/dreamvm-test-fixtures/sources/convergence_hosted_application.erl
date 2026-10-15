@@ -43,6 +43,12 @@ log(Event, #{config := #{observer := Observer}}) -> Observer ! {hosted_report, E
 
 run() ->
     ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),
+    ok = logger:error(#{label => {?MODULE, handler_ready}}),
+    receive
+        {hosted_report, #{msg := {report, #{label := {?MODULE, handler_ready}}}}} -> ok
+    after 5000 -> error(logger_handler_not_ready)
+    end,
+    Supervisor = whereis(hosted_policy_supervisor),
     Old = whereis(hosted_report_policy),
     {Old, {Old, GL, Ancestors, Initial}} = gen_server:call(Old, probe),
     {ok, convergence_hosted_application} = application:get_application(Old),
@@ -54,8 +60,9 @@ run() ->
         catch exit:CallReason -> CallReason end,
     Reason = receive {'DOWN', Monitor, process, Old, DownReason} -> DownReason
              after 5000 -> error(missing_original_down) end,
-    {nested_error, [_ | _]} = Reason,
-    Report = await_report(Old, GL, Ancestors, Initial, [],
+    {nested_error, Stacktrace = [_ | _]} = Reason,
+    [{convergence_mixed_target, nested_error_inner, _, _} | _] = Stacktrace,
+    Report = await_report(Old, GL, Ancestors, Initial, Stacktrace, [],
                           erlang:monotonic_time(millisecond) + 5000),
     New = await_replacement(Old, erlang:monotonic_time(millisecond) + 5000),
     {New, {New, GL, Ancestors, Initial}} = gen_server:call(New, probe),
@@ -63,13 +70,15 @@ run() ->
     ok = application:stop(convergence_hosted_application),
     undefined = whereis(hosted_report_policy),
     undefined = whereis(hosted_policy_supervisor),
+    false = is_process_alive(New),
+    false = is_process_alive(Supervisor),
     {true, Report, true}.
 
 valid_initial({dreamvm_native, gen_server, 0}) -> true;
 valid_initial({?MODULE, init, 1}) -> true;
 valid_initial(_) -> false.
 
-await_report(Pid, GL, Ancestors, Initial, Seen, Deadline) ->
+await_report(Pid, GL, Ancestors, Initial, Stacktrace, Seen, Deadline) ->
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
         {hosted_report, #{meta := #{pid := Pid, gl := GL},
@@ -80,11 +89,13 @@ await_report(Pid, GL, Ancestors, Initial, Seen, Deadline) ->
             {M, F, Arity} = Initial,
             {initial_call, {M, F, DummyArguments}} = lists:keyfind(initial_call, 1, Info),
             Arity = length(DummyArguments),
-            {error_info, {error, nested_error, [_ | _]}} = lists:keyfind(error_info, 1, Info),
+            {error_info, {error, nested_error, Stacktrace}} = lists:keyfind(error_info, 1, Info),
             true;
         {hosted_report, #{meta := #{pid := Pid}, msg := Message}} ->
-            await_report(Pid, GL, Ancestors, Initial, [report_label(Message) | Seen], Deadline);
-        {hosted_report, _} -> await_report(Pid, GL, Ancestors, Initial, Seen, Deadline)
+            await_report(Pid, GL, Ancestors, Initial, Stacktrace, [report_label(Message) | Seen], Deadline);
+        {hosted_report, #{msg := Message}} ->
+            await_report(Pid, GL, Ancestors, Initial, Stacktrace,
+                         [{other_process, report_label(Message)} | Seen], Deadline)
     after Remaining -> {missing_structured_report, lists:reverse(Seen)}
     end.
 
