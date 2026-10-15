@@ -123,7 +123,9 @@ probe({Name, Fields, Values, Flags}) ->
     Original = get(record_hash_owner),
     receive {record_hash_unread, Name} -> ok end,
     io:format("phash_record_~p|~p~n",
-              [Name, {term_to_binary(Record) =:= Wire, Before, After}]).
+              [Name, {term_to_binary(Record) =:= Wire, Before, After}]),
+    io:format("phash_record_print_~p|~ts~n",
+              [Name, erts_internal:term_to_string(Record)]).
 
 atom_bytes(Name) -> <<119,(byte_size(Name)),Name/binary>>.
 value_bytes(Value) ->
@@ -158,10 +160,15 @@ fn repeated_native_record_fields_hash_like_pinned_otp() {
     assert_eq!(
         oracle,
         "phash_record_adjacent|{true,662740590,662740590}\n\
+         phash_record_print_adjacent|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_f=2}\n\
          phash_record_reversed|{true,3712743112,3712743112}\n\
+         phash_record_print_reversed|#m:r{dream_native_record_dup_f=2,dream_native_record_dup_f=1}\n\
          phash_record_interspersed|{true,3214062798,3214062798}\n\
+         phash_record_print_interspersed|#m:r{dream_native_record_dup_f=22,dream_native_record_dup_f=44,dream_native_record_dup_g=11,dream_native_record_dup_g=33}\n\
          phash_record_exported|{true,2426986548,2426986548}\n\
-         phash_record_multiplicity|{true,787187309,787187309}"
+         phash_record_print_exported|#m:r{dream_native_record_dup_f=22,dream_native_record_dup_f=44,dream_native_record_dup_g=11,dream_native_record_dup_g=33}\n\
+         phash_record_multiplicity|{true,787187309,787187309}\n\
+         phash_record_print_multiplicity|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_f=2,dream_native_record_dup_f=3,dream_native_record_dup_f=4,dream_native_record_dup_f=5}"
     );
     let dream = run(&support::dream_bin(), true, &otp_root, &code_dir);
     assert_eq!(dream, oracle);

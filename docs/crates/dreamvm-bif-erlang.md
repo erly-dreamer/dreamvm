@@ -3151,7 +3151,8 @@ refusal with the existing supervisor PID. Ordinary startup errors retain their
 reason text. The reply grants no process, route or distribution authority; the
 selected consumer qualifies the PID against its original VM domain.
 
-ETF encoding and diagnostic printing enumerate native-record values by their
-original definition ordinals. Repeated field names keep distinct values; the
-existing yielding stack retains each index and root across capacity refusal.
-Name-based language record access remains separate from enumeration.
+ETF encoding enumerates native-record values in definition order. Diagnostic
+printing retains each original ordinal through its existing atom-index sort.
+Repeated field names keep distinct values; the yielding stack retains each
+index and root across capacity refusal. Name-based language record access
+remains separate from enumeration.

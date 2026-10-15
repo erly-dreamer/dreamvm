@@ -1060,7 +1060,8 @@ impl OwnedTermVisitCursor {
     ///
     /// Ordinary serialization cursors keep definition-order children. This
     /// purpose cursor emits native-record value announcements and children in
-    /// ascending atom-table-index order without buffering source terms.
+    /// ascending atom-table-index order, retaining definition ordinals for
+    /// equal-index occurrences, without buffering source terms.
     #[must_use]
     pub(crate) fn new_for_portable_hash(source: OwnedTerm) -> Self {
         Self {

@@ -247,6 +247,7 @@ enum Work {
     Record {
         root: YieldingRootId,
         header: OwnedTermNativeRecordHeader,
+        order: Vec<(u32, usize)>,
         next: usize,
         stage: u8,
     },
@@ -523,7 +524,7 @@ impl Printer {
                         return Ok(false);
                     }
                     LexicalTermClass::NativeRecord { .. } => {
-                        let mut header = context
+                        let header = context
                             .etf_native_record_header(root)?
                             .ok_or(YieldingResumeFailure::Projection)?;
                         // OTP definitions store keys and values in atom-index
@@ -532,20 +533,20 @@ impl Printer {
                         indexed
                             .try_reserve_exact(header.field_names.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        for field in &header.field_names {
+                        for (ordinal, field) in header.field_names.iter().enumerate() {
                             let index = dreamvm_term::atom_registry::try_intern_atom(field)
                                 .map_err(|_| YieldingResumeFailure::Allocation)?
                                 .index();
-                            indexed.push((index, field.clone()));
+                            indexed.push((index, ordinal));
                         }
-                        indexed.sort_unstable_by_key(|(index, _)| *index);
-                        for (field, (_, sorted)) in header.field_names.iter_mut().zip(indexed) {
-                            *field = sorted;
-                        }
+                        // Keep occurrence identity through the existing key sort.
+                        // Equal names retain definition order on the pinned build.
+                        indexed.sort_unstable();
                         self.append(b"#")?;
                         *work = Work::Record {
                             root,
                             header,
+                            order: indexed,
                             next: 0,
                             stage: 0,
                         };
@@ -775,6 +776,7 @@ impl Printer {
             Work::Record {
                 root,
                 header,
+                order,
                 next,
                 stage,
             } => {
@@ -805,8 +807,9 @@ impl Printer {
                         self.bytes
                             .try_reserve(1)
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        let field = header.field_names[*next].clone();
-                        let value = context.retain_etf_native_record_value_at(*root, *next)?;
+                        let ordinal = order[*next].1;
+                        let field = header.field_names[ordinal].clone();
+                        let value = context.retain_etf_native_record_value_at(*root, ordinal)?;
                         if *next != 0 {
                             self.bytes.push(b',');
                         }
