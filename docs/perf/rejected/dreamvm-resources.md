@@ -231,3 +231,101 @@
   traffic and beats the current per-thread implementation in real populated,
   threaded preparation and materialization controls. Do not reopen merely on
   fewer instructions or single-thread allocation savings.
+
+## Option-array HTTP field handles
+
+- **Idea:** Replace `Vec<BuiltTerm>` scratch in binary HTTP and charlist
+  completion with `[Option<BuiltTerm>; 3]`: at most unknown method plus two URI
+  strings, or unknown header plus original name/value. Test consuming and
+  borrowed flattened iterators, then qualify a separate borrowed binary-only
+  cut with original charlist vectors.
+- **Verdict:** slower on populated controls for both combined candidates;
+  the independent binary-only cut also loses. Delete all Option-array peers
+  and generic iterator helper. Selected code instead uses standard SmallVec
+  for binary only, retaining original charlist vectors. The allocation finding
+  is genuine; this is a measured candidate rejection without backlog deferral.
+- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux. Ordinary
+  default-release owning-crate test binaries, System allocator. Every row
+  has seven alternating pinned A/A then seven A/B pairs, CPU 2 or 2–5 on one
+  core PMU, no concurrent Rust builds. Each combined candidate has twenty rows:
+  binary/charlist, zero/one/two/three short fields or a three fields with a 1,300-byte
+  value, one/four independent owners. Each row performs 500,000 preparations.
+  Charlist partial roots are actually built/published under a real heap owner
+  before timing; exact field bytes, structural fingerprints with normalized
+  resource identity, and final custody are checked. This is plan preparation,
+  not HTTP throughput. CPU is wait4 user+system; hardware counters are userspace.
+
+  | Candidate | Mode/fields | Owners | Instructions | Cycles | CPU | A/A CPU |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: |
+  | Consuming | Binary/three short | 1 | -2.555 | +0.993 | +1.186 | -0.536 |
+  | Consuming | Binary/three short | 4 | -2.553 | +1.422 | +1.523 | -0.221 |
+  | Consuming | Binary/three long | 1 | -0.163 | +1.975 | +1.801 | -0.009 |
+  | Consuming | Binary/three long | 4 | +1.463 | +2.928 | +2.928 | -0.091 |
+  | Borrowed | Charlist/one short | 1 | -0.812 | +1.025 | +1.003 | -0.032 |
+  | Borrowed | Charlist/one short | 4 | -1.067 | +2.347 | +2.348 | -0.083 |
+  | Borrowed | Charlist/three long | 1 | -0.894 | +2.368 | +3.016 | +0.530 |
+  | Borrowed | Charlist/three long | 4 | -0.889 | +2.338 | +2.653 | -0.229 |
+
+  Some other rows improve or are inconclusive. In particular borrowed binary
+  three-field single-owner +1.998% CPU has overlapping ranges and cycles -0.543%:
+  that is not the rejection basis. A separate 18-row binary-only cut avoids
+  assuming the charlist result applies to binary: empty binary CPU costs
+  2.067%/1.624% (instructions -6.151%/-6.153%, cycles +1.637%/+1.813%, A/A
+  CPU +0.465%/+0.321%). Its two-million-operation long-binary/four-owner
+  repeat costs +2.874% CPU, +2.737% cycles, +1.123% instructions, A/A CPU -0.085%.
+  Longer three-field/one-owner is +0.062% CPU (A/A -0.025%), not a rejection
+  basis. Allocation traces confirm one 24-byte binary scratch request, or
+  one 8/16/24-byte populated charlist request, removed by source; empty charlist
+  has none. A few slope estimates have a one-call/116-byte whole-command offset.
+  Returned plans, buffers, cons nodes and roots remain. No RSS benefit is claimed.
+- **Source:** Binary fills three None slots by field ordinal. Charlist fills
+  `fields[..built_count]` from the same root ordinals, then places the last cons
+  tail at `built_count`. The private payload helper takes an iterator and keeps
+  missing/surplus checks. Peer one passes `fields.into_iter().flatten()`;
+  peer two passes `fields.iter().flatten().copied()`. The narrower peer uses
+  that array only for binary and passes the original charlist Vec's borrowed
+  iterator. Original vectors reserve before building fields and pass a slice.
+  All peers already limit final bytes to `start..next_byte`, excluding the
+  independently corrected old duplication bug. Measured source stays in ancestry.
+- **Reopen when:** A different safe strategy beats the selected binary SmallVec
+  and original charlist Vec on populated one/four-owner controls while retaining
+  exact multi-slice bytes, complete roots and refusal custody. Allocation count
+  or fewer instructions alone does not qualify it.
+
+## SmallVec for HTTP charlist completion
+
+- **Idea:** Use standard `SmallVec<[BuiltTerm; 3]>` for both binary and charlist
+  field scratch, preserving `try_reserve_exact`, pushes and the original private
+  payload helper's borrowed slice. Keep this safe API peer bounded to the same
+  field-storage decision; stop after its independent binary cut is qualified.
+- **Verdict:** slower on charlist controls. Retain the original charlist Vec;
+  the independent binary-only SmallVec is selected after separate qualification.
+- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux, ordinary
+  default-release owning tests with the System allocator. Eight rows cover
+  normal GET and known-header inputs in binary/charlist modes, one/four
+  independent owners. Every row has seven pinned alternating A/A then seven
+  A/B pairs, 500,000 total operations, CPUs 2 or 2–5 on one core PMU; no Rust
+  builds overlap timing. Real partial roots, exact source bytes and final
+  resource custody are checked. The vector baseline includes expanded ordinary
+  request fixtures and the same already-locked SmallVec feature graph.
+  Medians below are percentage deltas; CPU is wait4 user+system.
+
+  | Mode/fixture | Owners | Instructions | Cycles | CPU | A/A CPU |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | Charlist/GET | 1 | -1.125 | +0.575 | +0.408 | +0.235 |
+  | Charlist/GET | 4 | -1.925 | +0.364 | +0.558 | -0.028 |
+  | Charlist/known header | 1 | -1.507 | +0.465 | +0.965 | +0.216 |
+  | Charlist/known header | 4 | -1.505 | +0.221 | +0.185 | -0.140 |
+
+  Binary exploration improves GET CPU 0.553%/0.797% and header 1.539%/3.795%,
+  motivating the independently frozen binary-only cut. Do not assume an HTTP
+  mode mix to excuse charlist costs or use these exploratory binary numbers as
+  the final production result. No application or RSS gain is claimed.
+- **Source:** The only storage changes are two local declarations from
+  `Vec::new()` to `smallvec::SmallVec::<[_; 3]>::new()`. Original fallible reserve,
+  fill order, root ordinals, byte window and borrowed-slice payload checks stay
+  unchanged. The test-only source peer and dev dependency are removed; only
+  binary storage and its normal dependency survive in production.
+- **Reopen when:** A charlist storage or construction change independently
+  improves the current vector path with live partial roots and representative
+  short/long fields. Do not infer that from binary-only gains.
