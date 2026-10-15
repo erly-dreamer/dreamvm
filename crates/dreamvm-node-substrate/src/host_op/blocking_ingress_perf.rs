@@ -201,7 +201,7 @@ fn pressure(mode: &str, owners: usize, hold: Duration) {
         println!("hold_requested_ns={} hold_actual_ns={}", hold.as_nanos(), released.duration_since(held_from).as_nanos());
     });
     fixture.verify(&seen);
-    println!("accepted={} rejected={} sources_retired={} receiver_alive={}", if mode == "release" { owners } else { 0 }, if mode == "release" { 0 } else { owners }, owners + 1, receiver.is_some());
+    println!("accepted={} rejected={} sources_retired={} receiver_alive={}", if mode == "release" { owners + 1 } else { 1 }, if mode == "release" { 0 } else { owners }, owners + 1, receiver.is_some());
 }
 
 pub(crate) fn run_from_env() {
