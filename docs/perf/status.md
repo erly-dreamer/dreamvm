@@ -76,6 +76,16 @@ baseline after logical reclamation. Phase intervals include per-process
 introspection and do not establish raw admission or scheduler throughput.
 Physical shrink, other homes and population states remain unqualified.
 
+The [scheduler finalizer guard comparison](runs/sched-resource-finalizer-production-2026-10-15.md)
+selects the existing pending flag before empty bounded drains. Ordinary-source
+replays reduce empty helper CPU about 94–99% and complete idle-entry CPU about
+0.6–2.9%. Populated timings remain mixed; compute has no attributable gain.
+The measured component RSS increase of 18.6–32.5% is explicitly accepted:
+paired smaps attributes roughly 8.6 MiB to executable-file pages, with anonymous
+memory within 4 KiB. Heap diagnostics establish no allocation saving. This
+qualifies a narrow CPU/footprint trade, not application throughput, memory
+improvement or historical recovery.
+
 The [native owner-service population observation](runs/native-owner-service-population-2026-10-15.md)
 completes the original Rust-only 10,000-process receiving, capture retirement,
 live-VM reclamation and drained shutdown inside the unchanged bound. Admission
