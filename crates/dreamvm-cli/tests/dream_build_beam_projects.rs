@@ -139,8 +139,8 @@ fn host_path_with_beam_tool_traps(workspace: &Path, producer_tools: &Path) -> st
 
 #[cfg(unix)]
 #[test]
-fn gleam_stdlib_shipment_matches_otp() {
-    let workspace = tempdir("gleam-stdlib-shipment");
+fn gleam_locked_shipment_matches_otp() {
+    let workspace = tempdir("gleam-locked-shipment");
     copy_tree(&fixture_root().join("gleam"), &workspace);
     let project = workspace.join("app");
     let lock_before = std::fs::read(project.join("manifest.toml")).unwrap();
@@ -162,14 +162,20 @@ fn gleam_stdlib_shipment_matches_otp() {
     );
 
     // Exact values make the differential independent of either VM's printer.
-    let eval = r#"{{42,<<"hello from Gleam\n">>},{[8,6],<<72,195,137,76,76,195,150>>,[<<"one">>,<<"two">>],1}} = {dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe()}, io:format("gleam_stdlib_ok~n"), halt(0)."#;
+    let eval = r#"{{42,<<"hello from Gleam\n">>},{[8,6],<<72,195,137,76,76,195,150>>,[<<"one">>,<<"two">>],1}} = {dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe()}, logger:set_primary_config(level,critical), {5,0,killed,normal,{abnormal,shutdown},<<"still queued">>} = dream_gleam_fixture:otp_probe(), io:format("gleam_shipment_ok~n"), halt(0)."#;
     let mut stock = assert_cmd::Command::new(mise_output(&["which", "erl"]));
     let mut dream = assert_cmd::Command::new(dream_bin());
     dream.arg("erl");
     let mut results = Vec::new();
     for (label, command) in [("OTP", &mut stock), ("DREAM", &mut dream)] {
         command.args(["+S", "2:2", "-noshell"]);
-        for application in ["dream_gleam_dep", "dream_gleam_fixture", "gleam_stdlib"] {
+        for application in [
+            "dream_gleam_dep",
+            "dream_gleam_fixture",
+            "gleam_erlang",
+            "gleam_otp",
+            "gleam_stdlib",
+        ] {
             let ebin = project
                 .join("build/erlang-shipment")
                 .join(application)
@@ -189,7 +195,10 @@ fn gleam_stdlib_shipment_matches_otp() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"gleam_stdlib_ok\n", "{label} probe output");
+        assert_eq!(
+            output.stdout, b"gleam_shipment_ok\n",
+            "{label} probe output"
+        );
         results.push(output.stdout);
     }
     assert_eq!(results[0], results[1]);
@@ -283,6 +292,8 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         "dream_rebar_fixture",
         "dream_gleam_dep",
         "dream_gleam_fixture",
+        "gleam_erlang",
+        "gleam_otp",
         "gleam_stdlib",
         "mix_producer_dependency",
         "mix_producer_probe",
