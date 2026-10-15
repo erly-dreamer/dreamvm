@@ -45,7 +45,10 @@ repeated full-root inventories of retained RHS roots in the populated baseline.
 Whole-command CPU/RSS includes activation, input construction, sequence helpers,
 subtraction, validation, threads and normal teardown. The separate real-provider
 law qualifies original slab occupancy versus unchanged allocated extent, freed
-slot generation reuse, live-wrapper major GC, direct refusal/retry and exact
-multiset ordering. Those observers are absent from the normal workload. This
+slot generation reuse, an actual Major request with a correlated true reply,
+a completed collection observed while the wrapper remains live, direct
+refusal/retry and exact multiset ordering. The collection-total counter covers
+all collection kinds; these receipts alone do not prove the requested Major
+completed while that wrapper was live. Those observers are absent from the normal workload. This
 comparison makes no underlying graph-memory, RSS, application or VM-scaling
 saving claim; extra release and branch costs must be measured against controls.
