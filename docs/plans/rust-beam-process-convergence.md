@@ -28,7 +28,11 @@ code admission. Parents retain dictionary and roots through restoration;
 cancellation and close select the original process terminal. Thread retains
 its OS thread, pool permit and finalizer. Fiber retains its actual boot task
 and coroutine under complete roots and resumes on the original scheduler
-thread; its boot-bank storage cost remains open.
+thread. Its retained boot-task cost remains open: the register bank starts
+small, while inline interpreter operation holders and preadmitted cleanup and
+materialization storage remain. There is no copied original bank to delete.
+The [Fiber scope](../crates/dreamvm-fiber.md#process-owned-application-producer)
+records the current allocation and ownership boundary.
 
 Typed and raw service callbacks use the same resident mailbox and an owned
 action loop. State and the original reply capability survive suspension, and

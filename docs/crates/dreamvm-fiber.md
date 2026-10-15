@@ -115,9 +115,21 @@ The scheduler retains complete roots for the actual parked boot bank and
 restores it before resuming the original coroutine. Applied BEAM uses ordinary
 trap routing, while migration remains excluded and poll and drop stay on the
 original thread. Native-only application returns Unavailable without creating
-placeholder BEAM execution. This operation does not remove the permanently
-retained boot bank for a Rust-only fiber workload or establish density
-completion.
+placeholder BEAM execution. Retained boot-task storage and Fiber population
+cost remain unqualified.
+
+The BEAM-enabled boot task starts with sixteen execution words of X storage;
+Y, call and catch stacks start empty. It retains ordinary interpreter state,
+including inline optional operation holders, plus preadmitted materialization
+and terminal-cleanup storage. These costs exceed the register allocation. The
+original task and coroutine move into the apply parent without copying their
+banks, then return before resumption. Native-only Fiber has no BEAM task.
+
+The synthetic bootstrap still uses ordinary trace, exception and terminal
+handling. Its short instruction sequence does not prove those admitted
+operation holders unnecessary. Removing retained storage requires a complete
+producer and cleanup cut with the existing root, refusal and thread-affinity
+contracts; a Fiber-specific admission exemption is not that proof.
 
 ## Body API
 
