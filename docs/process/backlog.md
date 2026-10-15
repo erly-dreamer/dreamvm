@@ -498,12 +498,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
-- **Honor scheduler placement for inbound distributed spawn.** Its selected
-  option parser retains the explicit binding, but child admission still seats
-  directly on the receiving owner. Route admission through the actual requested
-  physical home and preserve offline binding before user execution. Current
-  `process_flag(scheduler, N)` continuation and local spawn placement do not
-  qualify this separate producer.
 - **Implement selected remote `process_flag/3` through the signal owner.** OTP
   limits this surface to flags handled by `process_flag_aux` (currently
   `save_calls`) and executes the mutation in the target process through an RPC

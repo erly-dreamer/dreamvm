@@ -434,7 +434,7 @@ fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
         ("DREAM", "placementdream", dream_bin()),
     ] {
         let eval = format!(
-            "{{ok,_}}=net_kernel:start([{name},shortnames]), pong=net_adm:ping('{peer}'), io:format(\"PLACEMENT=~p~n\",[dist_spawn_placement_probe:run('{peer}')]),halt()."
+            "Result=try {{ok,_}}=net_kernel:start([{name},shortnames]), pong=net_adm:ping('{peer}'), dist_spawn_placement_probe:run('{peer}') catch C:R:S -> {{C,R,S}} end, io:format(\"PLACEMENT=~p~n\",[Result]),case Result of true -> halt(0); _ -> halt(1) end."
         );
         let mut command = Command::new(binary);
         if who == "DREAM" {

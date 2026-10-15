@@ -11240,6 +11240,28 @@ impl Scheduler {
     // Restore the original ingress owner on refusal without allocating.
     #[allow(clippy::result_large_err)]
     fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
+        // Select the physical birth owner before reply admission or importing
+        // arguments. Invalid targets stay here for the original badopt reply;
+        // zero leaves placement unbound. Offline homes still service ingress.
+        let requested_home = match &event {
+            DistEvent::SpawnRequest {
+                request: dreamvm_resources::SelectedInboundDistSpawnRequest::Build { options, .. },
+                ..
+            } => options.scheduler
+                .filter(|requested| *requested != 0 && *requested <= self.scheduler_count() as usize)
+                .map(|requested| requested - 1),
+            _ => None,
+        };
+        if let Some(home) = requested_home
+            && self.kernel.state().scheduler_home() != Some(home)
+        {
+            let Some((destination, notify)) = self.io.dist_inbox_routes.as_ref().and_then(|routes| routes.get(home)) else {
+                return Err(event);
+            };
+            destination.try_push_one(event)?;
+            notify.notify_one();
+            return Ok(());
+        }
         // Registered delivery selects its recipient once. Retrying ownership or
         // forwarding to a sibling must not look up a subsequently rebound name.
         let event = match event {

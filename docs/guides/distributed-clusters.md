@@ -59,6 +59,30 @@ specific arrangement.
 Connections are established lazily, when one node first tries to reach another
 — by sending to a remote process, or explicitly with `net_adm:ping/1`.
 
+## Choose a remote process scheduler
+
+`spawn_request/5` can bind a child to a one-based scheduler on the destination
+node. The target must have the requested scheduler configured, and must have
+loaded the worker module:
+
+```erlang
+Ref = spawn_request('workers@host', my_worker, run, [],
+                    [monitor, {scheduler, 2}]),
+receive
+    {spawn_reply, Ref, ok, Pid} -> {ok, Pid};
+    {spawn_reply, Ref, error, Reason} -> {error, Reason}
+after 5000 ->
+    timeout
+end.
+```
+
+The destination validates the binding against its configured scheduler total.
+An invalid target returns `badopt`. Zero leaves the child unbound. A valid
+offline target still acknowledges creation; the child starts executing only
+when that scheduler is online. The reply therefore confirms creation, rather
+than completion of the worker's initialization. The monitor uses the original
+request reference and reports the child's eventual exit normally.
+
 ## Process groups with `pg`
 
 `pg` maintains named groups of processes across the cluster. A join on one node

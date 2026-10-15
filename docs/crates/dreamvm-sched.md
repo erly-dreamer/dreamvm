@@ -1316,6 +1316,16 @@ DOWN tag likewise needed an observer-naming form, for the same reason taking one
 did: tags live in the observing resident's body and a boundary drain installing
 one holds no lease.
 
+A positive inbound distributed-spawn scheduler binding selects that physical
+home's existing distribution inbox before reply reservation, argument import or
+child admission. Fallible forwarding transfers the unchanged event; refusal
+retains the original FIFO front without publishing a reply or child. Invalid
+targets remain on the receiving owner for the ordinary `badopt` reply. Zero
+retains unbound placement. Validation uses the configured total, not its online
+subset. An offline home still admits the pending child and publishes its reply;
+only user execution waits for that home to become online. The original event
+retains peer connection, parent, group leader, link and monitor identities.
+
 What still names the storage outside the kernel is the run slice's own current
 resident. Under the store the current resident is the LEASE rather than a
 lookup: its body is withdrawn from the arena for the duration of the slice, so
