@@ -192,7 +192,7 @@ pub(crate) fn run_from_env() {
         driver_started.recv_timeout(DEADLINE).unwrap();
         let mut commands = Vec::new();
         let mut workers = Vec::new();
-        for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
+        for (index, (scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
             let (send, start) = mpsc::channel();
             commands.push(send);
             let report = report.clone();
@@ -201,6 +201,9 @@ pub(crate) fn run_from_env() {
             workers.push(scope.spawn(move || {
                 pin(cpu);
                 let _runtime = runtime.handle().enter();
+                // Keep the entered handle through scheduler destruction on
+                // both normal return and unwind.
+                let mut scheduler = scheduler;
                 scheduler.kernel.claim_resident_home().unwrap();
                 report.send(Phase::Ready).unwrap();
                 start.recv_timeout(DEADLINE).unwrap();
