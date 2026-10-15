@@ -112086,7 +112086,12 @@ mod yielding_plan_refusal {
         })
     }
 }
-#[cfg(all(feature = "socket-exit-consumer-bench", target_os = "linux", not(loom),
-    not(any(test, feature = "test-observability"))))]
+
+#[cfg(all(
+    feature = "socket-exit-consumer-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
 #[path = "process_kernel_socket_exit_perf.rs"]
 pub(crate) mod socket_exit_perf;

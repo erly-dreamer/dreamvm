@@ -20,18 +20,31 @@ fn remove(scheduler: &mut crate::Scheduler, pid: &DreamPid) {
     assert!(scheduler.kernel.resident_pid(pid).is_none());
 }
 
-enum Command { Start, RetireController, Stop }
+enum Command {
+    Start,
+    RetireController,
+    Stop,
+}
 
 pub(crate) fn run_from_env() {
-    let cpus: Vec<usize> = std::env::var("DREAM_SOCKET_EXIT_CPUS").unwrap()
-        .split(',').map(|cpu| cpu.parse().unwrap()).collect();
+    let cpus: Vec<usize> = std::env::var("DREAM_SOCKET_EXIT_CPUS")
+        .unwrap()
+        .split(',')
+        .map(|cpu| cpu.parse().unwrap())
+        .collect();
     if std::env::var("DREAM_SOCKET_EXIT_WORK").unwrap() != "unrelated" || cpus.len() == 1 {
         dreamvm_bif_inet::socket_exit_benchmark();
         return;
     }
     assert_eq!(cpus.len(), 4);
-    let total: usize = std::env::var("DREAM_SOCKET_EXIT_TOTAL").unwrap().parse().unwrap();
-    let sockets: usize = std::env::var("DREAM_SOCKET_EXIT_SOCKETS").unwrap().parse().unwrap();
+    let total: usize = std::env::var("DREAM_SOCKET_EXIT_TOTAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let sockets: usize = std::env::var("DREAM_SOCKET_EXIT_SOCKETS")
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(total > 0 && total <= 65536 && total.is_multiple_of(4));
     assert!(matches!(sockets, 0 | 4096));
     let allowed = rustix::thread::sched_getaffinity(None).unwrap();
@@ -44,17 +57,24 @@ pub(crate) fn run_from_env() {
     assert_eq!(nofile.current, Some(8192));
     println!("nofile_soft=8192 nofile_hard={:?}", nofile.maximum);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1).enable_all().build().unwrap();
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let _entered = runtime.enter();
     let mut bifs = dreamvm_bif_erlang::BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut primary = crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
+    let mut primary =
+        crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
     let live = primary.kernel.state().live_set_handle();
     let directory = primary.kernel.state().pid_directory_handle();
     let controller = primary.kernel.admit_runtime_helper();
     assert!(live.contains(&controller));
     let fixture = dreamvm_bif_inet::ParallelSocketExitFixture::new(
-        primary.prim_socket_registry(), controller.clone(), sockets);
+        primary.prim_socket_registry(),
+        controller.clone(),
+        sockets,
+    );
     let schedulers = crate::SchedulerSet::build(primary, 4).into_schedulers();
     let deadline = Duration::from_secs(30);
     std::thread::scope(|scope| {
@@ -74,10 +94,19 @@ pub(crate) fn run_from_env() {
                 let _entered = runtime.handle().enter();
                 let mut scheduler = scheduler;
                 scheduler.kernel.claim_resident_home().unwrap();
-                assert!(Arc::ptr_eq(&scheduler.kernel.state().live_set_handle(), &live));
-                assert!(Arc::ptr_eq(&scheduler.kernel.state().pid_directory_handle(), &directory));
+                assert!(Arc::ptr_eq(
+                    &scheduler.kernel.state().live_set_handle(),
+                    &live
+                ));
+                assert!(Arc::ptr_eq(
+                    &scheduler.kernel.state().pid_directory_handle(),
+                    &directory
+                ));
                 report_tx.send((index, 0)).unwrap();
-                assert!(matches!(command_rx.recv_timeout(deadline).unwrap(), Command::Start));
+                assert!(matches!(
+                    command_rx.recv_timeout(deadline).unwrap(),
+                    Command::Start
+                ));
                 for _ in 0..total / 4 {
                     let pid = scheduler.kernel.admit_runtime_helper();
                     assert!(live.contains(&pid));
@@ -107,7 +136,9 @@ pub(crate) fn run_from_env() {
             assert_eq!(count, 0);
             assert!(!std::mem::replace(&mut ready[index], true));
         }
-        for command in &commands { command.send(Command::Start).unwrap(); }
+        for command in &commands {
+            command.send(Command::Start).unwrap();
+        }
         let mut done = [false; 4];
         let mut digest = 0;
         for _ in 0..4 {
@@ -121,7 +152,11 @@ pub(crate) fn run_from_env() {
         commands[0].send(Command::RetireController).unwrap();
         assert_eq!(report_rx.recv_timeout(deadline).unwrap(), (0, 1));
         fixture.retired(total, &cpus);
-        for command in commands { command.send(Command::Stop).unwrap(); }
-        for worker in workers { worker.join().unwrap(); }
+        for command in commands {
+            command.send(Command::Stop).unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
     });
 }

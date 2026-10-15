@@ -55,10 +55,14 @@ struct Fixture {
 
 impl std::ops::Deref for Fixture {
     type Target = SocketSet;
-    fn deref(&self) -> &Self::Target { &self.component }
+    fn deref(&self) -> &Self::Target {
+        &self.component
+    }
 }
 impl std::ops::DerefMut for Fixture {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.component }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.component
+    }
 }
 
 impl Fixture {
@@ -83,8 +87,12 @@ impl Fixture {
         registry.bind_process_liveness(Arc::new(move |pid| live.contains(pid)));
         // Observer and original liveness view precede every process publication.
         let controller = publish(&mut table);
-        Self { table, receipts, extra: Vec::new(),
-            component: SocketSet::new(registry, controller, sockets) }
+        Self {
+            table,
+            receipts,
+            extra: Vec::new(),
+            component: SocketSet::new(registry, controller, sockets),
+        }
     }
 
     fn participant(&mut self) -> Pid {
@@ -94,7 +102,9 @@ impl Fixture {
     }
 
     fn finish(mut self) {
-        for pid in &self.extra { self.table.remove_process_halted(pid); }
+        for pid in &self.extra {
+            self.table.remove_process_halted(pid);
+        }
         self.table.remove_process_halted(&self.component.controller);
         assert!(!self.table.live_set_handle().contains(&self.controller));
         assert!(self.registry.slots.lock().unwrap().is_empty());
@@ -106,9 +116,15 @@ impl Fixture {
 
 impl SocketSet {
     fn new(registry: Arc<PrimSocketRegistry>, controller: Pid, sockets: usize) -> Self {
-        let mut fixture = Self { registry, controller,
-            inbox: Arc::new(NativeMessageInbox::new()), sockets: Vec::new() };
-        for _ in 0..sockets { fixture.add_socket(); }
+        let mut fixture = Self {
+            registry,
+            controller,
+            inbox: Arc::new(NativeMessageInbox::new()),
+            sockets: Vec::new(),
+        };
+        for _ in 0..sockets {
+            fixture.add_socket();
+        }
         fixture
     }
 
@@ -173,14 +189,16 @@ impl SocketSet {
             footprint.0, footprint.1, footprint.2, footprint.3, footprint.4
         );
     }
-
-
 }
 
 fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
     let exits = fixture.receipts.exits.load(Ordering::Relaxed);
     let descriptors = fixture.receipts.descriptors.load(Ordering::Relaxed);
-    assert_eq!(cpus.len(), 1, "four-owner exits use the scheduler consumer benchmark");
+    assert_eq!(
+        cpus.len(),
+        1,
+        "four-owner exits use the scheduler consumer benchmark"
+    );
     for _ in 0..total {
         let pid = publish(&mut fixture.table);
         fixture.table.remove_process_halted(&pid);
@@ -328,7 +346,9 @@ fn controller(fixture: &mut Fixture, total: usize) -> usize {
         let first = fixture.registration(&slot, &current, false);
         let next = fixture.registration(&slot, &follower, false);
         let before = fixture.receipts.descriptors.load(Ordering::Relaxed);
-        fixture.table.remove_process_halted(&fixture.component.controller);
+        fixture
+            .table
+            .remove_process_halted(&fixture.component.controller);
         assert_eq!(
             fixture.receipts.descriptors.load(Ordering::Relaxed) - before,
             1
@@ -491,20 +511,30 @@ pub struct ParallelSocketExitFixture(SocketSet);
 impl ParallelSocketExitFixture {
     pub fn new(registry: Arc<PrimSocketRegistry>, controller: Pid, sockets: usize) -> Self {
         assert!(controller.local_parts(&registry.identity_domain).is_some());
-        assert!((registry.process_liveness.get().expect("real scheduler liveness"))(&controller));
+        assert!((registry
+            .process_liveness
+            .get()
+            .expect("real scheduler liveness"))(&controller));
         assert!(registry.slots.lock().unwrap().is_empty());
         let fixture = Self(SocketSet::new(registry, controller, sockets));
-        println!("ordinary_library=true test=false observers=false associations={} topology=shared-scheduler-component",
-            cfg!(feature = "socket-exit-associations"));
-        println!("slot_bytes={} registration_bytes={}", std::mem::size_of::<Slot>(),
-            std::mem::size_of::<SelectRegistration>());
+        println!(
+            "ordinary_library=true test=false observers=false associations={} topology=shared-scheduler-component",
+            cfg!(feature = "socket-exit-associations")
+        );
+        println!(
+            "slot_bytes={} registration_bytes={}",
+            std::mem::size_of::<Slot>(),
+            std::mem::size_of::<SelectRegistration>()
+        );
         fixture.0.footprint("admitted");
         fixture
     }
 
     pub fn completed(&self) {
         let fixture = &self.0;
-        assert!((fixture.registry.process_liveness.get().unwrap())(&fixture.controller));
+        assert!((fixture.registry.process_liveness.get().unwrap())(
+            &fixture.controller
+        ));
         let slots = fixture.registry.slots.lock().unwrap();
         assert_eq!(slots.len(), fixture.sockets.len());
         for (key, slot) in &fixture.sockets {
@@ -519,17 +549,28 @@ impl ParallelSocketExitFixture {
 
     pub fn retired(self, total: usize, cpus: &[usize]) {
         let fixture = &self.0;
-        assert!(!(fixture.registry.process_liveness.get().unwrap())(&fixture.controller));
+        assert!(!(fixture.registry.process_liveness.get().unwrap())(
+            &fixture.controller
+        ));
         assert!(fixture.registry.slots.lock().unwrap().is_empty());
-        assert_eq!(fixture.registry.closed.lock().unwrap().len(), fixture.sockets.len());
+        assert_eq!(
+            fixture.registry.closed.lock().unwrap().len(),
+            fixture.sockets.len()
+        );
         for (_, slot) in &fixture.sockets {
             assert!(matches!(*slot.state.lock().unwrap(), SockState::Closed));
         }
         fixture.footprint("retired");
         #[cfg(feature = "socket-exit-associations")]
-        assert_eq!(fixture.registry.exit_associations.component_footprint().0, 0);
+        assert_eq!(
+            fixture.registry.exit_associations.component_footprint().0,
+            0
+        );
         assert_eq!(cpus.len(), 4);
-        println!("work=Unrelated sockets={} total={total} owners=4 cpus={cpus:?}", fixture.sockets.len());
+        println!(
+            "work=Unrelated sockets={} total={total} owners=4 cpus={cpus:?}",
+            fixture.sockets.len()
+        );
         println!("work_digest={total}");
     }
 }
