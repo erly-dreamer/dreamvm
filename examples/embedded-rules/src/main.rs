@@ -4,7 +4,7 @@
 //! registered `DiscountRules` service and linked fee helper. Async and Thread
 //! callers then enter that module as their original processes. The service
 //! suspends its call callback for its own BEAM receive and fee computation,
-//! retaining its identity and dictionary across collection. Callers retain pid,
+//! retaining its identity and dictionary. Callers retain pid,
 //! mailbox and dictionary through a caught exception and return.
 //!
 //! `build.rs` runs `erlc` and packages the `.beam` files with `dreamvm-build`
@@ -351,8 +351,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "quote: net={} service_fee={} total={}",
         quote.net, quote.service_fee, quote.total
     );
-    // The last_quote query loaded the module before service initialization.
-    // Process-owned apply requires that target to be loaded before entering it.
+    // Generated process imports read each caller's own quote and dictionary.
     for (home, report) in [
         ("async", async_quote(node)?),
         ("thread", thread_quote(node)?),

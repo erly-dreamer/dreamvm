@@ -1943,7 +1943,7 @@ fn expand_resource(
 }
 
 // ===========================================================================
-// #[beam_module("Elixir.Mod")] + #[import] / #[import(inline)]
+// #[beam_module("Elixir.Mod")] + isolated or process-owned imports
 // ===========================================================================
 //
 // Turns a body-less Rust module of signatures into typed calls into a BEAM
@@ -1957,7 +1957,8 @@ fn expand_resource(
 //   stay private.
 // - The body is extern-style items (body-less `fn` declarations), so it parses
 //   via `ForeignItemFn` (the foreign-item machinery), not as a normal module.
-// - `#[import(inline)]` and `eval` are mutually exclusive execution modes.
+// - Explicit process imports use exclusive original-process contexts; plain
+//   imports use isolated evaluation. Inline imports are unavailable.
 
 /// The attribute-macro input: `[pub] mod NAME { <ForeignItemFn>* }`.
 struct BeamModule {
@@ -2025,7 +2026,7 @@ fn is_valid_module(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-/// Parse `#[import]` / `#[import(inline)]` and reject conflicting options.
+/// Parse isolated or process-owned imports and reject conflicting options.
 fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<(bool, bool)> {
     let mut inline = false;
     let mut eval = false;
@@ -2173,18 +2174,41 @@ fn process_import_wrapper(
 ) -> TokenStream2 {
     let name = &function.sig.ident;
     let visibility = &function.vis;
-    let docs: Vec<_> = function.attrs.iter().filter(|attr| attr.path().is_ident("doc")).collect();
-    let arguments: Vec<_> = function.sig.inputs.iter().filter_map(|arg| {
-        if let syn::FnArg::Typed(arg) = arg { Some(arg) } else { None }
-    }).collect();
+    let docs: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("doc"))
+        .collect();
+    let arguments: Vec<_> = function
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| {
+            if let syn::FnArg::Typed(arg) = arg {
+                Some(arg)
+            } else {
+                None
+            }
+        })
+        .collect();
     let declarations: Vec<_> = arguments.iter().map(|arg| quote!(#arg)).collect();
     let patterns: Vec<_> = arguments.iter().map(|arg| &arg.pat).collect();
-    let types: Vec<_> = (0..arguments.len()).map(|index| format_ident!("__A{index}")).collect();
-    let fields: Vec<_> = (0..arguments.len()).map(|index| format_ident!("argument_{index}")).collect();
+    let types: Vec<_> = (0..arguments.len())
+        .map(|index| format_ident!("__A{index}"))
+        .collect();
+    let fields: Vec<_> = (0..arguments.len())
+        .map(|index| format_ident!("argument_{index}"))
+        .collect();
     let count = arguments.len();
     let owner = format_ident!("__ProcessArguments_{}", name.unraw());
-    let generics = if types.is_empty() { quote!() } else { quote!(<#(#types),*>) };
-    let encode_generics = if types.is_empty() { quote!() } else {
+    let generics = if types.is_empty() {
+        quote!()
+    } else {
+        quote!(<#(#types),*>)
+    };
+    let encode_generics = if types.is_empty() {
+        quote!()
+    } else {
         quote!(<#(#types: dreamvm_nif::Encode),*>)
     };
     let construct = quote!(#owner { #(#fields: Some(#patterns)),* });
@@ -2319,9 +2343,10 @@ fn expand_beam_module(
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         if !inline {
-            for generated_name in [&blocking_fn_name].into_iter().chain(
-                (!process).then_some(&fiber_fn_name),
-            ) {
+            for generated_name in [&blocking_fn_name]
+                .into_iter()
+                .chain((!process).then_some(&fiber_fn_name))
+            {
                 if declared_names.contains(&generated_name.to_string()) {
                     return Err(syn::Error::new_spanned(
                         fn_name,

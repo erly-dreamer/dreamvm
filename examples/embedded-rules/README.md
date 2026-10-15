@@ -18,10 +18,11 @@ that request as the same service pid, calls the linked application Rust
 The one-shot Rust continuation checks the pid and replies to the original
 caller. Other service callbacks wait until that continuation finishes.
 
-A typed `last_quote` query first loads the bundled target. Same-pid calls require a
-loaded target and do not perform initial autoload. The service then initializes
+An isolated typed `last_quote` query reads a fresh process's dictionary. The
+service then initializes
 through `ServiceSpec::typed_async`. Its factory
-borrows `ServiceInitContext` and calls `initialize_discount/0` under the
+borrows `ServiceInitContext` and uses a generated `#[import(process)]` call to
+`initialize_discount/0` under the
 reserved service pid. BEAM seeds that process's dictionary and invokes the
 same linked Rust fee helper before Rust returns its service state. The factory
 uses a caught call so a BEAM exception becomes an initialization error. No
@@ -117,3 +118,10 @@ refuse. Use `apply_caught` to handle exceptions and keep running; use an isolate
   process-owned and isolated call choices
 - [Process homes](../../docs/reference/rust-sdk/process-homes.md) for apply,
   receive, exception and cancellation contracts
+
+The Async and Thread quote callers use `#[import(process)]` as well. Generated
+functions take an exclusive context instead of a Node and timeout, decode their
+success value, and preserve the caller's PID, unread mail and dictionary. A
+Thread caller uses the generated `_blocking` sibling and returns on its original
+OS thread. Borrowed arguments encode and retire before the async wrapper returns
+its future. Dropping an active call cancels that original process.

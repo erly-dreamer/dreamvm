@@ -120,14 +120,14 @@ process dictionary, or links:
 #[beam_module("erlang")]
 mod process_beam {
     #[import(process)]
-    pub fn self_() -> Pid;
+    pub fn get_keys() -> Vec<Atom>;
 }
 
-let original = process_beam::self_(&mut context).await?;
+let keys = process_beam::get_keys(&mut context).await?;
 ```
 
 Pass an exclusive `&mut AsyncCtx` or `&mut ServiceInitContext` to the generated
-async function. Pass `&mut ThreadCtx` to `self__blocking`. These calls share the
+async function. Pass `&mut ThreadCtx` to `get_keys_blocking`. These calls share the
 original resident mailbox and run ordinary BEAM loading and error-handler
 semantics. An init call runs before service readiness; only the state factory
 can finish initialization.

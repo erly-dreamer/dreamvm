@@ -2924,3 +2924,58 @@ fn plain_native_homes_start_with_empty_dictionaries() {
     }
     assert!(expected.is_empty());
 }
+
+#[dreamvm_nif::beam_module("convergence_mixed_target")]
+mod imported_gc {
+    #[import(process)]
+    pub(super) fn gc_then_self() -> dreamvm_term::Pid;
+}
+
+#[dreamvm_nif::beam_module("convergence_apply_pdict")]
+mod imported_dictionary {
+    #[import(process)]
+    pub(super) fn write(key: Atom, value: Vec<u64>) -> Atom;
+
+    #[import(process)]
+    pub(super) fn read(key: Atom) -> Vec<u64>;
+}
+
+#[test]
+fn generated_process_import_retains_compound_dictionary_and_mail_through_gc() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let original = context.self_pid();
+            let values = (1..=256).collect::<Vec<u64>>();
+            context
+                .send(original.clone(), (atom("unread_import"), 7_u64))
+                .unwrap();
+            assert_eq!(
+                imported_dictionary::write(&mut context, atom("import_values"), values.clone())
+                    .await
+                    .unwrap(),
+                atom("undefined")
+            );
+            assert_eq!(
+                imported_gc::gc_then_self(&mut context).await.unwrap(),
+                original
+            );
+            assert_eq!(
+                imported_dictionary::read(&mut context, atom("import_values"))
+                    .await
+                    .unwrap(),
+                values
+            );
+            assert!(matches!(context.recv::<(Atom, u64)>().await,
+                Some(dreamvm_messaging::Delivery::Info((tag, 7))) if tag == atom("unread_import")));
+            done.send(original).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        *process.pid()
+    );
+}

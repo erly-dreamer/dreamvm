@@ -336,7 +336,11 @@ impl<D: Encode, R: Encode> dreamvm_nif::imports::ProcessImportArguments
     for ProcessCallArguments<D, R>
 {
     fn retire(self) -> std::thread::Result<()> {
-        let Self { destination, request, timeout_millis: _ } = self;
+        let Self {
+            destination,
+            request,
+            timeout_millis: _,
+        } = self;
         let mut incident = None;
         for retirement in [
             std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
@@ -344,7 +348,10 @@ impl<D: Encode, R: Encode> dreamvm_nif::imports::ProcessImportArguments
         ] {
             retain_process_argument_incident(&mut incident, retirement);
         }
-        match incident { Some(incident) => Err(incident), None => Ok(()) }
+        match incident {
+            Some(incident) => Err(incident),
+            None => Ok(()),
+        }
     }
 }
 
@@ -353,14 +360,19 @@ fn retain_process_argument_incident(
     retirement: std::thread::Result<()>,
 ) {
     if let Err(incident) = retirement {
-        if first.is_none() { *first = Some(incident); }
-        else { retire_native_home_value(incident); }
+        if first.is_none() {
+            *first = Some(incident);
+        } else {
+            retire_native_home_value(incident);
+        }
     }
 }
 
 /// Seal under the original VM identity before any execution lease or await.
 /// Original sources and fresh roles retire independently on every refusal.
-pub(crate) fn prepare_original_process_arguments<A: dreamvm_nif::imports::ProcessImportArguments>(
+pub(crate) fn prepare_original_process_arguments<
+    A: dreamvm_nif::imports::ProcessImportArguments,
+>(
     effects: &RuntimeHostEffects,
     mailbox: &NativeMailbox,
     pid: &DreamPid,
@@ -376,15 +388,20 @@ pub(crate) fn prepare_original_process_arguments<A: dreamvm_nif::imports::Proces
     let (recipe, roles, rejection, mut incident) = {
         use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
         match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(&source, effects.identity_domain())
+            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+                &source,
+                effects.identity_domain(),
+            )
         })) {
             Ok(Ok(recipe)) => (Some(recipe), Vec::new(), None, None),
             Ok(Err(failure)) => {
                 let (roles, rejection, incident) = failure.into_parts();
                 let rejection = rejection.map(|failure| match failure {
                     EncodeFailure::Storage
-                    | EncodeFailure::Plan(dreamvm_term::RegionSetTermBuildRejection::Allocation
-                        | dreamvm_term::RegionSetTermBuildRejection::Capacity) => Failure::Resources,
+                    | EncodeFailure::Plan(
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                    ) => Failure::Resources,
                     _ => Failure::Arguments,
                 });
                 (None, roles, rejection, incident)
@@ -401,20 +418,24 @@ pub(crate) fn prepare_original_process_arguments<A: dreamvm_nif::imports::Proces
     retain_process_argument_incident(&mut incident, retirement);
     #[cfg(feature = "beam")]
     for role in roles {
-        retain_process_argument_incident(&mut incident,
-            std::panic::catch_unwind(AssertUnwindSafe(|| drop(role))));
+        retain_process_argument_incident(
+            &mut incident,
+            std::panic::catch_unwind(AssertUnwindSafe(|| drop(role))),
+        );
     }
     if let Some(incident) = incident {
         #[cfg(feature = "beam")]
         if let Some(recipe) = recipe {
             let (roles, plan) = recipe.into_parts();
-            for role in roles { retire_native_home_value(role); }
+            for role in roles {
+                retire_native_home_value(role);
+            }
             retire_native_home_value(plan);
         }
         mailbox.close();
-        if let Err(source) = effects.send_selected_native_exit_source(
-            pid.clone(), SelectedNativeExitSource::system_limit(),
-        ) {
+        if let Err(source) = effects
+            .send_selected_native_exit_source(pid.clone(), SelectedNativeExitSource::system_limit())
+        {
             crate::retire_selected_native_exit_source(source);
         }
         retire_native_home_value(incident);
@@ -422,11 +443,17 @@ pub(crate) fn prepare_original_process_arguments<A: dreamvm_nif::imports::Proces
     }
     #[cfg(feature = "beam")]
     {
-        if let Some(rejection) = rejection { return Err(rejection); }
-        Ok(recipe.expect("successful original argument encoding retains its recipe").into_transfer())
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        Ok(recipe
+            .expect("successful original argument encoding retains its recipe")
+            .into_transfer())
     }
     #[cfg(not(feature = "beam"))]
-    { Err(Failure::Unavailable) }
+    {
+        Err(Failure::Unavailable)
+    }
 }
 
 // Caller-side custody while the existing readiness receipt is outstanding.
@@ -436,26 +463,41 @@ struct PendingProcessApply {
 }
 
 impl PendingProcessApply {
-    fn new(target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: dreamvm_node_substrate::ProcessApplyArguments) -> Self {
-        Self { target: Some(target), arguments: Some(arguments) }
+    fn new(
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            arguments: Some(arguments),
+        }
     }
 
-    fn into_parts(mut self) -> (dreamvm_messaging::ProcessApplyTarget,
-        dreamvm_node_substrate::ProcessApplyArguments) {
-        (self.target.take().expect("one original apply target"),
-            self.arguments.take().expect("one original argument owner"))
+    fn into_parts(
+        mut self,
+    ) -> (
+        dreamvm_messaging::ProcessApplyTarget,
+        dreamvm_node_substrate::ProcessApplyArguments,
+    ) {
+        (
+            self.target.take().expect("one original apply target"),
+            self.arguments.take().expect("one original argument owner"),
+        )
     }
 }
 
 impl Drop for PendingProcessApply {
     fn drop(&mut self) {
-        if let Some(target) = self.target.take() { retire_native_home_value(target); }
+        if let Some(target) = self.target.take() {
+            retire_native_home_value(target);
+        }
         if let Some(arguments) = self.arguments.take() {
             use dreamvm_node_substrate::ProcessApplyArguments;
             match arguments {
                 ProcessApplyArguments::Owned(roles) => {
-                    for role in roles { retire_native_home_value(role); }
+                    for role in roles {
+                        retire_native_home_value(role);
+                    }
                 }
                 ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
                 ProcessApplyArguments::Prepared { recipe, .. } => {
@@ -480,7 +522,8 @@ pub(crate) fn process_import_arguments(
     recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
 ) -> dreamvm_node_substrate::ProcessApplyArguments {
     dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-        arity: registration.arity as usize, recipe: Box::new(recipe),
+        arity: registration.arity as usize,
+        recipe: Box::new(recipe),
     }
 }
 
@@ -492,10 +535,35 @@ pub(crate) fn process_import_failure(
     match failure {
         Failure::Unavailable => dreamvm_nif::ImportError::Unavailable,
         Failure::Arguments => dreamvm_nif::ImportError::EncodingUnavailable,
-        Failure::Exception { class, reason, stacktrace } => dreamvm_nif::imports::raised_import_error(
-            dreamvm_nif::BeamException { class, reason, stacktrace }, registration,
-        ),
-        failure => dreamvm_nif::ImportError::Dispatch { source: Box::new(failure) },
+        Failure::Exception {
+            class,
+            reason,
+            stacktrace,
+        } => {
+            let class = if class == Atom::known("error") {
+                dreamvm_nif::ExceptionClass::Error
+            } else if class == Atom::known("exit") {
+                dreamvm_nif::ExceptionClass::Exit
+            } else {
+                assert_eq!(
+                    class,
+                    Atom::known("throw"),
+                    "canonical caught exception class"
+                );
+                dreamvm_nif::ExceptionClass::Throw
+            };
+            dreamvm_nif::imports::raised_import_error(
+                dreamvm_nif::BeamException {
+                    class,
+                    reason,
+                    stacktrace,
+                },
+                registration,
+            )
+        }
+        failure => dreamvm_nif::ImportError::Dispatch {
+            source: Box::new(failure),
+        },
     }
 }
 
@@ -2579,7 +2647,11 @@ impl AsyncCtx {
         }
         let (target, arguments) = pending.into_parts();
         #[cfg(feature = "beam")]
-        { self.mailbox.apply(&self.host_op_tx, &self.pid, target, arguments, caught).await }
+        {
+            self.mailbox
+                .apply(&self.host_op_tx, &self.pid, target, arguments, caught)
+                .await
+        }
         #[cfg(not(feature = "beam"))]
         {
             let _ = caught;
@@ -2689,11 +2761,19 @@ impl AsyncCtx {
         timeout: Duration,
     ) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
         let recipe = prepare_original_process_arguments(
-            &self.host_op_tx, &self.mailbox, &self.pid,
-            ProcessCallArguments { destination, request, timeout_millis: timeout.as_millis() },
-        ).map_err(crate::CallError::Apply)?;
+            &self.host_op_tx,
+            &self.mailbox,
+            &self.pid,
+            ProcessCallArguments {
+                destination,
+                request,
+                timeout_millis: timeout.as_millis(),
+            },
+        )
+        .map_err(crate::CallError::Apply)?;
         Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-            arity: 3, recipe: Box::new(recipe),
+            arity: 3,
+            recipe: Box::new(recipe),
         })
     }
 
@@ -5035,8 +5115,13 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
         arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
     ) -> Result<OwnedTerm, dreamvm_nif::ImportError> {
-        self.apply_arguments(process_import_target(registration), process_import_arguments(registration, arguments), true)
-            .await.map_err(|failure| process_import_failure(failure, registration))
+        self.apply_arguments(
+            process_import_target(registration),
+            process_import_arguments(registration, arguments),
+            true,
+        )
+        .await
+        .map_err(|failure| process_import_failure(failure, registration))
     }
 }
 
@@ -5055,7 +5140,11 @@ impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
     ) -> Result<OwnedTerm, dreamvm_nif::ImportError> {
-        self.apply_arguments(process_import_target(registration), process_import_arguments(registration, arguments), true)
-            .map_err(|failure| process_import_failure(failure, registration))
+        self.apply_arguments(
+            process_import_target(registration),
+            process_import_arguments(registration, arguments),
+            true,
+        )
+        .map_err(|failure| process_import_failure(failure, registration))
     }
 }

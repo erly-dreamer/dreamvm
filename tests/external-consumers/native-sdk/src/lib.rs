@@ -725,10 +725,6 @@ pub mod beam_process {
     /// Return the absolute value under the exclusive process context.
     #[import(process)]
     pub fn abs(value: BorrowedImportValue<'_>) -> i64;
-
-    /// Return the original caller PID.
-    #[import(process)]
-    pub fn self_() -> Pid;
 }
 
 /// Neither the local Rc nor its borrowed argument follows the Send future.
@@ -742,8 +738,9 @@ pub fn beam_process_abs(
 }
 
 /// The blocking generated call uses the original Thread process endpoint.
-pub fn beam_process_pid(context: &mut ThreadCtx) -> Result<Pid, ImportError> {
-    beam_process::self__blocking(context)
+pub fn beam_process_abs_blocking(context: &mut ThreadCtx) -> Result<i64, ImportError> {
+    let value = std::rc::Rc::new(-7);
+    beam_process::abs_blocking(context, BorrowedImportValue(&value))
 }
 
 /// Await a generated typed import without blocking a Tokio worker.

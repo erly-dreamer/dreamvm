@@ -194,7 +194,9 @@ impl Drop for PreparedProcessImport {
     fn drop(&mut self) {
         if let Some(recipe) = self.0.take() {
             let (roles, plan) = recipe.restore().into_parts();
-            for role in roles { retire_process_import_value(role); }
+            for role in roles {
+                retire_process_import_value(role);
+            }
             retire_process_import_value(plan);
         }
     }
