@@ -1,11 +1,24 @@
 %% Ordinary OTP gen_server is the counterpart for native service sys controls.
 -module(native_sys_service).
+-behaviour(application).
+-behaviour(supervisor).
 -behaviour(gen_server).
--export([start/0, roundtrip/1, run/0, held_callback/1,
+-export([start/2, stop/1, start_worker/0, target/0,
+         roundtrip/1, run/0, held_callback/1,
          init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
-start() -> gen_server:start(?MODULE, [], []).
+start(_, _) -> supervisor:start_link({local, native_sys_supervisor}, ?MODULE, supervisor).
+stop(_) -> ok.
+init(supervisor) ->
+    {ok, {{one_for_one, 3, 10},
+          [{policy, {?MODULE, start_worker, []}, permanent, 5000, worker, [?MODULE]}]}};
 init([]) -> {ok, 0}.
+start_worker() ->
+    Kind = application:get_env(native_sys_probe, kind, typed),
+    try dreamvm:spawn_native(native_sys_factory, [Kind], native_sys_policy)
+    catch error:undef -> gen_server:start_link({local, native_sys_policy}, ?MODULE, [], [])
+    end.
+target() -> whereis(native_sys_policy).
 handle_call({inspect}, _, State) -> {reply, {self(), State}, State};
 handle_call({push_call}, _, State) ->
     Next = State * 10 + 1,
@@ -21,9 +34,10 @@ held_callback(Observer) ->
     receive callback_release -> ok end.
 
 run() ->
-    {ok, Pid} = start(),
+    {ok, _} = application:ensure_all_started(native_sys_probe),
+    Pid = target(),
     Result = roundtrip(Pid),
-    ok = gen_server:stop(Pid),
+    ok = application:stop(native_sys_probe),
     Result.
 
 roundtrip(Pid) ->
@@ -48,7 +62,10 @@ roundtrip(Pid) ->
     {true, true, true}.
 
 status(Pid, Expected) ->
-    {status, Pid, {module, Module}, [Dictionary, Expected, _Parent, Debug, _Formatted]} =
+    Parent = whereis(native_sys_supervisor),
+    true = is_pid(Parent),
+    {dictionary, Dictionary = [_ | _]} = process_info(Pid, dictionary),
+    {status, Pid, {module, Module}, [Dictionary, Expected, Parent, Debug, _Formatted]} =
         sys:get_status(Pid, 2000),
     true = is_atom(Module),
     true = is_list(Dictionary),

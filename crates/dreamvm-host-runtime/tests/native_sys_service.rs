@@ -148,6 +148,30 @@ impl raw::GenServer for Raw {
     }
 }
 
+fn prepare_sys_policy(
+    arguments: OwnedTerm,
+    name: Atom,
+    runtime: &tokio::runtime::Handle,
+) -> Result<dreamvm_host_runtime::PlannedChild, dreamvm_sched::SelectedNativeChildFactoryRefusal> {
+    let arguments = dreamvm_etf::owned_to_etf(arguments).unwrap();
+    let Term::List { elements, tail } = &arguments else {
+        panic!("the real application supplies one service kind")
+    };
+    assert_eq!(**tail, Term::Nil);
+    let spec = match elements.as_slice() {
+        [Term::Atom(kind)] if kind.as_str() == "typed" => ServiceSpec::typed(State::default),
+        [Term::Atom(kind)] if kind.as_str() == "raw" => ServiceSpec::gen_server::<Raw>(Term::Nil),
+        _ => panic!("the real application supplies its selected service kind"),
+    };
+    Ok(spec.registered(name).start(runtime))
+}
+inventory::submit! {
+    dreamvm_host_runtime::CompiledNativeChildRegistration {
+        name: "native_sys_factory",
+        prepare: prepare_sys_policy,
+    }
+}
+
 #[test]
 fn typed_sys_suspension_preserves_original_mail_and_fifo() {
     roundtrip(false);
@@ -172,7 +196,8 @@ fn roundtrip(raw: bool) {
         dreamvm_test_fixtures::fixture_bytes("native_sys_service"),
     )
     .unwrap();
-    std::fs::write(ebin.join("native_sys_probe.app"), b"{application,native_sys_probe,[{vsn,\"1\"},{modules,[native_sys_service]},{applications,[kernel,stdlib]}]}.").unwrap();
+    let kind = if raw { "raw" } else { "typed" };
+    std::fs::write(ebin.join("native_sys_probe.app"), format!("{{application,native_sys_probe,[{{vsn,\"1\"}},{{modules,[native_sys_service]}},{{applications,[kernel,stdlib]}},{{mod,{{native_sys_service,[]}}}},{{env,[{{kind,{kind}}}]}}]}}.")).unwrap();
     let oracle = std::process::Command::new("timeout")
         .arg("15s")
         .arg(otp.executable("erl").unwrap())
@@ -199,18 +224,16 @@ fn roundtrip(raw: bool) {
             .start_application("native_sys_probe"),
     )
     .unwrap();
-    let spec = if raw {
-        ServiceSpec::gen_server::<Raw>(Term::Nil)
-    } else {
-        ServiceSpec::typed(State::default)
-    };
-    let service = vm.node().spawn_service_blocking(spec).unwrap();
+    let service: Pid = vm
+        .node()
+        .eval_blocking("native_sys_service", "target", &[] as &[i64], TIMEOUT)
+        .unwrap();
     let result: (bool, bool, bool) = vm
         .node()
         .eval_blocking(
             "native_sys_service",
             "roundtrip",
-            &[service.pid().clone()],
+            &[service.clone()],
             TIMEOUT,
         )
         .unwrap_or_else(|error| match error {
@@ -224,10 +247,24 @@ fn roundtrip(raw: bool) {
         });
     assert_eq!(result, (true, true, true));
     assert_eq!(
-        service.call_blocking(Inspect, TIMEOUT).unwrap(),
-        (service.pid().clone(), 123)
+        vm.node()
+            .call_blocking(Atom::known("native_sys_policy"), Inspect, TIMEOUT)
+            .unwrap(),
+        (service, 123)
     );
     assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+    let stopped: Atom = vm
+        .node()
+        .eval_blocking(
+            "application",
+            "stop",
+            &[Atom::known("native_sys_probe")],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(stopped.as_str(), "ok");
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(TERMINATES.load(Ordering::SeqCst), 1);
     assert_eq!(
         vm.stop_blocking(),
         dreamvm_host_runtime::ShutdownOutcome::Drained
