@@ -76036,6 +76036,111 @@ mod tests {
     }
 
     #[test]
+    fn projected_tuple_fields_preserve_order_aliases_and_single_projection() {
+        struct Field<'build> {
+            built: BuiltTerm<'build>,
+            ordinal: usize,
+        }
+        for count in [0, 1, 32, 1024] {
+            let mut builder = TermBuilder::new(0);
+            let originals = [builder.small(17).unwrap(), builder.small(29).unwrap()];
+            let fields = (0..count).map(|ordinal| Field {
+                built: originals[ordinal % originals.len()],
+                ordinal,
+            }).collect::<Vec<_>>();
+            let projected = std::cell::Cell::new(0);
+            let tuple = builder.tuple_projected(&fields, |field| {
+                assert_eq!(field.ordinal, projected.get());
+                projected.set(projected.get() + 1);
+                field.built
+            }).unwrap();
+            assert_eq!(projected.get(), count);
+            assert_eq!(builder.nodes.len(), 1);
+            let TermBuildValue::Node(node) = &builder.values[tuple.value] else {
+                panic!("projected tuple retains the ordinary node recipe");
+            };
+            let TermBuildNode::Tuple { fields: stored } = &builder.nodes[*node] else {
+                panic!("tuple node");
+            };
+            assert_eq!(stored.as_ref(), fields.iter().map(|field| field.built.value).collect::<Vec<_>>().as_slice());
+        }
+    }
+
+    #[test]
+    fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
+        struct Value<'build> {
+            built: BuiltTerm<'build>,
+            ordinal: usize,
+        }
+        for count in [0, 1, 32, 1024] {
+            let mut builder = TermBuilder::new(0);
+            let original = builder.small(17).unwrap();
+            let pairs = (0..count).map(|ordinal| (
+                Atom::from_utf8(format!("projected_key_{ordinal:04}").as_bytes()).unwrap(),
+                Value { built: original, ordinal },
+            )).collect::<Vec<_>>();
+            let projected = std::cell::Cell::new(0);
+            let map = builder.ordered_atom_map_projected(&pairs, |value| {
+                assert_eq!(value.ordinal, projected.get());
+                projected.set(projected.get() + 1);
+                value.built
+            }).unwrap();
+            assert_eq!(projected.get(), count);
+            assert_eq!(builder.nodes.len(), 1);
+            let TermBuildValue::Node(node) = &builder.values[map.value] else {
+                panic!("projected map retains the ordinary node recipe");
+            };
+            let TermBuildNode::FlatMap { pair_count, children } = &builder.nodes[*node] else {
+                panic!("flat-map node");
+            };
+            assert_eq!(*pair_count, count);
+            assert_eq!(children.len(), count * 2);
+            for (pair, stored) in pairs.iter().zip(children.chunks_exact(2)) {
+                let TermBuildValue::Atom(key) = &builder.values[stored[0]] else {
+                    panic!("original fixed atom key");
+                };
+                assert_eq!(key, &pair.0);
+                assert_eq!(stored[1], original.value);
+            }
+        }
+
+        for keys in [["b", "b"], ["b", "a"]] {
+            let mut builder = TermBuilder::new(0);
+            let original = builder.small(17).unwrap();
+            let before = (builder.values.len(), builder.nodes.len());
+            let pairs = keys.map(|key| (Atom::known(key), Value { built: original, ordinal: 0 }));
+            let projected = std::cell::Cell::new(0);
+            let rejection = builder.ordered_atom_map_projected(&pairs, |value| {
+                projected.set(projected.get() + 1);
+                value.built
+            }).err().expect("noncanonical keys must refuse");
+            assert_eq!(rejection, RegionSetTermBuildRejection::FlatMapKeyOrder);
+            assert_eq!(projected.get(), 0);
+            assert_eq!((builder.values.len(), builder.nodes.len()), before);
+        }
+
+        // Malformed private ordinals exercise handle validation, without
+        // fabricating a VM root or claiming allocator-fault coverage.
+        let mut builder = TermBuilder::new(0);
+        let original = builder.small(17).unwrap();
+        let mut invalid = original;
+        invalid.value = usize::MAX;
+        assert_eq!(builder.tuple_projected(&[original, invalid], |value| *value).err().expect("invalid field must refuse"), RegionSetTermBuildRejection::InvalidBuiltTerm);
+        assert_eq!(builder.values.len(), 1);
+        assert!(builder.nodes.is_empty());
+        let pairs = [(Atom::known("a"), original), (Atom::known("b"), invalid)];
+        let projected = std::cell::Cell::new(0);
+        assert_eq!(builder.ordered_atom_map_projected(&pairs, |value| {
+            projected.set(projected.get() + 1);
+            *value
+        }).err().expect("invalid map value must refuse"), RegionSetTermBuildRejection::InvalidBuiltTerm);
+        assert_eq!(projected.get(), 2);
+        assert_eq!(builder.values.len(), 2, "first valid key is staged before second value refuses");
+        assert!(matches!(&builder.values[1], TermBuildValue::Atom(key) if key == &pairs[0].0));
+        assert!(builder.nodes.is_empty(), "no map node publishes after value refusal");
+    }
+
+    #[test]
     fn native_ordered_atom_map_equals_its_detached_import_in_registry_order() {
         let domain = Domain::new();
         let low_name = Atom::known("native_ordered_map_regression_a");
