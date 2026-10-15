@@ -1,14 +1,14 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "55e7c37237edbcbbd41f7e9829c2f30c26e16238",
+  "base_source": "ce7cfae003dc388c5faf3b975f744f301059ec79",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 506,
+  "pending_findings": 504,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "b76be38f8cd8f360d1e608101914e5a61ecb0b737a8b54c3b0cdf712d5a9031e",
+      "input_sha256": "6e30accf9ca4bbf00553ba06810a519d9317e6d3e01833d56dde69a1e1cb5410",
       "findings": [
         {
           "id": "F-0293",
@@ -23,16 +23,8 @@
           "title": "Empty child-request drains retain a sender and shutdown gate"
         },
         {
-          "id": "F-0292",
-          "title": "Rust-host send preparation retains VM metrics for source phases that never use them"
-        },
-        {
           "id": "F-0304",
           "title": "Nested native returns search parked callers from the oldest frame and lock every skipped control"
-        },
-        {
-          "id": "F-0256",
-          "title": "Named native sends clone a name solely to wrap it for lookup"
         },
         {
           "id": "F-0273",
@@ -1114,9 +1106,7 @@
             "F-0293",
             "F-0274",
             "F-0248",
-            "F-0292",
             "F-0304",
-            "F-0256",
             "F-0273",
             "F-0098",
             "F-0290",
@@ -2727,7 +2717,7 @@
     }
   ],
   "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign. Incoming file F0001\u2013F0008, inet F0001\u2013F0019 and pg F0001\u2013F0003 captured; numerical source-coordinate refreshes in existing scheduler/interpreter evidence preserve ID/title/order.",
-  "previous_snapshot_sha256": "ab93a61e171e15aa66d5d367c2e99924975388a2b2fc9762331eb4531da818a3",
+  "previous_snapshot_sha256": "9f14880a284ac1de02b1ebc71fb72862020ddacc988697193479f531c19b3085",
   "input_snapshot_captured_utc": "2026-10-15T10:12:51.100100+00:00",
   "cross_report_dispatch": [
     {
@@ -2745,10 +2735,6 @@
     {
       "crate": "dreamvm-bif-inet",
       "id": "F-0008"
-    },
-    {
-      "crate": "dreamvm-sched",
-      "id": "F-0292"
     },
     {
       "crate": "dreamvm-sched",

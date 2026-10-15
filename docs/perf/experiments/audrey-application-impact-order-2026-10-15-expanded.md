@@ -1,7 +1,7 @@
 # Application-impact execution order
 
-The frozen input snapshot contains 506 unresolved findings across
-26 reports: 274 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
+The frozen input snapshot contains 504 unresolved findings across
+26 reports: 272 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
 through F0085, eighteen xtask findings through F0018, and six new Rustler
 shim findings through F0006. Incoming file, inet and pg reports add 8, 19 and 3
 findings respectively. The complete IDs,
@@ -75,7 +75,7 @@ retention F0248 follows; this drain runs every 64th busy outer-loop slot and
 always on idle/one-shot entries. These are independent hypotheses, not gains
 inferred from a neighboring fix.
 
-Named native sends F0256 join message ownership work. Running-root atom-table
+Running-root atom-table
 lending F0267 belongs beside materialization consumers: its current whole-scope
 mutable loan prevents a caller-only borrowing edit. Preserve complete roots,
 native-owner exclusions and atom admission; compare the new atom-aware boundary
@@ -127,7 +127,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 41/58/60/37/78 entries in this snapshot.
+The five scheduler bands contain 39/58/60/37/78 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -169,8 +169,7 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0293, F0274, F0248, F0292 and F0304.
-Native Build/Owned metric capture F0292 follows its actual producers.
+The next scheduler findings are F0293, F0274, F0248, F0304 and F0273.
 Native await reference projection F0273,
 ETF admission Boolean F0290 and limited-host PID lending F0303 remain shared
 boundary work. Nested-return reverse lookup F0304 and callback ancestry F0310
