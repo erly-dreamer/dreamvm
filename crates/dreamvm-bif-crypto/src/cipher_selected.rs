@@ -1740,14 +1740,13 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
                 TermRefWalkControl::Skip
             }
             LexicalTermClass::Binary { .. } => {
-                match value.as_binary_bytes() {
-                    Ok(Some(chunk)) => {
-                        if bytes.try_reserve(chunk.len()).is_err() {
-                            failure = Some(CipherFailure::Allocation);
-                            return TermRefWalkControl::Stop;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
+                match value.with_binary_bytes(|chunk| {
+                    bytes.try_reserve(chunk.len()).map_err(|_| CipherFailure::Allocation)?;
+                    bytes.extend_from_slice(chunk);
+                    Ok(())
+                }) {
+                    Ok(Some(Ok(()))) => {},
+                    Ok(Some(Err(error))) => failure = Some(error),
                     Ok(None) => failure = Some(CipherFailure::Badarg),
                     Err(error) => failure = Some(projection_failure(error)),
                 }

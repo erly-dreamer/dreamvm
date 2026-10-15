@@ -113,13 +113,15 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
                     TermRefWalkControl::Skip
                 }
                 LexicalTermClass::Binary { .. } => {
-                    match value.as_binary_bytes() {
-                        Ok(Some(chunk)) => {
-                            if bytes.try_reserve(chunk.len()).is_err() {
-                                failure = Some(MacFailure::Allocation);
-                                return TermRefWalkControl::Stop;
-                            }
-                            bytes.extend_from_slice(&chunk);
+                    match value.with_binary_bytes(|chunk| {
+                        bytes.try_reserve(chunk.len()).map_err(|_| MacFailure::Allocation)?;
+                        bytes.extend_from_slice(chunk);
+                        Ok(())
+                    }) {
+                        Ok(Some(Ok(()))) => {},
+                        Ok(Some(Err(error))) => {
+                            failure = Some(error);
+                            return TermRefWalkControl::Stop;
                         }
                         Ok(None) => {
                             failure = Some(MacFailure::Badarg);
