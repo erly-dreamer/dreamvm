@@ -738,6 +738,15 @@ The node coordinator finalizes the inbound listener, outbound dialer, and
 detachable cached identity from one creation before it stores or exposes the
 listener to an accept loop.
 
+The identity lifecycle retains local node membership in the same per-VM
+directory as external carriers and connections. Naming releases the bootstrap
+entry into idle retirement; stopping releases the former local entry while
+restoring bootstrap membership. The original incarnation token reserves that
+restoration before activation, so completed distribution stop needs no new
+node-entry admission. Abort retains the existing bootstrap membership. The
+immediate `nodes(known)` sets match OTP across naming and stop; the directory's
+existing collection policy does not promise identical OTP collection timing.
+
 Visible peers are those that negotiated `DFLAG_PUBLISHED`. `nodes()` returns
 visible peers, `nodes_hidden()` returns hidden peers, and `nodes_connected()`
 returns both. Every pooled connection retains a controller lease in the VM's canonical

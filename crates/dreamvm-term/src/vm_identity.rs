@@ -316,6 +316,12 @@ struct VmNodeEntryLease {
     generation: u64,
 }
 
+impl fmt::Debug for VmNodeEntryLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VmNodeEntryLease(..)")
+    }
+}
+
 /// Reserved node-entry storage which has published no pending connection.
 ///
 /// Dropping this move-only admission releases its capacity reservation. Commit
@@ -426,6 +432,22 @@ impl VmNodeEntryDirectory {
         }
     }
 
+    fn with_initial_identity(node: Atom) -> (Arc<Self>, Arc<VmNodeEntryLease>) {
+        // The mandatory first entry follows the domain constructor's ordinary
+        // infallible allocation convention. Later admissions remain fallible.
+        let mut directory = Self::new();
+        let state = directory.state.get_mut().unwrap();
+        let (slot, generation) = state.publish_name(node);
+        state.slots[slot].entry.as_mut().unwrap().identities = 1;
+        let directory = Arc::new(directory);
+        let membership = Arc::new(VmNodeEntryLease {
+            directory: Arc::clone(&directory),
+            slot,
+            generation,
+        });
+        (directory, membership)
+    }
+
     fn retain_identity(
         self: &Arc<Self>,
         node: Atom,
@@ -524,6 +546,20 @@ impl VmNodeEntryDirectory {
 }
 
 impl VmNodeEntryDirectoryState {
+    fn commit_prepared_name(&mut self, node: Atom) -> (usize, u64) {
+        self.prepared_names = self
+            .prepared_names
+            .checked_sub(1)
+            .expect("one committed preparation consumes one reservation");
+        if let Some(&slot) = self.names.get(&node) {
+            self.expire_slot(slot, Instant::now());
+        }
+        match self.names.get(&node).copied() {
+            Some(slot) => (slot, self.slots[slot].generation),
+            None => self.publish_name(node),
+        }
+    }
+
     fn check_admission_fault(&mut self) -> Result<(), IdentityClassificationError> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_admission) {
@@ -639,6 +675,29 @@ impl VmNodeEntryDirectoryState {
 }
 
 impl PreparedVmNodeEntry {
+    fn commit_identity(mut self) -> VmNodeEntryLease {
+        let node = self
+            .node
+            .take()
+            .expect("a prepared node entry commits once");
+        let mut state = self.directory.state.lock().unwrap();
+        let (slot, generation) = state.commit_prepared_name(node);
+        let entry = state.slots[slot]
+            .entry
+            .as_mut()
+            .expect("published node entry");
+        entry.identities = entry
+            .identities
+            .checked_add(1)
+            .expect("each identity reference has an admitted live carrier");
+        entry.retired_at = None;
+        VmNodeEntryLease {
+            directory: Arc::clone(&self.directory),
+            slot,
+            generation,
+        }
+    }
+
     /// Publish one pending reference after the caller has installed its owner.
     ///
     /// All name, slot, and generation storage was reserved during preparation.
@@ -654,17 +713,7 @@ impl PreparedVmNodeEntry {
             .take()
             .expect("a prepared node entry commits once");
         let mut state = self.directory.state.lock().unwrap();
-        state.prepared_names = state
-            .prepared_names
-            .checked_sub(1)
-            .expect("one committed preparation consumes one reservation");
-        if let Some(&slot) = state.names.get(&node) {
-            state.expire_slot(slot, Instant::now());
-        }
-        let (slot, generation) = match state.names.get(&node).copied() {
-            Some(slot) => (slot, state.slots[slot].generation),
-            None => state.publish_name(node),
-        };
+        let (slot, generation) = state.commit_prepared_name(node);
         let entry = state.slots[slot]
             .entry
             .as_mut()
@@ -1008,6 +1057,8 @@ impl Drop for NodeIdentityReservation {
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmIdentityLifecycleError {
+    /// The VM node directory cannot admit a local lifecycle entry.
+    NodeEntryCapacity,
     /// Another coordinator owns the current distribution incarnation.
     DistributionIncarnationOwned {
         /// The currently projected node name.
@@ -1040,6 +1091,9 @@ pub enum VmIdentityLifecycleError {
 impl fmt::Display for VmIdentityLifecycleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NodeEntryCapacity => {
+                f.write_str("the VM node directory cannot admit a local entry")
+            }
             Self::DistributionIncarnationOwned {
                 current_node,
                 current_creation,
@@ -1460,8 +1514,13 @@ impl ValidatedLocalIdentityPayload {
 
 #[derive(Clone, Debug)]
 enum VmIdentityLifecycle {
-    NonDistributed,
-    Activating(Arc<VmIdentityIncarnationMarker>),
+    NonDistributed {
+        membership: Arc<VmNodeEntryLease>,
+    },
+    Activating {
+        owner: Arc<VmIdentityIncarnationMarker>,
+        membership: Arc<VmNodeEntryLease>,
+    },
     Distributed {
         wire: VmWireIdentity,
         owner: Arc<VmIdentityIncarnationMarker>,
@@ -1470,13 +1529,16 @@ enum VmIdentityLifecycle {
     Terminal {
         wire: VmWireIdentity,
         lease: Option<ExternalNodeLease>,
+        _membership: Option<Arc<VmNodeEntryLease>>,
     },
 }
 
 impl VmIdentityLifecycle {
     fn wire_identity(&self) -> VmWireIdentity {
         match self {
-            Self::NonDistributed | Self::Activating(_) => non_distributed_wire_identity(),
+            Self::NonDistributed { .. } | Self::Activating { .. } => {
+                non_distributed_wire_identity()
+            }
             Self::Distributed { wire, .. } | Self::Terminal { wire, .. } => wire.clone(),
         }
     }
@@ -1607,12 +1669,11 @@ impl VmIdentityDomain {
     /// Construct a non-distributed VM identity.
     #[must_use]
     pub fn new() -> Self {
-        Self::from_lifecycle(VmIdentityLifecycle::NonDistributed)
-    }
-
-    fn from_lifecycle(lifecycle: VmIdentityLifecycle) -> Self {
+        let (node_entries, membership) = VmNodeEntryDirectory::with_initial_identity(
+            non_distributed_wire_identity().atom().clone(),
+        );
         Self(Arc::new(VmIdentityState {
-            lifecycle: ArcSwap::from_pointee(lifecycle),
+            lifecycle: ArcSwap::from_pointee(VmIdentityLifecycle::NonDistributed { membership }),
             transition: Mutex::new(()),
             runtime_owner: Arc::new(VmIdentityRuntimeOwnerGroup {
                 state: Mutex::new(VmIdentityRuntimeOwnerGroupState {
@@ -1626,7 +1687,7 @@ impl VmIdentityDomain {
             fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
                 std::num::NonZeroU64::new(1).expect("one is nonzero"),
             )),
-            node_entries: Arc::new(VmNodeEntryDirectory::new()),
+            node_entries,
         }))
     }
 
@@ -1776,7 +1837,7 @@ impl VmIdentityDomain {
     pub fn active_wire_identity(&self) -> Result<VmWireIdentity, VmActiveIdentityError> {
         let lifecycle = self.0.lifecycle.load();
         match lifecycle.as_ref() {
-            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+            VmIdentityLifecycle::NonDistributed { .. } | VmIdentityLifecycle::Activating { .. } => {
                 Err(VmActiveIdentityError::Dormant)
             }
             VmIdentityLifecycle::Distributed { wire, .. } => Ok(wire.clone()),
@@ -1792,7 +1853,7 @@ impl VmIdentityDomain {
     pub(crate) fn with_wire_identity<R>(&self, f: impl FnOnce(&VmWireIdentity) -> R) -> R {
         let lifecycle = self.0.lifecycle.load();
         match lifecycle.as_ref() {
-            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+            VmIdentityLifecycle::NonDistributed { .. } | VmIdentityLifecycle::Activating { .. } => {
                 f(&NON_DISTRIBUTED_WIRE_IDENTITY)
             }
             VmIdentityLifecycle::Distributed { wire, .. }
@@ -2245,7 +2306,7 @@ impl VmIdentityDomain {
     ) -> Result<bool, IdentityClassificationError> {
         let lifecycle = self.0.lifecycle.load();
         let wire = match lifecycle.as_ref() {
-            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+            VmIdentityLifecycle::NonDistributed { .. } | VmIdentityLifecycle::Activating { .. } => {
                 &*NON_DISTRIBUTED_WIRE_IDENTITY
             }
             VmIdentityLifecycle::Distributed { wire, .. }
@@ -2283,18 +2344,27 @@ impl VmIdentityDomain {
         let _transition = self.0.transition.lock().unwrap();
         let current = self.0.lifecycle.load_full();
         match current.as_ref() {
-            VmIdentityLifecycle::NonDistributed => {
+            VmIdentityLifecycle::NonDistributed { membership } => {
+                // Reserve stop's bootstrap admission while the original token
+                // is still unissued. The seat holds no node membership.
+                let bootstrap = self
+                    .prepare_node_entry(non_distributed_wire_identity().atom().clone())
+                    .map_err(|_| VmIdentityLifecycleError::NodeEntryCapacity)?;
                 let owner = Arc::new(VmIdentityIncarnationMarker);
                 self.0
                     .lifecycle
-                    .store(Arc::new(VmIdentityLifecycle::Activating(owner.clone())));
+                    .store(Arc::new(VmIdentityLifecycle::Activating {
+                        owner: owner.clone(),
+                        membership: membership.clone(),
+                    }));
                 Ok(VmIdentityIncarnationToken {
                     domain: self.clone(),
                     owner,
+                    bootstrap: Some(bootstrap),
                     finished: false,
                 })
             }
-            VmIdentityLifecycle::Activating(_) | VmIdentityLifecycle::Distributed { .. } => {
+            VmIdentityLifecycle::Activating { .. } | VmIdentityLifecycle::Distributed { .. } => {
                 let wire = current.wire_identity();
                 Err(VmIdentityLifecycleError::DistributionIncarnationOwned {
                     current_node: wire.node().clone(),
@@ -2319,16 +2389,23 @@ impl VmIdentityDomain {
         let _transition = self.0.transition.lock().unwrap();
         let current = self.0.lifecycle.load_full();
         let wire = reservation.wire_identity();
-        match current.as_ref() {
-            VmIdentityLifecycle::Activating(owner)
+        let result = match current.as_ref() {
+            VmIdentityLifecycle::Activating { owner, .. }
                 if token.belongs_to(self) && Arc::ptr_eq(owner, &token.owner) =>
             {
-                let lease = reservation.commit().map_err(|collision| {
+                let prepared = self
+                    .prepare_node_entry(wire.atom().clone())
+                    .map_err(|_| VmIdentityLifecycleError::NodeEntryCapacity)?;
+                let collision = reservation.commit().map_err(|collision| {
                     VmIdentityLifecycleError::IdentityCollision {
                         node: collision.node,
                         creation: collision.creation,
                     }
                 })?;
+                let lease = ExternalNodeLease(Arc::new(ExternalNodeLeaseState::Qualified {
+                    collision,
+                    membership: prepared.commit_identity(),
+                }));
                 self.0
                     .lifecycle
                     .store(Arc::new(VmIdentityLifecycle::Distributed {
@@ -2357,8 +2434,8 @@ impl VmIdentityDomain {
                     requested_creation: wire.creation(),
                 })
             }
-            VmIdentityLifecycle::NonDistributed
-            | VmIdentityLifecycle::Activating(_)
+            VmIdentityLifecycle::NonDistributed { .. }
+            | VmIdentityLifecycle::Activating { .. }
             | VmIdentityLifecycle::Distributed { .. } => {
                 let active = current.wire_identity();
                 Err(VmIdentityLifecycleError::DistributionIncarnationOwned {
@@ -2367,7 +2444,11 @@ impl VmIdentityDomain {
                 })
             }
             VmIdentityLifecycle::Terminal { .. } => Err(VmIdentityLifecycleError::Terminal),
-        }
+        };
+        // Keep the old local lease alive until the transition loan is gone.
+        drop(_transition);
+        drop(current);
+        result
     }
 
     /// Reset to the non-distributed identity after complete distribution stop.
@@ -2382,19 +2463,26 @@ impl VmIdentityDomain {
     ) -> Result<(), VmIdentityLifecycleError> {
         let _transition = self.0.transition.lock().unwrap();
         let current = self.0.lifecycle.load_full();
-        match current.as_ref() {
-            VmIdentityLifecycle::Activating(owner)
+        let result = match current.as_ref() {
+            VmIdentityLifecycle::Activating { owner, .. }
             | VmIdentityLifecycle::Distributed { owner, .. }
                 if token.belongs_to(self) && Arc::ptr_eq(owner, &token.owner) =>
             {
+                let membership = Arc::new(
+                    token
+                        .bootstrap
+                        .take()
+                        .expect("the incarnation token reserves stop admission")
+                        .commit_identity(),
+                );
                 self.0
                     .lifecycle
-                    .store(Arc::new(VmIdentityLifecycle::NonDistributed));
+                    .store(Arc::new(VmIdentityLifecycle::NonDistributed { membership }));
                 token.finished = true;
                 Ok(())
             }
-            VmIdentityLifecycle::NonDistributed
-            | VmIdentityLifecycle::Activating(_)
+            VmIdentityLifecycle::NonDistributed { .. }
+            | VmIdentityLifecycle::Activating { .. }
             | VmIdentityLifecycle::Distributed { .. } => {
                 let active = current.wire_identity();
                 Err(VmIdentityLifecycleError::DistributionIncarnationOwned {
@@ -2403,7 +2491,10 @@ impl VmIdentityDomain {
                 })
             }
             VmIdentityLifecycle::Terminal { .. } => Err(VmIdentityLifecycleError::Terminal),
-        }
+        };
+        drop(_transition);
+        drop(current);
+        result
     }
 
     /// Freeze this domain at final VM teardown.
@@ -2417,15 +2508,25 @@ impl VmIdentityDomain {
         if matches!(current.as_ref(), VmIdentityLifecycle::Terminal { .. }) {
             return;
         }
-        let (wire, lease) = match current.as_ref() {
+        let (wire, lease, membership) = match current.as_ref() {
             VmIdentityLifecycle::Distributed { wire, lease, .. } => {
-                (wire.clone(), Some(lease.clone()))
+                (wire.clone(), Some(lease.clone()), None)
             }
-            _ => (current.wire_identity(), None),
+            VmIdentityLifecycle::NonDistributed { membership }
+            | VmIdentityLifecycle::Activating { membership, .. } => {
+                (current.wire_identity(), None, Some(membership.clone()))
+            }
+            VmIdentityLifecycle::Terminal { .. } => {
+                unreachable!("terminal lifecycle returned above")
+            }
         };
         self.0
             .lifecycle
-            .store(Arc::new(VmIdentityLifecycle::Terminal { wire, lease }));
+            .store(Arc::new(VmIdentityLifecycle::Terminal {
+                wire,
+                lease,
+                _membership: membership,
+            }));
     }
 
     #[cfg(test)]
@@ -2466,9 +2567,10 @@ impl VmIdentityDomain {
             VmIdentityLifecycle::Terminal {
                 wire,
                 lease: Some(lease),
+                ..
             } => Some((wire.clone(), lease.clone())),
-            VmIdentityLifecycle::NonDistributed
-            | VmIdentityLifecycle::Activating(_)
+            VmIdentityLifecycle::NonDistributed { .. }
+            | VmIdentityLifecycle::Activating { .. }
             | VmIdentityLifecycle::Terminal { lease: None, .. } => None,
         }
     }
@@ -2482,6 +2584,7 @@ impl VmIdentityDomain {
 pub struct VmIdentityIncarnationToken {
     domain: VmIdentityDomain,
     owner: Arc<VmIdentityIncarnationMarker>,
+    bootstrap: Option<PreparedVmNodeEntry>,
     finished: bool,
 }
 
@@ -2504,13 +2607,15 @@ impl Drop for VmIdentityIncarnationToken {
         }
         let _transition = self.domain.0.transition.lock().unwrap();
         let current = self.domain.0.lifecycle.load_full();
-        if let VmIdentityLifecycle::Activating(owner) = current.as_ref()
+        if let VmIdentityLifecycle::Activating { owner, membership } = current.as_ref()
             && Arc::ptr_eq(owner, &self.owner)
         {
             self.domain
                 .0
                 .lifecycle
-                .store(Arc::new(VmIdentityLifecycle::NonDistributed));
+                .store(Arc::new(VmIdentityLifecycle::NonDistributed {
+                    membership: membership.clone(),
+                }));
         }
     }
 }
@@ -2678,6 +2783,17 @@ mod tests {
 
     fn nonode_atom() -> Atom {
         Atom::known("nonode@nohost")
+    }
+
+    fn node_entry_names(domain: &VmIdentityDomain) -> Vec<Atom> {
+        let mut names = domain
+            .snapshot_node_entries(|_| {})
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.node)
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     fn assert_local_text_ref(
@@ -3134,6 +3250,138 @@ mod tests {
     }
 
     #[test]
+    fn local_node_membership_preserves_abort_and_admission_refusal() {
+        let domain = VmIdentityDomain::new();
+        let bootstrap = nonode_atom();
+        assert_eq!(domain.retained_node_identity_count(&bootstrap), 1);
+        domain.fail_next_node_identity_admission();
+        assert!(matches!(
+            domain.begin_distribution_incarnation(),
+            Err(VmIdentityLifecycleError::NodeEntryCapacity)
+        ));
+        assert_eq!(domain.wire_identity(), non_distributed_wire_identity());
+        assert_eq!(
+            domain.0.node_entries.state.lock().unwrap().prepared_names,
+            0
+        );
+
+        let token = domain.begin_distribution_incarnation().unwrap();
+        assert_eq!(
+            domain.0.node_entries.state.lock().unwrap().prepared_names,
+            1
+        );
+        let named = NodeName::parse("local-admission@identity.test").unwrap();
+        let mut reservation = NodeIdentityReservation::select(named.clone(), 4);
+        domain.fail_next_node_identity_admission();
+        assert_eq!(
+            domain.activate_distribution(&token, &mut reservation),
+            Err(VmIdentityLifecycleError::NodeEntryCapacity)
+        );
+        assert!(matches!(
+            reservation.state,
+            NodeIdentityReservationState::Pending
+        ));
+        assert_eq!(domain.wire_identity(), non_distributed_wire_identity());
+        assert_eq!(domain.retained_node_identity_count(&bootstrap), 1);
+        assert_eq!(domain.retained_node_identity_count(named.as_atom()), 0);
+        assert_eq!(
+            domain.0.node_entries.state.lock().unwrap().prepared_names,
+            1
+        );
+        drop(token);
+        assert_eq!(
+            domain.0.node_entries.state.lock().unwrap().prepared_names,
+            0
+        );
+        assert_eq!(domain.retained_node_identity_count(&bootstrap), 1);
+        assert!(matches!(
+            domain.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::NonDistributed { .. }
+        ));
+
+        let token = domain.begin_distribution_incarnation().unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        domain.finish_distribution_stop(token).unwrap();
+        assert_eq!(
+            domain.0.node_entries.state.lock().unwrap().prepared_names,
+            0
+        );
+        assert_eq!(domain.retained_node_identity_count(&bootstrap), 1);
+    }
+
+    #[test]
+    fn local_node_retirement_reuses_directory_leases_and_reserved_stop_admission() {
+        for retain_bootstrap in [false, true] {
+            let domain = VmIdentityDomain::new();
+            domain.set_node_table_gc_delay(Some(0));
+            let bootstrap = nonode_atom();
+            let bootstrap_ref = retain_bootstrap.then(|| {
+                let canonical = ExternalNodeLease::acquire_atom(bootstrap.clone(), 0);
+                Ref::external_with_lease(
+                    ErlRef::new(bootstrap.clone(), 0, &[1, 2, 3]).unwrap(),
+                    domain.retain_external_lease(&canonical).unwrap(),
+                )
+            });
+            let token = domain.begin_distribution_incarnation().unwrap();
+            let named = NodeName::parse("local-retirement@identity.test").unwrap();
+            let mut reservation = NodeIdentityReservation::select(named.clone(), 4);
+            domain
+                .activate_distribution(&token, &mut reservation)
+                .unwrap();
+            domain.retire_node_entries(8);
+            assert_eq!(
+                domain
+                    .0
+                    .node_entries
+                    .state
+                    .lock()
+                    .unwrap()
+                    .names
+                    .contains_key(&bootstrap),
+                retain_bootstrap,
+                "a reservation alone must not keep the former local node known"
+            );
+            let (wire, lease) = domain.portable_identity().unwrap();
+            let named_ref = Ref::external_with_lease(
+                ErlRef::new(named.as_atom().clone(), wire.creation(), &[4, 5, 6]).unwrap(),
+                lease,
+            );
+            drop(reservation);
+            // Interleaved admissions must preserve the token's original seat.
+            let unrelated = domain
+                .prepare_node_entry(Atom::known("interleaved@identity.test"))
+                .unwrap();
+            drop(unrelated);
+            domain.fail_next_node_identity_admission();
+            domain.finish_distribution_stop(token).unwrap();
+            {
+                let mut state = domain.0.node_entries.state.lock().unwrap();
+                assert!(
+                    state.fail_admission,
+                    "stop consumes reserved storage, without admission"
+                );
+                state.fail_admission = false;
+                assert_eq!(state.prepared_names, 0);
+            }
+            assert_eq!(domain.wire_identity(), non_distributed_wire_identity());
+            domain.retire_node_entries(8);
+            assert_eq!(domain.retained_node_identity_count(named.as_atom()), 1);
+            assert_eq!(
+                domain.retained_node_identity_count(&bootstrap),
+                1 + usize::from(retain_bootstrap)
+            );
+            drop((named_ref, bootstrap_ref));
+            domain.retire_node_entries(8);
+            let entries = domain.snapshot_node_entries(|_| {}).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].node, bootstrap);
+            assert_eq!(domain.retained_node_identity_count(&bootstrap), 1);
+        }
+    }
+
+    #[test]
     fn selection_clamps_small_creations_and_increments_past_live_pairs() {
         let node = NodeName::parse("selection@registry.test").unwrap();
         let _four = ExternalNodeLease::acquire(node.clone(), 4);
@@ -3551,8 +3799,8 @@ mod tests {
             let slot = state.names[&node];
             assert_eq!(state.slots[slot].entry.as_ref().unwrap().identities, 3);
         }
-        assert_eq!(right.0.node_entries.state.lock().unwrap().names.len(), 1);
-        assert!(absent.0.node_entries.state.lock().unwrap().names.is_empty());
+        assert_eq!(right.0.node_entries.state.lock().unwrap().names.len(), 2);
+        assert_eq!(node_entry_names(&absent), vec![nonode_atom()]);
         let probe = Arc::downgrade(&left.0);
         drop(left);
         assert!(
@@ -3672,7 +3920,7 @@ mod tests {
                 state.fail_admission,
                 "qualified cloning does not attempt admission"
             );
-            assert_eq!(state.names.len(), 1);
+            assert_eq!(state.names.len(), 2);
             assert_eq!(
                 state.slots[state.names[&node]]
                     .entry
@@ -3703,9 +3951,10 @@ mod tests {
         let node = Atom::known("pending-directory@identity.test");
         let abandoned = vm.prepare_node_entry(node.clone()).unwrap();
         assert!(
-            vm.snapshot_node_entries(|work| assert_eq!(work, 0))
+            vm.snapshot_node_entries(|work| assert_eq!(work, 1))
                 .unwrap()
-                .is_empty()
+                .iter()
+                .all(|entry| entry.node == nonode_atom())
         );
         assert!(!vm.node_connection_pending(&node));
         drop(abandoned);
@@ -3718,7 +3967,7 @@ mod tests {
         let first = first.commit_pending();
         let second = second.commit_pending();
         assert!(vm.node_connection_pending(&node));
-        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 1);
+        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 2);
         drop(first);
         assert!(
             vm.node_connection_pending(&node),
@@ -3726,9 +3975,9 @@ mod tests {
         );
         drop(second);
         assert!(!vm.node_connection_pending(&node));
-        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 1);
+        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 2);
         drop(carrier);
-        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        assert_eq!(node_entry_names(&vm), vec![nonode_atom()]);
     }
 
     #[test]
@@ -3789,9 +4038,9 @@ mod tests {
         assert_eq!(vm.connected_node_epoch(&node), None);
         assert_eq!(first_epoch, first_epoch.clone());
         let idle = vm.snapshot_node_entries(|_| {}).unwrap();
-        assert_eq!(idle.len(), 1);
-        assert_eq!(idle[0].node, node);
-        assert_eq!(idle[0].connected, None);
+        assert_eq!(idle.len(), 2);
+        let idle_peer = idle.iter().find(|entry| entry.node == node).unwrap();
+        assert_eq!(idle_peer.connected, None);
         let reconnected = vm
             .prepare_node_entry(node.clone())
             .unwrap()
@@ -3811,11 +4060,11 @@ mod tests {
         assert_eq!(vm.connected_node_entry(&node), None);
         assert_eq!(
             vm.snapshot_node_entries(|_| {}).unwrap().len(),
-            1,
-            "a displaced but retained controller still owns its name entry"
+            2,
+            "the current node and a displaced but retained controller still owns its name entry"
         );
         drop(reconnected);
-        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        assert_eq!(node_entry_names(&vm), vec![nonode_atom()]);
     }
 
     #[test]
@@ -3834,25 +4083,25 @@ mod tests {
             vm.snapshot_node_entries(|work| charged.set(work)),
             Err(IdentityClassificationError::NodeEntryCapacity)
         ));
-        assert_eq!(charged.get(), 1);
+        assert_eq!(charged.get(), 2);
         assert_eq!(vm.retained_node_identity_count(&node), 1);
         drop(carrier);
         let directory = &vm.0.node_entries;
         let future = Instant::now() + Duration::from_secs(100_000_001);
         assert_eq!(
             directory
-                .snapshot(|work| assert_eq!(work, 1), future)
+                .snapshot(|work| assert_eq!(work, 2), future)
                 .unwrap()
                 .len(),
-            1
+            2
         );
         let unpublished = vm
             .prepare_node_entry(Atom::known("private-directory@identity.test"))
             .unwrap();
-        assert_eq!(directory.snapshot(|_| {}, future).unwrap().len(), 1);
+        assert_eq!(directory.snapshot(|_| {}, future).unwrap().len(), 2);
         drop(unpublished);
         vm.set_node_table_gc_delay(Some(0));
-        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        assert_eq!(node_entry_names(&vm), vec![nonode_atom()]);
     }
 
     #[test]

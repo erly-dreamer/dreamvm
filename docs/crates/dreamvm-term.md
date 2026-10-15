@@ -974,7 +974,16 @@ a foreign external carrier retains the receiving VM's entry without retaining
 the foreign VM. The directory retires unreferenced names after OTP's deletion
 delay, using generation-stamped slots and a bounded cursor rather than an
 immortal history of node names. The process-wide node/creation registry remains
-solely the collision owner and never supplies a VM's known-node inventory.
+solely the collision owner and never supplies a VM's known-node inventory. Local
+lifecycle snapshots retain the same directory membership as external carriers.
+Naming releases the bootstrap entry, and stopping releases the former named
+entry into the existing idle deletion policy. A coordinator token reserves
+bootstrap re-admission before activation; stop consumes that original
+reservation without allocation. Abort preserves the original membership.
+Preparation refusal leaves the current wire identity and membership unchanged.
+Old lifecycle leases retire after the transition guard is released. Immediate
+known-node visibility is qualified against OTP; this does not claim identical
+node-table collection timing.
 Destination term-plan preparation qualifies external refs, ports, pids, and
 magic-reference identities before writing a candidate. A local fun retains its
 normalized Internal init-process creator. ETF validates and discards the
