@@ -59,3 +59,12 @@ Measured source: `7e819422cda0633ddcf35dfcb74f9a5fee0eaf88`; tree `427c021b4d8c1
 At that source the candidate passed 103 node-substrate tests, one doctest, all-target Clippy and normal owning lib/bin Clippy, plus all 24 full fixed-input smokes and six allocation profiles. Earlier default-arm qualification passed 94 tests, one doctest and all-target Clippy. Seven real public SDK blocking-context guard laws passed separately with the original parking mechanism. These source-specific checks are not a claim that the later selector-deletion commit has already passed production qualification.
 
 Full raw timing/build/quiet/source/tool/input/semantic bindings: `/home/dhedlund/dream-slot-1-disk/perf/node-substrate-blocking-ingress-yield-retry-2026-10-15-7e819422c`. Allocation traces and reports: `/home/dhedlund/dream-slot-1-disk/perf/node-substrate-blocking-ingress-yield-retry-alloc-2026-10-15-7e819422c`. No executable, source archive or Git bundle is stored in this repository.
+
+Canonical qualification separately passed all 103 owning tests, one doctest,
+all-target Clippy and seven actual SDK blocking-context guards. A fresh normal
+release build passed all twelve full fixed-input replays. Its source, profiles,
+dependencies and semantic receipts remain in
+`/home/dhedlund/dream-slot-1-disk/perf/node-substrate-blocking-ingress-selected-2026-10-15`;
+the selected ELF SHA256 is
+`42467df92b996c180b93c398e8791a40a920b1cd1f9eb719749e4a4c5e59a217`.
+Those replays qualify the selected implementation without adding a new timing claim.
