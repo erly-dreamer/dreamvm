@@ -4401,7 +4401,13 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn has_online_queued(&self, online_count: usize) -> bool {
-        self.home < online_count && self.has_queued()
+        // Physical queue depth includes bodies waiting for a binding handoff.
+        // Availability must agree with the actual dequeue predicate.
+        self.home < online_count
+            && self.has_queued()
+            && [QueueLane::Max, QueueLane::High, QueueLane::Normal]
+                .into_iter()
+                .any(|lane| self.first_queued_in_lane(lane).is_some())
     }
 
     #[cfg(feature = "beam")]
@@ -13335,6 +13341,7 @@ mod tests {
                 lease.finish_parked();
             }
             assert!(fixture.store.dequeue().unwrap().is_none());
+            assert!(!fixture.store.has_online_queued(1));
         }
     }
 

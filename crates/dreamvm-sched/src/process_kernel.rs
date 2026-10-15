@@ -40146,10 +40146,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ));
                 }
                 let nomination = if moving {
-                    let admitted = self
-                        .migration_home
-                        .as_mut()
-                        .is_some_and(|owner| owner.binding_nominations.try_reserve(1).is_ok());
+                    // The prepared flag stays local to this synchronous
+                    // owner invocation. The exclusive borrow prevents another
+                    // append before commit. Materialization refusal drops the
+                    // flag, and a retry reserves afresh.
+                    let admitted = match self.migration_home.as_mut() {
+                        Some(owner) => owner.binding_nominations.try_reserve(1).is_ok(),
+                        None => false,
+                    };
                     if !admitted {
                         return Ok((
                             ResidentStatelessBifStagedTerminal::Exception {

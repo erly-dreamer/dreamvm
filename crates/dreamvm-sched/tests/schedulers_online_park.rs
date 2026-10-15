@@ -564,10 +564,13 @@ fn closing_binding_nomination_releases_the_next_original_caller() {
             for scheduler in &mut schedulers {
                 if let RunResult::Exited(pid, reason, value) = scheduler.run_one() {
                     if pid == departing {
-                        assert!(matches!(
-                            reason,
-                            dreamvm_sched::SchedulerExitReason::Abnormal(_)
-                        ));
+                        let dreamvm_sched::SchedulerExitReason::Abnormal(reason) = reason else {
+                            panic!("the original nomination must retain its kill terminal")
+                        };
+                        assert_eq!(
+                            reason.as_portable_atom().map(|atom| atom.as_str()),
+                            Some("killed")
+                        );
                     } else if pid == following {
                         assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
                         assert_eq!(
