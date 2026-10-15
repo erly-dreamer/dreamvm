@@ -41,9 +41,13 @@ reply timeout, late-reply refusal and cancellation.
 Linked application-authored Rust functions and normal/dirty Rustler callbacks
 execute through selected provider and module-load owners. Existing consumers
 cover wrapper activation, exceptions, resource identity, generation changes,
-VM isolation, GC and original-home terminals. Reuse their exact roots, resident
-leases, detached values and ordinary dispatch for process-aware nested
-callbacks, reusable external process scopes and remaining release evidence.
+VM isolation, GC and original-home terminals. Process-aware callbacks now
+select an owned same-pid MFA child and resume a one-shot Rust continuation
+after restoring the caller. Parked frames retain complete roots and executing
+code generations; close retires captures without invoking the continuation.
+Reuse their exact roots, resident leases, detached values and ordinary dispatch
+for reusable external process scopes, broader nested contracts and remaining
+release evidence.
 Do not restart these boundaries as inactive packages.
 
 A receive endpoint owns requests and independent results, not mutable process

@@ -51,8 +51,11 @@ removed.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through selected provider and exact-generation module-load owners.
-Process-aware callback reentry, reusable external scopes, broad generated
-execution and integrated release qualification remain unfinished. Existing
+Process-aware callbacks select an owned MFA child and restore the original
+caller before their one-shot Rust continuation. Roots, executing generations
+and independent cancellation retirement share the established handoff.
+Reusable external scopes, broader nested contracts, broad generated execution
+and integrated release qualification remain unfinished. Existing
 bounded mailbox detachment, parent roots and terminal owners are the basis for
 those consumers. The [interop plan](rust-beam-process-convergence.md) owns the
 remaining boundaries; [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
@@ -131,7 +134,8 @@ receive engine which the next same-pid package must replace.
 
 Use the available application-authored Rust callback registration alongside
 this consumer and replace the built-in helper with a linked application
-function. General process-aware callback reentry still needs its own handoff.
+function. The process-aware owned-MFA callback uses the same handoff and a
+one-shot Rust continuation; broader reentry remains a consumer of that owner.
 The [interop plan](rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs)
 and [Rustler plan](rustler-compatibility.md) own module activation, callback
 custody, and source compatibility. This linked Rust path does not depend on

@@ -41,8 +41,11 @@ then its existing monitored request path. Its borrowed input and infinity
 contracts remain; sends share that name resolver before their existing
 committed message-publication transaction.
 
-Extend the existing handoff to process-aware nested callbacks and reusable
-external process scopes. Qualify supported homes together with actual hosted
+Process-aware callbacks select an owned same-pid MFA call through the existing
+handoff. The restored caller supplies the result to a one-shot Rust continuation;
+parked roots and executing generations survive the child. Extend that boundary
+through reusable external process scopes and remaining nested contracts.
+Qualify supported homes together with actual hosted
 supervision, process-local state and resource terminals. Broader native
 execution consumes the same handoff. Integrated release qualification and
 attributed cost removal continue together.

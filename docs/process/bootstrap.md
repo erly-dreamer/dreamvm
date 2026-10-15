@@ -44,11 +44,14 @@ resolver before their committed send transaction.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.
-Process-aware callback reentry, reusable external process scopes, broader
-native/lifecycle qualification, integrated release checks, and original
+Process-aware callbacks can select an owned same-pid MFA call and finish in a
+one-shot Rust continuation after the caller is restored. Parked caller frames
+retain roots and executing code generations; cancellation and close retire
+user-owned outcomes outside the heap lease. Reusable external process scopes,
+broader native/lifecycle qualification, integrated release checks, and original
 benchmark recovery remain unfinished. Bounded integer native execution and
-spike improvements do not close those boundaries. The old owning-value
-backend is removed.
+spike improvements do not close those boundaries. The old owning-value backend
+is removed.
 
 Native application uses a real embedded tail-call support module for owned
 funs and unresolved MFAs. Minimal application-only runtimes need
