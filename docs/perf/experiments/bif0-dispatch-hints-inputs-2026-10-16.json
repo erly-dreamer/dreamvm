@@ -15,7 +15,7 @@
     {"id":"no-bif0-one","case":"no_bif0","owners":1,"population":0,"strip_hints":false,"total":262144,"unit":"control_rounds"},
     {"id":"self-four","case":"self","owners":4,"population":0,"strip_hints":false,"total":262144,"unit":"bif0_calls"},
     {"id":"node-four","case":"node","owners":4,"population":0,"strip_hints":false,"total":262144,"unit":"bif0_calls"},
-    {"id":"alternating-four","case":"alternating","owners":4,"population":0,"strip_hints":false,"total":262144,"unit":"bif0_calls"},
+    {"id":"alternating-four","case":"alternating","owners":4,"population":0,"strip_hints":false,"total":262144,"unit":"bif0_calls","reduced_total":8},
     {"id":"no-bif0-four","case":"no_bif0","owners":4,"population":0,"strip_hints":false,"total":262144,"unit":"control_rounds"},
     {"id":"self-populated-one","case":"self","owners":1,"population":4096,"strip_hints":false,"total":262144,"unit":"bif0_calls"},
     {"id":"node-populated-one","case":"node","owners":1,"population":4096,"strip_hints":false,"total":262144,"unit":"bif0_calls"},
