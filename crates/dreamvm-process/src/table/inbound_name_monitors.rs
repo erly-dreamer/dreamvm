@@ -125,4 +125,60 @@ impl InboundDistNameMonitors {
         self.forward.clear();
         self.by_target.clear();
     }
+
+    #[cfg(test)]
+    pub(super) fn assert_consistent(&self) {
+        let mut expected: HashMap<Pid, HashSet<BindingKey>> = HashMap::new();
+        for (key, target) in &self.forward {
+            expected.entry(target.clone()).or_default().insert(key.clone());
+        }
+        assert_eq!(self.by_target, expected);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::VmIdentityDomain;
+
+    #[test]
+    fn target_cohorts_preserve_transport_keys_full_pid_identity_and_overwrites() {
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let first = domain.mint_pid(8, 0).unwrap();
+        let second = domain.mint_pid(9, 0).unwrap();
+        let foreign_first = foreign.mint_pid(8, 0).unwrap();
+        let wire = erly_symbols::Atom::known("wire@other");
+        let reference = DreamRef::external(erly_symbols::Ref::new(wire.clone(), 1, &[73]).unwrap());
+        let other_ref = DreamRef::external(erly_symbols::Ref::new(wire, 1, &[74]).unwrap());
+        let peer_a = NodeName::parse("peer_a@host").unwrap();
+        let peer_b = NodeName::parse("peer_b@host").unwrap();
+        let key_a = (peer_a.clone(), reference.clone());
+        let key_b = (peer_b, reference);
+        let key_foreign = (peer_a, other_ref);
+        let mut index = InboundDistNameMonitors::new();
+        index.try_insert_fresh(key_a.clone(), first.clone()).unwrap();
+        index.try_insert_fresh(key_b.clone(), second.clone()).unwrap();
+        index.insert(key_foreign.clone(), foreign_first.clone());
+        assert_eq!(index.try_insert_fresh(key_a.clone(), second.clone()),
+            Err(PreparedDistNameMonitorBindFailure::Occupied));
+        index.assert_consistent();
+        assert_eq!(index.insert(key_a.clone(), first.clone()), Some(first.clone()));
+        index.assert_consistent();
+        assert_eq!(index.insert(key_a.clone(), second.clone()), Some(first.clone()));
+        index.assert_consistent();
+        index.remove_target(&first);
+        assert_eq!(index.get(&key_a), Some(&second));
+        assert_eq!(index.get(&key_foreign), Some(&foreign_first));
+        index.remove_target(&foreign_first);
+        assert_eq!(index.get(&key_foreign), None);
+        assert_eq!(index.get(&key_b), Some(&second));
+        index.assert_consistent();
+        index.remove_target(&second);
+        assert!(index.forward.is_empty());
+        index.assert_consistent();
+        index.insert(key_a, first);
+        index.clear();
+        index.assert_consistent();
+    }
 }

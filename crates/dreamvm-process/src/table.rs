@@ -18882,6 +18882,80 @@ mod selected_tests {
     }
 
     #[test]
+    fn name_monitor_binding_retains_original_transport_peer_and_registered_target() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let first = table.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut table);
+        let second = table.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut table);
+        let name = AtomIndex::pack(Atom::known("inbound_original_target"), 0, 0);
+        table.register_name(name.clone(), first.clone()).unwrap();
+        let peer_a = NodeName::parse("peer_a@host").unwrap();
+        let peer_b = NodeName::parse("peer_b@host").unwrap();
+        let reference = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[74]).unwrap());
+        let other_ref = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[75]).unwrap());
+        let prepared = table.prepare_inbound_dist_name_monitor_bind(
+            peer_a.clone(), reference.clone(), first.clone(),
+        ).unwrap();
+        assert!(Arc::ptr_eq(&prepared.registry, &table.inbound_dist_name_monitors));
+        table.commit_inbound_dist_name_monitor_bind(prepared);
+        table.bind_inbound_dist_name_monitor(peer_b.clone(), reference.clone(), second.clone());
+        assert!(table.unregister_name(&name));
+        table.register_name(name, second.clone()).unwrap();
+        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &reference), Some(first.clone()));
+        assert!(!table.commit_inbound_dist_name_demonitor(&peer_a, &reference, &second));
+        assert!(table.commit_inbound_dist_name_demonitor(&peer_a, &reference, &first));
+        let pending = table.take_pending_dist_name_monitor_binds();
+        assert_eq!(pending.len(), 1, "stale pending bind is filtered by its exact original key and target");
+        assert_eq!(pending[0].peer_node, peer_b);
+        assert_eq!(pending[0].ref_, reference);
+        assert_eq!(pending[0].target, second);
+
+        table.bind_inbound_dist_name_monitor(peer_a.clone(), reference.clone(), first.clone());
+        table.remember_inbound_dist_name_monitor(peer_a.clone(), other_ref.clone(), second.clone());
+        let expected: Vec<_> = {
+            let index = table.inbound_dist_name_monitors.read().unwrap();
+            index.keys().filter(|(peer, _)| peer == &peer_a)
+                .map(|key| (key.1.clone(), index.get(key).unwrap().clone())).collect()
+        };
+        assert_eq!(table.cancel_inbound_dist_name_monitors_for_peer(&peer_a), expected,
+            "peer cleanup preserves the original forward-key snapshot order");
+        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &reference), None);
+        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &other_ref), None);
+        assert_eq!(table.inbound_dist_name_monitor_target(&peer_b, &reference), Some(second));
+        assert!(table.take_pending_dist_name_monitor_binds().is_empty());
+        #[cfg(feature = "inbound-name-monitor-index")]
+        table.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+        table.clear_pending_distribution_incarnation();
+        assert_eq!(table.inbound_dist_name_monitor_target(&peer_b, &reference), None);
+        #[cfg(feature = "inbound-name-monitor-index")]
+        table.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+    }
+
+    #[test]
+    fn name_monitor_rollback_preserves_original_same_target_predicate_after_clear() {
+        for same_target in [false, true] {
+            let mut state = process_state();
+            let first = state.identity_domain().mint_pid(81, 0).unwrap();
+            let replacement = if same_target { first.clone() }
+                else { state.identity_domain().mint_pid(82, 0).unwrap() };
+            let peer = NodeName::parse("transport@host").unwrap();
+            let reference = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[76]).unwrap());
+            let prepared = state.prepare_inbound_dist_name_monitor_bind(
+                peer.clone(), reference.clone(), first,
+            ).unwrap();
+            state.clear_pending_distribution_incarnation();
+            state.bind_inbound_dist_name_monitor(peer.clone(), reference.clone(), replacement.clone());
+            drop(prepared);
+            let expected = (!same_target).then_some(replacement);
+            assert_eq!(state.inbound_dist_name_monitor_target(&peer, &reference), expected,
+                "rollback is key plus target equality, not a new generation contract");
+            let pending = state.take_pending_dist_name_monitor_binds();
+            assert_eq!(pending.len(), usize::from(!same_target));
+            #[cfg(feature = "inbound-name-monitor-index")]
+            state.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+        }
+    }
+
+    #[test]
     fn remote_server_down_reserves_then_commits_exact_channel() {
         let mut state = process_state();
         let alias = state
