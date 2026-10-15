@@ -3,6 +3,9 @@
   "full_total": 1024,
   "reduced_total": 4,
   "phase_seconds": {"ready":600,"prepare":600,"work":180,"teardown":600},
+  "outer_timeout_seconds": 2100,
+  "outer_timeout_signal": "TERM",
+  "outer_kill_after_seconds": 10,
   "rows": [
     {"label":"exit-empty-1","work":"exit","retained":0,"prefill":0,"target_keys":0,"homes":1},
     {"label":"exit-empty-4","work":"exit","retained":0,"prefill":0,"target_keys":0,"homes":4},

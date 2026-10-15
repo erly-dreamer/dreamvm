@@ -64,7 +64,18 @@ fn pin(cpu: usize) {
     assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), set);
 }
 
+fn physically_present(scheduler: &crate::Scheduler, pid: &DreamPid) -> bool {
+    let mut present = false;
+    // Unlike live-only getters, the original complete Store census includes
+    // retained closing bodies, even after directory withdrawal.
+    scheduler.kernel.residents.visit_residents(|process| {
+        present |= process.pid == *pid;
+    });
+    present
+}
+
 fn assert_retired(scheduler: &crate::Scheduler, pid: &DreamPid) {
+    assert!(!physically_present(scheduler, pid));
     assert!(!scheduler.kernel.contains_resident(pid));
     assert!(!scheduler.kernel.state().live_set_handle().contains(pid));
     assert!(!scheduler.kernel.resident_has_pending_owner_exit(pid));
@@ -92,7 +103,7 @@ fn retire_helper(scheduler: &mut crate::Scheduler, pid: &DreamPid) {
     assert_retired(scheduler, pid);
 }
 
-enum Command { Prepare(Instant), Run(Instant, Arc<Vec<Binding>>), Clear(Instant), Retire(Instant), Stop }
+enum Command { Prepare(Instant), Run(Instant, Arc<Vec<Binding>>), BeginTeardown(Instant), Clear, Retire, Stop }
 enum Report {
     Ready(usize), Prepared(usize, Vec<Binding>, usize, u128),
     Done(usize, Vec<(u32, u32)>, usize, u64, usize), Cleared, Retired(usize), Failed(usize),
@@ -199,13 +210,16 @@ fn worker(
         assert!(matches!(value, erly_etf::Term::SmallInteger(0))
             || matches!(value, erly_etf::Term::Integer(ref n) if i64::from(*n) == 0));
         // A value alone cannot certify original physical close/retry cleanup.
-        while scheduler.kernel.contains_resident(&pid)
+        while physically_present(&scheduler, &pid)
             || scheduler.kernel.pending_owner_exit_retry_len() != 0
             || scheduler.kernel.pending_resident_service_len() != 0
             || scheduler.kernel.pending_resident_action_len() != 0 {
             assert!(Instant::now() < deadline, "physical close deadline");
-            let step = scheduler.run_one();
-            assert!(!matches!(step, crate::RunResult::Exception(..)), "{step:?}");
+            match scheduler.run_one() {
+                crate::RunResult::Drained => {},
+                crate::RunResult::ResidentActionWait(blocked) => assert_eq!(blocked, pid),
+                other => panic!("unexpected post-result service outcome: {other:?}"),
+            }
         }
         assert_retired(&scheduler, &pid);
         assert!(scheduler.kernel.state().whereis_name(&name).is_none());
@@ -219,22 +233,28 @@ fn worker(
     numbers.sort_unstable();
     reports.send(Report::Done(owner, numbers, removed_keys,
         scheduler.logical_slot_clock.wrapping_sub(slots_before), background.len())).unwrap();
+    // Targets run a scalar, non-spawning function and bindings contain only
+    // constructed metadata (no actual monitor fanout). No other home needs
+    // this owner's service to finish; wait under the original work deadline.
+    let Command::BeginTeardown(teardown) = receive(&commands, deadline) else { panic!("teardown phase") };
     loop {
-        match receive(&commands, Instant::now() + TEARDOWN) {
-            Command::Clear(deadline) => {
+        match receive(&commands, teardown) {
+            Command::Clear => {
                 assert_eq!(owner, 0);
-                assert!(Instant::now() < deadline);
+                assert!(Instant::now() < teardown);
                 scheduler.kernel.state_mut().clear_pending_distribution_incarnation();
                 for binding in all_retained.iter() { binding.assert_absent(&scheduler); }
                 reports.send(Report::Cleared).unwrap();
             }
-            Command::Retire(deadline) => {
+            Command::Retire => {
                 for binding in all_retained.iter() { binding.assert_absent(&scheduler); }
+                let helpers: Vec<_> = background.iter().map(|(_, pid)| pid.clone()).collect();
                 for (name, pid) in background.drain(..) {
-                    assert!(Instant::now() < deadline, "background retirement deadline");
+                    assert!(Instant::now() < teardown, "background retirement deadline");
                     retire_helper(&mut scheduler, &pid);
                     assert!(scheduler.kernel.state().whereis_name(&name).is_none());
                 }
+                for pid in &helpers { assert_retired(&scheduler, pid); }
                 assert_quiescent(&mut scheduler);
                 reports.send(Report::Retired(owner)).unwrap();
             }
@@ -353,9 +373,10 @@ pub(crate) fn run_from_env() {
         let expected_keys = match input.work { Work::Exit => input.target_keys, Work::Demonitor => 1, Work::Peer => 2 } * total;
         assert_eq!(key_total, expected_keys);
         let teardown = Instant::now() + TEARDOWN;
-        commands[0].send(Command::Clear(teardown)).unwrap();
+        for command in &commands { command.send(Command::BeginTeardown(teardown)).unwrap(); }
+        commands[0].send(Command::Clear).unwrap();
         assert!(matches!(report(&events, teardown), Report::Cleared));
-        for command in &commands { command.send(Command::Retire(teardown)).unwrap(); }
+        for command in &commands { command.send(Command::Retire).unwrap(); }
         seen.fill(false);
         for _ in 0..homes {
             let Report::Retired(owner) = report(&events, teardown) else { panic!("retirement receipt") };

@@ -2,7 +2,8 @@
 
 `selected_owner_exit` runs the committed `jit_tailchain:run(0)` BEAM function
 in real Scheduler owners. Every original target reaches natural selected exit.
-The driver verifies the zero result, physical Store and LiveSet absence, retired
+The driver verifies the zero result, complete original Store census (including
+closing bodies) and LiveSet absence, retired
 registered name, no owner-exit/service/action retry, no remaining BEAM tasks,
 and exact absence of its inbound name bindings before reusing key slots.
 
@@ -24,7 +25,9 @@ Input environment is `DREAM_NAME_EXIT_WORK` (`exit`, `demonitor`, `peer`),
 `DREAM_NAME_EXIT_CPUS`. CPUs must be distinct, currently allowed Linux CPUs.
 Ready, preparation, work, and teardown each use one parent absolute deadline;
 budgets are respectively 600, 600, 180, and 600 seconds. No timeout or population
-calibration is performed by the driver.
+calibration is performed by the driver. The declared outer bound is 2100
+seconds, covering all four budgets (1980 seconds) plus assembly and drop margin.
+Both peers use the same outer TERM timeout and ten-second KILL grace.
 
 One actual SchedulerSet shares the original VM, environment, PID directory,
 LiveSet, and production inbound registry. Each scheduler claims and drops its
@@ -62,6 +65,18 @@ absence. Background halt is teardown, separate from selected natural target
 exit. No scheduler drops while another home still writes or checks bindings.
 Failure reports and dropped command senders release waiting peers; bounded
 parent receives do not multiply deadlines by the number of workers.
+After Done, each worker waits for the common teardown deadline under the
+original work deadline. Clear, Retire and Stop all reuse that one teardown
+deadline, without resetting it between commands. Work targets neither spawn
+nor block and constructed name-binding metadata generates no actual monitor
+fanout; completing another home therefore requires no service from a waiting
+worker. Complete physical census checks cover each work target and the entire
+original helper cohort after teardown.
+After `run_entry` returns, bounded physical-close service accepts only `Drained`
+or `ResidentActionWait` for that same target. A second completion, abnormal
+exit, exception, halt, node termination, capacity/profile/trace wait, unrelated
+resident wait or other bytecode progress fails the control. Background taskless
+residents perform no unrelated terminal work.
 
 Whole-command CPU, instructions, cycles and RSS include module activation,
 resident/name/binding admission, validation, sparse cancellation, execution,
