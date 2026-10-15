@@ -555,6 +555,10 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static ETS_MATCH_BINDINGS_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_match_bindings_test.beam");
 
+// Repeated real match bindings with retained graph/mailbox and GC controls.
+static ETS_BINDING_SCOPE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_binding_scope_probe.beam");
+
 // ---------------------------------------------------------------------------
 // Magic-reference conformance (ADR 0013, section 3)
 // Exercises is_reference/1 on the unnamed-table tid and on a compiled
@@ -2430,6 +2434,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // ETS basic round trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         "ets_match_bindings_test" => ETS_MATCH_BINDINGS_TEST_BEAM,
+        "ets_binding_scope_probe" => ETS_BINDING_SCOPE_PROBE_BEAM,
         // Magic-reference conformance (ADR 0013, section 3).
         "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
         "resource_reference_test" => RESOURCE_REFERENCE_TEST_BEAM,
@@ -3053,6 +3058,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "error_handler_flag",
         "erts_internal_integer_oracle",
         "ets_basic_test",
+        "ets_binding_scope_probe",
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",

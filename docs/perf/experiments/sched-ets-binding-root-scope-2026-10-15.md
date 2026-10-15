@@ -52,9 +52,10 @@ Use one/four real sibling or explicitly independent VM controls; state that
 topology accurately. Source ownership removal does not establish application
 throughput, retained-memory equality or whole-runtime recovery.
 
-No formatter, build, test, fixture generation or measurement has run for this
-source checkpoint. The root agent owns those execution leases and coordinates
-the adjacent HostOp sender-scope change before integration.
+Scheduler formatting, qualification tests, Clippy, release builds and
+measurement remain pending. Only the focused fixture checks below have run.
+The root agent owns execution leases and coordinates the adjacent HostOp
+sender-scope change before integration.
 
 ## Prepared complete-entry workload
 
@@ -88,3 +89,21 @@ compound matches set match_binding_next in advance_ets_match_candidate, whose
 FoldCallback stage selects ExtractMatchBinding; source publication then precedes
 finish_ets_match_binding and result planning. Untimed focused tests must preserve
 this full semantic chain as well as the scope guards.
+
+## Focused fixture qualification
+
+The new source was compiled with pinned OTP 29.0.5 using erlc +deterministic and
+the canonical scrubbed environment. The canonical provenance refresh added only
+its source hash; unrelated scheduler/logging provenance header/time rewrites
+were restored. The focused verify-fixtures-deep ets_binding_scope_probe check
+byte-matches the generated fixture. The registered source, bytes and provenance
+travel together.
+
+A small pinned OTP oracle passed one-row, sixteen-row retained, collecting and
+sixty-four-row inputs, checking exact {Rounds, Rows, Retained} returns, plus the
+recursion control. Disassembly confirms the real ets:match/2 call. Loading uses
+code:load_abs after OTP boot: placing the complete fixture directory first on
+OTP's startup path would shadow kernel modules with unrelated fixtures. The
+initial incorrect path invocation and corrected passing oracle are both retained
+under the slot target's tmp/f274 log directory with tool versions and commands.
+These are fixture checks, not scheduler correctness or performance evidence.
