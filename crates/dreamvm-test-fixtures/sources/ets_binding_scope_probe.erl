@@ -54,8 +54,8 @@ control(N) when is_integer(N), N >= 0 -> control(N, 0).
 control(0, Count) -> Count;
 control(N, Count) -> control(N - 1, Count + 1).
 
-%% A real fold callback retains its original caller Task while the nested
-%% match publishes binding nodes. The callback's own table is independent.
+%% A real fold callback retains its original fold holder in the interpreter
+%% bank while the nested match publishes nodes from an independent table.
 callback() ->
     Table = ets:new(binding_callback, [ordered_set]),
     true = ets:insert(Table, {trigger, retained}),
