@@ -804,16 +804,27 @@ impl ResidentExecution {
                             let mut current = &**caller;
                             let mut kind = crate::spawn_child::ChildExecutionKind::BeamIntent;
                             loop {
-                                match current.process_apply_parent.as_ref().map(|parent| &parent[0].home) {
+                                match current
+                                    .process_apply_parent
+                                    .as_ref()
+                                    .map(|parent| &parent[0].home)
+                                {
                                     Some(crate::task::ProcessApplyHome::Rust { home, .. }) => {
-                                        break Some(crate::spawn_child::ChildExecutionKind::RustHost(home.key()));
+                                        break Some(
+                                            crate::spawn_child::ChildExecutionKind::RustHost(
+                                                home.key(),
+                                            ),
+                                        );
                                     }
                                     Some(crate::task::ProcessApplyHome::Fiber { boot, .. }) => {
                                         // A Rust home beyond the fiber still takes precedence.
                                         kind = crate::spawn_child::ChildExecutionKind::BeamFiber;
                                         current = boot;
                                     }
-                                    Some(crate::task::ProcessApplyHome::Callback { caller, .. }) => current = caller,
+                                    Some(crate::task::ProcessApplyHome::Callback {
+                                        caller,
+                                        ..
+                                    }) => current = caller,
                                     None => break Some(kind),
                                 }
                             }
@@ -12695,7 +12706,13 @@ impl ResidentBodyOwnerTransfer {
 ))]
 pub(crate) mod relationship_trace_perf;
 
-#[cfg(all(feature = "beam", any(test, all(feature = "callback-ancestry-bench", target_os = "linux", not(loom)))))]
+#[cfg(all(
+    feature = "beam",
+    any(
+        test,
+        all(feature = "callback-ancestry-bench", target_os = "linux", not(loom))
+    )
+))]
 pub(crate) mod callback_ancestry_perf;
 
 #[cfg(test)]
