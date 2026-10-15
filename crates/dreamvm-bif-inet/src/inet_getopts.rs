@@ -295,7 +295,7 @@ impl Snapshot {
         }
     }
     fn from_socket(socket: &crate::resource::SocketState) -> Self {
-        let inner = socket.clone_inner();
+        let inner = socket.inner();
         let mut soft = socket.soft_opts();
         soft.send_timeout_ms = socket.send_timeout_ms();
         soft.send_timeout_close = socket.send_timeout_close_word();
@@ -322,7 +322,7 @@ impl Snapshot {
         })
     }
     fn from_datagram(socket: &crate::udp::UdpSocketState) -> Self {
-        let inner = socket.clone_inner();
+        let inner = socket.inner();
         let mut soft = socket.soft_opts();
         soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
         let active = socket
@@ -793,7 +793,7 @@ fn read_raw(
         socket
             .with_value(|socket| {
                 crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.clone_inner().socket_fd,
+                    &*socket.inner().socket_fd,
                     level,
                     name,
                     bytes,
@@ -809,7 +809,7 @@ fn read_raw(
         socket
             .with_value(|socket| {
                 crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.clone_inner().sock_handle,
+                    &*socket.inner().sock_handle,
                     level,
                     name,
                     bytes,
@@ -840,7 +840,7 @@ fn read_classic_raw(
         ClassicResource::Connected(socket) => socket
             .with_value(|socket| {
                 crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.clone_inner().socket_fd,
+                    &*socket.inner().socket_fd,
                     level,
                     name,
                     bytes,
@@ -854,7 +854,7 @@ fn read_classic_raw(
         ClassicResource::Datagram(socket) => socket
             .with_value(|socket| {
                 crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.clone_inner().sock_handle,
+                    &*socket.inner().sock_handle,
                     level,
                     name,
                     bytes,
@@ -1410,12 +1410,12 @@ fn classic_pktoptions(
     use crate::resource::Endpoint;
     let endpoint = match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
-            .with_value(|state| state.clone_inner().local_addr.clone())
+            .with_value(|state| state.inner().local_addr.clone())
             .ok()
             .flatten(),
         ClassicResource::Listener(listener) => listener.with_value(|state| state.local_addr()).ok(),
         ClassicResource::Datagram(socket) => socket
-            .with_value(|state| state.clone_inner().observed_local_endpoint())
+            .with_value(|state| state.inner().observed_local_endpoint())
             .ok()
             .flatten(),
     }

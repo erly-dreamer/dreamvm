@@ -4498,7 +4498,7 @@ fn tcp_setopt_from_original(
         SelectedInetSetOpt::Kernel(kernel, soft) => {
             if let Some(socket) = socket {
                 let fd = socket
-                    .with_value(|state| state.clone_inner().socket_fd.clone())
+                    .with_value(|state| state.inner().socket_fd.clone())
                     .map_err(|_| atom_einval())?;
                 let applied = kernel.apply(fd.as_ref());
                 if applied.is_err() && kernel.propagates_setopt_error() {

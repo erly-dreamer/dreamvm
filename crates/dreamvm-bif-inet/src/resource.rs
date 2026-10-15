@@ -2243,6 +2243,11 @@ impl SocketState {
         self.update_soft_opts(|so| *so = opts);
     }
 
+    /// Borrow the handles for synchronous observations inside the resource loan.
+    pub(crate) fn inner(&self) -> &SocketInner {
+        &self.inner
+    }
+
     /// Clone the inner socket handles so the caller can drive async operations
     /// outside a `Resource::with_value` closure boundary. The clone shares the
     /// same underlying halves (clones the inner `Arc`s).

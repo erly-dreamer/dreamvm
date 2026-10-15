@@ -531,7 +531,7 @@ impl SctpType {
 pub(crate) fn lookup_sctp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
     let res = crate::udp::lookup_udp_pub(rref)?;
     let is_sctp = res
-        .with_value(|us| matches!(&*us.clone_inner().sock_handle, DatagramSocket::Sctp(_)))
+        .with_value(|us| matches!(&*us.inner().sock_handle, DatagramSocket::Sctp(_)))
         .unwrap_or(false);
     is_sctp.then_some(res)
 }
@@ -544,7 +544,7 @@ pub(crate) fn is_live_sctp_socket(rref: &dreamvm_term::ResourceRef) -> bool {
 
 /// The `AsyncFd`-wrapped descriptor behind a live SCTP socket.
 fn descriptor(res: &Resource<UdpSocketState>) -> Option<Arc<DatagramSocket>> {
-    res.with_value(|us| us.clone_inner().sock_handle).ok()
+    res.with_value(|us| us.inner().sock_handle.clone()).ok()
 }
 
 /// Run `f` against the live descriptor behind an SCTP socket reference.
@@ -3195,7 +3195,7 @@ pub fn bif_sctp_send_4_selected<'call>(
     let Some(socket) = lookup_sctp(&resource) else {
         return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
     };
-    let handle = match socket.with_value(|state| state.clone_inner().sock_handle) {
+    let handle = match socket.with_value(|state| state.inner().sock_handle.clone()) {
         Ok(handle) => handle,
         Err(_) => {
             return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));

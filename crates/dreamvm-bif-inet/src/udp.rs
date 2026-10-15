@@ -732,6 +732,11 @@ impl UdpSocketState {
             .store(opts.header, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Borrow the handles for synchronous observations inside the resource loan.
+    pub(crate) fn inner(&self) -> &UdpInner {
+        &self.inner
+    }
+
     pub(crate) fn clone_inner(&self) -> UdpInner {
         self.inner.clone()
     }

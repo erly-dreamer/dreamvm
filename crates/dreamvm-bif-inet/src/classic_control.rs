@@ -72,13 +72,13 @@ fn stats(resource: &ResourceRef, data: &[u8]) -> Result<Vec<u8>, ClassicControlF
     reply.try_reserve_exact(size).map_err(|_| Error::Storage)?;
     let values = if let Some(socket) = crate::tcp::lookup_socket(resource) {
         socket
-            .with_value(|state| state.clone_inner().stats.snapshot())
+            .with_value(|state| state.inner().stats.snapshot())
             .ok()
     } else if crate::tcp::lookup_listener(resource).is_some() {
         Some([0; 10])
     } else if let Some(socket) = crate::udp::lookup_udp(resource) {
         socket
-            .with_value(|state| state.clone_inner().stats.snapshot())
+            .with_value(|state| state.inner().stats.snapshot())
             .ok()
     } else {
         None
@@ -114,7 +114,7 @@ fn name(resource: &ResourceRef, peer: bool) -> Result<Vec<u8>, ClassicControlFai
     let endpoint = if let Some(socket) = crate::tcp::lookup_socket(resource) {
         socket
             .with_value(|state| {
-                let inner = state.clone_inner();
+                let inner = state.inner();
                 if peer {
                     inner.peer_addr.clone()
                 } else {

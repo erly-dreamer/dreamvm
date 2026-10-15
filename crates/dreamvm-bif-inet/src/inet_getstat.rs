@@ -263,7 +263,7 @@ impl YieldingBifContinuation for Query {
                 let values = if let Some(socket) = crate::tcp::lookup_socket(&resource) {
                     socket
                         .with_value(|socket| {
-                            let inner = socket.clone_inner();
+                            let inner = socket.inner();
                             inner.stats.snapshot()
                         })
                         .map_err(|_| YieldingResumeFailure::BackendInvariant)?
@@ -272,7 +272,7 @@ impl YieldingBifContinuation for Query {
                 } else if let Some(socket) = crate::udp::lookup_udp(&resource) {
                     // packet_inet_output never enqueues into the driver output queue.
                     socket
-                        .with_value(|socket| socket.clone_inner().stats.snapshot())
+                        .with_value(|socket| socket.inner().stats.snapshot())
                         .map_err(|_| YieldingResumeFailure::BackendInvariant)?
                 } else {
                     return self.error(context, "einval", work);

@@ -327,7 +327,7 @@ impl ClassicPortResource {
         }
         let stats = match &self.resource {
             ClassicResource::Connected(resource) => resource
-                .with_value(|state| state.clone_inner().stats.clone())
+                .with_value(|state| state.inner().stats.clone())
                 .ok(),
             ClassicResource::Listener(_) | ClassicResource::Datagram(_) => None,
         };
@@ -402,7 +402,7 @@ impl ClassicPortResource {
                         state.owner(),
                         "tcp_inet",
                         state.classic_activity(),
-                        state.clone_inner().stats.pending_output_bytes(),
+                        state.inner().stats.pending_output_bytes(),
                     )
                 })
                 .ok()
@@ -652,7 +652,7 @@ impl ClassicPortResource {
             ClassicResource::Connected(resource) => resource
                 .with_value(|state| {
                     if state
-                        .clone_inner()
+                        .inner()
                         .closed
                         .load(std::sync::atomic::Ordering::SeqCst)
                     {
@@ -664,7 +664,7 @@ impl ClassicPortResource {
                 .ok(),
             ClassicResource::Datagram(resource) => resource
                 .with_value(|state| {
-                    if state.clone_inner().is_closed() {
+                    if state.inner().is_closed() {
                         0
                     } else {
                         1
