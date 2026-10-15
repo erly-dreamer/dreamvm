@@ -7435,11 +7435,41 @@ impl ResidentStore {
         &mut self,
         address: ResidentAddress,
     ) -> Result<RunLease<'_>, ResidentSeatError> {
+        #[cfg(feature = "relationship-trace-read")]
         self.prevalidate_lease(address)?;
+        #[cfg(not(feature = "relationship-trace-read"))]
+        {
+            self.require_home()?;
+            if self.recovery.is_some() {
+                return Err(ResidentSeatError::RecoveryPending);
+            }
+            self.prevalidate_address(address)?;
+            let origin = match self.arena[address.slot.index()].membership {
+                Membership::Parked => LeaseOrigin::Parked,
+                Membership::Queued(gap) => LeaseOrigin::Queued(gap),
+                Membership::Migrating { .. } => {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                Membership::Leased { .. }
+                | Membership::Closing { .. }
+                | Membership::Vacant { .. }
+                | Membership::RecoveryPending { .. } => {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+            };
+            self.next_lease_generation
+                .0
+                .checked_add(1)
+                .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
+            if let LeaseOrigin::Queued(gap) = origin {
+                self.prevalidate_gap(address.slot, gap)?;
+            }
+        }
         Ok(self.lease_prevalidated(address))
     }
 
     /// Qualify an ordinary lease without withdrawing its resident body.
+    #[cfg(any(test, feature = "relationship-trace-read"))]
     fn prevalidate_lease(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
