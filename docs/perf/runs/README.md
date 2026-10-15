@@ -24,6 +24,8 @@ in [`../experiments/`](../experiments/README.md).
 
 - [Rust and mixed populations complete 100K, 2026-10-15](native-owner-service-integrated-population-2026-10-15.md)
 
+- [Scheduler finalizer pending guard qualification, 2026-10-15](sched-resource-finalizer-gate-2026-10-15.md)
+
 - [Native owner service completes 10K, 2026-10-15](native-owner-service-population-2026-10-15.md)
 
 - [Retained native gen_server activation rejected, 2026-10-15](native-retained-gen-server-2026-10-15.md)
