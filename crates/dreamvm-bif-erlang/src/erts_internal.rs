@@ -1071,13 +1071,14 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
     }
 }
 
-/// `erts_internal:beamfile_module_md5(Binary) -> binary()`.
+/// `erts_internal:beamfile_module_md5(Binary) -> binary() | undefined`.
 ///
-/// Returns the 16-byte MD5 of the module chunk of a .beam binary, as used by
-/// `code:module_md5/1`. Returns `undefined` if the binary is not a valid
-/// .beam file.
+/// Returns the 16-byte executable module digest after structural validation.
+/// Code instructions and compile metadata ETF are admitted at later loading
+/// phases. Raw gzip bytes return `undefined`; the real `code:module_md5/1`
+/// wrapper handles decompression. Nonbinary arguments raise `badarg`.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1139` NIF stub.
+/// OTP source: `erts/emulator/beam/beam_bif_load.c::erts_internal_beamfile_module_md5_1`.
 
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",

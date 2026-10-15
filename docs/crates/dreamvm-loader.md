@@ -278,5 +278,5 @@ are not decoded as ETF at this earlier admission phase.
 
 This entry accepts raw IFF bytes. The real `code:module_md5/1` wrapper owns
 whole-file decompression; `erts_internal:beamfile_module_md5/1` returns
-`undefined` for compressed bytes. Raw chunk extraction retains its separate
-IFF-only contract and does not acquire executable structural requirements.
+`undefined` for compressed bytes. Raw chunk extraction does not use this
+structural-query entry point; its existing behavior is unchanged.

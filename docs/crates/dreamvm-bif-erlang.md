@@ -2748,9 +2748,11 @@ caller destination. Following `erl_map.c::map_to_tuple_keys_1`, larger maps
 raise `badarg` and nonmaps raise `{badmap, Value}`. A real BEAM differential
 covers sorted mixed keys, the empty map, and both error cases.
 Selected `erts_internal:beamfile_module_md5/1` borrows one binary view into
-checked host storage, parses the same BEAM chunk set as the loader, and returns
-the module digest or `undefined` for malformed bytes. Its raw callback is
-retired. Selected `erts_internal:beamfile_chunk/2` reads the four-byte
+checked host storage and uses the loader's executable structural-query entry.
+It validates selected index tables, Code headers and optional structural/debug
+records without decoding Code instructions or compile metadata ETF. Raw gzip
+bytes return `undefined`; the real `code:module_md5/1` wrapper owns decompression.
+Malformed structure returns `undefined`. Its raw callback is retired. Selected `erts_internal:beamfile_chunk/2` reads the four-byte
 chunk name as an Erlang string, following OTP's `read_iff_list`, and
 returns a checked binary slice of a nonempty chunk or `undefined` when it is
 absent, empty, or the BEAM bytes are malformed. Its raw callback is

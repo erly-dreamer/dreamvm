@@ -48,6 +48,8 @@
 //!
 //! - [`parse_beam`] decodes an in-memory byte slice.
 //! - [`load_beam`] reads a file from disk, then delegates to [`parse_beam`].
+//! - [`beamfile_module_md5`] validates raw executable structure for a digest
+//!   query, without admitting instructions or interpreting compile metadata.
 //! - [`ModuleRepr`] owns the decoded module tables, function bodies, and
 //!   identity digests.
 //! - [`LoadedModuleInfo`] is the small projection code ownership retains after
