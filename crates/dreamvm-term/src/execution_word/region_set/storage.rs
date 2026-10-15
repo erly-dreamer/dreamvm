@@ -3500,15 +3500,28 @@ impl ResidentBinaryMatchSource<'_> {
         // original arbitrary-width and endian conversion below.
         let small_bits = u64::from((super::super::SMALL_MAX as u64).ilog2() + 1);
         if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
-            let mut magnitude = 0_u64;
-            let mut remaining = bit_len;
-            let mut cursor = self.bit_position;
-            while remaining != 0 {
-                let width = remaining.min(8);
-                magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
-                cursor += width;
-                remaining -= width;
-            }
+            let absolute = self
+                .backing_bit_start()
+                .checked_add(self.bit_position)
+                .expect("validated resident binary offsets remain representable");
+            let magnitude = if absolute.is_multiple_of(8) && bit_len.is_multiple_of(8) {
+                let start = usize::try_from(absolute / 8).expect("binary limit fits usize");
+                let len = usize::try_from(bit_len / 8).expect("small field fits usize");
+                self.bytes()[start..start + len]
+                    .iter()
+                    .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte))
+            } else {
+                let mut magnitude = 0_u64;
+                let mut remaining = bit_len;
+                let mut cursor = self.bit_position;
+                while remaining != 0 {
+                    let width = remaining.min(8);
+                    magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
+                    cursor += width;
+                    remaining -= width;
+                }
+                magnitude
+            };
             self.bit_position += bit_len;
             return Some(PreparedResidentBinaryMatchValue::Small(magnitude as i64));
         }
@@ -67098,40 +67111,63 @@ mod tests {
             bit_position: 3,
             bit_end: 72,
         };
-        for bits in [0, 1, 7, 8, 32, 60] {
-            let mut source = make_source();
-            let expected = source.unsigned_at(3, bits, ResidentBinaryMatchFlags::default());
-            let Some(PreparedResidentBinaryMatchValue::Small(value)) =
-                source.get_integer(bits, ResidentBinaryMatchFlags::default())
-            else {
-                panic!("guaranteed fitting unsigned field must retain a scalar");
-            };
-            assert_eq!(NumBigInt::from(value), expected);
-            assert_eq!(source.bit_position(), 3 + bits);
+        for position in [0, 3, 8] {
+            for bits in [0, 1, 7, 8, 16, 24, 32, 40, 48, 56, 60] {
+                let mut source = make_source();
+                assert!(source.set_bit_position(position));
+                let expected =
+                    source.unsigned_at(position, bits, ResidentBinaryMatchFlags::default());
+                let Some(PreparedResidentBinaryMatchValue::Small(value)) =
+                    source.get_integer(bits, ResidentBinaryMatchFlags::default())
+                else {
+                    panic!("guaranteed fitting unsigned field must retain a scalar");
+                };
+                assert_eq!(NumBigInt::from(value), expected);
+                assert_eq!(source.bit_position(), position + bits);
+            }
         }
-        for (bits, flags) in [
-            (61, ResidentBinaryMatchFlags::default()),
-            (
-                32,
-                ResidentBinaryMatchFlags {
-                    signed: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                32,
-                ResidentBinaryMatchFlags {
-                    little: true,
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let mut source = make_source();
-            assert!(matches!(
-                source.get_integer(bits, flags),
-                Some(PreparedResidentBinaryMatchValue::Integer(_))
-            ));
-            assert_eq!(source.bit_position(), 3 + bits);
+        for position in [0, 3, 8] {
+            for (bits, flags) in [
+                (61, ResidentBinaryMatchFlags::default()),
+                (
+                    32,
+                    ResidentBinaryMatchFlags {
+                        signed: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    32,
+                    ResidentBinaryMatchFlags {
+                        little: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    32,
+                    ResidentBinaryMatchFlags {
+                        native: true,
+                        signed: true,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let mut source = make_source();
+                assert!(source.set_bit_position(position));
+                let magnitude = source.unsigned_at(position, bits, flags);
+                let expected = if flags.signed && magnitude.bit(bits - 1) {
+                    magnitude - (NumBigInt::from(1_u8) << usize::try_from(bits).unwrap())
+                } else {
+                    magnitude
+                };
+                let Some(PreparedResidentBinaryMatchValue::Integer(value)) =
+                    source.get_integer(bits, flags)
+                else {
+                    panic!("non-scalar field must retain the arbitrary-width conversion");
+                };
+                assert_eq!(value, expected);
+                assert_eq!(source.bit_position(), position + bits);
+            }
         }
         let mut source = make_source();
         assert!(

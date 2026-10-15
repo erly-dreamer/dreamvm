@@ -3217,6 +3217,30 @@ mod tests {
         assert_eq!(run_value_atom(&result), Some("pass"));
     }
 
+    #[test]
+    fn binary_parser_field_walk_matches_pinned_otp() {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("subsys_binparse"))
+            .expect("retained parser fixture");
+        let result = vm
+            .run_scheduled_etf(
+                "subsys_binparse",
+                "run",
+                &[TestEtfTerm::Integer(1024), TestEtfTerm::Integer(2)],
+            )
+            .expect("complete field walk, matches and split");
+        // Pinned OTP returns this exact checksum and separator accounting.
+        assert_eq!(
+            run_value_etf(result),
+            TestEtfTerm::Tuple(
+                [1024, 2139128064, 4, 5, 1020]
+                    .into_iter()
+                    .map(TestEtfTerm::Integer)
+                    .collect(),
+            ),
+        );
+    }
+
     // -----------------------------------------------------------------------
     // OTP gen_server behavior end to end
     //

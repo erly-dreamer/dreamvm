@@ -53,6 +53,11 @@ original bit loops; ownership, output padding and semantic charges stay fixed.
 Owned builder prefixes use the byte writer only when the complete append fits
 existing capacity, preserving general builder growth and refusal behavior.
 
+Unsigned small integer extraction reads an aligned whole-byte field from
+one source slice. Partial-byte and unaligned fields retain the stream reader;
+signed, little-endian and wider values retain arbitrary-width conversion.
+Cursor publication remains after successful extraction.
+
 Direct binary byte lending uses the lease descriptor already validated with
 its window under the same immutable source borrow. Slot, generation, record,
 backing and extent checks precede lending; the descriptor does not escape the
