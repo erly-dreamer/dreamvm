@@ -26465,7 +26465,10 @@ impl<'owner> LiveB5Source<'owner> {
         index: usize,
         header: super::super::ObjectHeader,
     ) -> Result<
-        (ValidatedBinaryWindow, Option<&ResidentBinaryLeaseDescriptor>),
+        (
+            ValidatedBinaryWindow,
+            Option<&ResidentBinaryLeaseDescriptor>,
+        ),
         B5RelocationRejection,
     > {
         let kind = header.kind();
