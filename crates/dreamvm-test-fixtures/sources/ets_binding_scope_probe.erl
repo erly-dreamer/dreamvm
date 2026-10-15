@@ -1,7 +1,7 @@
 %% Real ETS match-binding publication with retained process state.
 %% No timing assertions live in the fixture: every result is checked in BEAM.
 -module(ets_binding_scope_probe).
--export([run/4, control/1]).
+-export([run/4, callback/0, control/1]).
 
 run(Rounds, Rows, Retained, Collect)
   when is_integer(Rounds), Rounds > 0,
@@ -53,3 +53,15 @@ drain(N, Count) ->
 control(N) when is_integer(N), N >= 0 -> control(N, 0).
 control(0, Count) -> Count;
 control(N, Count) -> control(N - 1, Count + 1).
+
+%% A real fold callback retains its original caller Task while the nested
+%% match publishes binding nodes. The callback's own table is independent.
+callback() ->
+    Table = ets:new(binding_callback, [ordered_set]),
+    true = ets:insert(Table, {trigger, retained}),
+    1 = ets:foldl(fun(_, Count) ->
+                         {17, 16, 64} = run(17, 16, 64, true),
+                         Count + 1
+                 end, 0, Table),
+    true = ets:delete(Table),
+    callback_ok.
