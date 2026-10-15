@@ -435,3 +435,16 @@ pub fn selected_owner_exit_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::inbound_name_perf::run_from_env();
 }
+
+/// Run the private real-BEAM sequence admission comparison.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated result and retirement laws.
+#[cfg(all(feature = "lists-seq-admission-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn lists_seq_admission_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("sequence timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::lists_seq_admission_perf::run_from_env();
+}

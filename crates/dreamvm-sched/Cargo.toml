@@ -70,6 +70,8 @@ native-caller-reverse = ["beam"]
 process-info-selected-fields = ["beam"]
 # Private ordinary-library real-BEAM process-info consumer.
 process-info-snapshot-bench = ["beam"]
+# Private real-BEAM lists:seq admission consumer; no decision forwarding.
+lists-seq-admission-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
@@ -362,4 +364,9 @@ harness = false
 [[bench]]
 name = "selected_owner_exit"
 required-features = ["selected-owner-exit-bench"]
+harness = false
+
+[[bench]]
+name = "lists_seq_admission"
+required-features = ["lists-seq-admission-bench"]
 harness = false

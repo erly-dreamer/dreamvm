@@ -18259,6 +18259,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     continuation.as_mut(),
                     &mut destination,
                 )
+            } else if subtract_root_tests::targets_subtract(&destination) {
+                subtract_root_tests::resume_observing_roots(
+                    continuation.as_mut(),
+                    &mut destination,
+                )
             } else {
                 let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
                 let step = continuation.resume(&mut context);
@@ -59293,9 +59298,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         source: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
-        self.task
+        let result = self.task
             .interp
-            .pop_resident_yielding_list_root(self.heap_scope, source)
+            .pop_resident_yielding_list_root(self.heap_scope, source);
+        #[cfg(all(test, feature = "beam"))]
+        subtract_root_tests::observe_pop(self, source, &result);
+        result
     }
 
     fn tuple_arity(
@@ -59328,7 +59336,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         root: dreamvm_error::YieldingRootId,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        self.task.interp.release_resident_yielding_root(root)
+        #[cfg(all(test, feature = "beam"))]
+        let before = subtract_root_tests::before_release(self, root);
+        let result = self.task.interp.release_resident_yielding_root(root);
+        #[cfg(all(test, feature = "beam"))]
+        subtract_root_tests::observe_release(self, root, before, &result);
+        result
     }
 
     fn roots_equal(
@@ -60566,6 +60579,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         local_roots: &[dreamvm_error::YieldingRootId],
         target: dreamvm_error::YieldingBuildTarget,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam"))]
+        subtract_root_tests::before_plan(self, local_roots, target);
         #[cfg(test)]
         if yielding_plan_refusal::refuse_one_plan() {
             return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
@@ -112162,3 +112177,16 @@ pub(crate) mod ets_slot_rank_perf;
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/ets_slot_rank_tests.rs"]
 mod ets_slot_rank_tests;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/subtract_root_tests.rs"]
+mod subtract_root_tests;
+
+#[cfg(all(
+    feature = "lists-seq-admission-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_lists_seq_admission_perf.rs"]
+pub(crate) mod lists_seq_admission_perf;
