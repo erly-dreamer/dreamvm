@@ -120,6 +120,9 @@ impl SelectedTraceSessionRetirementReservation {
         assert!(retirements.reserved > 0);
         assert!(retirements.pending.len() < retirements.pending.capacity());
         retirements.pending.push(id);
+        #[cfg(feature = "perf-trace-retirement-empty")]
+        vm.selected_trace_session_retirement_pending
+            .store(true, Ordering::Release);
         retirements.reserved -= 1;
         self.queued.store(true, Ordering::Release);
         drop(retirements);
@@ -525,6 +528,9 @@ pub struct VmRegistries {
     /// trace registry lock from a term destructor. Admission reserves one
     /// queue cell per armed handle before publishing the session.
     selected_trace_session_retirements: std::sync::Mutex<SelectedTraceSessionRetirements>,
+    // Derived from the original queue under its lock, never a retirement owner.
+    #[cfg(feature = "perf-trace-retirement-empty")]
+    selected_trace_session_retirement_pending: AtomicBool,
 
     selected_trace_session_retirement_wakers: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     /// The EPMD-assigned node creation counter.
@@ -1071,11 +1077,24 @@ impl VmRegistries {
     /// Pop one final-handle retirement. The caller drops this queue lock
     /// before acquiring the trace registry write lock.
     pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
-        self.selected_trace_session_retirements
+        #[cfg(feature = "perf-trace-retirement-empty")]
+        if !self
+            .selected_trace_session_retirement_pending
+            .load(Ordering::Acquire)
+        {
+            // A racing enqueue publishes under the queue lock before waking
+            // every scheduler, including one that observes this earlier empty cut.
+            return None;
+        }
+        let mut retirements = self
+            .selected_trace_session_retirements
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .pop()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = retirements.pending.pop();
+        #[cfg(feature = "perf-trace-retirement-empty")]
+        self.selected_trace_session_retirement_pending
+            .store(!retirements.pending.is_empty(), Ordering::Release);
+        id
     }
 
     /// Whether a later bounded scheduler pass still owes finalizer cleanup.
@@ -1476,6 +1495,8 @@ impl VmRegistries {
                     selected_trace_session_retirements: std::sync::Mutex::new(
                         SelectedTraceSessionRetirements::default(),
                     ),
+                    #[cfg(feature = "perf-trace-retirement-empty")]
+                    selected_trace_session_retirement_pending: AtomicBool::new(false),
 
                     selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
                     node_creation: std::sync::atomic::AtomicU32::new(0),
@@ -1694,6 +1715,146 @@ pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_retirement_reservations_preserve_wakes_and_bounded_drain() {
+        let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&wakes);
+        vm.register_selected_trace_session_retirement_waker(Arc::new(move || {
+            observed.fetch_add(1, Ordering::Release);
+        }))
+        .unwrap();
+        drop(vm.reserve_selected_trace_session_retirement().unwrap());
+        assert!(!vm.has_pending_selected_trace_session_retirement());
+        assert_eq!(
+            vm.selected_trace_session_retirements
+                .lock()
+                .unwrap()
+                .reserved,
+            0
+        );
+
+        let reservations = (1..=65)
+            .map(|id| (id, vm.reserve_selected_trace_session_retirement().unwrap()))
+            .collect::<Vec<_>>();
+        let capacity = vm
+            .selected_trace_session_retirements
+            .lock()
+            .unwrap()
+            .pending
+            .capacity();
+        for (id, reservation) in reservations {
+            reservation.enqueue(id);
+        }
+        assert_eq!(wakes.load(Ordering::Acquire), 65);
+        assert_eq!(
+            vm.selected_trace_session_retirements
+                .lock()
+                .unwrap()
+                .pending
+                .capacity(),
+            capacity
+        );
+        assert_eq!(
+            crate::trace::drain_selected_trace_session_retirements_on(&vm, 64),
+            64
+        );
+        assert!(vm.has_pending_selected_trace_session_retirement());
+        assert_eq!(
+            crate::trace::drain_selected_trace_session_retirements_on(&vm, 64),
+            1
+        );
+        assert!(!vm.has_pending_selected_trace_session_retirement());
+        assert_eq!(vm.pop_selected_trace_session_retirement(), None);
+        assert_eq!(
+            vm.selected_trace_session_retirements
+                .lock()
+                .unwrap()
+                .reserved,
+            0
+        );
+    }
+
+    #[test]
+    fn trace_retirement_racing_producers_and_consumers_preserve_each_id() {
+        let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&wakes);
+        vm.register_selected_trace_session_retirement_waker(Arc::new(move || {
+            observed.fetch_add(1, Ordering::Release);
+        }))
+        .unwrap();
+        let producers = (0..2)
+            .map(|producer| {
+                (1..=48)
+                    .map(|id| {
+                        (
+                            producer * 48 + id,
+                            vm.reserve_selected_trace_session_retirement().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let done = AtomicBool::new(false);
+        let mut retired = std::thread::scope(|scope| {
+            let consumers = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        let mut retired = Vec::new();
+                        loop {
+                            if let Some(id) = vm.pop_selected_trace_session_retirement() {
+                                retired.push(id);
+                            } else if done.load(Ordering::Acquire)
+                                && !vm.has_pending_selected_trace_session_retirement()
+                            {
+                                return retired;
+                            } else {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "published finalizer lost progress"
+                                );
+                                std::thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let producers = producers
+                .into_iter()
+                .map(|reservations| {
+                    scope.spawn(move || {
+                        for (id, reservation) in reservations {
+                            reservation.enqueue(id);
+                            std::thread::yield_now();
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            for producer in producers {
+                producer.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            consumers
+                .into_iter()
+                .flat_map(|consumer| consumer.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        retired.sort_unstable();
+        assert_eq!(retired, (1..=96).collect::<Vec<_>>());
+        assert_eq!(wakes.load(Ordering::Acquire), 96);
+        assert!(!vm.has_pending_selected_trace_session_retirement());
+        assert_eq!(
+            vm.selected_trace_session_retirements
+                .lock()
+                .unwrap()
+                .reserved,
+            0
+        );
+    }
 
     #[test]
     fn unique_integer_source_is_per_vm_and_never_wraps() {

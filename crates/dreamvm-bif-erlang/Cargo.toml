@@ -9,6 +9,9 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
+# Private matched experiment for the existing final-handle retirement queue.
+perf-trace-retirement-empty = []
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [
