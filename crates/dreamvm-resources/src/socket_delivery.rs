@@ -1558,7 +1558,7 @@ impl SocketDeliveryRegistry {
         Ok(SocketOwnerTransferPause {
             registry: Arc::clone(registry),
             id,
-            socket: socket.clone(),
+            socket,
             old_owner: old_owner.clone(),
             prior_active,
         })

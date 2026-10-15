@@ -350,8 +350,8 @@ impl NativeResourceDomain {
         self: &Arc<Self>,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) {
-        let recovery: Arc<dyn dreamvm_term::MagicReferenceRecovery> = self.clone();
-        identity_domain.bind_magic_reference_recovery(Arc::downgrade(&recovery));
+        let recovery = Arc::downgrade(self);
+        identity_domain.bind_magic_reference_recovery(recovery);
     }
 
     pub(crate) fn save_magic_reference(

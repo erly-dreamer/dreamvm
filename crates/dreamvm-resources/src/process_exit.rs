@@ -31,10 +31,10 @@ pub fn register<T>(cleanup: &Arc<T>)
 where
     T: ProcessExitCleanup,
 {
-    let erased: Arc<dyn ProcessExitCleanup> = cleanup.clone();
+    let erased = Arc::downgrade(cleanup);
     let mut registered = registry().lock().unwrap_or_else(|error| error.into_inner());
     registered.retain(|entry| entry.strong_count() != 0);
-    registered.push(Arc::downgrade(&erased));
+    registered.push(erased);
 }
 
 /// Run every cleanup target that is still owned elsewhere.
