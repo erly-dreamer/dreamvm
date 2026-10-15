@@ -3649,10 +3649,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.native_local_call.pending_external.is_some() {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
-            let mut attachment = match self.process.native_local_call.external_spare.take() {
-                Some(attachment) => attachment,
-                None => NativeExternalCallerAttachmentBox::try_new(None)?,
-            };
+            // A scalar invocation's spare can retain its executable-return
+            // hook. Scoped coordinates own no executable across this call, so
+            // preadmit their rootless frame without consuming that other hook.
+            let mut attachment = NativeExternalCallerAttachmentBox::try_new(None)?;
             attachment.successor = Some(InstructionSource {
                 function: source.function,
                 offset: InstructionOffset::new(success_ip),

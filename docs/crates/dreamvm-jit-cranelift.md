@@ -2287,8 +2287,25 @@ persistent key during a native quantum.
 Original pending output and caught framework panic travel in the existing
 native outcome until owner restoration. Scoped continuation retirement and
 displaced-output retirement then use the original incident consumer. The
-direct owning-crate feature remains default off. Scheduled generated execution
-and measured performance require qualification before product activation.
+direct owning-crate feature remains default off. The real gen_server consumer
+runs its callback through original send, selective receive, suspended wait,
+heap collection, linked Rustler call, dictionary update and reply publication.
+Independent interpreter and pinned OTP controls preserve the same result.
+The source-bound operation counters check original message removal and call
+debits; real resource final-owner retirement and external and max-heap kills
+exercise terminal paths. The max-heap policy is installed after the observed
+receive suspension so the unchanged logical limit applies to the intended
+collection rather than an earlier argument-import collection.
+
+Pre-existing call tracing conservatively excludes native entry. Trace
+installation and identical-byte reload after observed native receive suspension
+invalidate native continuation admission; the original interpreter completes
+the callback suffix. The trace consumer checks exact linked-call and return
+events, with no native return or native suffix call debit. A scoped external
+caller frame preadmits its own rootless attachment and never consumes a scalar
+spare carrying an executable retirement hook. Further admission-fault and
+resource-bound qualification and measured complete-consumer performance remain
+required before product activation.
 
 ### Scoped product admission identity
 

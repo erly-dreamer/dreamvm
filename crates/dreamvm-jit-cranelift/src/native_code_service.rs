@@ -4803,7 +4803,22 @@ mod tests {
             BeamSourceIdentity::RawBeam(source) => source,
             _ => panic!("real source"),
         };
-        for native in [false, true] {
+        for (native, function_name) in [
+            (false, "load_and_run"),
+            (true, "load_and_run"),
+            (false, "load_and_run_traced"),
+            (true, "load_and_run_traced"),
+            (false, "load_and_run_trace_takeover"),
+            (true, "load_and_run_trace_takeover"),
+            (false, "load_and_run_resource"),
+            (true, "load_and_run_resource"),
+            (false, "load_and_run_killed"),
+            (true, "load_and_run_killed"),
+            (false, "load_and_run_limited"),
+            (true, "load_and_run_limited"),
+            (false, "load_and_run_reloaded"),
+            (true, "load_and_run_reloaded"),
+        ] {
             let expected = dreamvm_native_code::RuntimeIdentity {
                 otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
                 runtime_profile: "minimal".to_owned(),
@@ -4855,12 +4870,13 @@ mod tests {
             let activated = scheduler
                 .activate_portable_module(Arc::clone(&module))
                 .expect("actual callback module");
-            let function = scheduler.atom_table().intern("load_and_run").unwrap();
+            let function = scheduler.atom_table().intern(function_name).unwrap();
             execution_word_invocation::observation::begin_term(source, entry, 3);
             crate::execution_word_lowering::term_invocation::test_observation::begin();
+            let limited = function_name == "load_and_run_limited";
             let payload = erly_etf::Term::Tuple(vec![
                 erly_etf::Term::List {
-                    elements: (0..4096)
+                    elements: (0..if limited { 64 } else { 4096 })
                         .map(|value| match u8::try_from(value) {
                             Ok(byte) => erly_etf::Term::SmallInteger(byte),
                             Err(_) => erly_etf::Term::Integer(value),
@@ -4868,58 +4884,96 @@ mod tests {
                         .collect(),
                     tail: Box::new(erly_etf::Term::Nil),
                 },
-                erly_etf::Term::Binary(vec![0x5a; 192]),
+                erly_etf::Term::Binary(vec![0x5a; if limited { 400000 } else { 192 }]),
             ]);
-            let invocation = scheduler
-                .prepare_selected_direct_entry(
-                    function,
-                    &[
-                        erly_etf::Term::Binary(
-                            include_bytes!(
-                                "../../dreamvm-test-fixtures/fixtures/linked_rustler_probe.beam"
-                            )
+            let reloaded = function_name == "load_and_run_reloaded";
+            let trace_takeover = function_name == "load_and_run_trace_takeover";
+            let mut arguments = vec![
+                erly_etf::Term::Binary(
+                    include_bytes!(
+                        "../../dreamvm-test-fixtures/fixtures/linked_rustler_probe.beam"
+                    )
+                    .to_vec(),
+                ),
+                payload.clone(),
+            ];
+            if reloaded {
+                arguments.insert(
+                    1,
+                    erly_etf::Term::Binary(
+                        dreamvm_test_fixtures::fixture_bytes("native_gen_server_transaction")
                             .to_vec(),
-                        ),
-                        payload.clone(),
-                    ],
-                )
+                    ),
+                );
+            }
+            let invocation = scheduler
+                .prepare_selected_direct_entry(function, &arguments)
                 .expect("actual original argument import");
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, invocation)
                 .expect("actual original entry");
-            let result = scheduler
-                .run_entry(&pid)
-                .expect("complete original request/reply");
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(result).unwrap(),
+            let result = scheduler.run_entry(&pid).unwrap_or_else(|error| {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+                    let (_, _, reason, stack) = exception.into_parts();
+                    panic!(
+                        "{function_name}, native={native}: {:?}, {:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stack)
+                    );
+                }
+                panic!("{function_name}, native={native}: {error:?}")
+            });
+            let externally_killed = function_name == "load_and_run_killed";
+            let killed = externally_killed || limited;
+            let expected = if killed {
+                erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("killed")), payload])
+            } else {
                 erly_etf::Term::Tuple(vec![
                     erly_etf::Term::SmallInteger(0),
                     erly_etf::Term::SmallInteger(1),
                     payload,
                 ])
-            );
+            };
+            assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), expected);
             let calls = execution_word_invocation::observation::snapshot();
             let effects =
                 crate::execution_word_lowering::term_invocation::test_observation::snapshot();
-            if !native {
-                assert_eq!(calls.term_calls, 0, "independent interpreter control");
+            if !native || function_name == "load_and_run_traced" {
+                // Canonical call tracing deliberately excludes native entry.
+                // The real fixture checks both call and return events before
+                // its ordinary interpreter suffix can complete.
+                assert_eq!(calls.term_calls, 0, "{function_name}: interpreter route");
                 continue;
             }
             assert!(
                 calls.term_calls > 0,
-                "actual callback enters native: {calls:?}"
+                "{function_name}: actual callback enters native: {calls:?}"
             );
             assert_eq!(
-                calls.term_returns, 1,
-                "actual callback suffix returns from native: {calls:?}"
+                calls.term_returns,
+                u64::from(!killed && !reloaded && !trace_takeover),
+                "only the returning callback suffix returns from native: {calls:?}"
             );
             assert_eq!(
                 effects.call_ext_completed + effects.call_ext_handoffs,
-                3,
+                if externally_killed || reloaded || trace_takeover {
+                    0
+                } else if limited {
+                    2
+                } else {
+                    4
+                },
                 "each original returning call executes once: {effects:?}"
             );
             assert_eq!(
-                effects.call_ext_opcode_debits, 3,
+                effects.call_ext_opcode_debits,
+                if externally_killed || reloaded || trace_takeover {
+                    0
+                } else if limited {
+                    2
+                } else {
+                    4
+                },
                 "one original debit per returning call: {effects:?}"
             );
             assert_eq!(effects.sends, 2, "both original native sends: {effects:?}");
@@ -4928,7 +4982,12 @@ mod tests {
                 "original native receive suspends: {effects:?}"
             );
             assert_eq!(
-                effects.removed_messages, 2,
+                effects.removed_messages,
+                if externally_killed || reloaded || trace_takeover {
+                    1
+                } else {
+                    2
+                },
                 "each selected mailbox message commits once: {effects:?}"
             );
         }
