@@ -458,3 +458,99 @@ discovery removal separate so its independently avoidable work can be fixed.
 The indexed-baseline executable SHA-256 is `7d1c34dca5a714031f1714e6ab2689ce80f7e81e4b4163b41e5290160d96e05c`.
 
 The indexed-candidate executable SHA-256 is `110ca22c812be23833fefb66f5257e8af8de6a8b4eb5b2022020e5edc5d42cb9`.
+
+## Unconditional keyed lookup for alias reply-demonitor preparation
+
+**Idea:** Replace `prepare_selected_reply_demonitor`'s value iterator search
+for a matching reference and `ReplyDemonitor` mode with
+`alias_monitors_out.get_key_value(alias).filter(...)`. The accessor constructs
+the existing VM-qualified key and returns the retained reference wrapper and
+value. The paired `monitors_out` lookup and all local/sibling/remote preparation,
+publication, refusal and owner retirement remain unchanged. No new storage,
+cache or allocation path is added for a local alias.
+
+**Verdict:** reject this unconditional replacement. Empty cases cost about
+28% more CPU, singleton misses/non-replies 37–48% more, and first-entry hits
+16–18% more. Populated misses, non-replies and later hits improve substantially.
+F0189 remains open: the measured first-entry penalty supplies a concrete lead
+for preserving a first-entry check before keyed fallback. This does not reject
+all keyed variants or use a fixed minimum-gain requirement.
+
+**Evidence:** Measured 2026-10-15 on Intel Core Ultra 9 285HX/Linux against the
+current scheduler after the integration rebase and borrowed-identity work.
+Both peers build the same committed source with `cargo bench -p dreamvm-sched
+--bench alias_reply_lookup --features alias-lookup-bench --no-run
+--message-format=json`; candidate additionally enables `alias-lookup-experiment`.
+The normal optimized library has no test configuration or optional observers.
+Direct default-off features are private to the owning crates, with no facade
+forwarding. Seven pinned interleaved A/A pairs precede seven A/B pairs per row;
+CPU is child user+system time and userspace PMUs include the common launcher.
+Each worker constructs, claims and destroys an independent kernel on CPU2 or
+CPUs2–5. This measures actual preparation against constructed uniform local
+reference registries, not whole alias delivery, lifecycle or application
+throughput. First/middle/last denote actual iterator rank with randomized IDs
+recorded. Prefill4096/live64 is backing history, not measured capacity.
+
+Each row sets `DREAM_ALIAS_WORK`, `DREAM_ALIAS_POPULATION`, `DREAM_ALIAS_PREFILL`,
+`DREAM_ALIAS_ROUNDS` and `DREAM_ALIAS_CPUS` from the retained inputs, then invokes
+`scripts/perf-fixed-compare.py --baseline EXE --candidate EXE --cpu CORES
+--task-cpu wait4-total --peak-rss --output FILE --env KEY=VALUE ... --`.
+Rounds are 2,000,000 for first hits and populations <=1, 500,000 for remaining
+live64 rows, and 50,000 for remaining live1024 rows. All 36 smoke digests agree;
+522 selected scheduler semantic tests and the process entry/domain guard pass.
+Fresh-eyes source/input review found no ownership or semantic blocker.
+
+Host prechecks captured intermittent activity, including 18% on CPU5; timing
+began after all selected cores were below 5% over five seconds, without builds
+or active child-agent work. A/A and raw per-sample snapshots qualify uncertainty;
+no sub-percent claim is made. Positive numbers mean more work/time.
+
+| Work | Live | Prefill | Owners | AB instructions % | AB cycles % | AB CPU % | AA cycles % | AA CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| miss | 0 | 0 | 1 | +19.618 | +26.213 | +27.631 | +0.034 | +1.059 |
+| miss | 0 | 0 | 4 | +20.365 | +27.707 | +27.783 | -0.039 | -0.185 |
+| miss | 1 | 1 | 1 | +47.406 | +36.483 | +38.595 | +0.248 | +0.647 |
+| miss | 1 | 1 | 4 | +49.007 | +36.899 | +36.789 | +0.371 | +0.409 |
+| nonreply | 1 | 1 | 1 | +48.805 | +41.508 | +45.106 | +0.055 | +0.174 |
+| nonreply | 1 | 1 | 4 | +50.437 | +46.602 | +47.571 | -0.295 | -0.702 |
+| first | 1 | 1 | 1 | +19.995 | +17.297 | +16.980 | -0.090 | -0.109 |
+| first | 1 | 1 | 4 | +20.261 | +17.339 | +17.630 | -0.046 | +0.189 |
+| miss | 64 | 64 | 1 | -79.554 | -65.564 | -69.697 | +1.123 | +0.732 |
+| miss | 64 | 64 | 4 | -80.896 | -69.199 | -70.175 | -0.035 | +0.176 |
+| nonreply | 64 | 64 | 1 | -79.243 | -64.287 | -67.781 | +0.292 | -0.390 |
+| nonreply | 64 | 64 | 4 | -80.574 | -67.679 | -68.521 | -0.323 | -0.144 |
+| first | 64 | 64 | 1 | +19.991 | +16.784 | +16.605 | -0.036 | +0.134 |
+| first | 64 | 64 | 4 | +20.259 | +17.051 | +17.157 | +0.030 | +0.088 |
+| middle | 64 | 64 | 1 | -48.300 | -26.537 | -28.418 | +1.839 | +0.901 |
+| middle | 64 | 64 | 4 | -49.355 | -28.318 | -28.749 | +0.143 | +0.027 |
+| last | 64 | 64 | 1 | -66.578 | -48.965 | -51.187 | +0.290 | +0.091 |
+| last | 64 | 64 | 4 | -67.534 | -49.960 | -50.471 | -0.399 | -0.080 |
+| miss | 1024 | 1024 | 1 | -97.020 | -93.913 | -97.185 | +0.583 | +0.975 |
+| miss | 1024 | 1024 | 4 | -98.165 | -96.735 | -97.398 | +0.069 | +0.148 |
+| nonreply | 1024 | 1024 | 1 | -96.995 | -93.806 | -97.064 | -1.042 | -0.706 |
+| nonreply | 1024 | 1024 | 4 | -98.140 | -96.624 | -97.315 | +0.101 | +0.095 |
+| first | 1024 | 1024 | 1 | +19.961 | +16.973 | +17.024 | +0.352 | +0.263 |
+| first | 1024 | 1024 | 4 | +20.228 | +17.188 | +17.370 | -0.099 | -0.144 |
+| middle | 1024 | 1024 | 1 | -91.770 | -84.200 | -89.734 | +0.040 | -0.134 |
+| middle | 1024 | 1024 | 4 | -93.849 | -88.974 | -90.185 | -0.091 | -0.776 |
+| last | 1024 | 1024 | 1 | -95.722 | -91.453 | -94.653 | -0.406 | -0.687 |
+| last | 1024 | 1024 | 4 | -96.837 | -94.234 | -94.899 | -0.070 | -0.513 |
+| miss | 64 | 4096 | 1 | -85.101 | -71.778 | -74.655 | -0.568 | -0.879 |
+| miss | 64 | 4096 | 4 | -86.104 | -74.515 | -75.012 | +0.700 | -0.068 |
+| nonreply | 64 | 4096 | 1 | -84.882 | -70.468 | -73.508 | +0.755 | +0.496 |
+| nonreply | 64 | 4096 | 4 | -85.845 | -73.061 | -73.539 | +0.193 | -0.106 |
+| first | 64 | 4096 | 1 | +18.415 | +16.993 | +16.916 | -0.268 | -1.054 |
+| first | 64 | 4096 | 4 | +17.716 | +16.416 | +15.830 | -0.493 | -0.714 |
+| last | 64 | 4096 | 1 | -74.724 | -54.436 | -56.238 | -0.583 | -0.263 |
+| last | 64 | 4096 | 4 | -75.501 | -56.183 | -56.351 | -0.106 | -0.115 |
+
+Peak RSS samples do not establish a memory saving. The key uses bounded local
+stack fields and borrowed lookup; layout and returned reference/PID owners
+are unchanged. Full samples, medians/ranges, source and binary identities,
+controllers and host evidence are retained in the
+[packet index](../runs/sched-alias-reply-keyed-2026-10-15.json) and
+[raw packet](../runs/sched-alias-reply-keyed-2026-10-15.json.zst).
+
+**Reopen:** a concrete revised shape qualifies empty/singleton/first-entry
+controls alongside populated and sparse gains; the first-entry-preserving
+revision is untested and remains part of the active finding.
