@@ -368,9 +368,26 @@ impl SelectedBoundedHostOpSender {
                 gate: &self.gate,
             },
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-                match self.blocking_reserve_parked() {
-                    Ok(permit) => permit,
-                    Err(_) => return Err(SelectedHostOpRejected::new(op)),
+                if self.gate.with_open(|| ()).is_none() {
+                    return Err(SelectedHostOpRejected::new(op));
+                }
+                // Offer one scheduling opportunity before constructing the
+                // reservation adapter. No registered waiter is retried.
+                std::thread::yield_now();
+                match self.sender.try_reserve() {
+                    Ok(permit) => SelectedBoundedHostOpPermit {
+                        permit: Some(permit),
+                        gate: &self.gate,
+                    },
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                        return Err(SelectedHostOpRejected::new(op));
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                        match self.blocking_reserve_parked() {
+                            Ok(permit) => permit,
+                            Err(_) => return Err(SelectedHostOpRejected::new(op)),
+                        }
+                    }
                 }
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
