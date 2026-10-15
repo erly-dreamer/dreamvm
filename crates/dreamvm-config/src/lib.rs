@@ -104,7 +104,7 @@ pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
 pub use releases::{AppEntry, ReleaseEntry, ReleaseStatus, Releases, ReleasesError};
 pub use seed::{
     BadSyncOpt, EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config,
-    extract_kernel_sync_nodes,
+    extract_kernel_sync_nodes, extract_kernel_sync_nodes_from_env, kernel_env_value,
 };
 pub use vm_args::{
     parse_scheduler_arg, parse_vm_flags, parse_vm_flags_checked, report_unrecognized_vm_flags,
@@ -116,8 +116,9 @@ pub use vm_config::{
     DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding,
     FilenameWarningMode, HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode,
     NodeTableGcDelay, PrintableRange, SchedulerBindType, SchedulerConfig, SchedulerTable,
-    SecurityConfig, SecurityTable, SyncNodesConfig, TimeWarpMode, VmConfig, VmFlags, WarningMap,
-    bare_name_host_part, node_name_contradicts_domain, resolve, substitute_env_vars,
+    SecurityConfig, SecurityTable, SyncNodesConfig, SyncNodesTimeout, TimeWarpMode, VmConfig,
+    VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain, resolve,
+    substitute_env_vars,
 };
 
 #[cfg(test)]

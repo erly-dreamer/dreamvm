@@ -261,6 +261,28 @@ same cookie. `-master` requires `-name` or `-sname`. The early boot path
 supports default EPMD discovery and `ERL_DIST_PORT`; a custom BEAM
 `epmd_module` is not available unless `ERL_DIST_PORT` bypasses its callbacks.
 
+Kernel startup options use the final merged application environment. For
+example, a configuration file can bound optional peer discovery:
+
+```erlang
+[{kernel, [{sync_nodes_optional, ['worker@host']},
+           {sync_nodes_timeout, 2000}]}].
+```
+
+Later configuration files and command-line `-kernel` values replace earlier
+values, including empty node lists and `infinity`. Without a timeout,
+synchronization is disabled and node lists are not validated. Explicit
+`infinity` enables an unbounded wait. Use positive budgets at most
+`4294967295` milliseconds; larger budgets do not reproduce OTP's timer-worker
+failure lifecycle. Malformed list elements also remain unsupported.
+
+`kernel.epmd_module` can select a registrar from a configuration file or
+command-line application environment. Its effective value must be an atom;
+specifying it together with the init argument `-epmd_module` is an error when
+distribution starts. An unnamed boot leaves this configuration inert until
+on-demand distribution consumes it. Registrar selection does not remove the
+early `-master` callback restriction described above.
+
 On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
 the operating system's `man` command. DREAM points `MANPATH` at the `man/`
 directory beside its installation; it does not look through a source checkout

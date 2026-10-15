@@ -929,12 +929,9 @@ pub struct BootConfig {
 /// - `sync_nodes_mandatory`: a list of node names DREAM must connect to.
 ///   If any fails to connect within the timeout, DREAM aborts boot.
 /// - `sync_nodes_timeout`: a positive millisecond budget or `infinity`.
-///   `None` represents an unbounded wait. Current extraction also uses `None`
-///   for an absent timeout, so configured nodes can make native startup wait
-///   indefinitely. Specify a positive timeout to bound that wait. OTP instead
-///   disables synchronization when the timeout is absent. Native budgets also
-///   accept values above `u32::MAX`, which OTP's timer worker rejects with
-///   `timeout_value`.
+///   An absent value disables synchronization, including node-list validation.
+///   Native budgets above `u32::MAX` still differ from OTP's linked timer
+///   worker, which raises `timeout_value` while the barrier can remain waiting.
 ///
 /// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
 /// callbacks but are OTP-native and synchronous. DREAM reads them from
@@ -960,12 +957,32 @@ pub struct SyncNodesConfig {
     /// `{kernel, [{sync_nodes_mandatory, [Node]}]}` in `sys.config`.
     pub mandatory: Vec<String>,
 
-    /// Maximum milliseconds to wait for synchronisation. `None` = infinity
-    /// (the OTP default, rarely appropriate in k8s; set a finite timeout
-    /// to prevent indefinite boot hangs).
+    /// Whether synchronization is disabled, infinite, or finitely bounded.
     ///
     /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
-    pub timeout_ms: Option<u64>,
+    pub timeout: SyncNodesTimeout,
+}
+
+/// Whether kernel startup synchronization is enabled and how long it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncNodesTimeout {
+    /// No configured timeout: skip synchronization and node-list validation.
+    #[default]
+    Disabled,
+    /// Explicit `infinity`: wait without a deadline.
+    Infinity,
+    /// A positive millisecond budget.
+    Milliseconds(u64),
+}
+
+impl SyncNodesTimeout {
+    /// Return a finite budget, or `None` for disabled or infinite waiting.
+    pub fn milliseconds(self) -> Option<u64> {
+        match self {
+            Self::Milliseconds(value) => Some(value),
+            Self::Disabled | Self::Infinity => None,
+        }
+    }
 }
 
 /// Release metadata exported by Mix and relx launchers.
@@ -1744,6 +1761,9 @@ pub enum ConfigError {
         "invalid_configuration: either -epmd_module or kernel epmd_module should be specified, not both"
     )]
     EpmdModuleConflict,
+    /// The effective kernel registrar module is not an atom.
+    #[error("invalid_parameter_value: kernel epmd_module must be an atom, got {0}")]
+    InvalidEpmdModule(String),
     /// A `[native.verified_against]` entry had a blank package or version.
     #[error("dream.toml [native.verified_against]: {0}")]
     BadVerifiedAgainst(String),

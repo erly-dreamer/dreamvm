@@ -762,10 +762,9 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
 
 /// Resolve distribution `epmd_module` from the two launcher argument forms.
 ///
-/// This helper inspects only `args`; it does not consume `sys.config` or the
-/// effective kernel application environment. OTP's `net_kernel:epmd_module/0`
-/// also considers that environment, so argument-only resolution is incomplete
-/// when a file supplies `kernel.epmd_module`.
+/// The caller supplies the final kernel application environment value after
+/// file and command-line overrides. `args` supplies only the init argument.
+/// Non-atom environment values are rejected before checking for a conflict.
 ///
 /// OTP reads exactly two sources: `application:get_env(kernel, epmd_module)`
 /// and `init:get_argument(epmd_module)`.
@@ -795,18 +794,18 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::EpmdModuleConflict`] when both `-kernel
-/// epmd_module Mod` and `-epmd_module Mod` are present in `args`, mirroring
-/// OTP's `{invalid_configuration, ...}` rejection of specifying both.
-pub fn resolve_epmd_module(args: &VmArgs) -> Result<Option<String>, ConfigError> {
-    // `-kernel epmd_module Mod`: scan every `-kernel` flag's args as sequential
-    // `Par Val` pairs (OTP's `-Application Par1 Val1 Par2 Val2 ...` form) and
-    // take the first `epmd_module` value.
-    let kernel_module = args
-        .flags_named("-kernel")
-        .flat_map(|f| f.args.chunks_exact(2))
-        .find(|pair| pair[0] == "epmd_module")
-        .map(|pair| pair[1].clone());
+/// Returns [`ConfigError::InvalidEpmdModule`] when the final environment value
+/// is not an atom, before checking for [`ConfigError::EpmdModuleConflict`]
+/// when both that environment value and an init argument are present.
+pub fn resolve_epmd_module(
+    args: &VmArgs,
+    kernel_module: Option<&erly_etf::Term>,
+) -> Result<Option<String>, ConfigError> {
+    let kernel_module = match kernel_module {
+        Some(erly_etf::Term::Atom(module)) => Some(module.as_str().to_owned()),
+        Some(value) => return Err(ConfigError::InvalidEpmdModule(format!("{value:?}"))),
+        None => None,
+    };
 
     // `-epmd_module Mod`: the init-argument form; first occurrence wins.
     let arg_module = args
@@ -1743,14 +1742,14 @@ mod tests {
         // Neither source set: OTP's `{undefined, undefined} -> erl_epmd` arm,
         // which `resolve_epmd_module` represents as `None`.
         let args = parse("-name n@h\n");
-        assert_eq!(resolve_epmd_module(&args).expect("no conflict"), None);
+        assert_eq!(resolve_epmd_module(&args, None).expect("no conflict"), None);
     }
 
     #[test]
     fn epmd_module_init_arg_form_resolves() {
         let args = parse("-epmd_module my_custom_epmd\n");
         assert_eq!(
-            resolve_epmd_module(&args).expect("no conflict"),
+            resolve_epmd_module(&args, None).expect("no conflict"),
             Some("my_custom_epmd".to_string())
         );
     }
@@ -1760,7 +1759,13 @@ mod tests {
         // `-kernel Par Val` pair form: `-kernel epmd_module my_kernel_epmd`.
         let args = parse("-kernel epmd_module my_kernel_epmd\n");
         assert_eq!(
-            resolve_epmd_module(&args).expect("no conflict"),
+            resolve_epmd_module(
+                &args,
+                Some(&erly_etf::Term::Atom(
+                    erly_symbols::Atom::from_utf8(b"my_kernel_epmd").unwrap()
+                ))
+            )
+            .expect("no conflict"),
             Some("my_kernel_epmd".to_string())
         );
     }
@@ -1771,7 +1776,13 @@ mod tests {
         // resolver must pick the epmd_module pair out of the sequence.
         let args = parse("-kernel inet_dist_listen_min 9100 epmd_module my_epmd\n");
         assert_eq!(
-            resolve_epmd_module(&args).expect("no conflict"),
+            resolve_epmd_module(
+                &args,
+                Some(&erly_etf::Term::Atom(
+                    erly_symbols::Atom::from_utf8(b"my_epmd").unwrap()
+                ))
+            )
+            .expect("no conflict"),
             Some("my_epmd".to_string())
         );
     }
@@ -1781,7 +1792,12 @@ mod tests {
         // OTP errors when both `-epmd_module` and `-kernel epmd_module` are set;
         // the DREAM message is byte-identical for a differential match.
         let args = parse("-epmd_module foo\n-kernel epmd_module bar\n");
-        match resolve_epmd_module(&args) {
+        match resolve_epmd_module(
+            &args,
+            Some(&erly_etf::Term::Atom(
+                erly_symbols::Atom::from_utf8(b"bar").unwrap(),
+            )),
+        ) {
             Err(crate::ConfigError::EpmdModuleConflict) => {}
             other => panic!("expected EpmdModuleConflict, got {other:?}"),
         }
@@ -1790,7 +1806,13 @@ mod tests {
     #[test]
     fn epmd_module_conflict_message_matches_otp() {
         let args = parse("-epmd_module foo\n-kernel epmd_module bar\n");
-        let err = resolve_epmd_module(&args).expect_err("conflict");
+        let err = resolve_epmd_module(
+            &args,
+            Some(&erly_etf::Term::Atom(
+                erly_symbols::Atom::from_utf8(b"bar").unwrap(),
+            )),
+        )
+        .expect_err("conflict");
         assert_eq!(
             err.to_string(),
             "invalid_configuration: either -epmd_module or kernel epmd_module \

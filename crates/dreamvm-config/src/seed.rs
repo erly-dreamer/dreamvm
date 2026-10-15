@@ -139,7 +139,7 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 /// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
 /// so the boot path can implement the wait loop without parsing the raw ETS table.
 ///
-/// A malformed value fails loud with a [`BadSyncOpt`] error, mirroring OTP's
+/// With a configured timeout, malformed values fail with [`BadSyncOpt`], mirroring OTP's
 /// `kernel_config` `badopt` throw: a non-list mandatory/optional value, or a
 /// `sync_nodes_timeout` that is neither a positive integer nor the atom
 /// `infinity` (so `0` and negatives are rejected, matching `T > 0`). OTP
@@ -152,7 +152,7 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 ///
 /// Returns [`BadSyncOpt`] when `sync_nodes_timeout` is not a positive integer
 /// or `infinity`, or when `sync_nodes_mandatory`/`sync_nodes_optional` is not
-/// a list.
+/// a list while synchronization is enabled. An absent timeout skips both lists.
 ///
 /// ## OTP reference
 ///
@@ -160,38 +160,49 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 /// `get_sync_optional_nodes/0` (the validating clauses plus their
 /// `throw({error, {badopt, ...}})` else-branches).
 pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesConfig, BadSyncOpt> {
-    use crate::SyncNodesConfig;
+    extract_kernel_sync_nodes_from_env(&collect_env_tuples_from_sys_config(config))
+}
 
-    let mut optional: Vec<String> = Vec::new();
-    let mut mandatory: Vec<String> = Vec::new();
-    let mut timeout_ms: Option<u64> = None;
-
-    let merged = config.merged_env();
-    if let Some(kernel_env) = merged
-        .iter()
-        .find(|(app, _)| app.as_str() == "kernel")
-        .map(|(_, env)| env)
-    {
-        for (key, val) in kernel_env {
-            match key.as_str() {
-                "sync_nodes_optional" => {
-                    optional = extract_node_list(val, "sync_nodes_optional")?;
-                }
-                "sync_nodes_mandatory" => {
-                    mandatory = extract_node_list(val, "sync_nodes_mandatory")?;
-                }
-                "sync_nodes_timeout" => {
-                    timeout_ms = extract_timeout(val)?;
-                }
-                _ => {}
-            }
-        }
-    }
-
+/// Read the final kernel synchronization values from an ordered environment.
+///
+/// Later entries override earlier entries, including empty lists and infinity.
+/// An absent timeout disables synchronization without inspecting either list.
+/// Enabled values are validated in OTP's timeout, mandatory, optional order.
+///
+/// # Errors
+///
+/// Returns [`BadSyncOpt`] for an invalid enabled timeout or node-list shape.
+pub fn extract_kernel_sync_nodes_from_env(
+    env: &[EnvTuple],
+) -> Result<crate::SyncNodesConfig, BadSyncOpt> {
+    use crate::{SyncNodesConfig, SyncNodesTimeout};
+    let Some(timeout) = kernel_env_value(env, "sync_nodes_timeout") else {
+        return Ok(SyncNodesConfig::default());
+    };
+    let timeout = match extract_timeout(timeout)? {
+        Some(ms) => SyncNodesTimeout::Milliseconds(ms),
+        None => SyncNodesTimeout::Infinity,
+    };
+    let mandatory = kernel_env_value(env, "sync_nodes_mandatory")
+        .map(|value| extract_node_list(value, "sync_nodes_mandatory"))
+        .transpose()?
+        .unwrap_or_default();
+    let optional = kernel_env_value(env, "sync_nodes_optional")
+        .map(|value| extract_node_list(value, "sync_nodes_optional"))
+        .transpose()?
+        .unwrap_or_default();
     Ok(SyncNodesConfig {
         optional,
         mandatory,
-        timeout_ms,
+        timeout,
+    })
+}
+
+/// Borrow an application's final kernel value from the boot seed stream.
+pub fn kernel_env_value<'env>(env: &'env [EnvTuple], name: &str) -> Option<&'env erly_etf::Term> {
+    env.iter().rev().find_map(|(app, key, value)| {
+        (app == "kernel" && matches!(key, erly_etf::Term::Atom(atom) if atom.as_str() == name))
+            .then_some(value)
     })
 }
 
@@ -322,34 +333,35 @@ mod tests {
 
     #[test]
     fn extract_sync_nodes_optional_from_kernel_section() {
-        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_optional, ['n1@host', 'n2@host']}]}].")
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_optional, ['n1@host', 'n2@host']}]}].")
             .unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.optional, vec!["n1@host", "n2@host"]);
         assert!(sync.mandatory.is_empty());
-        assert_eq!(sync.timeout_ms, None);
+        assert_eq!(sync.timeout.milliseconds(), None);
     }
 
     #[test]
-    fn extract_sync_nodes_mandatory_from_kernel_section() {
+    fn absent_timeout_disables_configured_nodes() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, ['n1@host']}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
-        assert_eq!(sync.mandatory, vec!["n1@host"]);
+        assert!(sync.mandatory.is_empty());
         assert!(sync.optional.is_empty());
+        assert_eq!(sync.timeout, crate::SyncNodesTimeout::Disabled);
     }
 
     #[test]
     fn extract_sync_nodes_timeout_integer() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 30000}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
-        assert_eq!(sync.timeout_ms, Some(30_000));
+        assert_eq!(sync.timeout.milliseconds(), Some(30_000));
     }
 
     #[test]
     fn extract_sync_nodes_timeout_wider_than_u32() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 5000000000}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
-        assert_eq!(sync.timeout_ms, Some(5_000_000_000));
+        assert_eq!(sync.timeout.milliseconds(), Some(5_000_000_000));
     }
 
     #[test]
@@ -363,7 +375,10 @@ mod tests {
             let source = format!("[{{kernel, [{{sync_nodes_timeout, {value}}}]}}].");
             let cfg = parse_sys_config(source.as_bytes()).unwrap();
             assert_eq!(
-                extract_kernel_sync_nodes(&cfg).unwrap().timeout_ms,
+                extract_kernel_sync_nodes(&cfg)
+                    .unwrap()
+                    .timeout
+                    .milliseconds(),
                 Some(u64::MAX),
                 "{value}"
             );
@@ -379,7 +394,7 @@ mod tests {
     fn extract_sync_nodes_timeout_infinity_atom() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, infinity}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
-        assert_eq!(sync.timeout_ms, None);
+        assert_eq!(sync.timeout, crate::SyncNodesTimeout::Infinity);
     }
 
     // -- badopt validation (OTP kernel_config:get_sync_*/0) -------------------
@@ -419,7 +434,10 @@ mod tests {
     #[test]
     fn mandatory_non_list_is_badopt() {
         // OTP checks `is_list/1`; a bare atom is a badopt.
-        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, 'n1@host'}]}].").unwrap();
+        let cfg = parse_sys_config(
+            b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_mandatory, 'n1@host'}]}].",
+        )
+        .unwrap();
         let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
         assert_eq!(err.key, "sync_nodes_mandatory");
         assert_eq!(err.value, "'n1@host'");
@@ -427,7 +445,10 @@ mod tests {
 
     #[test]
     fn optional_non_list_is_badopt() {
-        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_optional, 42}]}].").unwrap();
+        let cfg = parse_sys_config(
+            b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_optional, 42}]}].",
+        )
+        .unwrap();
         let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
         assert_eq!(err.key, "sync_nodes_optional");
         assert_eq!(err.value, "42");
@@ -446,7 +467,7 @@ mod tests {
         // OTP validates only `is_list/1`, not element atom-ness; a mixed list
         // is accepted and the non-atom element is skipped.
         let cfg =
-            parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, ['n1@host', 7]}]}].").unwrap();
+            parse_sys_config(b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_mandatory, ['n1@host', 7]}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.mandatory, vec!["n1@host"]);
     }
@@ -459,7 +480,7 @@ mod tests {
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.optional, vec!["n1@h"]);
         assert_eq!(sync.mandatory, vec!["n2@h"]);
-        assert_eq!(sync.timeout_ms, Some(5_000));
+        assert_eq!(sync.timeout.milliseconds(), Some(5_000));
     }
 
     #[test]
@@ -468,7 +489,7 @@ mod tests {
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert!(sync.optional.is_empty());
         assert!(sync.mandatory.is_empty());
-        assert_eq!(sync.timeout_ms, None);
+        assert_eq!(sync.timeout.milliseconds(), None);
     }
 
     #[test]

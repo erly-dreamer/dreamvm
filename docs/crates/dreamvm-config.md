@@ -174,14 +174,19 @@ an alternative application environment or BIF surface.
 `error_logger` bytecode reads it live; no separate boot extractor or VM scalar
 mirror owns that value.
 
-`extract_kernel_sync_nodes` reads `sync_nodes_optional`,
-`sync_nodes_mandatory`, and `sync_nodes_timeout` from the parsed kernel
-environment for the daemon's boot wait loop. Positive integer timeouts wider
-than 32 bits retain their millisecond value in DREAM's `u64` wait budget; larger values
-saturate at `u64::MAX`. The native wait accepts these larger budgets, while
-OTP's `kernel_config:send_timeout/2` timer worker raises `timeout_value` above
-`u32::MAX`. The [parity register](../reference/otp-parity-gaps.md) owns that
-consuming-timer gap alongside the missing-timeout and merged-policy gaps.
+The CLI prepares one ordered application-environment stream from application
+resources, configuration files, and command-line values. Kernel startup
+consumers select their final values from that same stream before validation.
+Registrar selection requires an atom-valued `epmd_module` and then rejects a
+simultaneous init argument, matching `net_kernel:epmd_module/0`.
+
+Synchronization distinguishes an absent timeout, which disables the barrier
+without validating node lists, from explicit `infinity` and a positive budget.
+Enabled synchronization validates the timeout, mandatory list, then optional
+list. Explicit empty lists and infinity replace earlier file values. Native
+budgets above `u32::MAX` still differ from OTP's linked timer-worker failure,
+and malformed list elements retain a separate consuming-barrier gap. The
+[parity register](../reference/otp-parity-gaps.md) owns these limits.
 `parse_hosts_erlang` and `read_hosts_erlang` support OTP's host-file format;
 `resolve` also caches that list in `VmConfig` for Rust-side boot tooling.
 

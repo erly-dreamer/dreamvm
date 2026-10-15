@@ -58,7 +58,7 @@ use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
     EpmdMode, NodeNameMode, SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
-    collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, resolve, validate_mode_flag,
+    collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::{
@@ -380,6 +380,10 @@ pub struct DaemonArgs {
     #[arg(skip)]
     loaded_sys_config: Option<Vec<LoadedSysConfig>>,
 
+    /// Original ordered environment, shared by startup consumers and seeding.
+    #[arg(skip)]
+    prepared_env: Option<Vec<EnvTuple>>,
+
     /// Crashdump format: `text` (OTP-compatible `erl_crash.dump`), `cbor`
     /// (DREAM-native CBOR), or `both` (the default). `text` enables
     /// `crashdump_viewer:start/1` and `:recon` dump tools; `cbor` is compact
@@ -592,6 +596,7 @@ pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
         // iex/elixir/... and the `peer` self-spawn) resolves to `false` there.
         eval_erlangrc,
         loaded_sys_config: None,
+        prepared_env: None,
         crashdump_format: None,
         erl_flags,
         erlexec_prepared: true,
@@ -2125,6 +2130,8 @@ fn run_inner(
         &bundle,
     )?);
 
+    args.prepared_env = Some(collect_daemon_env_tuples(&args, release_layout.as_ref())?);
+
     // 1b. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
     //     dreamvm-config; the CLI only fills the override structs and calls
     //     `resolve` (thin-shell discipline). The release layout is passed so the
@@ -2350,7 +2357,6 @@ fn run_inner(
     //    daemon at boot. So `--check` parses them too -- otherwise the gate
     //    would pass on a config the daemon cannot actually launch with.
     if args.check {
-        collect_daemon_env_tuples(&args, release_layout.as_ref())?;
         println!("dreamvm daemon: config OK (--check), not starting");
         return Ok(EXIT_SUCCESS);
     }
@@ -2972,8 +2978,29 @@ fn resolve_config(
             .flags
             .extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
-    config.dist.epmd_module = dreamvm_config::resolve_epmd_module(&epmd_args)
-        .map_err(|error| DaemonError::usage(error.to_string()))?;
+    let fallback;
+    let env = if let Some(env) = args.prepared_env.as_deref() {
+        env
+    } else {
+        fallback = collect_daemon_env_tuples(args, release_layout)?;
+        &fallback
+    };
+    let kernel_module = dreamvm_config::kernel_env_value(env, "epmd_module");
+    config.dist.epmd_module = if config.node.is_some() {
+        dreamvm_config::resolve_epmd_module(&epmd_args, kernel_module)
+            .map_err(|error| DaemonError::usage(error.to_string()))?
+    } else {
+        // An unnamed boot does not consume registrar configuration. The real
+        // net_kernel bytecode validates this environment if distribution is
+        // started later; native routing only needs the valid module hint.
+        epmd_args
+            .flags_named("-epmd_module")
+            .find_map(|flag| flag.args.first().cloned())
+            .or_else(|| match kernel_module {
+                Some(erly_etf::Term::Atom(module)) => Some(module.as_str().to_owned()),
+                _ => None,
+            })
+    };
     validate_logging_level(&config.logging.level)?;
     Ok(config)
 }
@@ -4096,7 +4123,7 @@ async fn start_dynamic_remsh_distribution(
 
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
 async fn run_node(
-    args: DaemonArgs,
+    mut args: DaemonArgs,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_capture: Arc<PanicCapture>,
@@ -4272,7 +4299,10 @@ async fn run_node(
     // `ets:new(ac_tab, ...)` (OTP `application_controller.erl:544`).
     // The release-discovered sys.config (if any) is included as the lowest-
     // precedence source; explicit `--sys-config` flags override it.
-    let mut env_tuples = collect_daemon_env_tuples(&args, release_layout.as_ref())?;
+    let mut env_tuples = match args.prepared_env.take() {
+        Some(env) => env,
+        None => collect_daemon_env_tuples(&args, release_layout.as_ref())?,
+    };
     // The resolved DREAM level overrides the compatibility fallback from
     // sys.config and becomes the value returned by application:get_env/2.
     // Keeping this final in the ordered tuple list preserves the environment's
@@ -5037,7 +5067,10 @@ async fn run_node(
     // `{error, {mandatory_nodes_down, Nodes}}`. DREAM mirrors this in Rust
     // at the daemon boot path, after the dist listener is bound so the node
     // is reachable (peers dialling us can connect during the wait).
-    let sync = extract_sync_nodes_config(&args, release_layout.as_ref())?;
+    let sync =
+        dreamvm_config::extract_kernel_sync_nodes_from_env(&env_tuples).map_err(|error| {
+            DaemonError::usage(format!("invalid kernel sync_nodes configuration: {error}"))
+        })?;
     wait_sync_nodes(distribution.node_mut(), &mut scheduler, &sync).await?;
 
     // R5b: post-barrier distributed-application placement.
@@ -10470,45 +10503,15 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
 /// application starts (`lib/kernel/src/kernel_config.erl::get_sync_timeout/0`
 /// and friends). DREAM surfaces it here -- the boot-time consumption point --
 /// rather than silently coercing the bad value to infinity / an empty list.
+#[cfg(test)]
 fn extract_sync_nodes_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Result<SyncNodesConfig, DaemonError> {
-    let fallback;
-    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
-        configs
-    } else {
-        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
-        &fallback
-    };
-
-    // Fold all sources in their original order. The shared prepared values
-    // ensure descriptors are not read twice and every consumer sees the same
-    // include expansion and precedence.
-    let mut result = SyncNodesConfig::default();
-    for loaded in configs {
-        // A malformed sync_nodes_* value is a hard boot error, not a skip: OTP
-        // throws `{error, {badopt, ...}}` when the kernel application starts,
-        // so DREAM fails the daemon loud here rather than silently coercing.
-        let extracted = extract_kernel_sync_nodes(&loaded.config).map_err(|e| {
-            DaemonError::usage(format!(
-                "invalid kernel sync_nodes configuration in {}: {e}",
-                loaded.display
-            ))
-        })?;
-        // Last-wins: a file that explicitly sets a field overrides prior files.
-        if !extracted.optional.is_empty() {
-            result.optional = extracted.optional;
-        }
-        if !extracted.mandatory.is_empty() {
-            result.mandatory = extracted.mandatory;
-        }
-        if extracted.timeout_ms.is_some() {
-            result.timeout_ms = extracted.timeout_ms;
-        }
-    }
-
-    Ok(result)
+    let env = collect_daemon_env_tuples(args, release_layout)?;
+    dreamvm_config::extract_kernel_sync_nodes_from_env(&env).map_err(|error| {
+        DaemonError::usage(format!("invalid kernel sync_nodes configuration: {error}"))
+    })
 }
 
 /// Extract the `kernel` `error_logger_format_depth` value from the effective
@@ -10753,7 +10756,9 @@ async fn wait_sync_nodes(
     use std::time::{Duration, Instant};
 
     // Nothing to do when both lists are empty (the common case).
-    if sync.mandatory.is_empty() && sync.optional.is_empty() {
+    if sync.timeout == dreamvm_config::SyncNodesTimeout::Disabled
+        || (sync.mandatory.is_empty() && sync.optional.is_empty())
+    {
         return Ok(());
     }
 
@@ -10774,14 +10779,14 @@ async fn wait_sync_nodes(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let timeout = sync.timeout_ms.map(Duration::from_millis);
+    let timeout = sync.timeout.milliseconds().map(Duration::from_millis);
 
     // Log the wait so operators know why the node is not entering the
     // serve loop immediately.
     tracing::info!(
         mandatory = ?sync.mandatory,
         optional = ?sync.optional,
-        timeout_ms = ?sync.timeout_ms,
+        timeout_ms = ?sync.timeout.milliseconds(),
         "sync_nodes: waiting for cluster peers before entering serve loop \
          (OTP kernel_config:wait_nodes/2 equivalent)"
     );
@@ -10789,7 +10794,8 @@ async fn wait_sync_nodes(
         daemon_note!(
             "dreamvm daemon: sync_nodes: waiting for mandatory peers {:?} (timeout: {}ms)",
             sync.mandatory,
-            sync.timeout_ms
+            sync.timeout
+                .milliseconds()
                 .map(|ms| ms.to_string())
                 .unwrap_or_else(|| "infinity".to_owned()),
         );
@@ -10889,7 +10895,7 @@ async fn wait_sync_nodes(
             return Err(DaemonError::load(format!(
                 "sync_nodes timeout: mandatory peers {:?} did not connect within {}ms",
                 missing_mandatory,
-                sync.timeout_ms.unwrap_or(0),
+                sync.timeout.milliseconds().unwrap_or(0),
             )));
         }
 
@@ -19322,7 +19328,8 @@ mod tests {
             "mandatory must be empty with no sys.config"
         );
         assert_eq!(
-            result.timeout_ms, None,
+            result.timeout.milliseconds(),
+            None,
             "timeout_ms must be None with no sys.config"
         );
     }
@@ -19353,7 +19360,7 @@ mod tests {
             "mandatory must be empty when only optional is set"
         );
         assert_eq!(
-            result.timeout_ms,
+            result.timeout.milliseconds(),
             Some(5000),
             "timeout_ms must be read from sys.config"
         );
@@ -19384,7 +19391,7 @@ mod tests {
             result.optional.is_empty(),
             "optional must be empty when only mandatory is set"
         );
-        assert_eq!(result.timeout_ms, Some(30000));
+        assert_eq!(result.timeout.milliseconds(), Some(30000));
     }
 
     /// A `sync_nodes_timeout` of `0` must fail the daemon loud at the boot
@@ -19435,8 +19442,11 @@ mod tests {
     #[test]
     fn extract_sync_nodes_config_non_list_mandatory_is_loud_badopt() {
         let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_mandatory, 'n1@host'}]}].")
-            .expect("write sys.config");
+        std::io::Write::write_all(
+            &mut f,
+            b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_mandatory, 'n1@host'}]}].",
+        )
+        .expect("write sys.config");
 
         let mut args = bare_daemon_args();
         args.sys_config = vec![f.path().to_path_buf()];
@@ -19467,7 +19477,7 @@ mod tests {
 
         let result =
             extract_sync_nodes_config(&args, None).expect("infinity + list config is valid");
-        assert_eq!(result.timeout_ms, None, "infinity maps to None");
+        assert_eq!(result.timeout.milliseconds(), None, "infinity maps to None");
         assert_eq!(result.mandatory, vec!["n1@host"]);
     }
 
@@ -19667,7 +19677,7 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
         let sync = dreamvm_config::SyncNodesConfig {
             mandatory: vec!["sa3@127.0.0.1".to_owned()],
             optional: Vec::new(),
-            timeout_ms: Some(10_000),
+            timeout: dreamvm_config::SyncNodesTimeout::Milliseconds(10_000),
         };
         let (b_res, a_acc) = tokio::join!(
             wait_sync_nodes(&mut node_b, &mut sched_b, &sync),

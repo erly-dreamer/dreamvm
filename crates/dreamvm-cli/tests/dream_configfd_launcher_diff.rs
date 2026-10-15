@@ -242,3 +242,119 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
         assert!(!text.contains("CONFIG_READY"));
     }
 }
+
+fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expected: &str) {
+    let Some(otp) = mise_otp_erl() else {
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        return;
+    };
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let directory = support::tempdir("inert-epmd-config");
+        let path = directory.join("kernel.config");
+        std::fs::write(&path, config).unwrap();
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "20s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell"])
+            .arg("-config")
+            .arg(path)
+            .args(flags)
+            .args(["-eval", expression])
+            .env("RUST_LOG", "off")
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{} failed: {:?}\n{text}",
+            binary.display(),
+            output.status
+        );
+        assert!(
+            text.contains(expected),
+            "{} missing {expected}:\n{text}",
+            binary.display()
+        );
+    }
+}
+
+#[test]
+fn unnamed_boot_does_not_consume_registrar_configuration() {
+    for (config, flags) in [
+        (
+            "[{kernel,[{epmd_module,42}]}].",
+            vec!["-epmd_module", "erl_epmd"],
+        ),
+        (
+            "[{kernel,[{epmd_module,custom_epmd}]}].",
+            vec!["-epmd_module", "erl_epmd"],
+        ),
+        (
+            "[].",
+            vec![
+                "-kernel",
+                "epmd_module",
+                "custom_epmd",
+                "-epmd_module",
+                "erl_epmd",
+            ],
+        ),
+    ] {
+        assert_unnamed_registrar(
+            config,
+            &flags,
+            "false=is_alive(),io:format(\"CONFIG_READY~n\"),halt().",
+            "CONFIG_READY",
+        );
+    }
+}
+
+#[test]
+fn on_demand_distribution_validates_the_seeded_registrar_before_admission() {
+    assert_unnamed_registrar(
+        "[{kernel,[{epmd_module,42}]}].",
+        &[],
+        "{error,_}=net_kernel:start([kernel_ondemand_probe,shortnames]),false=is_alive(),io:format(\"CONFIG_REJECTED~n\"),halt().",
+        "invalid_parameter_value",
+    );
+}
+
+#[test]
+fn enabled_sync_validation_checks_timeout_before_node_lists() {
+    let Some(otp) = mise_otp_erl() else {
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        return;
+    };
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(
+            &binary,
+            prefix,
+            &[
+                "[{kernel,[{sync_nodes_optional,bad_optional},{sync_nodes_mandatory,bad_mandatory},{sync_nodes_timeout,0}]}].",
+            ],
+            &[],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} unexpectedly booted: {text}",
+            binary.display()
+        );
+        assert!(
+            text.contains("badopt") && text.contains("sync_nodes_timeout"),
+            "{} wrong validation cause: {text}",
+            binary.display()
+        );
+        assert!(!text.contains("CONFIG_READY"));
+    }
+}

@@ -821,6 +821,12 @@ per bounded scheduler slot throughout synchronous boot, then handed to the
 ordinary serve loop. The stock OTP processes remain authoritative: the local
 `file_server_2` monitors and forwards to the master's remote file server, and
 the local `user` relay forwards I/O to the master's registered user process.
+Registrar selection and the native synchronization barrier consume the same
+final application-environment stream used to seed `ac_tab`. This includes
+file overrides and command-line kernel values; selecting the final value
+precedes validation. Missing synchronization timeout disables the barrier,
+while explicit infinity enables an unbounded wait.
+
 This early static path supports ordinary `erl_epmd` discovery and
 `ERL_DIST_PORT`. A custom BEAM `epmd_module` is rejected clearly unless fixed
 port bypass makes its callbacks irrelevant, because those callbacks cannot run
