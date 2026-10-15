@@ -12643,6 +12643,10 @@ impl ResidentBodyOwnerTransfer {
     }
 }
 
+#[cfg(all(test, feature = "beam", target_os = "linux", not(loom)))]
+#[path = "resident_store_pending_perf.rs"]
+mod pending_fifo_perf;
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "beam")]

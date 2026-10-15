@@ -1,0 +1,53 @@
+# Pending FIFO container comparison
+
+The current pending index owns a Vec and membership HashSet. Completing a
+front scans the Vec; restoring a front and rotating a deferred item move its
+suffix. An all-deferred Service query can repeat that rotation for its whole
+candidate population. The unresolved choice is whether VecDeque improves
+these actual operations without unacceptable small-queue costs or changing
+publication capacity and FIFO contracts.
+
+The private owning-crate workload calls the real ProcessKernel Service due,
+completion and renomination methods on admitted bare residents. Its other
+rows exercise the original Store rotation and pending-index restore,
+arbitrary cancellation and storage-custody operations. They are unit-level
+queue controls, not Action/OwnerExit terminal execution. Each pinned worker
+constructs, claims and destroys an independent kernel on that same thread.
+There is no shared-VM throughput or BEAM execution claim. Whole-command
+counters include construction, assertions, thread protocol and destruction.
+
+[Frozen inputs](sched-pending-fifo-inputs-2026-10-15.json) cover empty,
+singleton and 64/1024/10000-resident Service populations, one and four owners,
+and populated primitive controls. Rotation covers wrapped logical storage.
+Constructed migration-eligibility prefixes exercise skipped index entries;
+they do not replay physical migration. Existing real Store migration tests
+remain required for a retained candidate. The separate contract guard checks
+intermediate rotation heads and mixed due/deferred order; a no-op rotation
+cannot pass. Compare work digests and final full membership/order, not only
+queue lengths. Capacity checks preserve original retained backing throughout
+each fixed workload. Printed bytes are requested order capacity and header
+size, not allocator usable bytes, peak live allocation or RSS.
+
+Freeze the baseline source and default-release executable first. The private
+candidate must change only the owning test configuration until qualified:
+use VecDeque storage, preadmitted push_front, front pop on completion with an
+order-preserving arbitrary-removal fallback, and remove(index)/push_back for
+rotation. Keep the separate repeated retry-prefix discovery unchanged so this
+comparison does not bundle its later finding. Carry the deque through storage
+custody without a temporary Vec or forced contiguity.
+
+Run a matched smoke and contract guard before decision timing. For each row,
+run seven alternating A/A pairs, then seven pinned interleaved A/B pairs with
+the maintained comparison runner and child task CPU. Retain instructions:u,
+cycles:u, CPU, raw output, source/binary/input identities, affinity and host
+snapshots. Reject unscheduled PMU samples. Measure only after builds stop;
+the independent reviewer performs no CPU work during campaigns. Report
+small-population and threaded costs and A/A uncertainty alongside gains.
+
+A correct, clearer container with a measured gain is eligible even when the
+gain is small. Unexplained regressions, capacity/refusal or custody failures
+stop promotion. A rejection deletes the candidate and records the exact
+measured shape and reopening condition. A retained change must also qualify
+the production build and affected semantic/failure consumers. No decision or
+speedup is established by this input plan. Documentation effect: maintainer
+measurement only; no public behavior or API change is intended.
