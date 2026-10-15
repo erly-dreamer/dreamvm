@@ -29672,22 +29672,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let observer = self.process().pid.clone();
-        let target = server.monitor_pid();
         let established = match monitor {
-            PendingResidentFiberMonitorAdmission::Resident => ResidentCallbackContext::monitor(
-                &mut self.context,
-                &observer,
-                &target,
-                reply_ref.clone(),
-                None,
-            )
-            .is_some(),
+            PendingResidentFiberMonitorAdmission::Resident => {
+                let target = server.monitor_pid();
+                ResidentCallbackContext::monitor(
+                    &mut self.context,
+                    &observer,
+                    &target,
+                    reply_ref.clone(),
+                    None,
+                )
+                .is_some()
+            }
             PendingResidentFiberMonitorAdmission::Routed {
                 monitor,
                 demonitor: _,
             } => {
+                let target = server.monitor_pid();
                 self.process_mut()
-                    .commit_selected_process_monitor_origin(reply_ref.clone(), target.clone());
+                    .commit_selected_process_monitor_origin(reply_ref.clone(), target);
                 let Some(delivery) = monitor.take() else {
                     return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
                 };
