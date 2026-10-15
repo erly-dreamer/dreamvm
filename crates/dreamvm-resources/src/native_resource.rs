@@ -108,12 +108,9 @@ impl Drop for NativeResourceAllocation {
         // still-active monitor before transferring the payload to its
         // destructor; an already-queued down job necessarily owns a strong Arc
         // and therefore prevents this Drop from starting.
-        #[cfg(not(test))]
-        let cancel_monitors = true;
-        #[cfg(test)]
-        let cancel_monitors =
-            option_env!("DREAM_NATIVE_DROP_SKIP").is_none() || self.lease.down_callback().is_some();
-        if cancel_monitors {
+        // The allocation's immutable registration must have a DOWN callback
+        // before monitor admission can publish any entry for it.
+        if self.lease.down_callback().is_some() {
             self.lease
                 .domain()
                 .cancel_allocation_monitors(self.allocation_key());
