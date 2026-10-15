@@ -218,10 +218,7 @@ mod tests {
     #[test]
     fn event_carries_module_and_source_metadata() {
         let args = format_args!("planning route {}", 7);
-        let ev = event_for(
-            &record(LogLevel::Info, "skutter::planner", &args),
-            Vec::new(),
-        );
+        let ev = event_for(&record(LogLevel::Info, "skutter::planner", &args), Vec::new());
         assert_eq!(ev.level, Level::Info);
         assert_eq!(ev.message, "planning route 7");
         assert!(
