@@ -3525,7 +3525,6 @@ fn selected_tcp_recv<'call>(
             header,
         );
     }
-    let closing = inner.clone();
     match trap_io_build(
         async move {
             let receive = async {
@@ -3541,7 +3540,7 @@ fn selected_tcp_recv<'call>(
                 };
                 tokio::select! {
                     io = io => io,
-                    () = crate::resource::socket_closed_signal(&closing) => {
+                    () = crate::resource::socket_closed_signal(&inner) => {
                         RecvIo::Data(Err(crate::resource::socket_closed_error()))
                     }
                 }
