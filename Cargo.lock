@@ -2108,6 +2108,8 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "rcgen",
+ "rustls",
  "stats_alloc",
  "tempfile",
  "tokio",
