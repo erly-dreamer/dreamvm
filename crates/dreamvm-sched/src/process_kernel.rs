@@ -18773,10 +18773,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         x_extent: usize,
         y_extent: usize,
-        run: impl for<'roots> FnOnce(
-            &dreamvm_term::SchedulerTermLease,
-            RootScope<'roots>,
-        ) -> R,
+        run: impl for<'roots> FnOnce(&dreamvm_term::SchedulerTermLease, RootScope<'roots>) -> R,
     ) -> Result<R, TasklessGcBlock> {
         let Self {
             context,
@@ -36205,17 +36202,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => return abort(task, request, failure),
                 };
                 let owned = if let Some(source) = source {
-                    #[cfg(test)]
-                    let parked_caller = task.parked_apply_task().is_some();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     #[cfg(feature = "ets-binding-root-scope")]
-                    let published = self.with_running_root_scope(
-                        task, x_extent, y_extent, |lease, _scope| {
+                    let published =
+                        self.with_running_root_scope(task, x_extent, y_extent, |lease, _scope| {
                             #[cfg(test)]
-                            ets_binding_scope_tests::observe_publication(parked_caller);
+                            ets_binding_scope_tests::observe_publication();
                             source.publish_owned(lease)
-                        },
-                    );
+                        });
                     #[cfg(not(feature = "ets-binding-root-scope"))]
                     let published = {
                         let plan = RootCountPlan::running(
@@ -36232,7 +36226,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             plan,
                             |lease, _inventory| {
                                 #[cfg(test)]
-                                ets_binding_scope_tests::observe_publication(parked_caller);
+                                ets_binding_scope_tests::observe_publication();
                                 source.publish_owned(lease)
                             },
                         )
@@ -111211,6 +111205,15 @@ impl PendingSelectedRevokedSpawn {
 ))]
 #[path = "process_kernel_alias_perf.rs"]
 pub(crate) mod alias_lookup_perf;
+
+#[cfg(all(
+    feature = "host-op-capture-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_host_op_capture_perf.rs"]
+pub(crate) mod host_op_capture_perf;
 
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel_ets_binding_tests.rs"]

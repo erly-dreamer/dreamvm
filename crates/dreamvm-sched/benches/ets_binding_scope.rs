@@ -81,9 +81,11 @@ fn main() {
                             small(per_worker),
                             small(rows),
                             small(retained),
-                            erly_etf::Term::Atom(erly_symbols::Atom::known(
-                                if collect { "true" } else { "false" },
-                            )),
+                            erly_etf::Term::Atom(erly_symbols::Atom::known(if collect {
+                                "true"
+                            } else {
+                                "false"
+                            })),
                         ];
                         std::hint::black_box(&mut harness)
                             .call("ets_binding_scope_probe", "run", &arguments)
@@ -116,7 +118,10 @@ fn main() {
             command.send(()).unwrap();
         }
         phase(Phase::Done);
-        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
     });
     let digest: usize = digests.into_iter().sum();
     assert_eq!(digest, rounds.checked_mul(rows).unwrap());

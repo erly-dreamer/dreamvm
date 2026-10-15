@@ -110,14 +110,23 @@ These are fixture checks, not scheduler correctness or performance evidence.
 
 ## Source-prepared callback qualification
 
-The next fixture revision adds a real ets:foldl callback that runs the same
-binding/retention/collection entry. It requires a new focused generation pass;
-the currently committed bytes do not yet contain that export. Owning unit tests
-observe publication from inside each original/candidate lender callback through
-a cfg(test)-only thread-local counter. The nested test also checks that at least
-one such callback retains its parked original Task. No observation is compiled
-into the normal timing library, and the counter does not substitute for the
-fixture's exact value/FIFO assertions. These tests are prepared but unrun.
+The fixture adds a real ets:foldl callback that runs the same
+binding/retention/collection entry. Owning unit tests observe publication from
+inside each original/candidate lender callback through a cfg(test)-only
+thread-local counter. No observation is compiled into the normal timing library,
+and the counter does not substitute for the fixture's exact value/FIFO assertions.
+
+The first default test run completed both exact fixture results and publication
+checks, but its extra proposed parked_apply_task assertion failed. Source tracing
+explains that distinction: park_ets_fold_callback retains the original ETS holder
+in parked_resident_ets_folds and a return-frame sentinel within the interpreter
+bank. It does not create a separate process-aware original Task. That field is
+used by ProcessApplyHome::Fiber/Callback native application instead. The test is
+renamed to assert only the real nested fold/publication behavior it exercises;
+the failed diagnostic is preserved. Separate process-aware parked-Task execution
+is not covered by this fixture; the unchanged lender split, source review and
+existing inventory-chain tests govern that boundary. Do not claim this fixture
+as proof of a native process-aware parked Task.
 
 The timing executable prints the common runner's work_digest field. Its own
 Cargo bench test classification does not establish the linked library's cfg:
