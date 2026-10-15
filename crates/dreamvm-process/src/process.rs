@@ -2713,12 +2713,13 @@ impl SpawnDefaultsStore {
                     break (snapshot, after);
                 }
             };
+            let defaults = snapshot.as_ref().clone();
             *cache = Some(SpawnDefaultsCache {
                 store_id: self.id,
                 generation: observed_generation,
-                snapshot: Arc::clone(&snapshot),
+                snapshot,
             });
-            snapshot.as_ref().clone()
+            defaults
         })
     }
 
