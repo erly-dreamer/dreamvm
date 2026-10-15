@@ -8,7 +8,8 @@ fn main() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    assert!(!cfg!(feature = "test-observability"));
+    // Freeze metadata checks the linked library's ordinary cfg and features.
+    const { assert!(!cfg!(feature = "test-observability")) };
     let read = |name: &str| std::env::var(name).unwrap();
     let work = read("DREAM_ETS_BINDING_WORK");
     assert!(matches!(work.as_str(), "match" | "control"));

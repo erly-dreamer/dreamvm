@@ -1,5 +1,5 @@
 {
-  "status": "prospective; unmeasured; fixture generation and all execution pending root lease",
+  "status": "prospective unmeasured matrix; focused fixture/semantic/lint checks pass; release freeze/smoke/timing pending root lease",
   "topology": "one or four explicitly independent VMs on pinned final owner threads",
   "decision": "only ets-binding-root-scope; no literal projection selector",
   "library": "normal release; test=false; test-observability absent",

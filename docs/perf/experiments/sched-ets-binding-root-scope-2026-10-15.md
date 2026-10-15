@@ -52,10 +52,10 @@ Use one/four real sibling or explicitly independent VM controls; state that
 topology accurately. Source ownership removal does not establish application
 throughput, retained-memory equality or whole-runtime recovery.
 
-Scheduler formatting, qualification tests, Clippy, release builds and
-measurement remain pending. Only the focused fixture checks below have run.
-The root agent owns execution leases and coordinates the adjacent HostOp
-sender-scope change before integration.
+Focused fixture checks, scheduler formatting, semantic tests and Clippy have
+passed as described below. Release builds, smoke calibration and measurement
+remain pending. The root agent owns execution leases and coordinates the
+adjacent HostOp sender-scope change before integration.
 
 ## Prepared complete-entry workload
 
@@ -133,3 +133,21 @@ Cargo bench test classification does not establish the linked library's cfg:
 ordinary test=false library and release-profile assertions belong in the frozen
 Cargo artifact metadata. Existing Taskless native-owner exclusion tests provide
 adjacent coverage; they are not claimed to invoke the new running lender.
+
+## Focused scheduler qualification
+
+Both ordinary and candidate source pass the two exact match-publication tests,
+including the nested real fold callback and its retained values/GC. Candidate
+source also passes the eight existing root-inventory tests and both adjacent
+native-owner exclusion tests. The real facade ets_match_bindings_match_otp
+consumer passes with the direct scheduler experiment feature enabled. These
+checks exercise actual selected publication, and do not claim a native
+process-aware parked Task or fabricated running native scope.
+
+Formatter, ordinary/candidate normal library plus ETS benchmark Clippy, and
+candidate observer all-target Clippy pass. The initial new benchmark's constant
+runtime feature assertion was replaced with a compile-time observer guard;
+normal library cfg remains a frozen Cargo artifact obligation. No allowance
+was added. The initial failed parked-Task diagnostic and constant-assertion lint
+remain in logs alongside their corrected passing checks under the slot target's
+tmp/f274 directory. No workspace-wide suite, release workload or timing ran.
