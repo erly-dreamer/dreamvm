@@ -661,8 +661,6 @@ fn receive_kind<'call>(
             key,
             reference,
             owner,
-            #[cfg(feature = "socket-exit-associations")]
-            slot.exit_associations.get(),
         ) {
             QueueAdmission::Active(registration) => reservation.registration = Some(registration),
             QueueAdmission::Waiting(registration) => {
@@ -1154,8 +1152,6 @@ mod tests {
                 key,
                 reference,
                 pid,
-                #[cfg(feature = "socket-exit-associations")]
-                slot.exit_associations.get(),
             ) {
                 QueueAdmission::Active(registration) => registration,
                 _ => panic!("first reader was not admitted"),

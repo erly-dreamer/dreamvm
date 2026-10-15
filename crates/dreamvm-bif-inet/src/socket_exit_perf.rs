@@ -130,8 +130,6 @@ impl Fixture {
             );
         }
         self.footprint("retired");
-        #[cfg(feature = "socket-exit-associations")]
-        assert_eq!(self.registry.exit_associations.component_footprint().0, 0);
     }
 }
 
@@ -175,8 +173,6 @@ impl SocketSet {
             Some(controller),
             SockState::Raw(socket),
         ));
-        #[cfg(feature = "socket-exit-associations")]
-        slot.prepare_exit_associations(&self.registry).unwrap();
         self.registry.insert(key, Arc::clone(&slot));
         self.sockets.push((key, slot));
     }
@@ -191,8 +187,6 @@ impl SocketSet {
                 key,
                 reference,
                 owner.clone(),
-                #[cfg(feature = "socket-exit-associations")]
-                slot.exit_associations.get(),
             )
         } else {
             admit_writer_ref(slot, key, reference, owner.clone())
@@ -206,9 +200,6 @@ impl SocketSet {
     }
 
     fn footprint(&self, phase: &str) {
-        #[cfg(feature = "socket-exit-associations")]
-        let footprint = self.registry.exit_associations.component_footprint();
-        #[cfg(not(feature = "socket-exit-associations"))]
         let footprint = (0, 0, 0, 0, 0);
         println!(
             "index_phase={phase} pid_rows={} pairs={} tickets={} pid_capacity={} socket_capacity={}",
@@ -529,8 +520,7 @@ pub(crate) fn run_from_env() {
         Fixture::new(sockets)
     };
     println!(
-        "ordinary_library=true test=false observers=false associations={} topology=shared-reference-component",
-        cfg!(feature = "socket-exit-associations")
+        "ordinary_library=true test=false observers=false associations=false topology=shared-reference-component"
     );
     println!(
         "slot_bytes={} registration_bytes={}",
@@ -577,8 +567,7 @@ impl ParallelSocketExitFixture {
         assert!(registry.slots.lock().unwrap().is_empty());
         let fixture = Self(SocketSet::new(registry, controller, sockets));
         println!(
-            "ordinary_library=true test=false observers=false associations={} topology=shared-scheduler-component",
-            cfg!(feature = "socket-exit-associations")
+            "ordinary_library=true test=false observers=false associations=false topology=shared-scheduler-component"
         );
         println!(
             "slot_bytes={} registration_bytes={}",
@@ -629,11 +618,6 @@ impl ParallelSocketExitFixture {
             assert!(matches!(*slot.state.lock().unwrap(), SockState::Closed));
         }
         fixture.footprint("retired");
-        #[cfg(feature = "socket-exit-associations")]
-        assert_eq!(
-            fixture.registry.exit_associations.component_footprint().0,
-            0
-        );
         assert_eq!(cpus.len(), 4);
         println!(
             "work=Unrelated sockets={} total={total} owners=4 cpus={cpus:?}",

@@ -1,7 +1,13 @@
 # Socket exit association component workload
 
-This private workload compares the original socket-registry exit scan with the
-default-off `socket-exit-associations` candidate. It uses the owning inet
+The global `socket-exit-associations` candidate was measured and rejected; its
+private implementation and selector are removed. The ordinary baseline workload
+remains available for future comparisons. Historical candidate feature lists and
+measurement rules below describe the frozen experiment source, not an available
+current selector. See [the self-contained rejection](../../rejected/dreamvm-bif-inet.md).
+
+This workload compared the original socket-registry exit scan with that
+default-off candidate. It uses the owning inet
 registry, real UDP descriptors, real operation queues, and actual
 `ProcessTable` publication and retirement for twelve controls. The two four-owner
 unrelated-exit controls use real sibling schedulers and their production

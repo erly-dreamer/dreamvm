@@ -9,8 +9,6 @@ description = "Native Erlang TCP, inet, and socket operations for DREAM"
 [features]
 default = []
 test-observability = []
-# Private measured candidate; no facade forwarding or production selection.
-socket-exit-associations = []
 # Owning normal-library component qualification, without facade forwarding.
 socket-exit-bench = []
 # Private requested-kernel-snapshot candidate; no facade forwarding.
