@@ -6116,6 +6116,24 @@ before effects. Each original DOWN publishes through the retained monitor
 terminal before the matching pending source withdraws. Refusal retains both
 sources; no node-name scan retires replacement monitors.
 
+### Explicit current-process scheduler binding
+
+The selected `process_flag(scheduler, N)` transaction validates the small
+integer against the configured total and publishes the previous explicit
+binding. Zero clears the binding without changing placement. A different
+home commits the canonical Process binding and yields before another user
+instruction. The original queued resident remains ineligible on the source
+until complete owner transfer seats it at its requested physical home. An
+accepted offline binding retains its continuation until that home is online.
+
+Explicit handoff reuses whole-owner movement, arrival fencing, and source
+rollback. Ordinary evacuation still selects only unbound residents. The
+source token retains the exact binding through refusal and restoration;
+destination admission requires its own requested home. No second pending
+binding or reply owner exists. A parked Rust, Fiber, or callback ancestor
+retains its original executor affinity, so a cross-home request fails with
+`badarg` before changing its binding; same-home and unbind requests are local.
+
 ### Normal scheduler online completion custody
 
 The scheduler-owned online request references the original VM registry

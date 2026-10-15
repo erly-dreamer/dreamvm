@@ -2773,3 +2773,12 @@ The lexical term context delegates fitting map-point installation to its
 original heap backend. The original holder lends the exact current-result,
 key and value roles; a miss returns the existing prepared point with its
 publication observation and promotion, without another heap authority.
+
+### Explicit scheduler binding mutation
+
+`SelectedProcessFlag::Scheduler` carries the parsed nonnegative small value
+into the scheduler-owned flag transaction. `Process.scheduler_binding` remains
+the sole explicit binding and travels unchanged with complete owner transfer.
+The scheduler validates the configured total, commits the prior-value return
+before the binding, and prevents continuation on an incompatible physical
+home. Clearing the binding changes no process identity or placement.

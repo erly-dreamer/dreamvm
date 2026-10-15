@@ -4937,6 +4937,15 @@ impl Process {
         self.scheduler_binding.map(core::num::NonZeroUsize::get)
     }
 
+    /// Commit an explicitly requested one-based scheduler binding.
+    ///
+    /// The scheduler must suspend execution until the complete resident is on
+    /// this home. Zero clears the binding without changing its placement.
+    #[doc(hidden)]
+    pub fn set_scheduler_binding(&mut self, binding: usize) {
+        self.scheduler_binding = core::num::NonZeroUsize::new(binding);
+    }
+
     /// Install the sole selected owner claim for this resident generation.
     #[doc(hidden)]
     pub fn install_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) -> bool {

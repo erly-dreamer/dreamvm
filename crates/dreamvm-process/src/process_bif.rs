@@ -1113,6 +1113,7 @@ pub enum SelectedMonitorTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedProcessFlag {
+    Scheduler(usize),
     TrapExit(bool),
     Priority(crate::ProcessPriority),
     AsyncDist(bool),

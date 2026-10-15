@@ -40086,6 +40086,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         flag: dreamvm_process::SelectedProcessFlag,
+        task: &crate::Task<crate::LatencyPolicy>,
     ) -> Result<
         (
             dreamvm_interp::ResidentStatelessBifStagedTerminal,
@@ -40111,6 +40112,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let heap = heap_scope.observation();
         let mut force_yield = false;
         let (prior, prepared) = match flag {
+            dreamvm_process::SelectedProcessFlag::Scheduler(binding) => {
+                let home = self.context.state.resident_home().ok_or(ResidentStatelessBifFailure::Dispatch)? + 1;
+                let total = self.vm_registries.map_or(1, |vm| vm.total_schedulers.load(Ordering::Relaxed));
+                let moving = binding != 0 && binding != home;
+                // The complete ordinary BEAM owner can travel. A suspended
+                // Rust/Fiber/callback ancestor still belongs to its original
+                // executor and must not be partially migrated.
+                if binding > total || (moving && task.process_apply_parent.is_some()) {
+                    return Ok((
+                        ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                            value: None,
+                        },
+                        None,
+                        false,
+                    ));
+                }
+                force_yield = moving;
+                (
+                    Prior::Unsigned(self.process().scheduler_binding().unwrap_or(0) as u64),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::Scheduler(binding),
+                    ),
+                )
+            }
             dreamvm_process::SelectedProcessFlag::TrapExit(value) => (
                 Prior::Atom(erly_symbols::Atom::known(
                     if self.process().flags.trap_exit {
@@ -40424,6 +40450,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             PreparedSelectedProcessFlag::Plain(flag) => match flag {
+                Flag::Scheduler(binding) => self.process_mut().set_scheduler_binding(binding),
                 Flag::TrapExit(value) => self.process_mut().flags.trap_exit = value,
                 Flag::Priority(value) => self.process_mut().flags.priority = value,
                 Flag::AsyncDist(value) => self.process_mut().flags.async_dist = value,
@@ -48188,7 +48215,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
                 let (terminal, prepared, force_yield) =
-                    self.prepare_running_selected_process_flag(heap_scope, flag)?;
+                    self.prepare_running_selected_process_flag(heap_scope, flag, task)?;
                 (
                     ResidentStatelessBifInvocation::Synchronous {
                         terminal,
@@ -73325,6 +73352,7 @@ impl ProcessKernel {
     fn begin_offline_owner_transfer(
         &mut self,
         home: &mut crate::offline_evacuation::MigrationHome,
+        pid: Pid,
         destination: usize,
         halt: &crate::environment::SharedHaltCell,
     ) -> Result<bool, ()> {
@@ -73335,9 +73363,6 @@ impl ProcessKernel {
         if home.source.is_some() {
             return Ok(false);
         }
-        let Some(pid) = self.residents.migration_candidate().map_err(|_| ())? else {
-            return Ok(false);
-        };
         let directory = self.state.pid_directory_handle();
         let route = directory.resolve_route(&pid).map_err(|_| ())?;
         let sender = home.routes.get(destination).ok_or(())?.sender.clone();
@@ -73882,12 +73907,19 @@ impl ProcessKernel {
             .as_ref()
             .map(|vm| vm.online_schedulers.load(Ordering::Acquire))
             .unwrap_or(1);
+        if allow_new_withdrawal && home.source.is_none()
+            && let Ok(Some((pid, destination))) = self.residents.binding_migration_candidate()
+        {
+            let _ = self.begin_offline_owner_transfer(&mut home, pid, destination, halt);
+        }
         if allow_new_withdrawal
             && self.online_transitions.is_some()
             && home.home >= online
             && home.source.is_none()
         {
-            let _ = self.begin_offline_owner_transfer(&mut home, 0, halt);
+            if let Ok(Some(pid)) = self.residents.migration_candidate() {
+                let _ = self.begin_offline_owner_transfer(&mut home, pid, 0, halt);
+            }
         }
         if !home.has_pending_custody()
             && let Some(transitions) = self.online_transitions.as_ref()
@@ -73907,6 +73939,7 @@ impl ProcessKernel {
         self.migration_home
             .as_ref()
             .is_some_and(|home| home.has_pending_custody())
+            || matches!(self.residents.binding_migration_candidate(), Ok(Some(_)))
             || self.retained_spawn_child_request.is_some()
             || self
                 .online_transitions

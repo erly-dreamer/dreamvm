@@ -2895,6 +2895,9 @@ fn selected_process_flag_plan(
             .map_err(selected_process_flag_projection_failure)?
             .ok_or(SelectedProcessFlagParseFailure::BadOption)?;
         Ok(match flag.as_str() {
+            "scheduler" => {
+                SelectedProcessFlag::Scheduler(selected_process_flag_nonnegative(value)?)
+            }
             "trap_exit" => SelectedProcessFlag::TrapExit(selected_process_flag_bool(value)?),
             "priority" => {
                 let value = value
