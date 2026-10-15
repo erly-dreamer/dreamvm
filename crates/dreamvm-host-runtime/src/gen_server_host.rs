@@ -997,7 +997,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         reason: EtfTerm,
         state: Self::State,
     ) {
-        let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
+        let _ = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
         let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut context = raw::Context::new_terminal(&state.reply_router);
             G::terminate(reason.clone(), state.inner, &mut context);
@@ -1005,9 +1005,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         if let Err(payload) = termination {
             std::panic::resume_unwind(payload);
         }
-        if fenced {
-            drop(reason);
-        }
+        drop(reason);
     }
 
     fn terminate_from_vm_exit(
@@ -2715,7 +2713,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 reply_router,
             }),
             raw::CallReply::Stop(reply) => {
-                let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
+                let _ = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
                 let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut context = raw::Context::new_terminal(&reply_router);
                     G::terminate(reply.reason.clone(), reply.state, &mut context);
@@ -2732,13 +2730,11 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 if let Err(payload) = termination {
                     std::panic::resume_unwind(payload);
                 }
-                if fenced {
-                    drop(reply.reason);
-                }
+                drop(reply.reason);
                 Served::Stopped
             }
             raw::CallReply::StopNoReply { reason, state } => {
-                let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
+                let _ = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
                 let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut context = raw::Context::new_terminal(&reply_router);
                     G::terminate(reason.clone(), state, &mut context);
@@ -2746,9 +2742,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 if let Err(payload) = termination {
                     std::panic::resume_unwind(payload);
                 }
-                if fenced {
-                    drop(reason);
-                }
+                drop(reason);
                 Served::Stopped
             }
         };
@@ -2784,7 +2778,7 @@ async fn stop_for_term_conversion<G: RawGenServer>(
             EtfTerm::Binary(error.to_string().into_bytes()),
         ]),
     };
-    let fenced = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
+    let _ = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
     let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut context = raw::Context::new_terminal(&reply_router);
         G::terminate(callback_reason.clone(), state, &mut context);
@@ -2792,9 +2786,7 @@ async fn stop_for_term_conversion<G: RawGenServer>(
     if let Err(payload) = termination {
         std::panic::resume_unwind(payload);
     }
-    if fenced {
-        drop(callback_reason);
-    }
+    drop(callback_reason);
     Served::Stopped
 }
 

@@ -74504,6 +74504,17 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        #[cfg(feature = "beam")]
+        if matches!(
+            self.residents
+                .with_beam_task(pid, |task| task.original_rust_apply_parent().is_some()),
+            Ok(Some(true))
+        ) && !self.host_attachments.reserve_apply_restore()
+        {
+            // Reservation and the existing restoration below are synchronous
+            // in this owner turn, with no intervening attachment producer.
+            return Err(ResidentTerminalPrepareError::CleanupAllocation);
+        }
         let mut selected = match self.select_resident_exit(pid, ExitReason::Normal)? {
             ResidentTerminalStart::Ready(selected) => selected,
             other => return Ok(other),
@@ -74527,16 +74538,39 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn hosted_shutdown_pids(&self) -> Vec<DreamPid> {
+        let mut pids = self.rust_host_pids();
+        // An applied BEAM task owns the original parked Rust home itself.
+        // It is absent from the live attachment map until terminal restore.
+        self.residents.visit_residents(|process| {
+            if matches!(
+                self.residents.with_beam_task(&process.pid, |task| task
+                    .original_rust_apply_parent()
+                    .is_some()),
+                Ok(Some(true))
+            ) {
+                pids.push(process.pid.clone());
+            }
+        });
+        pids
+    }
+
     /// Cancel remaining hosted drivers without invoking orderly callbacks.
     /// Existing closing attachments remain until their original completion.
     #[doc(hidden)]
     pub fn begin_hosted_shutdown(&mut self) {
         let pids: Vec<_> = self.host_attachments.pids().cloned().collect();
         for pid in pids {
-            match self
-                .select_hosted_shutdown(&pid)
-                .expect("shutdown retains the original hosted terminal authority")
-            {
+            let selected = match self.select_hosted_shutdown(&pid) {
+                Ok(selected) => selected,
+                Err(
+                    ResidentTerminalPrepareError::CleanupAllocation
+                    | ResidentTerminalPrepareError::Resident(ResidentSeatError::Allocation),
+                ) => continue,
+                Err(error) => panic!("shutdown hosted terminal authority changed: {error:?}"),
+            };
+            match selected {
                 ResidentTerminalStart::Ready(selected) => {
                     self.finish_selected_resident_terminal(selected)
                 }
@@ -74551,7 +74585,26 @@ impl ProcessKernel {
     /// Whether original hosted terminal or driver retirement custody remains.
     #[doc(hidden)]
     pub fn hosted_shutdown_pending(&self) -> bool {
-        !self.host_attachments.is_vacant()
+        if !self.host_attachments.is_vacant() {
+            return true;
+        }
+        #[cfg(feature = "beam")]
+        {
+            let mut parked = false;
+            self.residents.visit_residents(|process| {
+                parked |= matches!(
+                    self.residents.with_beam_task(&process.pid, |task| task
+                        .original_rust_apply_parent()
+                        .is_some()),
+                    Ok(Some(true))
+                );
+            });
+            parked
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            false
+        }
     }
 
     /// Keep a failed pre-seating apply's producer through original-owner exit.

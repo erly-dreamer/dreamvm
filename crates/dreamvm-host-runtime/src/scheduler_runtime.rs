@@ -1435,6 +1435,11 @@ fn drive_until_terminal(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return false;
         }
+        if matches!(phase, ShutdownPhase::HostedRetirement) {
+            // A refused terminal reservation leaves the original resident
+            // intact. Retry that owner under the same shutdown deadline.
+            scheduler.begin_hosted_shutdown();
+        }
         let result = scheduler.run_one();
         if let Some(service) = service.as_deref_mut() {
             service.drive(scheduler, runtime);
@@ -1669,3 +1674,6 @@ mod cancellation_tests;
 mod idle_wake_tests;
 #[cfg(all(test, feature = "beam"))]
 mod shutdown_order_tests;
+
+#[cfg(all(test, not(feature = "beam")))]
+mod shutdown_retirement_tests;

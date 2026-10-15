@@ -2608,10 +2608,9 @@ async fn apply_call_dispatch<T: TypedGenServer>(
                 if let Some(reply) = reply {
                     reply.publish(tx);
                 }
-                let _fenced = tx
+                let _ = tx
                     .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
-                    .await
-                    .is_ok();
+                    .await;
                 let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut context = ServiceContext::terminal(&reply_router);
                     state.terminate(reason, &mut context)
@@ -2731,10 +2730,9 @@ async fn apply_action<T: TypedGenServer>(
             reply_router,
         }),
         TypedAction::Stop { reason } => {
-            let _fenced = tx
+            let _ = tx
                 .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
-                .await
-                .is_ok();
+                .await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut context = ServiceContext::terminal(&reply_router);
                 service.terminate(reason, &mut context)

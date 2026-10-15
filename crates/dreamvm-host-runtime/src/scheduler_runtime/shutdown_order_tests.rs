@@ -269,3 +269,46 @@ fn owned_runtime_cannot_report_drained_before_original_service_retirement() {
 fn lent_runtime_cannot_report_drained_before_original_service_retirement() {
     blocked_service_retirement_is_not_drained(true);
 }
+
+#[test]
+fn lent_runtime_cannot_report_drained_before_active_initializer_retirement() {
+    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let lent = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut runtime =
+        SchedulerRuntime::spawn_with_handle(scheduler, lent.handle().clone()).unwrap();
+    let release = RetirementRelease(std::sync::Arc::new((
+        std::sync::Mutex::new(false),
+        std::sync::Condvar::new(),
+    )));
+    let retired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (entered, initialized) = std::sync::mpsc::sync_channel(1);
+    let spec = crate::ServiceSpec::typed_async({
+        let release = release.0.clone();
+        let retired = retired.clone();
+        move |_| {
+            let state = RetiringService {
+                release: release.clone(),
+                retired: retired.clone(),
+            };
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                std::future::pending::<()>().await;
+                state
+            })
+        }
+    });
+    let node = runtime.node().clone();
+    let starting = std::thread::spawn(move || node.spawn_service_blocking(spec));
+    initialized.recv_timeout(Duration::from_secs(5)).unwrap();
+    let outcome = runtime.shutdown_with_timeout(Some(Duration::from_millis(100)));
+    let retired_at_stop = retired.load(Ordering::SeqCst);
+    drop(release);
+    assert!(starting.join().unwrap().is_err());
+    assert_eq!(retired_at_stop, 0);
+    assert_eq!(outcome, ShutdownOutcome::TimedOut);
+}
