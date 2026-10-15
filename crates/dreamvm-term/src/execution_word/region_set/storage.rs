@@ -55846,9 +55846,11 @@ impl RegionSetOwner {
             });
         }
         #[cfg(not(feature = "perf-lexical-semantic-local-stamp"))]
-        let observed = self
+        let captured = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+        #[cfg(not(feature = "perf-lexical-semantic-local-stamp"))]
+        let observed = &captured;
         #[cfg(feature = "perf-lexical-semantic-local-stamp")]
         let captured;
         #[cfg(feature = "perf-lexical-semantic-local-stamp")]
@@ -55874,10 +55876,10 @@ impl RegionSetOwner {
         };
         if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
             workspace
-                .revalidate_get_map_elements_selection(&observed, capability.qualification())?;
+                .revalidate_get_map_elements_selection(observed, capability.qualification())?;
         }
         let starting = if let Some(operation) = workspace.operation.as_ref() {
-            if !operation.identity.same_publication(&observed) {
+            if !operation.identity.same_publication(observed) {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
             }
