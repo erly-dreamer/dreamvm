@@ -184,7 +184,12 @@ fn start_sequence_of_selected(
     first: NumBigInt,
 ) -> YieldingBifStart {
     match (last.to_i64(), increment.to_i64(), first.to_i64()) {
-        (Some(next), Some(step), Some(_)) => start_sequence(remaining, next, step),
+        (Some(next), Some(step), Some(first))
+            if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&first)
+                && (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&next) =>
+        {
+            start_sequence(remaining, next, step)
+        }
         _ => start_big_sequence(remaining, last, increment),
     }
 }
