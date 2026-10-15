@@ -11,8 +11,16 @@ use std::time::{Duration, Instant};
 
 use dreamvm_native::codec::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::SelectedNativeExitSource;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+enum CloseAt {
+    VmStop,
+    NormalOwnerExit,
+    AbnormalOwnerExit,
+}
 
 #[derive(Decode)]
 #[term(tuple)]
@@ -87,6 +95,20 @@ fn await_port_marker(marker: &Path) {
 
 #[test]
 fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
+    assert_live_resource_close(CloseAt::VmStop);
+}
+
+#[test]
+fn normal_owner_exit_releases_live_io_before_vm_stop() {
+    assert_live_resource_close(CloseAt::NormalOwnerExit);
+}
+
+#[test]
+fn abnormal_owner_exit_releases_live_io_before_vm_stop() {
+    assert_live_resource_close(CloseAt::AbnormalOwnerExit);
+}
+
+fn assert_live_resource_close(close_at: CloseAt) {
     assert!(tokio::runtime::Handle::try_current().is_err());
     let otp = dreamvm_test::otp_root().expect("pinned OTP installation");
     let scratch = tempfile::tempdir().expect("on-disk fixture directory");
@@ -127,11 +149,28 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
             assert_eq!(std::thread::current().id(), original_thread);
             assert!(tokio::runtime::Handle::try_current().is_err());
             ready_tx.send((ready, original_thread)).unwrap();
-            assert!(
-                ctx.recv::<Atom>().is_none(),
-                "VM close ends the real receive"
-            );
-            Ok(())
+            match close_at {
+                CloseAt::VmStop => {
+                    assert!(
+                        ctx.recv::<Atom>().is_none(),
+                        "VM close ends the real receive"
+                    );
+                    Ok(())
+                }
+                CloseAt::NormalOwnerExit | CloseAt::AbnormalOwnerExit => {
+                    let Some(Delivery::Info(command)) = ctx.recv::<Atom>() else {
+                        panic!("the original owner receives its exit command");
+                    };
+                    assert_eq!(command, Atom::from_utf8(b"finish").unwrap());
+                    if matches!(close_at, CloseAt::AbnormalOwnerExit) {
+                        Err(SelectedNativeExitSource::stop(
+                            Atom::from_utf8(b"resource_owner_failed").unwrap(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
         }))
         .expect("admit the original resource owner");
     owner
@@ -154,9 +193,30 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
     assert!(!marker.exists(), "the live OS port still owns its stdin");
 
     assert!(tokio::runtime::Handle::try_current().is_err());
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    let retained_vm = match close_at {
+        CloseAt::VmStop => {
+            assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+            None
+        }
+        CloseAt::NormalOwnerExit | CloseAt::AbnormalOwnerExit => {
+            owner
+                .send_blocking(Atom::from_utf8(b"finish").unwrap())
+                .unwrap();
+            Some(vm)
+        }
+    };
     assert!(tokio::runtime::Handle::try_current().is_err());
     assert_eq!(drop_rx.recv_timeout(TIMEOUT).unwrap(), original_thread);
+    if retained_vm.is_some() {
+        let deadline = Instant::now() + TIMEOUT;
+        while owner.summary_blocking().unwrap().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the original owner never retired"
+            );
+            std::thread::yield_now();
+        }
+    }
     await_port_marker(&marker);
     peer.set_nonblocking(false).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -167,6 +227,10 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
     );
     let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)).unwrap();
     let _datagram = UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)).unwrap();
+    // Owner-exit cases retain the VM until after all I/O evidence.
+    if let Some(vm) = retained_vm {
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
     // Keep the original process handle and Node until after all I/O evidence.
     drop(owner);
     drop(node);
