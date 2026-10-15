@@ -1893,6 +1893,14 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
+Runtime-authored host messages, including system-monitor events, prepare the
+recipient's existing resident delivery route before publication. A recipient
+on another scheduler receives the same staged message through its original
+arrival authority; absence from the sending scheduler's Store does not imply
+process death. Preparation refusal retains the original message at the host
+FIFO cutoff, and a committed publication is never replayed after a retirement
+incident.
+
 Exact generated composition may also install one move-only opaque
 `NativeCodeServiceOwner` in that environment. It is the sole native-text
 lifetime field and retains the finalized `VmNativeTextPlan`. Paired construction

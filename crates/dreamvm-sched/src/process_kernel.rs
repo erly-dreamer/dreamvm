@@ -81122,25 +81122,69 @@ impl ProcessKernel {
         target: DreamPid,
         message: OwnedTerm,
     ) -> bool {
-        let envelope = OwnedMessageEnvelope::new(
-            message.clone(),
-            StagedToken::Reset,
+        // The destination may belong to a sibling. Retain the same prepared
+        // arrival authority used by native host sends instead of mistaking a
+        // missing local Store row for a dead recipient.
+        let route = match self.state().prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                if let Some(incident) = retire_selected_send_values(message) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+            Err(()) => {
+                self.retry_selected_off_vm_local_send(from, target, message);
+                return true;
+            }
+        };
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(1).is_err() {
+            self.retry_selected_off_vm_local_send(from, target, message);
+            return true;
+        }
+        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let staged = payload.into_local_message_with_storage(
             false,
             dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+            roles,
         );
-        match self.publish_selected_message_envelope(&target, envelope, true) {
-            Ok(_) => true,
-            Err(_) => {
-                self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
-                    from,
-                    purpose: PendingSelectedHostPublicationPurpose::Send {
-                        dest: SendDest::LocalPid(target),
-                    },
-                    state: PendingSelectedOffVmSendState::Owned(message),
-                });
-                true
+        let delivery = match route.prepare_user_message_recover(staged) {
+            Ok(delivery) => delivery,
+            Err((route, staged)) => {
+                if let Some(incident) = retire_selected_send_values((route, staged)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.retry_selected_off_vm_local_send(from, target, message);
+                return true;
             }
+        };
+        let publication = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        });
+        if let Err(incident) = publication {
+            crate::host_attachment::retire_panic_contained(incident);
         }
+        if let Some(incident) = retire_selected_send_values(message) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        true
+    }
+
+    #[cfg(feature = "beam")]
+    fn retry_selected_off_vm_local_send(
+        &mut self,
+        from: DreamPid,
+        target: DreamPid,
+        message: OwnedTerm,
+    ) {
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::Send {
+                dest: SendDest::LocalPid(target),
+            },
+            state: PendingSelectedOffVmSendState::Owned(message),
+        });
     }
 
     #[cfg(feature = "beam")]
