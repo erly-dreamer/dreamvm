@@ -326,6 +326,11 @@ fn executable_chunk_admission_matches_pinned_otp() {
         ));
     }
     let mut chunks = original.clone();
+    // ERTS hashes only the selected modern atom table. The obsolete table is
+    // ignored entirely when AtU8 exists, including for runtime module MD5.
+    chunks.push((*b"Atom", b"ignored obsolete atom payload".to_vec()));
+    cases.push(("modern_atoms_override_obsolete".into(), chunks, true));
+    let mut chunks = original.clone();
     let code = &mut chunks
         .iter_mut()
         .find(|(id, _)| id == b"Code")
