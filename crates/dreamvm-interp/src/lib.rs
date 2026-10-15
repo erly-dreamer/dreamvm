@@ -32775,7 +32775,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentBinaryMatchRequest,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
-        _resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         let owner = self
             .dispatch_module

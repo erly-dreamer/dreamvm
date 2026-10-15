@@ -33303,7 +33303,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // Existing sizing and copied-bit charges remain on the same
                 // writable phase-one commit latch. No bounded active precharge
                 // is introduced by this fitting attempt.
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 match heap_scope.try_term_tail_build(
                     self.context.state.term_domain_lease(),
                     plan,
@@ -33853,8 +33853,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let x_extent = request.x_extent();
         let y_extent = request.y_extent();
-        let atom_table = self.context.state.arc_atom_table();
         let installed = (|| {
+            let atom_table = self.context.state.atom_table();
             let pending = match heap_scope.try_term_tail_build(
                 self.context.state.term_domain_lease(),
                 plan,
@@ -34029,7 +34029,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(Failure::Allocation) => return RunningWritableConstructionPostAppend::Retry,
             Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
         };
-        let atom_table = self.context.state.arc_atom_table();
+        let atom_table = self.context.state.atom_table();
         let pending = match heap_scope.try_term_tail_build(
             self.context.state.term_domain_lease(),
             plan,
@@ -34304,7 +34304,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let pins = task
                 .interp
                 .pin_update_record_materialization_roots(&request, heap_scope)?;
-            let atom_table = self.context.state.arc_atom_table();
+            let atom_table = self.context.state.atom_table();
             let mut pending = None;
             let appended = {
                 let term_lease = self.context.state.term_domain_lease();
@@ -36990,7 +36990,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ProcessRegionRootlessPidBuildAttempt as Attempt,
                 ProcessRegionRootlessPidBuildFailure as Failure,
             };
-            let atom_table = self.context.state.arc_atom_table();
+            let atom_table = self.context.state.atom_table();
             let lease = self.context.state.term_domain_lease();
             let pending = match heap_scope
                 .try_rootless_pid_build(lease, plan, |atom: erly_symbols::Atom| {
@@ -37062,7 +37062,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             use dreamvm_gc::{
                 ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,
             };
-            let atom_table = self.context.state.arc_atom_table();
+            let atom_table = self.context.state.atom_table();
             let lease = self.context.state.term_domain_lease();
             let pending = match heap_scope
                 .try_bounded_cons_build(lease, plan, pins, |atom: erly_symbols::Atom| {
@@ -37201,7 +37201,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Failure::Build(_) => ResidentStatelessBifFailure::TerminalInstall,
                 });
         }
-        let atom_table = self.context.state.arc_atom_table();
+        let atom_table = self.context.state.atom_table();
         let lease = self.context.state.term_domain_lease();
         let pending = match heap_scope
             .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
@@ -38097,7 +38097,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::ResidentPutListRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
     {
-        let atoms = self.context.state.arc_atom_table();
+        let atoms = self.context.state.atom_table();
         task.interp.settle_running_put_list(
             request,
             heap,
@@ -38117,7 +38117,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::ResidentPutTupleRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
     {
-        let atoms = self.context.state.arc_atom_table();
+        let atoms = self.context.state.atom_table();
         task.interp.settle_running_put_tuple(
             request,
             heap,
@@ -38138,13 +38138,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::ResidentBinaryMatchRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
     {
-        let atoms = self.context.state.arc_atom_table();
-        task.interp.settle_running_bs_match(
-            request,
-            heap,
-            self.context.state.term_domain_lease(),
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-        )
+        task.interp
+            .settle_running_bs_match(request, heap, self.context.state.term_domain_lease())
     }
 
     /// Materialize, invoke, and settle one selected stateless BIF while its
@@ -57317,7 +57312,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 .task
                 .interp
                 .pin_resident_yielding_roots(self.heap_scope, local_roots)?;
-            let atom_table = self.resident.context.state.arc_atom_table();
+            let atom_table = self.resident.context.state.atom_table();
             let lease = self.resident.context.state.term_domain_lease();
             let pending = match self
                 .heap_scope
@@ -57516,7 +57511,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 return Err(dreamvm_error::YieldingResumeFailure::Build);
             }
         };
-        let atom_table = self.resident.context.state.arc_atom_table();
+        let atom_table = self.resident.context.state.atom_table();
         let pending = match self
             .heap_scope
             .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
@@ -57726,7 +57721,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 return Err(dreamvm_error::YieldingResumeFailure::Build);
             }
         };
-        let atom_table = self.resident.context.state.arc_atom_table();
+        let atom_table = self.resident.context.state.atom_table();
         let pending = match self
             .heap_scope
             .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
