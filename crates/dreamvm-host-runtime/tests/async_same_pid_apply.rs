@@ -2438,7 +2438,57 @@ enum CachedPolicyFinish {
     VmClose,
 }
 
+fn assert_cached_policy_result(result: dreamvm_term::OwnedTerm, pid: &dreamvm_term::Pid) {
+    let integer = |value: i32| {
+        if value < 256 {
+            erly_etf::Term::SmallInteger(value as u8)
+        } else {
+            erly_etf::Term::Integer(value)
+        }
+    };
+    let pid = erly_etf::Term::Pid(pid.to_erly());
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(result).unwrap(),
+        erly_etf::Term::Tuple(vec![
+            pid.clone(),
+            erly_etf::Term::Tuple(vec![
+                pid,
+                erly_etf::Term::SmallInteger(42),
+                erly_etf::Term::Atom(atom("after_second")),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(atom("fun_capture")),
+                    erly_etf::Term::List {
+                        elements: (1..=256).map(integer).collect(),
+                        tail: Box::new(erly_etf::Term::Nil)
+                    }
+                ])
+            ]),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(atom("outer_fun_root")),
+                erly_etf::Term::List {
+                    elements: (300..=302).map(integer).collect(),
+                    tail: Box::new(erly_etf::Term::Nil)
+                }
+            ])
+        ])
+    );
+}
+
+#[derive(Clone, Copy)]
+enum CachedPolicyHome {
+    Async,
+    Fiber,
+}
+
 fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generation: bool) {
+    assert_cached_policy_home_lifecycle(CachedPolicyHome::Async, finish, distinct_generation);
+}
+
+fn assert_cached_policy_home_lifecycle(
+    home: CachedPolicyHome,
+    finish: CachedPolicyFinish,
+    distinct_generation: bool,
+) {
     use std::sync::atomic::Ordering;
     let runtime = runtime_with_loaded_modules(
         &[
@@ -2457,7 +2507,51 @@ fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generatio
     let (down, down_rx) = std::sync::mpsc::channel();
     let (cancel, cancelled) = tokio::sync::oneshot::channel();
     let (finished, finished_rx) = std::sync::mpsc::channel();
-    let parent = node.spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+    let parent = match home {
+        CachedPolicyHome::Fiber => node
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                assert!(matches!(finish, CachedPolicyFinish::Return));
+                let thread = std::thread::current().id();
+                let retained = std::rc::Rc::new(vec![7_u64, 11, 13]);
+                let fun = fiber
+                    .apply(atom("convergence_mixed_target"), atom("cached_policy_fun"), vec![])
+                    .unwrap();
+                let owner = fiber.resource_owner().clone();
+                let resource = dreamvm_resources::Resource::new_owned(
+                    CachedPolicy {
+                        fun: std::sync::Mutex::new(Some(fun)),
+                        witness: body_witness.clone(),
+                        down,
+                        dropped,
+                        refusal: None,
+                    },
+                    &owner,
+                ).unwrap();
+                created.send((resource.clone(), owner)).unwrap();
+                assert!(matches!(fiber.recv::<Atom>(),
+                    dreamvm_messaging::Delivery::Info(tag)
+                        if tag == atom("invoke_cached_policy")));
+                let original = fiber.self_pid();
+                fiber.send(original.clone(), atom("unread_before_policy")).unwrap();
+                fiber.send(original.clone(), (atom("cached_policy"), resource)).unwrap();
+                let result = fiber
+                    .apply(atom("convergence_mixed_target"), atom("nested_fun_outer"), vec![])
+                    .unwrap();
+                assert_cached_policy_result(result, &original);
+                assert!(matches!(fiber.recv::<Atom>(),
+                    dreamvm_messaging::Delivery::Info(tag)
+                        if tag == atom("unread_before_policy")));
+                assert!(matches!(fiber.recv::<(Atom, Atom)>(),
+                    dreamvm_messaging::Delivery::Info((tag, name))
+                        if tag == atom("started") && name == atom("nested_fun_release")));
+                assert_eq!(std::thread::current().id(), thread);
+                assert_eq!(*body_witness.callback_thread.lock().unwrap(), Some(thread));
+                assert_eq!(retained.as_slice(), &[7, 11, 13]);
+                finished.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap(),
+        CachedPolicyHome::Async => node.spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
         let fun = context.apply(atom("convergence_mixed_target"), atom("cached_policy_fun"), vec![]).await.unwrap();
         let owner = context.resource_owner().clone();
         let resource = dreamvm_resources::Resource::new_owned(CachedPolicy {
@@ -2470,13 +2564,7 @@ fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generatio
         tokio::select! {
             result = context.apply(atom("convergence_mixed_target"), atom("nested_fun_outer"), vec![]) => {
                 if matches!(finish, CachedPolicyFinish::Return) {
-                    let integer = |value: i32| if value < 256 { erly_etf::Term::SmallInteger(value as u8) } else { erly_etf::Term::Integer(value) };
-                    let pid = erly_etf::Term::Pid(context.self_pid().to_erly());
-                    assert_eq!(dreamvm_etf::owned_to_etf(result.unwrap()).unwrap(), erly_etf::Term::Tuple(vec![
-                        pid.clone(), erly_etf::Term::Tuple(vec![pid, erly_etf::Term::SmallInteger(42), erly_etf::Term::Atom(atom("after_second")), erly_etf::Term::Tuple(vec![
-                            erly_etf::Term::Atom(atom("fun_capture")), erly_etf::Term::List { elements: (1..=256).map(integer).collect(), tail: Box::new(erly_etf::Term::Nil) }
-                        ])]), erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom("outer_fun_root")), erly_etf::Term::List { elements: (300..=302).map(integer).collect(), tail: Box::new(erly_etf::Term::Nil) }])
-                    ]));
+                    assert_cached_policy_result(result.unwrap(), &context.self_pid());
                     assert!(matches!(context.recv::<Atom>().await, Some(dreamvm_messaging::Delivery::Info(tag)) if tag == atom("unread_before_policy")));
                     assert!(matches!(context.recv::<(Atom, Atom)>().await, Some(dreamvm_messaging::Delivery::Info((tag, name))) if tag == atom("started") && name == atom("nested_fun_release")));
                 } else { assert!(result.is_err(), "closed callback cannot return normally"); }
@@ -2488,7 +2576,8 @@ fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generatio
         }
         finished.send(()).unwrap();
         Ok(())
-    })).unwrap();
+    })).unwrap(),
+    };
     let (resource, owner) = created_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2656,6 +2745,11 @@ fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generatio
 fn cached_owned_fun_reenters_rust_with_old_generation_and_complete_parent_roots() {
     assert_cached_policy_lifecycle(CachedPolicyFinish::Return, true);
 }
+#[test]
+fn cached_owned_fun_restores_original_fiber_after_nested_old_generation_execution() {
+    assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::Return, true);
+}
+
 #[test]
 fn abandoning_cached_owned_fun_retires_both_callback_captures_and_original_resource() {
     assert_cached_policy_lifecycle(CachedPolicyFinish::Cancel, true);
