@@ -29845,15 +29845,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let observer = self.process().pid.clone();
         match monitor {
             PendingResidentFiberMonitorAdmission::Resident => {
-                server.with_monitor_pid(|target| {
-                    let _ = ResidentCallbackContext::commit_selected_process_demonitor(
-                        &mut self.context,
-                        &observer,
-                        Some(target),
-                        reply_ref,
-                        true,
-                    );
-                });
+                let target = server.monitor_pid();
+                let _ = ResidentCallbackContext::commit_selected_process_demonitor(
+                    &mut self.context,
+                    &observer,
+                    Some(&target),
+                    reply_ref,
+                    true,
+                );
                 None
             }
             PendingResidentFiberMonitorAdmission::Routed { monitor, demonitor } => {
