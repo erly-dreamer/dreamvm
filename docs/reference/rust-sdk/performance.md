@@ -141,9 +141,11 @@ into universal home rankings. The [performance notebook](../../perf/README.md)
 owns measurement runs and their environment details.
 
 The `native_boundary_same_pid_apply` group measures loaded BEAM calls from
-`AsyncCtx` and `ThreadCtx`. Each result is returned as an `OwnedTerm`, decoded,
+`AsyncCtx`, `ThreadCtx` and `Fiber`. Each result is returned as an `OwnedTerm`, decoded,
 and checked against the original process pid. The thread row also checks that
-Rust resumes on its original OS thread. `first_in_process_mfa` measures the
+Rust resumes on its original OS thread; Fiber checks its original scheduler
+thread. Fiber acknowledges first-receive readiness and waits for sample
+commands outside timing. `first_in_process_mfa` measures the
 first apply in a newly spawned native process; it is not a VM-cold measurement.
 `warm_mfa` reuses one native process after an untimed apply. The
 `warm_send_receive` operation sends one compound message to self, consumes it
@@ -160,6 +162,25 @@ use the ordinary resident mailbox. Setup uses isolated `Node::eval` to preload
 and check the committed fixtures, and does not count that helper process as a
 same-pid call. These rows measure a small local boundary, not substantial BEAM
 or linked Rust handler work, garbage collection, tail latency, or scaling.
+
+The `native_boundary_service_apply` group covers typed and raw services.
+These rows include an incoming public host call, the service's same-pid BEAM
+apply, owned-result checks, and reply encoding, delivery and decoding.
+`first_in_service_mfa` starts a fresh service outside timing and measures its
+first apply; the VM and code are already warm. `warm_mfa` reuses a service after
+an untimed operation. `warm_send_receive` also queues and consumes one compound
+self-message. Each result proves the original service pid. An untimed BEAM
+queue-length probe verifies that the sample leaves no unread mail.
+
+`warm_caller_owned_call` uses `TypedCallReply::call` or raw `CallReply::call`
+to issue an ordinary `gen_server:call/3` under the service's pid. The separate
+reply target reports the actual caller it observes, rather than echoing a pid
+supplied in the request. This row includes the incoming host-call envelope,
+name lookup, caller-owned request encoding, BEAM reply waiting, typed result
+decoding, and the outgoing host reply. Committed OTP dependencies are admitted
+explicitly during setup. Only one operation is outstanding. Services stop with
+a reply and are awaited outside timing, preventing accumulation between first
+operation samples. Other groups keep their empty-code configuration.
 
 `just gate` runs Criterion's one-iteration test mode to verify every row's
 codec shape, service lifecycle, call path, and same-pid observations. It does
@@ -178,8 +199,9 @@ thread or Tokio blocking-pool thread. A direct multi-thread Tokio call enters
 Prefer the async or fiber wrapper in those execution contexts so the calling
 task or process can make progress independently.
 
-An async or thread native process can instead use `AsyncCtx::apply` or
-`ThreadCtx::apply` to enter an already loaded BEAM function as its own pid.
+A native process can instead use `AsyncCtx::apply`, `ThreadCtx::apply` or
+`Fiber::apply` to enter BEAM as its own pid. Typed and raw services use an owned
+callback action to suspend and resume their original state.
 The applied function shares its mailbox and dictionary, and returns an
 `OwnedTerm` to the original Rust body. This has different state and failure
 semantics from isolated eval; the same-pid benchmark above measures that

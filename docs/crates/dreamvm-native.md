@@ -457,14 +457,23 @@ examples and feature choices start at the
 ## Same-pid apply measurement boundary
 
 The existing `native_boundary` benchmark covers loaded MFA apply from the
-async and thread homes using committed pinned-OTP identity and mailbox
+async, thread and fiber homes using committed pinned-OTP identity and mailbox
 fixtures. First-in-process and warm operations time the public apply through
 owned-result decoding and exact pid checks. A bounded queued operation also
 times self-send and the real BEAM receive. Host sample commands carry no
 logical mailbox messages. Fixture staging/loading, VM boot, process spawn,
 empty-mailbox checks and final process shutdown stay outside timing.
 
-These are boundary measurements. Mixed linked-Rust work, collection, tails,
-scaling and the fiber apply consumer require their own qualification. The
+Fiber readiness and command waiting stay outside timing, and its original
+scheduler thread is checked after every apply. Typed and raw service rows
+include the incoming host call, callback apply and reply. Their caller-owned
+call row admits the required committed OTP modules explicitly and checks the
+actual service pid observed by the target. Each sample probes the service
+queue outside timing; stop-with-reply and exit waiting prevent accumulated
+services across samples. Ordinary codec and native message rows retain their
+empty-code VM configuration.
+
+These are boundary measurements. Mixed linked-Rust work, collection, tails
+and scaling require their own qualification. The
 [public performance reference](../reference/rust-sdk/performance.md) explains
 what each row includes; measured runs belong under `docs/perf/runs/`.

@@ -28,7 +28,7 @@
 //! scheduler and a four-worker Tokio runtime.
 //!
 //! The same-pid apply group uses loaded, committed BEAM fixtures from async and
-//! thread homes. The first-in-process row starts a fresh native process per
+//! thread and fiber homes. The first-in-process row starts a fresh native process per
 //! operation; VM, module loading and process setup are outside its duration.
 //! Warm rows reuse one process after an untimed identity apply. All apply rows
 //! time the complete public ctx.apply and owned-result decoding and checks.
@@ -36,8 +36,21 @@
 //! consumption by the applied BEAM receive. The original pid and thread are
 //! checked, and each sample checks that no unread mail remains outside timing.
 //! A bounded Rust control channel carries sample sizes only, never BEAM mail.
+//! Fiber first-receive readiness and scheduler-aware sleep while waiting for a
+//! command are outside timing; each apply resumes on its original scheduler thread.
 //! Isolated Node eval loads the fixture modules during setup and is not timed
 //! as same-pid work.
+//!
+//! The service-apply group uses typed and raw callback actions. Its durations
+//! include the incoming host call, same-pid apply, owned-result checks, and
+//! reply delivery and decoding. First-in-service and warm rows use the same
+//! identity target; queued rows include one self-send and its BEAM receive.
+//! The caller-owned row runs gen_server:call/3 under the service pid and checks
+//! the actual caller observed by a separate reply target. Required committed
+//! OTP modules are explicitly admitted outside timing. An untimed queue probe
+//! checks every sample, and stop-with-reply plus exit waiting retires each
+//! service before its replacement. Other benchmark groups retain their empty
+//! code configuration, so native-only operations do not trigger OTP loading.
 //!
 //! VM boot, service spawn, and shutdown are outside the timed sections. The
 //! benchmark does not measure tail latency, memory, VM startup, substantial handler
@@ -793,7 +806,80 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                 }
             }))
             .expect("apply benchmark thread starts"),
-        _ => unreachable!("same-pid apply rows cover async and thread homes"),
+        Home::Fiber => node
+            .spawn_process_blocking(
+                ProcessSpec::fiber(move |ctx| {
+                    let pid = ctx.self_pid();
+                    let thread = std::thread::current().id();
+                    assert!(
+                        ctx.try_recv::<()>().is_none(),
+                        "fresh fiber mailbox is empty"
+                    );
+                    if case != ApplyCase::FirstMfa {
+                        let identity = ctx
+                            .apply(
+                                atom("convergence_apply_identity"),
+                                atom("target_self"),
+                                vec![],
+                            )
+                            .expect("warm fiber enters loaded BEAM as itself");
+                        ApplyCase::WarmMfa.check(identity, &pid, 0);
+                        assert_eq!(std::thread::current().id(), thread);
+                        completed
+                            .send(ApplySample {
+                                pid: pid.clone(),
+                                elapsed: Duration::ZERO,
+                            })
+                            .expect("host observes warm fiber readiness");
+                    }
+                    loop {
+                        let iterations = if case == ApplyCase::FirstMfa {
+                            1
+                        } else {
+                            loop {
+                                match requests.try_recv() {
+                                    Ok(iterations) => break iterations,
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                        return Ok(());
+                                    }
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                        ctx.sleep(Duration::from_millis(1));
+                                    }
+                                }
+                            }
+                        };
+                        let started = Instant::now();
+                        for sequence in 0..iterations {
+                            if case == ApplyCase::WarmQueuedReceive {
+                                ctx.send(pid.clone(), (tag.clone(), (pid.clone(), sequence)))
+                                    .expect("bounded self message is accepted");
+                            }
+                            let value = ctx
+                                .apply(module.clone(), function.clone(), case.arguments(&tag))
+                                .expect("original fiber applies loaded MFA");
+                            case.check(value, &pid, sequence);
+                            assert_eq!(std::thread::current().id(), thread);
+                        }
+                        let elapsed = started.elapsed();
+                        assert!(
+                            ctx.try_recv::<()>().is_none(),
+                            "sample leaves no unread logical mail"
+                        );
+                        completed
+                            .send(ApplySample {
+                                pid: pid.clone(),
+                                elapsed,
+                            })
+                            .expect("host receives timed fiber sample");
+                        if case == ApplyCase::FirstMfa {
+                            return Ok(());
+                        }
+                    }
+                })
+                .stack_size(128 * 1024),
+            )
+            .expect("apply benchmark fiber starts"),
+        _ => unreachable!("same-pid process rows cover async, thread and fiber homes"),
     };
     let process = ApplyProcess {
         handle,
@@ -819,7 +905,7 @@ fn bench_same_pid_apply(c: &mut Criterion, runtime: &Runtime) {
     }
     let mut group = c.benchmark_group("native_boundary_same_pid_apply");
     group.throughput(Throughput::Elements(1));
-    for home in [Home::AsyncTask, Home::Thread] {
+    for home in [Home::AsyncTask, Home::Thread, Home::Fiber] {
         let vm = Vm::start_blocking(
             VmConfig::new()
                 .tokio_handle(runtime.handle().clone())
@@ -881,6 +967,356 @@ fn bench_same_pid_apply(c: &mut Criterion, runtime: &Runtime) {
     group.finish();
 }
 
+// Service rows include the incoming public host call and its reply. They do
+// not use the process rows' internal clock or subtract envelope costs.
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply((Pid, u64))]
+struct ServiceApplyRequest {
+    mode: u64,
+    sequence: u64,
+}
+
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(Pid)]
+struct CallerIdentity;
+
+struct CallerIdentityService;
+impl GenServer for CallerIdentityService {
+    type State = ();
+    fn init(_: EtfTerm) -> Result<(), EtfTerm> {
+        Ok(())
+    }
+    fn handle_call(state: (), call: Call, _: &mut Ctx<'_>) -> CallReply<()> {
+        let caller = call.caller.clone();
+        call.reply(EtfTerm::Pid(caller), state)
+    }
+    fn handle_cast(state: (), _: EtfTerm, _: &mut Ctx<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+    fn handle_info(state: (), _: EtfTerm, _: &mut Ctx<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+}
+
+fn service_apply_target(mode: u64) -> (Atom, Atom, Vec<OwnedTerm>) {
+    match mode {
+        0 => (
+            atom("convergence_apply_identity"),
+            atom("target_self"),
+            vec![],
+        ),
+        1 => (
+            atom("convergence_apply_mailbox"),
+            atom("take"),
+            vec![OwnedTerm::portable_atom(atom("boundary_sample"))],
+        ),
+        2 => (atom("convergence_apply_mailbox"), atom("queue_len"), vec![]),
+        _ => unreachable!("caller-owned mode has a typed call action"),
+    }
+}
+
+fn service_apply_reply(mode: u64, sequence: u64, value: OwnedTerm, pid: Pid) -> (Pid, u64) {
+    match mode {
+        0 => {
+            assert_eq!(decode_owned::<Pid>(value), pid);
+            (pid, sequence)
+        }
+        1 => {
+            let returned = decode_owned::<(Pid, u64)>(value);
+            assert_eq!(returned, (pid, sequence));
+            returned
+        }
+        2 => (pid, decode_owned::<u64>(value)),
+        _ => unreachable!(),
+    }
+}
+
+struct TypedApplyService {
+    target: Atom,
+}
+impl TypedGenServer for TypedApplyService {
+    type Calls = ServiceApplyRequest;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+impl HandleCall<ServiceApplyRequest> for TypedApplyService {
+    fn handle_call(
+        &mut self,
+        request: ServiceApplyRequest,
+        ctx: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<(Pid, u64), Self> {
+        let pid = ctx.self_pid().clone();
+        let ServiceApplyRequest { mode, sequence } = request;
+        if mode == 4 {
+            return TypedCallReply::stop((pid, 0), OwnedTerm::portable_atom(atom("normal")));
+        }
+        if mode == 3 {
+            return TypedCallReply::call(
+                self.target.clone(),
+                CallerIdentity,
+                CALL_TIMEOUT,
+                move |_, result, context| {
+                    assert_eq!(*context.self_pid(), pid);
+                    assert_eq!(result.unwrap(), pid);
+                    TypedCallReply::Reply((pid, sequence))
+                },
+            );
+        }
+        if mode == 1 {
+            ctx.send_self((atom("boundary_sample"), (pid.clone(), sequence)))
+                .expect("one service self message is accepted");
+        }
+        let (module, function, arguments) = service_apply_target(mode);
+        TypedCallReply::apply(module, function, arguments, move |_, result, context| {
+            assert_eq!(*context.self_pid(), pid);
+            TypedCallReply::Reply(service_apply_reply(mode, sequence, result.unwrap(), pid))
+        })
+    }
+}
+
+fn raw_sequence(value: u64) -> EtfTerm {
+    if let Ok(value) = u8::try_from(value) {
+        EtfTerm::SmallInteger(value)
+    } else if let Ok(value) = i32::try_from(value) {
+        EtfTerm::Integer(value)
+    } else {
+        EtfTerm::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: value.to_le_bytes().to_vec(),
+        })
+    }
+}
+
+struct RawApplyService;
+impl GenServer for RawApplyService {
+    type State = ();
+    fn init(_: EtfTerm) -> Result<(), EtfTerm> {
+        Ok(())
+    }
+    fn handle_call(state: (), call: Call, ctx: &mut Ctx<'_>) -> CallReply<()> {
+        let EtfTerm::Tuple(fields) = &call.request else {
+            panic!("service request tuple")
+        };
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0], EtfTerm::Atom(atom("service_apply_request")));
+        let mode = erly_etf::term_to_u64(&fields[1]).unwrap();
+        let sequence = erly_etf::term_to_u64(&fields[2]).unwrap();
+        let pid = ctx.self_pid();
+        if mode == 4 {
+            return call.stop(
+                EtfTerm::Tuple(vec![EtfTerm::Pid(pid), raw_sequence(0)]),
+                EtfTerm::Atom(atom("normal")),
+                state,
+            );
+        }
+        if mode == 3 {
+            return CallReply::call(
+                state,
+                atom("boundary_caller_identity"),
+                CallerIdentity,
+                CALL_TIMEOUT,
+                move |state, result, context| {
+                    assert_eq!(context.self_pid(), pid);
+                    assert_eq!(result.unwrap().to_erly(), pid);
+                    call.reply(
+                        EtfTerm::Tuple(vec![EtfTerm::Pid(pid), raw_sequence(sequence)]),
+                        state,
+                    )
+                },
+            );
+        }
+        if mode == 1 {
+            ctx.send_self(EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("boundary_sample")),
+                EtfTerm::Tuple(vec![EtfTerm::Pid(pid.clone()), raw_sequence(sequence)]),
+            ]))
+            .expect("one raw service self message is accepted");
+        }
+        let (module, function, arguments) = service_apply_target(mode);
+        CallReply::apply(
+            state,
+            module,
+            function,
+            arguments,
+            move |state, result, context| {
+                assert_eq!(context.self_pid(), pid);
+                let value = result.unwrap();
+                let returned_sequence = match mode {
+                    0 => {
+                        assert_eq!(decode_owned::<Pid>(value).to_erly(), pid);
+                        sequence
+                    }
+                    1 => {
+                        let (returned_pid, returned_sequence) = decode_owned::<(Pid, u64)>(value);
+                        assert_eq!(returned_pid.to_erly(), pid);
+                        assert_eq!(returned_sequence, sequence);
+                        returned_sequence
+                    }
+                    2 => decode_owned::<u64>(value),
+                    _ => unreachable!(),
+                };
+                call.reply(
+                    EtfTerm::Tuple(vec![EtfTerm::Pid(pid), raw_sequence(returned_sequence)]),
+                    state,
+                )
+            },
+        )
+    }
+    fn handle_cast(state: (), _: EtfTerm, _: &mut Ctx<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+    fn handle_info(state: (), _: EtfTerm, _: &mut Ctx<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+}
+
+fn start_apply_service(node: &Node, home: Home) -> ProcessHandle {
+    match home {
+        Home::TypedGenServer => {
+            let target = atom("boundary_caller_identity");
+            node.spawn_service_blocking(ServiceSpec::typed(move || TypedApplyService {
+                target: target.clone(),
+            }))
+            .expect("typed apply service starts")
+        }
+        Home::RawGenServer => node
+            .spawn_service_blocking(ServiceSpec::gen_server::<RawApplyService>(EtfTerm::Nil))
+            .expect("raw apply service starts"),
+        _ => unreachable!(),
+    }
+}
+
+fn service_apply_sample(service: &ProcessHandle, mode: u64, iterations: u64) -> Duration {
+    let started = Instant::now();
+    for sequence in 0..iterations {
+        let reply = service
+            .call_blocking(ServiceApplyRequest { mode, sequence }, CALL_TIMEOUT)
+            .expect("complete service operation returns");
+        assert_eq!(black_box(reply), (service.pid().clone(), sequence));
+    }
+    let elapsed = started.elapsed();
+    // One public barrier call probes the real resident queue outside timing.
+    let (pid, count) = service
+        .call_blocking(
+            ServiceApplyRequest {
+                mode: 2,
+                sequence: 0,
+            },
+            CALL_TIMEOUT,
+        )
+        .expect("service mailbox cutoff completes");
+    assert_eq!(&pid, service.pid());
+    assert_eq!(count, 0, "sample leaves no service mail backlog");
+    elapsed
+}
+
+fn finish_apply_service(service: ProcessHandle) {
+    let reply = service
+        .call_blocking(
+            ServiceApplyRequest {
+                mode: 4,
+                sequence: 0,
+            },
+            CALL_TIMEOUT,
+        )
+        .expect("service stop returns its promised reply");
+    assert_eq!(reply, (service.pid().clone(), 0));
+    let reason = service
+        .wait_timeout_blocking(CALL_TIMEOUT)
+        .expect("sample service retires");
+    assert!(matches!(
+        decode_owned::<Atom>(reason).as_str(),
+        "normal" | "noproc"
+    ));
+}
+
+fn bench_service_apply(c: &mut Criterion, runtime: &Runtime) {
+    let fixture_root = tempfile::tempdir().expect("on-disk service fixture staging");
+    let ebin = fixture_root.path().join("boundary/ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+    for name in ["convergence_apply_identity", "convergence_apply_mailbox"] {
+        std::fs::write(
+            ebin.join(format!("{name}.beam")),
+            dreamvm_test_fixtures::fixture_bytes(name),
+        )
+        .unwrap();
+    }
+    let otp = [
+        "gen_server",
+        "gen",
+        "erlang",
+        "erts_internal",
+        "lists",
+        "proc_lib",
+    ];
+    for name in otp {
+        std::fs::write(
+            ebin.join(format!("{name}.beam")),
+            dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut group = c.benchmark_group("native_boundary_service_apply");
+    group.throughput(Throughput::Elements(1));
+    for home in [Home::TypedGenServer, Home::RawGenServer] {
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .tokio_handle(runtime.handle().clone())
+                .library_dir(fixture_root.path()),
+        )
+        .expect("service apply VM starts");
+        for name in otp
+            .into_iter()
+            .chain(["convergence_apply_identity", "convergence_apply_mailbox"])
+        {
+            drop(
+                vm.node()
+                    .eval_terms_blocking(name, "module_info", vec![], CALL_TIMEOUT)
+                    .expect("explicit committed code admission outside timing"),
+            );
+        }
+        let _target = vm
+            .node()
+            .spawn_service_blocking(
+                ServiceSpec::gen_server::<CallerIdentityService>(EtfTerm::Nil)
+                    .registered(atom("boundary_caller_identity")),
+            )
+            .expect("caller identity target starts");
+        for (name, mode, first) in [
+            ("first_in_service_mfa", 0, true),
+            ("warm_mfa", 0, false),
+            ("warm_send_receive", 1, false),
+            ("warm_caller_owned_call", 3, false),
+        ] {
+            let id = BenchmarkId::new(home.id(), name);
+            if first {
+                group.bench_function(id, |bench| {
+                    bench.iter_custom(|iterations| {
+                        let mut elapsed = Duration::ZERO;
+                        for _ in 0..iterations {
+                            let service = start_apply_service(vm.node(), home);
+                            elapsed += service_apply_sample(&service, mode, 1);
+                            finish_apply_service(service);
+                        }
+                        elapsed
+                    })
+                });
+            } else {
+                let service = start_apply_service(vm.node(), home);
+                service_apply_sample(&service, mode, 1);
+                group.bench_function(id, |bench| {
+                    bench.iter_custom(|iterations| service_apply_sample(&service, mode, iterations))
+                });
+                finish_apply_service(service);
+            }
+        }
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+    group.finish();
+}
+
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -893,5 +1329,6 @@ fn main() {
     bench_round_trips(&mut criterion, &runtime);
     bench_retained_sends(&mut criterion, &runtime);
     bench_same_pid_apply(&mut criterion, &runtime);
+    bench_service_apply(&mut criterion, &runtime);
     criterion.final_summary();
 }
