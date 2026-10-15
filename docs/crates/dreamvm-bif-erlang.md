@@ -1909,7 +1909,7 @@ local ports and dead destinations still return `true`. Both option-taking
 Port forms use this same settlement. Their options are validated before target
 classification, but `priority` does not promote the Port's linked exit.
 The real Port differential retains exact compound reasons, linked EXIT and
-monitor DOWN identities, descriptor closure and reuse after rejected options.
+monitor DOWN identities, Port closure and reuse after rejected options.
 
 The selected `seq_trace/2` and `seq_trace_info/1` providers read and replace the
 current process's canonical token through a purpose-specific owner settlement.
