@@ -80413,7 +80413,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(context) = self.proc_ctx.as_deref_mut()
                 && let Some(terms) = context.term_context
             {
-                let atoms = context.resident_ops.atom_table_handle();
+                let atoms = context.atom_table;
                 let domain = context.services.identity_domain();
                 let completed = context.resident_ops.with_term_domain_lease(|lease| {
                     self.process.try_running_put_list(
@@ -80479,7 +80479,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(context) = self.proc_ctx.as_deref_mut()
                 && let Some(terms) = context.term_context
             {
-                let atoms = context.resident_ops.atom_table_handle();
+                let atoms = context.atom_table;
                 let domain = context.services.identity_domain();
                 let completed = context.resident_ops.with_term_domain_lease(|lease| {
                     self.process.try_running_put_tuple(
