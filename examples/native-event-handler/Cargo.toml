@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "dreamvm-native-event-handler-example"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+dreamvm-native = { path = "../../crates/dreamvm-native" }
+
+[dev-dependencies]
+dreamvm-test-fixtures = { path = "../../crates/dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }

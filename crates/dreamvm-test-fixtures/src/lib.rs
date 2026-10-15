@@ -1375,6 +1375,9 @@ static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_even
 // ---------------------------------------------------------------------------
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
+// Stock counterpart for the public Rust-authored gen_event handler example.
+static NATIVE_EVENT_HANDLER_BEAM: &[u8] = include_bytes!("../fixtures/native_event_handler.beam");
+
 // ---------------------------------------------------------------------------
 // gen_event supervised-handler crash semantics.
 // Checks that add_sup_handler delivers {gen_event_EXIT, Handler, Reason} on handler
@@ -2282,6 +2285,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "mailbox_await_selected" => MAILBOX_AWAIT_SELECTED_BEAM,
         "selected_send_destinations" => SELECTED_SEND_DESTINATIONS_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
+        "native_event_handler" => NATIVE_EVENT_HANDLER_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
         "native_sys_service" => NATIVE_SYS_SERVICE_BEAM,
         "net_kernel_value_probe" => NET_KERNEL_VALUE_PROBE_BEAM,
@@ -3173,6 +3177,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "named_boot_probe",
         "native_app_env_facade_probe",
         "native_boundary_mixed",
+        "native_event_handler",
         "native_gen_server_transaction",
         "native_get_state_probe",
         "native_ho_native_callback",
