@@ -1162,3 +1162,12 @@ fn trace_pattern_source_survives_major_gc_before_publication() {
     };
     assert_eq!(otp.trim(), "1");
 }
+
+#[test]
+fn local_callee_marks_native_and_beam_returns_to_the_original_caller() {
+    let expected = "selected_native_return_to_order";
+    let otp = run_pinned_otp("return_to")
+        .expect("pinned OTP is required for the return-to event-order oracle");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("return_to"), expected);
+}

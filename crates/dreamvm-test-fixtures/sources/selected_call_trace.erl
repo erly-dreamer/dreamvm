@@ -4,8 +4,14 @@
 %% tracer therefore proves that local, fun, higher-order, apply, external BEAM,
 %% static BIF, and process-intercept entry routes all publish before the body.
 -module(selected_call_trace).
+-compile({no_inline, [return_to_unmarked_leaf/0]}).
 -export([
     run/0,
+    return_to/0,
+    return_to_worker/1,
+    return_to_untraced/0,
+    return_to_traced/0,
+    return_to_leaf/1,
     source_match/0,
     source_worker/1,
     source_pair/4,
@@ -478,3 +484,71 @@ classify_metadata({
     selected_call_metadata;
 classify_metadata(Other) ->
     {wrong_selected_call_metadata, Other}.
+
+%% OTP arms return_to at a fired local callee breakpoint, not at its caller.
+%% Keep both callers non-tail so each native continuation has a real MFA.
+return_to() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, return_to_worker, [Parent]),
+    [1 = erlang:trace_pattern(MFA, true, [local]) || MFA <- [
+        {?MODULE, return_to_leaf, 1},
+        {?MODULE, return_to_traced, 0},
+        {lists, reverse, 1},
+        {erlang, process_info, 1}
+    ]],
+    1 = erlang:trace(Worker, true, [call, arity, return_to, {tracer, Tracer}]),
+    Worker ! go,
+    receive {Worker, done} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    Leaf = {?MODULE, return_to_leaf, 1},
+    Reverse = {lists, reverse, 1},
+    Info = {erlang, process_info, 1},
+    Untraced = {?MODULE, return_to_untraced, 0},
+    Traced = {?MODULE, return_to_traced, 0},
+    WorkerMFA = {?MODULE, return_to_worker, 1},
+    [
+        {trace, Worker, call, Leaf},
+        {trace, Worker, return_to, Untraced},
+        {trace, Worker, call, Reverse},
+        {trace, Worker, return_to, Untraced},
+        {trace, Worker, call, Info},
+        {trace, Worker, return_to, Untraced},
+        {trace, Worker, call, Traced},
+        {trace, Worker, call, Leaf},
+        {trace, Worker, return_to, Traced},
+        {trace, Worker, call, Reverse},
+        {trace, Worker, return_to, Traced},
+        {trace, Worker, call, Info},
+        {trace, Worker, return_to, Traced},
+        {trace, Worker, return_to, WorkerMFA}
+    ] = Messages,
+    Worker ! stop,
+    Tracer ! stop,
+    selected_native_return_to_order.
+
+return_to_worker(Parent) ->
+    receive go -> ok end,
+    {leaf, [a, b], [_ | _]} = return_to_untraced(),
+    {leaf, [a, b], [_ | _], untraced_leaf} = return_to_traced(),
+    Parent ! {self(), done},
+    receive stop -> ok end.
+
+return_to_untraced() ->
+    A = return_to_leaf(leaf),
+    B = lists:reverse([b, a]),
+    C = erlang:process_info(self()),
+    {A, B, C}.
+
+return_to_traced() ->
+    A = return_to_leaf(leaf),
+    B = lists:reverse([b, a]),
+    C = erlang:process_info(self()),
+    D = return_to_unmarked_leaf(),
+    {A, B, C, D}.
+
+return_to_leaf(Value) -> Value.
+
+return_to_unmarked_leaf() -> untraced_leaf.
