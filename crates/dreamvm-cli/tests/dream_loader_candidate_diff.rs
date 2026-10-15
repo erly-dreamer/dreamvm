@@ -243,3 +243,198 @@ fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
         );
     }
 }
+
+// Mutate only chunk structure around committed compiler output. The original
+// instruction stream and tables remain real BEAM input to both executors.
+fn fixture_chunks(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    assert_eq!(&bytes[..4], b"FOR1");
+    let mut position = 12;
+    let mut chunks = Vec::new();
+    while position < bytes.len() {
+        let id = bytes[position..position + 4]
+            .try_into()
+            .expect("fixture chunk id");
+        let size = u32::from_be_bytes(
+            bytes[position + 4..position + 8]
+                .try_into()
+                .expect("fixture size"),
+        ) as usize;
+        let payload = bytes[position + 8..position + 8 + size].to_vec();
+        chunks.push((id, payload));
+        position += 8 + size.next_multiple_of(4);
+    }
+    chunks
+}
+
+fn fixture_form(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut bytes = b"FOR1\0\0\0\0BEAM".to_vec();
+    for (id, payload) in chunks {
+        bytes.extend_from_slice(id);
+        bytes.extend_from_slice(
+            &u32::try_from(payload.len())
+                .expect("fixture payload size")
+                .to_be_bytes(),
+        );
+        bytes.extend_from_slice(payload);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+    }
+    let size = u32::try_from(bytes.len() - 8).expect("fixture FORM size");
+    bytes[4..8].copy_from_slice(&size.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn executable_chunk_admission_matches_pinned_otp() {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+    let scratch = tempfile::tempdir().expect("on-disk executable admission scratch");
+    let original = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("factorial"));
+    let mut cases = Vec::new();
+    for (name, payload) in [
+        ("compile_atom", b"\x83\x77\x0eaudit_metadata".as_slice()),
+        (
+            "compile_nonstring_source",
+            b"\x83\x6c\0\0\0\x01\x68\x02\x77\x06source\x61\x2a\x6a".as_slice(),
+        ),
+    ] {
+        let mut chunks = original.clone();
+        chunks
+            .iter_mut()
+            .find(|(id, _)| id == b"CInf")
+            .expect("compiler CInf")
+            .1 = payload.to_vec();
+        cases.push((name.to_string(), chunks, true));
+    }
+    let mut chunks = original.clone();
+    chunks.push((*b"CInf", b"\x83\x77\x0eaudit_metadata".to_vec()));
+    cases.push(("final_compile".into(), chunks, true));
+    for id in [*b"Code", *b"AtU8"] {
+        let mut chunks = original.clone();
+        let selected = chunks
+            .iter_mut()
+            .find(|(chunk, _)| *chunk == id)
+            .expect("compiler sibling table");
+        let last = std::mem::replace(&mut selected.1, vec![0]);
+        chunks.push((id, last));
+        cases.push((
+            format!("final_{}", std::str::from_utf8(&id).expect("chunk name")),
+            chunks,
+            true,
+        ));
+    }
+    let mut chunks = original.clone();
+    let code = &mut chunks
+        .iter_mut()
+        .find(|(id, _)| id == b"Code")
+        .expect("compiler Code")
+        .1;
+    code[..4].copy_from_slice(&20_u32.to_be_bytes());
+    code.splice(20..20, [0; 4]);
+    cases.push(("extended_header".into(), chunks, true));
+    let chunks = original
+        .iter()
+        .filter(|(id, _)| id != b"StrT")
+        .cloned()
+        .collect();
+    cases.push(("unused_strings_absent".into(), chunks, true));
+    for id in [
+        *b"CInf", *b"Attr", *b"Line", *b"LocT", *b"FunT", *b"LitT", *b"Recs", *b"Type",
+    ] {
+        let mut chunks = original.clone();
+        chunks.retain(|(chunk, _)| *chunk != id);
+        chunks.push((id, Vec::new()));
+        cases.push((
+            format!("empty_{}", std::str::from_utf8(&id).expect("chunk name")),
+            chunks,
+            true,
+        ));
+    }
+    for version in [2_u32, 5] {
+        let mut chunks = original.clone();
+        chunks.retain(|(id, _)| id != b"Type");
+        chunks.push((*b"Type", version.to_be_bytes().to_vec()));
+        cases.push((format!("ignored_type_{version}"), chunks, true));
+    }
+    for (name, id, payload) in [
+        ("malformed_compile", *b"CInf", vec![131]),
+        ("malformed_line", *b"Line", vec![0; 4]),
+        ("short_header", *b"Code", vec![0; 12]),
+    ] {
+        let mut chunks = original.clone();
+        chunks.retain(|(chunk, _)| *chunk != id);
+        chunks.push((id, payload));
+        cases.push((name.into(), chunks, false));
+    }
+    let names: Vec<_> = cases
+        .iter()
+        .map(|(name, chunks, _)| {
+            std::fs::write(
+                scratch.path().join(format!("{name}.beam")),
+                fixture_form(chunks),
+            )
+            .expect("write real fixture mutation");
+            format!("\"{name}\"")
+        })
+        .collect();
+    let eval = format!(
+        r#"
+        lists:foreach(fun(Name) ->
+            {{ok,B}}=file:read_file(Name++".beam"),
+            Result=case code:load_binary(factorial,Name++".beam",B) of
+                {{module,factorial}} ->
+                    R={{factorial:fact(5),factorial:module_info(compile),factorial:module_info(md5)}},
+                    code:purge(factorial), code:delete(factorial), R;
+                {{error,badfile}} -> badfile
+            end,
+            io:format("CASE|~s|~s~n",[Name,binary:encode_hex(term_to_binary(Result))])
+        end,[{}]),halt().
+    "#,
+        names.join(",")
+    );
+    let paths = [scratch.path().to_path_buf(), scratch.path().to_path_buf()];
+    let expected = run(
+        &otp.executable("erl").expect("pinned erl"),
+        false,
+        otp.root(),
+        scratch.path(),
+        scratch.path(),
+        &paths,
+        &eval,
+    );
+    let actual = run(
+        &PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")),
+        true,
+        otp.root(),
+        scratch.path(),
+        scratch.path(),
+        &paths,
+        &eval,
+    );
+    for (name, _, succeeds) in &cases {
+        let marker = format!("CASE|{name}|");
+        let expected_case = etf_line(&expected, &marker);
+        if *succeeds {
+            assert!(
+                matches!(&expected_case, erly_etf::Term::Tuple(fields) if matches!(fields.first(), Some(erly_etf::Term::SmallInteger(120)))),
+                "OTP rejected {name}: {expected_case:?}"
+            );
+        } else {
+            assert!(
+                matches!(&expected_case, erly_etf::Term::Atom(atom) if atom.as_str() == "badfile"),
+                "OTP admitted {name}: {expected_case:?}"
+            );
+        }
+    }
+    for (name, _, _) in cases {
+        let marker = format!("CASE|{name}|");
+        let expected_case = etf_line(&expected, &marker);
+        assert_eq!(
+            etf_line(&actual, &marker),
+            expected_case,
+            "executable admission differs for {name}\nDREAM:\n{actual}\nOTP:\n{expected}"
+        );
+    }
+}
