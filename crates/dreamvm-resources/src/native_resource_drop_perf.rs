@@ -106,7 +106,7 @@ fn churn<T: Send + Sync + 'static, const MONITOR: bool>(
     let mut env = super::tests::EmptyCallbackEnv::default();
     for index in 0..iterations {
         let reference = vm
-            .mint_ref([owner, u32::try_from(index).unwrap(), 0])
+            .mint_ref([owner, 0, u32::try_from(index).unwrap()])
             .unwrap();
         let resource = NativeResourceArc::new(make(), lease.clone(), reference).unwrap();
         if MONITOR {
@@ -167,7 +167,7 @@ fn fixed_work() {
             let resource = NativeResourceArc::new(
                 Monitored(17),
                 set.lease_for::<Monitored>().unwrap(),
-                vm.mint_ref([0, i, 0]).unwrap(),
+                vm.mint_ref([0, 0, i]).unwrap(),
             )
             .unwrap();
             assert!(resource.monitor_process(&live.pid).is_some());
