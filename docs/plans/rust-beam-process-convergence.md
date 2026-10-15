@@ -165,9 +165,11 @@ observable. The same actual application now distinguishes abnormal BEAM
 exit reporting from proc_lib's normal and shutdown exclusions, with original
 monitor reasons and pre-VM retirement. An uncaught child-apply throw preserves
 its raw report class and normalized `nocatch` terminal through the same
-application owner and restart. Forced-signal
-reporting controls, full neighbour snapshots and broader application lifecycle
-controls remain open.
+application owner and restart. A forced kill while a native callback is
+parked preserves the original `killed` terminal and suppresses proc_lib crash
+reporting and callback resumption, with pre-VM capture retirement and an
+actual supervisor replacement. Full neighbour snapshots and broader
+application lifecycle controls remain open.
 
 ### Caller-owned calls and registry resolution
 

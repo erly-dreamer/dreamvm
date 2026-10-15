@@ -16,6 +16,7 @@ use erly_symbols::Atom;
 
 static POLICY_DROPS: AtomicUsize = AtomicUsize::new(0);
 static CALLBACK_DROPS: AtomicUsize = AtomicUsize::new(0);
+static SIGNAL_RESUMES: AtomicUsize = AtomicUsize::new(0);
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn request_atom(source: OwnedTerm) -> Atom {
@@ -57,6 +58,7 @@ impl TypedGenServer for Policy {
             "probe" => ("convergence_hosted_application", "probe"),
             "crash" => ("convergence_mixed_target", "nested_error_outer"),
             "uncaught_throw" => ("convergence_hosted_application", "throw_outer"),
+            "forced_signal" => ("convergence_hosted_application", "signal_outer"),
             "abnormal_exit" | "normal_exit" | "shutdown_exit" | "shutdown_tuple_exit" => {
                 ("convergence_hosted_application", request.as_str())
             }
@@ -182,6 +184,36 @@ fn nested_throw_bridge<'call>(
         .unwrap()
 }
 
+#[dreamvm_bif_macro::bif(
+    module = "convergence_hosted_application",
+    name = "nested_signal_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_signal_bridge<'call>(
+    _: &Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = CallbackCapture(std::thread::current().id());
+    process
+        .apply(
+            call,
+            args,
+            Atom::known("convergence_hosted_application"),
+            Atom::known("signal_wait"),
+            vec![],
+            move |_| {
+                SIGNAL_RESUMES.fetch_add(1, Ordering::SeqCst);
+                drop(capture);
+                dreamvm_error::resume::return_nil()
+            },
+        )
+        .unwrap()
+}
+
 fn raise_original(
     result: Result<OwnedTerm, dreamvm_host_runtime::ProcessApplyError>,
     expected_class: dreamvm_error::Class,
@@ -235,6 +267,11 @@ fn application_native_exit_report_preserves_proc_lib_suppression() {
     application_report_probe("run_exit_reports", 4, 6, 4);
 }
 
+#[test]
+fn application_forced_kill_retires_nested_callback_without_proc_lib_report() {
+    application_report_probe("run_forced_signal", 3, 2, 1);
+}
+
 fn application_report_probe(
     function: &str,
     fields: usize,
@@ -242,12 +279,13 @@ fn application_report_probe(
     callback_drops: usize,
 ) {
     // Each real VM owns its factories, while these drop witnesses are shared
-    // by this test executable. Keep both consumers independently executable.
+    // by this test executable. Keep consumers independently executable.
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     POLICY_DROPS.store(0, Ordering::SeqCst);
     CALLBACK_DROPS.store(0, Ordering::SeqCst);
+    SIGNAL_RESUMES.store(0, Ordering::SeqCst);
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
     let scratch = tempfile::tempdir().unwrap();
     let ebin = scratch.path().join("convergence_hosted_application-1/ebin");
@@ -315,6 +353,7 @@ fn application_report_probe(
         .expect("actual application probe completes with its diagnostic observation");
     let result = dreamvm_etf::owned_to_etf(result).unwrap();
     assert_eq!(CALLBACK_DROPS.load(Ordering::SeqCst), callback_drops);
+    assert_eq!(SIGNAL_RESUMES.load(Ordering::SeqCst), 0);
     let application_policy_drops = POLICY_DROPS.load(Ordering::SeqCst);
     assert_eq!(
         vm.stop_blocking(),

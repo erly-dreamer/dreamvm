@@ -8,6 +8,7 @@
 -export([start/2, stop/1, init/1, start_worker/0, run/0, probe/0,
          handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          run_throw/0, throw_outer/0, nested_throw_bridge/0, throw_inner/0,
+         run_forced_signal/0, signal_outer/0, nested_signal_bridge/0, signal_wait/0,
          init_uncaught_worker/0,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
@@ -60,6 +61,7 @@ snapshot() ->
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(uncaught_throw, _, _) -> throw_inner();
+handle_call(forced_signal, _, _) -> signal_wait();
 handle_call(abnormal_exit, _, _) -> abnormal_exit();
 handle_call(normal_exit, _, _) -> normal_exit();
 handle_call(shutdown_exit, _, _) -> shutdown_exit();
@@ -80,6 +82,58 @@ run_throw() ->
 throw_outer() -> ?MODULE:nested_throw_bridge().
 nested_throw_bridge() -> throw_inner().
 throw_inner() -> throw(hosted_throw).
+
+signal_outer() -> ?MODULE:nested_signal_bridge().
+nested_signal_bridge() -> signal_wait().
+signal_wait() ->
+    hosted_signal_controller ! {hosted_signal_waiting, self()},
+    receive hosted_signal_release -> error(unexpected_signal_resume) end.
+
+%% kill is an untrappable signal, not an exit/1 exception caught by proc_lib.
+%% Its native counterpart parks a real Rust continuation beneath this receive.
+run_forced_signal() ->
+    true = register(hosted_signal_controller, self()),
+    ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),
+    ok = logger:error(#{label => {?MODULE, handler_ready}}),
+    receive
+        {hosted_report, #{msg := {report, #{label := {?MODULE, handler_ready}}}}} -> ok
+    after 5000 -> error(logger_handler_not_ready)
+    end,
+    Old = whereis(hosted_report_policy),
+    {Old, {Old, GL, Ancestors, Initial}} = gen_server:call(Old, probe),
+    {ok, convergence_hosted_application} = application:get_application(Old),
+    true = valid_initial(Initial),
+    Monitor = monitor(process, Old),
+    Controller = self(),
+    {Requester, RequestMonitor} = spawn_monitor(fun() ->
+        Result = catch gen_server:call(Old, forced_signal),
+        Controller ! {hosted_signal_call, self(), Result}
+    end),
+    receive {hosted_signal_waiting, Old} -> ok
+    after 5000 -> error(missing_original_nested_receive)
+    end,
+    {status, waiting} = process_info(Old, status),
+    true = exit(Old, kill),
+    receive {'DOWN', Monitor, process, Old, killed} -> ok
+    after 5000 -> error(missing_original_killed_down)
+    end,
+    receive
+        {hosted_signal_call, Requester, {'EXIT', {killed, {gen_server, call, [Old, forced_signal]}}}} -> ok
+    after 5000 -> error(missing_original_killed_call)
+    end,
+    receive {'DOWN', RequestMonitor, process, Requester, normal} -> ok
+    after 5000 -> error(missing_requester_retirement)
+    end,
+    New = await_replacement(Old, erlang:monotonic_time(millisecond) + 5000),
+    {New, {New, GL, Ancestors, Initial}} = gen_server:call(New, probe),
+    _ = sys:get_state(logger_proxy),
+    Silent = receive {hosted_report, #{meta := #{pid := Old}}} -> false
+             after 0 -> true end,
+    ok = logger:remove_handler(hosted_report_probe),
+    ok = application:stop(convergence_hosted_application),
+    false = is_process_alive(New),
+    true = unregister(hosted_signal_controller),
+    {true, Silent, true}.
 
 run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),

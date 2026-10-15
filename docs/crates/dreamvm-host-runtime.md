@@ -21,6 +21,11 @@ stock proc_lib worker with the same supervisor and gen-call protocol, because
 OTP gen_server catches lexical callback throws as returned callback values.
 The native uncaught Apply action instead propagates the child exception to
 the process root; no generic throw or callback-return rule is changed.
+An externally delivered kill while a linked Rust continuation is parked under
+a BEAM receive preserves the original `killed` monitor and call reasons,
+suppresses that continuation, and retires its capture before VM shutdown.
+The actual application restarts its service and fences the logger proxy to
+prove that no proc_lib crash event names the killed process.
 
 Serialized typed and raw service actions can retain an owned local fun in
 state, invoke it after a distinct module reload and suspend beneath a linked
