@@ -2065,6 +2065,13 @@ impl ResidentEtsTable {
             .clone()
     }
 
+    fn owned_by(&self, owner: &Pid) -> bool {
+        self.metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner == *owner
+    }
+
     /// Read the current access policy.
     #[must_use]
     pub fn access(&self) -> AccessMode {
@@ -2599,7 +2606,7 @@ impl ResidentEtsRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries
             .get(owner.identity())
-            .is_some_and(|entry| Weak::ptr_eq(entry, &Arc::downgrade(owner)))
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(owner)))
         {
             Ok(())
         } else {
@@ -4523,7 +4530,7 @@ impl ResidentEtsRegistry {
         let mut tables = self.tables_mut();
         let mut owned = tables
             .values()
-            .filter(|table| table.owner() == *owner)
+            .filter(|table| table.owned_by(owner))
             .cloned()
             .collect::<Vec<_>>();
         owned.sort_unstable_by_key(|table| table.id().0);
@@ -4646,7 +4653,7 @@ impl ResidentEtsRegistry {
                 let mut tables = self.tables_mut();
                 let Some(id) = tables
                     .iter()
-                    .find_map(|(id, table)| (table.owner() == *owner).then_some(*id))
+                    .find_map(|(id, table)| table.owned_by(owner).then_some(*id))
                 else {
                     break;
                 };
