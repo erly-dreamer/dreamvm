@@ -1077,9 +1077,9 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
     };
     if !supported_entry
-            || (request.is_return_resume()
-                && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
-        {
+        || (request.is_return_resume()
+            && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
+    {
         return DispatcherSlotOutcome::Interpreter(Err(
             InterpError::NativeLocalCallEntryRequested(request),
         ));
@@ -1331,6 +1331,178 @@ impl Encode for SelectedEmulatorErrorReportEncode {
     }
 }
 
+/// Native homes have no proc_lib wrapper frame. Preserve its diagnostic
+/// core from the actual dying dictionary and original exception instead.
+struct SelectedNativeCrashReportEncode {
+    source: DreamPid,
+    group_leader: DreamPid,
+    initial_call: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    ancestors: OwnedTerm,
+    class: erly_symbols::Atom,
+    reason: OwnedTerm,
+    stacktrace: OwnedTerm,
+    timestamp_us: i64,
+}
+
+impl SelectedNativeCrashReportEncode {
+    fn snapshot(
+        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        task: &Task<LatencyPolicy>,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        class: ExceptionClass,
+        reason: OwnedTerm,
+        stacktrace: OwnedTerm,
+        timestamp_us: i64,
+    ) -> Result<Self, ()> {
+        let mut initial_call = None;
+        let mut ancestors = OwnedTerm::portable_nil();
+        for &(key, value) in task.interp.process_dictionary_for_home() {
+            let name = heap
+                .with_term_ref(key, |term| term.as_atom())
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            match name.as_ref().map(erly_symbols::Atom::as_str) {
+                Some("$initial_call") => {
+                    initial_call = heap
+                        .with_term_ref(value, |term| {
+                            if term.tuple_arity()? != Some(3) {
+                                return Ok(None);
+                            }
+                            let module = term
+                                .with_tuple_element(0, |term| term.as_atom())?
+                                .transpose()?
+                                .flatten();
+                            let function = term
+                                .with_tuple_element(1, |term| term.as_atom())?
+                                .transpose()?
+                                .flatten();
+                            let arity = term
+                                .with_tuple_element(2, |term| term.as_small())?
+                                .flatten()
+                                .and_then(|arity| u32::try_from(arity).ok())
+                                .filter(|arity| *arity <= 255);
+                            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                                module.zip(function).zip(arity).map(|((m, f), a)| (m, f, a)),
+                            )
+                        })
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                }
+                Some("$ancestors") => {
+                    let class = heap
+                        .with_term_ref(value, |term| term.class())
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if matches!(
+                        class,
+                        dreamvm_term::LexicalTermClass::Nil
+                            | dreamvm_term::LexicalTermClass::ListCell
+                    ) {
+                        ancestors = heap
+                            .detach_owned_term(active.native_term_lease(), value)
+                            .map_err(|_| ())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let process = active.process();
+        Ok(Self {
+            source: process.pid.clone(),
+            group_leader: process
+                .group_leader
+                .clone()
+                .unwrap_or_else(|| process.pid.clone()),
+            initial_call,
+            ancestors,
+            class: erly_symbols::Atom::known(match class {
+                ExceptionClass::Error => "error",
+                ExceptionClass::Exit => "exit",
+                ExceptionClass::Throw => "throw",
+            }),
+            reason,
+            stacktrace,
+            timestamp_us,
+        })
+    }
+}
+
+impl Encode for SelectedNativeCrashReportEncode {
+    fn selected_owned_role_count(&self) -> usize {
+        3
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let source = context.pid(self.source.clone())?;
+        let gl = context.pid(self.group_leader.clone())?;
+        let ancestors = context.owned_role(self.ancestors.clone())?;
+        let class = context.atom(self.class.clone())?;
+        let reason = context.owned_role(self.reason.clone())?;
+        let stacktrace = context.owned_role(self.stacktrace.clone())?;
+        let error_info = context.tuple(&[class, reason, stacktrace])?;
+        let nil = context.nil()?;
+        let mut info = nil;
+        for (key, value) in [
+            ("ancestors", ancestors),
+            ("error_info", error_info),
+            ("pid", source),
+        ] {
+            let key = context.atom(erly_symbols::Atom::known(key))?;
+            let pair = context.tuple(&[key, value])?;
+            info = context.cons(pair, info)?;
+        }
+        if let Some((module, function, arity)) = &self.initial_call {
+            let module = context.atom(module.clone())?;
+            let function = context.atom(function.clone())?;
+            let mut arguments = nil;
+            for index in (1..=*arity).rev() {
+                let argument =
+                    context.atom(erly_symbols::Atom::known(&format!("Argument__{index}")))?;
+                arguments = context.cons(argument, arguments)?;
+            }
+            let initial = context.tuple(&[module, function, arguments])?;
+            let key = context.atom(erly_symbols::Atom::known("initial_call"))?;
+            let pair = context.tuple(&[key, initial])?;
+            info = context.cons(pair, info)?;
+        }
+        // Native diagnostics collect the dying owner's core, not neighbour
+        // process snapshots. No resident authority survives this report recipe.
+        let reports = context.cons(nil, nil)?;
+        let reports = context.cons(info, reports)?;
+        let proc_lib = context.atom(erly_symbols::Atom::known("proc_lib"))?;
+        let crash = context.atom(erly_symbols::Atom::known("crash"))?;
+        let label = context.tuple(&[proc_lib, crash])?;
+        let report = context.ordered_atom_map(&[
+            (erly_symbols::Atom::known("label"), label),
+            (erly_symbols::Atom::known("report"), reports),
+        ])?;
+        let otp = context.atom(erly_symbols::Atom::known("otp"))?;
+        let sasl = context.atom(erly_symbols::Atom::known("sasl"))?;
+        let domain = context.cons(sasl, nil)?;
+        let domain = context.cons(otp, domain)?;
+        let tag = context.atom(erly_symbols::Atom::known("error_report"))?;
+        let report_type = context.atom(erly_symbols::Atom::known("crash_report"))?;
+        let error_logger = context.ordered_atom_map(&[
+            (erly_symbols::Atom::known("tag"), tag),
+            (erly_symbols::Atom::known("type"), report_type),
+        ])?;
+        let time = context.signed(self.timestamp_us)?;
+        let metadata = context.ordered_atom_map(&[
+            (erly_symbols::Atom::known("domain"), domain),
+            (erly_symbols::Atom::known("error_logger"), error_logger),
+            (erly_symbols::Atom::known("gl"), gl),
+            (erly_symbols::Atom::known("pid"), source),
+            (erly_symbols::Atom::known("time"), time),
+        ])?;
+        let log = context.atom(erly_symbols::Atom::known("log"))?;
+        let error = context.atom(erly_symbols::Atom::known("error"))?;
+        context.tuple(&[log, error, report, metadata])
+    }
+}
+
 impl PendingEmulatorErrorReport {
     /// Prepare the complete selected emulator message before the dying owner
     /// closes. Only its rootless destination and original staged payload
@@ -1365,6 +1537,14 @@ impl PendingEmulatorErrorReport {
                 return Err(());
             }
         };
+        Self::from_recipe(active, system_logger, recipe)
+    }
+
+    fn from_recipe(
+        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+        recipe: SelectedEncodeRecipe,
+    ) -> Result<Self, ()> {
         let message = active.prepare_emulator_report_message(recipe)?;
         Ok(Self {
             system_logger,
@@ -1795,13 +1975,38 @@ impl BeamSlotDriver<'_> {
             .is_alive
             .load(std::sync::atomic::Ordering::Relaxed);
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
-        let emulator_report = PendingEmulatorErrorReport::prepare(
-            active,
-            system_logger,
-            caught_reason.clone(),
-            distributed,
-            timestamp_us,
-        )
+        let emulator_report = if task.original_rust_apply_parent().is_some() {
+            SelectedNativeCrashReportEncode::snapshot(
+                active,
+                task,
+                heap_scope,
+                class,
+                value.clone(),
+                stacktrace.clone(),
+                timestamp_us,
+            )
+            .and_then(|source| {
+                let recipe = SelectedEncodeRecipe::try_from_owned(source).map_err(|failure| {
+                    let source = failure.source;
+                    for role in [source.ancestors, source.reason, source.stacktrace] {
+                        if let Some(incident) =
+                            crate::process_kernel::retire_selected_send_values(role)
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                })?;
+                PendingEmulatorErrorReport::from_recipe(active, system_logger, recipe)
+            })
+        } else {
+            PendingEmulatorErrorReport::prepare(
+                active,
+                system_logger,
+                caught_reason.clone(),
+                distributed,
+                timestamp_us,
+            )
+        }
         .ok();
         *post_effect = PostBeamSlotEffect::ApplyException {
             pid: pid.clone(),
