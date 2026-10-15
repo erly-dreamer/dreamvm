@@ -933,7 +933,9 @@ fn run_pinned_otp(function: &str) -> Option<String> {
         peer_stem.display(),
         fixture_stem.display()
     );
-    let output = Command::new(erl)
+    let output = Command::new("timeout")
+        .arg("10s")
+        .arg(erl)
         .args(["-noshell", "-eval"])
         .arg(eval)
         .output()
