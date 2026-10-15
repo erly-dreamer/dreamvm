@@ -18463,7 +18463,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    pub(crate) fn services(&self) -> &ProcessServices {
+    pub(crate) fn services(&self) -> &'scope ProcessServices {
         self.services
     }
 

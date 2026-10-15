@@ -3613,7 +3613,7 @@ impl Scheduler {
     }
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
-        let domain = Arc::clone(&self.native_resource_domain);
+        let domain = &self.native_resource_domain;
         let mut callback_env = SchedulerResourceCallbackEnv {
             kernel: &mut self.kernel,
             _scope: std::marker::PhantomData,

@@ -5960,9 +5960,6 @@ impl Scheduler {
                 // retain it across scheduler entry, accounting, and common result
                 // paths. The interpreter receives the same key below; no separate
                 // process borrow or lifecycle authority escapes dispatch.
-                erl_pid
-                    .local_parts(active_kernel.identity_domain())
-                    .expect("a scheduler slot always carries this VM's process identity");
                 let current_pid_key = dreamvm_process::LocalPidKey::validated(
                     active_kernel.identity_domain(),
                     &erl_pid,
@@ -7293,7 +7290,7 @@ impl Scheduler {
                                 .env
                                 .scheduler_count
                                 .load(std::sync::atomic::Ordering::Relaxed);
-                            let process_services = active_kernel.services().clone();
+                            let process_services = active_kernel.services();
 
                             {
                                 task.with_lexical_semantic_workspace_slot(
@@ -7328,7 +7325,7 @@ impl Scheduler {
                                             resident_ops,
                                             term_context: Some(&term_context),
                                             lexical_semantics: None,
-                                            services: (&process_services).into(),
+                                            services: process_services.into(),
                                             vm_registries: Some(slot.env.vm_registries.as_ref()),
                                             current_process: Some(CurrentProcessSlot {
                                                 pid: &erl_pid,
