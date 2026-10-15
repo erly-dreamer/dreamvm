@@ -46,15 +46,6 @@ struct Await {
     nonmatches: usize,
 }
 
-#[derive(Debug, Default)]
-struct Diagnostic {
-    phase: &'static str,
-    peers: Vec<(String, DreamPid)>,
-    transitions: Vec<String>,
-    // Drained, Yielded, Waiting, Exited, Exception, and other outcomes.
-    counts: [usize; 6],
-}
-
 struct Worker {
     scheduler: crate::Scheduler,
     module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -68,7 +59,6 @@ struct Worker {
     down_receipts: usize,
     timeout_receipts: usize,
     token_receipts: usize,
-    diagnostic: Option<Diagnostic>,
 }
 
 impl Worker {
@@ -88,9 +78,6 @@ impl Worker {
             pid.local_parts(self.scheduler.vm_identity_domain())
                 .is_some()
         );
-        if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.peers.push((function.to_owned(), pid.clone()));
-        }
         pid
     }
 
@@ -122,23 +109,6 @@ impl Worker {
         let result = self.scheduler.run_one();
         self.service_steps += 1;
         self.observe_scanning_timeout();
-        if let Some(diagnostic) = &mut self.diagnostic {
-            let category = match &result {
-                crate::RunResult::Drained => 0,
-                crate::RunResult::Yielded(_) => 1,
-                crate::RunResult::Waiting(_) => 2,
-                crate::RunResult::Exited(..) => 3,
-                crate::RunResult::Exception(..) => 4,
-                _ => 5,
-            };
-            diagnostic.counts[category] += 1;
-            if diagnostic.transitions.len() < 64 && (category != 0 || diagnostic.counts[0] == 1) {
-                diagnostic.transitions.push(format!(
-                    "step={} phase={} result={result:?}",
-                    self.service_steps, diagnostic.phase
-                ));
-            }
-        }
         match result {
             crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
                 if self.expected_normal_exit.as_ref() == Some(&pid) {
@@ -171,9 +141,6 @@ impl Worker {
     }
 
     fn result(&mut self, pid: &DreamPid, phase: &'static str) -> Term {
-        if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.phase = phase;
-        }
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(result) = self.completed.remove(pid) {
@@ -192,39 +159,12 @@ impl Worker {
                         process.selected_mailbox_await_status(),
                     ));
                 });
-                let peers = self.diagnostic.as_ref().map(|diagnostic| {
-                    diagnostic
-                        .peers
-                        .iter()
-                        .map(|(role, pid)| {
-                            (
-                                role,
-                                pid,
-                                self.scheduler.kernel.contains_resident(pid),
-                                self.scheduler.kernel.residents.observe(pid),
-                                self.scheduler
-                                    .kernel
-                                    .residents
-                                    .resident_has_pending_owner_exit(pid),
-                                self.scheduler
-                                    .kernel
-                                    .residents
-                                    .has_deferred_selected_close(pid),
-                                self.scheduler
-                                    .kernel
-                                    .residents
-                                    .pending_owner_exit_schedule_state(pid),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                });
                 panic!(
-                    "completion deadline phase={phase} pid={pid:?}; owner={} service_steps={} queued={} residents={states:?} peers={peers:?} completed={:?} diagnostic={:?} service_front={:?} exit_front={:?} exit_front_closing={:?}",
+                    "completion deadline phase={phase} pid={pid:?}; owner={} service_steps={} queued={} residents={states:?} completed={:?} service_front={:?} exit_front={:?} exit_front_closing={:?}",
                     self.owner,
                     self.service_steps,
                     self.scheduler.kernel.runnable_resident_count(),
                     self.completed,
-                    self.diagnostic,
                     self.scheduler.kernel.residents.pending_service_front(),
                     self.scheduler.kernel.residents.pending_owner_exit_front(),
                     self.scheduler
@@ -312,12 +252,6 @@ impl Worker {
     }
 
     fn admit(&mut self, round: usize, nonmatches: usize, timeout: Term) -> Await {
-        if let Some(diagnostic) = &mut self.diagnostic {
-            *diagnostic = Diagnostic {
-                phase: "admission",
-                ..Diagnostic::default()
-            };
-        }
         let observe_timeout = timeout == integer(0);
         let observer = self.spawn("collect2", &[]);
         let target = self.spawn("target", &[Term::Pid(observer.to_erly())]);
@@ -632,8 +566,22 @@ impl Worker {
             ])
         );
         assert!(!self.scheduler.kernel.contains_resident(&awaiting.caller));
-        if work != Work::Down {
-            self.send(&awaiting.target, &awaiting.target, &atom("stop"));
+        match work {
+            Work::Down => {}
+            // A target that sent its actual reply returned to target_loop.
+            Work::Alias | Work::Nonmatch => {
+                self.send(&awaiting.target, &awaiting.target, &atom("stop"));
+            }
+            // Direct replies and expiry leave the target in target_wait.
+            // Admission checked its request_seen receipt even on zero timeout.
+            _ => {
+                self.expected_normal_exit = Some(awaiting.target.clone());
+                self.send(
+                    &awaiting.caller,
+                    &awaiting.target,
+                    &tuple([atom("exit"), atom("normal")]),
+                );
+            }
         }
         // Every actual target is retired before the next admission. No opaque
         // state reset substitutes for normal continuation and cleanup.
@@ -691,7 +639,6 @@ pub(crate) fn run_from_env() {
         "deadline-retired" => Work::DeadlineRetired,
         _ => panic!("unknown await workload"),
     };
-    let diagnostic = std::env::var_os("DREAM_AWAIT_DIAGNOSTIC").is_some();
     let total: usize = read("DREAM_AWAIT_TOTAL").parse().unwrap();
     let nonmatches: usize = read("DREAM_AWAIT_NONMATCHES").parse().unwrap();
     let cpus: Vec<usize> = read("DREAM_AWAIT_CPUS")
@@ -719,7 +666,7 @@ pub(crate) fn run_from_env() {
         Work::Empty | Work::DeadlineLive | Work::DeadlineMismatch | Work::DeadlineRetired
     );
     println!(
-        "ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper} diagnostic={diagnostic} worker_stack_bytes={}",
+        "ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper} worker_stack_bytes={}",
         cfg!(feature = "mailbox-await-borrowed-watch"),
         crate::BEAM_INTERP_STACK_SIZE
     );
@@ -764,7 +711,6 @@ pub(crate) fn run_from_env() {
                         scheduler, module, owner, completed: HashMap::new(), service_steps: 0,
                         observed_caller: None, scanning_timeout_seen: false, expected_normal_exit: None,
                         reply_receipts: 0, down_receipts: 0, timeout_receipts: 0, token_receipts: 0,
-                        diagnostic: diagnostic.then(Diagnostic::default),
                     };
                     worker.scheduler.kernel.claim_resident_home().unwrap();
                     assert!(worker.scheduler.vm_identity_domain().same_vm(&domain));

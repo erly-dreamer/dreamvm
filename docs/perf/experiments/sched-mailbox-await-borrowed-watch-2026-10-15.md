@@ -21,8 +21,11 @@ among those homes. They are shared-domain component controls, not application
 throughput or an independent-VM comparison.
 
 Positive rows drive ordinary `run_one`. Every target reports its ready event
-and exactly one actual system request. Each reply result, caller identity,
-round and retained-message count is checked. The real caller drains all
+and exactly one actual system request. Target cleanup uses the fixture's
+existing normal-exit control while it retains that request, or its stop control
+after it sent the actual reply. The zero-timeout row also checks request arrival
+before cleanup; no forced mailbox wake or cleanup state replaces this protocol.
+Each reply result, caller identity, round and retained-message count is checked. The real caller drains all
 unmatched messages in exact owner/round/index order and rejects extras.
 Ordinary and alias reply shapes uniquely identify the admitted reply reference;
 the actual target exit emits its real monitor DOWN. Reported watch ordinals
@@ -59,9 +62,3 @@ loop. Freeze both peers from one committed source, bind embedded fixture and
 toolchain inputs, qualify every reduced smoke, then obtain a quiet-host lease
 for A/A and seven interleaved A/B pairs. Report CPU, cycles, instructions,
 peak RSS and ELF footprint without an application or allocation-saving claim.
-
-`DREAM_AWAIT_DIAGNOSTIC` enables bounded qualification diagnostics. The header
-reports `diagnostic=true`; this mode retains the first 64 non-drained slot
-outcomes (plus the first drained outcome), counts outcomes and prints the
-current peer/closing/completion state only on failure. Comparative runs require
-`diagnostic=false` for both peers and an identical committed harness.
