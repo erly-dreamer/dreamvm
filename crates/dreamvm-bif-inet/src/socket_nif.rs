@@ -74,6 +74,10 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 #[path = "socket_exit_associations.rs"]
 mod socket_exit_associations;
 
+#[cfg(all(feature = "socket-exit-bench", target_os = "linux"))]
+#[path = "socket_exit_perf.rs"]
+pub(crate) mod socket_exit_perf;
+
 #[path = "socket_descriptor.rs"]
 mod socket_descriptor;
 

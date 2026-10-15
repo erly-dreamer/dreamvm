@@ -11,6 +11,8 @@ default = []
 test-observability = []
 # Private measured candidate; no facade forwarding or production selection.
 socket-exit-associations = []
+# Owning normal-library component qualification, without facade forwarding.
+socket-exit-bench = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
@@ -43,6 +45,11 @@ nix = { version = "0.31", features = ["feature", "net", "uio"] }
 [dev-dependencies]
 dreamvm-gc = { path = "../dreamvm-gc" }
 tokio = { workspace = true }
+
+[[bench]]
+name = "socket_exit"
+required-features = ["socket-exit-bench"]
+harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
 # unsafe in `raw_sockopt.rs`, `getifaddrs.rs`, `net_nif.rs`, `socket_ioctl.rs`,

@@ -153,6 +153,13 @@ pub(crate) mod socket_ioctl;
 mod inet_getopts;
 mod inet_getstat;
 mod socket_nif;
+
+/// Run the private owning socket exit component qualification workload.
+#[doc(hidden)]
+#[cfg(all(feature = "socket-exit-bench", target_os = "linux"))]
+pub fn socket_exit_benchmark() {
+    socket_nif::socket_exit_perf::run_from_env();
+}
 mod tcp;
 mod trap;
 pub(crate) mod udp;

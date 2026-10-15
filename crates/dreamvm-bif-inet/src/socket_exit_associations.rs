@@ -65,6 +65,17 @@ impl Associations {
         }
     }
 
+    #[cfg(feature = "socket-exit-bench")]
+    pub(super) fn component_footprint(&self) -> (usize, usize, usize, usize, usize) {
+        let rows = self.by_process.lock().expect("socket associations poisoned");
+        let (pairs, tickets, socket_capacity) = rows.values().fold(
+            (0, 0, 0), |(pairs, tickets, capacity), sockets| {
+                (pairs + sockets.len(), tickets + sockets.values().sum::<usize>(), capacity + sockets.capacity())
+            },
+        );
+        (rows.len(), pairs, tickets, rows.capacity(), socket_capacity)
+    }
+
     #[cfg(test)]
     pub(super) fn fail_next_reservation(&self) {
         self.fail_reservation
