@@ -5,11 +5,34 @@
 //! assign machinery. Callbacks are synchronous and must remain bounded.
 //! [`heex!`] compiles flat HTML with escaped `{@field}` text dynamics.
 //!
+//! Compile an escaped text template against a Rust struct:
+//! ```
+//! use dreamvm_liveview::{Assigns, heex};
+//! #[derive(Assigns)]
+//! struct Counter { count: i64 }
+//! let template = heex!(Counter, "<p>{@count}</p>");
+//! assert_eq!((template.slots[0].render)(&Counter { count: 42 }), "42");
+//! ```
+//!
 //! Unknown template fields fail at Rust compile time:
 //! ```compile_fail
 //! use dreamvm_liveview::heex;
 //! struct Assigns { count: i64 }
 //! let _ = heex!(Assigns, "<p>{@missing}</p>");
+//! ```
+//!
+//! Attribute slots are outside the supported escaped text subset:
+//! ```compile_fail
+//! use dreamvm_liveview::heex;
+//! struct Assigns { label: String }
+//! let _ = heex!(Assigns, "<div class={@label}>value</div>");
+//! ```
+//!
+//! Raw-text elements use a different language and also reject dynamic slots:
+//! ```compile_fail
+//! use dreamvm_liveview::heex;
+//! struct Assigns { label: String }
+//! let _ = heex!(Assigns, "<script>{@label}</script>");
 //! ```
 
 mod dispatch;
