@@ -1,0 +1,156 @@
+{
+  "purpose": "F0239: representative ordinary-source replay after selector deletion",
+  "library_class": "ordinary release, test=false, no optional observers, System allocator",
+  "baseline_features": [
+    "resource-finalizer-bench"
+  ],
+  "candidate_features": [
+    "resource-finalizer-bench"
+  ],
+  "runner": "scripts/perf-fixed-compare.py",
+  "repetitions": 7,
+  "task_cpu": "wait4-total",
+  "peak_rss": true,
+  "rows": [
+    {
+      "name": "helper-batch0-retained0-owners1",
+      "cpus": "2",
+      "env": {
+        "DREAM_FINALIZER_WORK": "helper",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "16777216",
+        "DREAM_FINALIZER_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-batch0-retained0-owners1",
+      "cpus": "2",
+      "env": {
+        "DREAM_FINALIZER_WORK": "slot",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "65536",
+        "DREAM_FINALIZER_CPUS": "2"
+      }
+    },
+    {
+      "name": "compute-batch0-retained0-owners1",
+      "cpus": "2",
+      "env": {
+        "DREAM_FINALIZER_WORK": "compute",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "1048576",
+        "DREAM_FINALIZER_CPUS": "2"
+      }
+    },
+    {
+      "name": "compute-batch0-retained1024-owners1",
+      "cpus": "2",
+      "env": {
+        "DREAM_FINALIZER_WORK": "compute",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "1024",
+        "DREAM_FINALIZER_TOTAL": "1048576",
+        "DREAM_FINALIZER_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-batch0-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "helper",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "4194304",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-batch1-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "helper",
+        "DREAM_FINALIZER_BATCH": "1",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "131072",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-batch64-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "helper",
+        "DREAM_FINALIZER_BATCH": "64",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "8192",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-batch0-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "slot",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "65536",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-batch1-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "slot",
+        "DREAM_FINALIZER_BATCH": "1",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "65536",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-batch64-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "slot",
+        "DREAM_FINALIZER_BATCH": "64",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "8192",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "compute-batch0-retained0-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "compute",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "0",
+        "DREAM_FINALIZER_TOTAL": "1048576",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "compute-batch0-retained1024-owners4",
+      "cpus": "2,3,4,5",
+      "env": {
+        "DREAM_FINALIZER_WORK": "compute",
+        "DREAM_FINALIZER_BATCH": "0",
+        "DREAM_FINALIZER_RETAINED": "1024",
+        "DREAM_FINALIZER_TOTAL": "1048576",
+        "DREAM_FINALIZER_CPUS": "2,3,4,5"
+      }
+    }
+  ],
+  "interpretation": [
+    "Whole-command CPU and userspace counters include setup, assertions, worker protocol and destruction; no isolated application throughput claim.",
+    "One or four independently claimed SchedulerSet siblings share the actual VM resource domain; workers stay attached until all production work finishes.",
+    "Empty and retained-but-not-released resources qualify no-work cases. Populated rows perform real admitted final releases before each bounded drain or complete run_one, and verify every custom destructor runs exactly once.",
+    "Compute uses the committed jit_tailchain.beam fixture and checks its exact integer result; optional observers and cfg(test) are rejected.",
+    "The guard adds no allocations, data structures or retained state. Peak RSS records process footprint, not queue allocation savings. All resource owners and schedulers retire on their operating worker."
+  ],
+  "baseline": "Frozen original unconditional-drain executable from the initial same-source comparison"
+}
