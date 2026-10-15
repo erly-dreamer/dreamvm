@@ -1088,7 +1088,7 @@ close_with(Operation, Options, Reason, Expected) ->
     {messages, [ordinary_before_exit, {'EXIT', P, Expected}]} = process_info(self(), messages),
     receive ordinary_before_exit -> ok; Other -> error({priority_not_ignored, Other}) end,
     receive {'EXIT', P, Expected} -> ok after 2000 -> error(missing_original_exit) end,
-    undefined = port_info(P),
+    undefined = erlang:port_info(P),
     true = unalias(PriorityAlias),
     receive {'EXIT', P, _} -> error(duplicate_exit); {'DOWN', Ref, _, _, _} -> error(duplicate_down) after 0 -> ok end,
     true.
@@ -1096,7 +1096,8 @@ failure(Operation, Target, Options) ->
     try apply(erlang, Operation, [Target, rejected, Options]) of
         Value -> error({unexpected_success, Value})
     catch
-        error:badarg:[{erlang, Operation, _, Info} | _] ->
+        error:badarg:Stack ->
+            [{erlang, Operation, _, Info} | _] = Stack,
             case proplists:get_value(error_info, Info, #{}) of
                 #{cause := badopt} -> badopt;
                 _ -> badarg

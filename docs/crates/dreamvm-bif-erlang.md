@@ -1905,10 +1905,11 @@ running root inventory. Direct BEAM exits carry no sequential token, matching
 receiver fold rechecks its lifetime and priority gate. Alias kills stay in
 that ordered lane so they cannot bypass withdrawal through the direct-kill
 shortcut. Caller self-drain preserves the `exit/2` suicide behavior; missing
-local ports and dead destinations still return `true`. The inverse exit
-callbacks, helpers, direct callback tests, and unused inverse interpreter
-forwarding method are deleted. The scheduler join still requires compile and
-real-BEAM validation before acceptance.
+local ports and dead destinations still return `true`. Both option-taking
+Port forms use this same settlement. Their options are validated before target
+classification, but `priority` does not promote the Port's linked exit.
+The real Port differential retains exact compound reasons, linked EXIT and
+monitor DOWN identities, descriptor closure and reuse after rejected options.
 
 The selected `seq_trace/2` and `seq_trace_info/1` providers read and replace the
 current process's canonical token through a purpose-specific owner settlement.
