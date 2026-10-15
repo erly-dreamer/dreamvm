@@ -63831,7 +63831,6 @@ impl ProcessKernel {
         };
         let installed_detach = source_state.detach_request();
         let ordinary_trace_count = preflight.ordinary_trace_count();
-        let atom_table = Arc::clone(&self.atom_table);
         let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner_for_source(
             pid,
             directory,
@@ -63897,6 +63896,7 @@ impl ProcessKernel {
             };
         };
         drop(admitted);
+        let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
         let mut detach_started = false;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
@@ -63917,7 +63917,7 @@ impl ProcessKernel {
                     match inventory.build_owned_plan(
                         &mut heap_scope,
                         term_lease,
-                        &atom_table,
+                        atom_table,
                         owned,
                         plan,
                     ) {
@@ -64149,7 +64149,6 @@ impl ProcessKernel {
             RootCountPlan, RootScope, RustHostOwnedBuildOutcome, RustHostRootInventory,
         };
 
-        let atom_table = Arc::clone(&self.atom_table);
         let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner(
             pid,
             directory,
@@ -64171,6 +64170,7 @@ impl ProcessKernel {
         else {
             return RustHostExitSourceBuildPass::Fatal;
         };
+        let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
         let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
             let root_plan = RootCountPlan::rust_host(process);
@@ -64180,7 +64180,7 @@ impl ProcessKernel {
             };
             let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
             let inventory = RustHostRootInventory::new(scope, root_plan);
-            match inventory.build_owned_plan(&mut heap_scope, term_lease, &atom_table, owned, plan)
+            match inventory.build_owned_plan(&mut heap_scope, term_lease, atom_table, owned, plan)
             {
                 RustHostOwnedBuildOutcome::Ready {
                     source,
@@ -64982,7 +64982,6 @@ impl ProcessKernel {
                 .unwrap_or(false);
             let transaction = match kind {
                 ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
-                    let atom_table = Arc::clone(&self.atom_table);
                     let Ok((state, residents, absence)) = self.split_resident_gc_owner(target)
                     else {
                         return ResidentStagedDrainOutcome::Parked;
@@ -64993,6 +64992,7 @@ impl ProcessKernel {
                     else {
                         return ResidentStagedDrainOutcome::Missing;
                     };
+                    let atom_table = state.atom_table();
                     let term_lease = state.term_domain_lease();
                     let transaction = match kind {
                     ResidentExecutionKind::Beam => lease
@@ -65108,7 +65108,7 @@ impl ProcessKernel {
                                     publication,
                                     &mut heap_scope,
                                     term_lease,
-                                    &atom_table,
+                                    atom_table,
                                     inventory,
                                 ) {
                                     Ok(installed) => {
@@ -65300,7 +65300,7 @@ impl ProcessKernel {
                                         publication,
                                         &mut heap_scope,
                                         term_lease,
-                                        &atom_table,
+                                        atom_table,
                                         inventory,
                                     )
                                     .map(InstalledRunningResidentInboxPublication::into_postcommit_parts);
@@ -65418,7 +65418,6 @@ impl ProcessKernel {
                     let Some((directory, key)) = identity else {
                         return ResidentStagedDrainOutcome::Parked;
                     };
-                    let atom_table = Arc::clone(&self.atom_table);
                     let Ok((state, residents, native_owner)) = self
                         .split_rust_host_gc_owner_for_source(
                             target,
@@ -65436,6 +65435,7 @@ impl ProcessKernel {
                     else {
                         return ResidentStagedDrainOutcome::Missing;
                     };
+                    let atom_table = state.atom_table();
                     let term_lease = state.term_domain_lease();
                     let mut retirement_incident = false;
                     let transaction = loop {
@@ -65567,7 +65567,7 @@ impl ProcessKernel {
                                         publication,
                                         &mut heap_scope,
                                         term_lease,
-                                        &atom_table,
+                                        atom_table,
                                         inventory,
                                     )
                                     .map(
@@ -71433,7 +71433,6 @@ impl ProcessKernel {
             }
             _ => ResidentExceptionInstallMetadata::fresh_reason(class),
         };
-        let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(pid)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
@@ -71481,6 +71480,7 @@ impl ProcessKernel {
                 return Ok(());
             }
             let plan = plan.ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+            let atom_table = state.atom_table();
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan = RootCountPlan::running(
                 resident.process(),
@@ -72089,6 +72089,10 @@ impl ProcessKernel {
     }
 
     pub(crate) fn from_state(atom_table: Arc<AtomTable>, state: ProcessState, home: usize) -> Self {
+        debug_assert!(
+            std::ptr::eq(atom_table.as_ref(), state.atom_table()),
+            "kernel and ProcessState retain the same VM atom table"
+        );
         let services = state.process_services();
         let identity_domain = state.identity_domain().clone();
         let residents =
