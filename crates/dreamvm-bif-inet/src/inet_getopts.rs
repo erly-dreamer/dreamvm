@@ -1584,6 +1584,90 @@ fn control_word(
     }
 }
 
+#[cfg(all(test, feature = "getopts-requested-kernel"))]
+mod requested_snapshot_tests {
+    use super::*;
+
+    fn mask(names: &[&str]) -> crate::resource::KernelOptMask {
+        let mut mask = crate::resource::KernelOptMask::default();
+        for name in names {
+            mask.include_name(name);
+        }
+        mask
+    }
+
+    fn raw_record(supplied: u8, size: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![34];
+        bytes.extend_from_slice(&libc::SOL_SOCKET.to_be_bytes());
+        bytes.extend_from_slice(&libc::SO_ERROR.to_be_bytes());
+        bytes.push(supplied);
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn advisory_mask_skips_raw_input_bytes_and_keeps_following_named_options() {
+        for supplied in [0, 1, 9] {
+            let data = [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 34, 255];
+            let mut request = vec![7];
+            request.extend(raw_record(
+                supplied,
+                data.len() as u32,
+                if supplied == 0 { &[] } else { &data },
+            ));
+            request.extend_from_slice(&[6, 7, 22, 24, 23]);
+            assert_eq!(classic_kernel_mask(&request), mask(&["recbuf", "sndbuf"]));
+        }
+    }
+
+    #[test]
+    fn advisory_mask_stops_at_malformed_raw_or_unknown_suffix_without_reinterpreting_it() {
+        let raw = raw_record(1, 5, &[0, 1, 2, 3, 4]);
+        for cut in 1..raw.len() {
+            let mut request = vec![7];
+            request.extend_from_slice(&raw[..cut]);
+            assert_eq!(classic_kernel_mask(&request), mask(&["recbuf"]));
+        }
+        let mut oversized = vec![7];
+        oversized.extend(raw_record(0, 65537, &[]));
+        oversized.push(6);
+        assert_eq!(classic_kernel_mask(&oversized), mask(&["recbuf"]));
+        assert_eq!(classic_kernel_mask(&[7, 255, 6]), mask(&["recbuf"]));
+        assert_eq!(classic_kernel_mask(&[]), mask(&[]));
+        assert_eq!(classic_kernel_mask(&[22, 24, 23]), mask(&[]));
+    }
+
+    #[test]
+    fn empty_snapshot_still_requires_live_original_listener() {
+        use crate::resource::{Endpoint, ListenerKind, ListenerState, SoftOpts};
+        use std::sync::Arc;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let descriptor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = descriptor.local_addr().unwrap();
+        descriptor.set_nonblocking(true).unwrap();
+        let listener = ListenerState::new(
+            ListenerKind::Tcp(Arc::new(
+                tokio::net::TcpListener::from_std(descriptor).unwrap(),
+            )),
+            Endpoint::Inet(address),
+            None,
+            SoftOpts::default(),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        );
+        let snapshot = Snapshot::from_listener(&listener, mask(&[])).unwrap();
+        assert!(snapshot.kernel.recbuf.is_none());
+        assert!(matches!(snapshot.active, ActiveMode::Passive));
+        crate::resource::listener_close(&listener.clone_inner());
+        assert!(Snapshot::from_listener(&listener, mask(&[])).is_none());
+        assert!(matches!(snapshot.active, ActiveMode::Passive));
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn classic_pktoptions(
     resource: &crate::classic_port::ClassicPortResource,

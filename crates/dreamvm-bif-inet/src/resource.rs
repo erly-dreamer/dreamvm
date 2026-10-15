@@ -5089,6 +5089,7 @@ pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
 
 /// Scalar family-qualified multicast interface observation.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum MulticastInterface {
     Ipv4([u8; 4]),
     Ipv6(u32),
@@ -5105,6 +5106,7 @@ pub(crate) enum MulticastInterface {
 /// the same path so all three socket kinds report identical, OS-negotiated
 /// values rather than a cached default.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct KernelOptSnapshot {
     pub recbuf: Option<usize>,
     pub sndbuf: Option<usize>,
@@ -5378,6 +5380,7 @@ enum KernelOptField {
 
 #[cfg(feature = "getopts-requested-kernel")]
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct KernelOptMask(u32);
 
 #[cfg(feature = "getopts-requested-kernel")]
@@ -5499,7 +5502,7 @@ pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> 
 }
 
 /// Read the full live kernel-option set off one borrowed fd.
-#[cfg(not(feature = "getopts-requested-kernel"))]
+#[cfg(any(test, not(feature = "getopts-requested-kernel")))]
 pub(crate) fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
     let sock = socket2::SockRef::from(&fd);
     KernelOptSnapshot {
@@ -5563,6 +5566,75 @@ pub(crate) fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "getopts-requested-kernel")]
+    #[test]
+    fn requested_option_snapshot_matches_full_reader_on_real_socket_families() {
+        let mut all = KernelOptMask::default();
+        for name in [
+            "recbuf",
+            "sndbuf",
+            "nodelay",
+            "keepalive",
+            "reuseaddr",
+            "linger",
+            "tos",
+            "priority",
+            "reuseport",
+            "broadcast",
+            "dontroute",
+            "ttl",
+            "recvtos",
+            "recvttl",
+            "keepidle",
+            "keepintvl",
+            "keepcnt",
+            "ipv6_v6only",
+            "recvtclass",
+            "tclass",
+            "multicast_if",
+            "multicast_ttl",
+            "multicast_loop",
+        ] {
+            all.include_name(name);
+        }
+        for (domain, kind) in [
+            (socket2::Domain::IPV4, socket2::Type::STREAM),
+            (socket2::Domain::IPV4, socket2::Type::DGRAM),
+            (socket2::Domain::IPV6, socket2::Type::DGRAM),
+            (socket2::Domain::UNIX, socket2::Type::DGRAM),
+        ] {
+            let socket = socket2::Socket::new(domain, kind, None).unwrap();
+            let full = read_kernel_opts(&socket);
+            assert_eq!(read_requested_kernel_opts(&socket, all), full);
+            let mut recbuf = KernelOptMask::default();
+            recbuf.include_name("recbuf");
+            let single = read_requested_kernel_opts(&socket, recbuf);
+            assert_eq!(single.recbuf, full.recbuf);
+            assert!(single.sndbuf.is_none());
+            assert!(single.reuseaddr.is_none());
+            assert_eq!(single.multicast_if, MulticastInterface::Unavailable);
+        }
+    }
+
+    #[cfg(feature = "getopts-requested-kernel")]
+    #[test]
+    fn retained_requested_snapshot_does_not_resample_after_descriptor_changes() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_reuse_address(false).unwrap();
+        let mut mask = KernelOptMask::default();
+        mask.include_name("reuseaddr");
+        let saved = read_requested_kernel_opts(&socket, mask);
+        socket.set_reuse_address(true).unwrap();
+        assert_eq!(saved.reuseaddr, Some(false));
+        assert_eq!(
+            read_requested_kernel_opts(&socket, mask).reuseaddr,
+            Some(true)
+        );
+        drop(socket);
+        assert_eq!(saved.reuseaddr, Some(false));
+    }
 
     #[test]
     fn tcp_terminal_errno_normalization_matches_operation_and_shutdown_state() {
