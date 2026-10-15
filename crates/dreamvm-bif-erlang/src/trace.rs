@@ -1731,17 +1731,14 @@ pub fn publish_selected_call_pattern_options_if_generation(
             .call_count_patterns
             .try_reserve(function_count)
             .is_err()
-        || registry.call_counts.try_reserve(function_count).is_err()
         || registry
             .call_time_patterns
             .try_reserve(function_count)
             .is_err()
-        || registry.call_times.try_reserve(function_count).is_err()
         || registry
             .call_memory_patterns
             .try_reserve(function_count)
             .is_err()
-        || registry.call_memories.try_reserve(function_count).is_err()
     {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
