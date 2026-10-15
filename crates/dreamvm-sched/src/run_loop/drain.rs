@@ -15492,11 +15492,11 @@ impl Scheduler {
                         )
                     }
                     dreamvm_messaging::Dest::Name(name) => {
-                        let registered = AtomIndex::pack(name.clone(), 0, 0);
+                        let registered = AtomIndex::pack(name, 0, 0);
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    name, target, msg,
+                                    registered.into(), target, msg,
                                 )
                             }
                             _ => {
@@ -15519,11 +15519,11 @@ impl Scheduler {
                     dreamvm_messaging::Dest::NameOnNode(name, node)
                         if self.kernel.services.is_local_node(node.as_atom()) =>
                     {
-                        let registered = AtomIndex::pack(name.clone(), 0, 0);
+                        let registered = AtomIndex::pack(name, 0, 0);
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    name, target, msg,
+                                    registered.into(), target, msg,
                                 )
                             }
                             _ => {
