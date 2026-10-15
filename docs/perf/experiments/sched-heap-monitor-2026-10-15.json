@@ -73,7 +73,7 @@
   "control_scope": "Actual bytecode through run_entry on one/four fully wired sibling owners in one VM. Tailcompute, short yielding jobs, retained-list allocation and explicit minor self-GC. Include setup/module loading/spawn/result assertions/shutdown in counters; not isolated observation, idle CPU or application throughput. Separate test-observability guards prove collection/noncollection coverage; timed peers use default features.",
   "semantic_controls": "Run owning GC/monitor/max-heap/self-GC tests with the candidate and preserve capture before self-GC replies. Inspect optimized observation calls; never infer a cost from an eliminated expression.",
   "stop_condition": "Select only if source-level avoided work survives compilation and matched quiet-slot gains or comparable performance with clearer capture semantics justify the branch and collecting controls. Otherwise delete private candidate and record measured rejection; no cache/new authority/layout change.",
-  "second_selector": "Test-only DREAM_HEAP_MONITOR_MERGED=1 replaces the first peer: fold capture into existing did_gc_cell completion branch; original production remains unchanged when unset. The first peer is deleted while source/eight rawrows retain it.",
+  "second_selector": "Historical second peer, now deleted: test-only DREAM_HEAP_MONITOR_MERGED=1 folded capture into existing did_gc_cell completion branch; both short and longer rows are retained.",
   "first_comparison": "Independent guard has no clear matched yield gain; tailCPU+1.731/+0.711%, yieldCPU-0.013/-0.178% and cycles-0.064/+0.796%. Compare branch-sharing peer before deciding.",
   "followup_rows": [
     {
@@ -125,5 +125,6 @@
       "cpus": "2,3,4,5"
     }
   ],
-  "followup": "Bounded longer comparison of the same frozen original and MERGED binaries after both short-input peers establish no qualified time improvement. Retain all earlier rows separately. Smoke every longer input against both binaries before timing; phase deadline stays10s. No further layout or policy experiment is opened."
+  "followup": "Bounded longer comparison of the same frozen original and MERGED binaries after both short-input peers establish no qualified time improvement. Retain all earlier rows separately. Smoke every longer input against both binaries before timing; phase deadline stays10s. No further layout or policy experiment is opened.",
+  "verdict": "Decline both measured skip implementations: neither establishes a target CPU/cycle improvement. Restore original source and delete private peers/workload; Git and frozen source bindings retain the experiment. No universal impossibility or application regression claim."
 }
