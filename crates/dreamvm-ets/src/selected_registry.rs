@@ -3278,7 +3278,7 @@ impl ResidentEtsRegistry {
     }
 
     /// Admit current live table identities before any irreversible exit cleanup.
-    /// This reuses the ordinary directory snapshot; table rows remain live.
+    /// This captures the current directory identity cohort; table rows remain live.
     ///
     /// # Errors
     /// Returns invalid caller or scratch refusal without changing metadata.
