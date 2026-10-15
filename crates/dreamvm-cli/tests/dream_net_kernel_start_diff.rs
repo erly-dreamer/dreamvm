@@ -48,7 +48,21 @@ struct PeerGuard {
 
 impl PeerGuard {
     fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
-        let peer = Command::new(otp_root.join("bin/erl"))
+        Self::start_with_visibility(otp_root, epmd_port, node, cookie, false)
+    }
+
+    fn start_with_visibility(
+        otp_root: &Path,
+        epmd_port: u16,
+        node: &str,
+        cookie: &str,
+        hidden: bool,
+    ) -> std::io::Result<Self> {
+        let mut command = Command::new(otp_root.join("bin/erl"));
+        if hidden {
+            command.arg("-hidden");
+        }
+        let peer = command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .args([
                 "-noshell",
@@ -1207,4 +1221,95 @@ fn net_kernel_start_list_honours_tick_time() {
         "net_kernel:start([ticklist, shortnames, 3000])",
         "12",
     );
+}
+
+/// Local naming participates in the same known-node directory as peers.
+/// In particular, naming must not erase the bootstrap node entry.
+#[test]
+fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
+    let otp_root = mise_otp_root().expect("requires pinned OTP 29.0.5");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private epmd");
+    let suffix = std::process::id();
+    let visible = format!("known_visible_{suffix}");
+    let hidden = format!("known_hidden_{suffix}");
+    let local = format!("known_local_{suffix}");
+    let cookie = "known_node_cookie";
+    let _visible = PeerGuard::start(&otp_root, epmd_port, &visible, cookie).unwrap();
+    let _hidden =
+        PeerGuard::start_with_visibility(&otp_root, epmd_port, &hidden, cookie, true).unwrap();
+    let expression = format!(
+        r#"
+        Original = self(),
+        Ref = make_ref(),
+        put(known_lifecycle_ref, Ref),
+        Snapshot = fun(Phase) ->
+            Original = self(),
+            Ref = get(known_lifecycle_ref),
+            true = node(Ref) =:= node(),
+            Types = [visible, hidden, connected, known, this],
+            Sets = [{{T, lists:sort(nodes(T))}} || T <- Types],
+            Info = [{{N, maps:get(node_type, I),
+                      case maps:get(connection_id, I) of
+                          undefined -> undefined;
+                          C when is_integer(C), C >= 0, C =< 16#ffffff -> connected
+                      end}} || {{N, I}} <- nodes(known, #{{node_type => true, connection_id => true}})],
+            io:format("NODES=~w~n", [{{Phase, Sets, lists:sort(Info)}}])
+        end,
+        Snapshot(fresh),
+        {{ok, _}} = net_kernel:start([{local}, shortnames]),
+        true = erlang:set_cookie({cookie}),
+        Snapshot(named),
+        [_Name, Host] = string:split(atom_to_list(node()), "@"),
+        Visible = list_to_atom("{visible}@" ++ Host),
+        Hidden = list_to_atom("{hidden}@" ++ Host),
+        pong = net_adm:ping(Visible),
+        pong = net_adm:ping(Hidden),
+        [Visible] = nodes(visible),
+        [Hidden] = nodes(hidden),
+        Connected = lists:sort([Visible, Hidden]),
+        Connected = lists:sort(nodes(connected)),
+        Known = lists:sort(['nonode@nohost', node(), Visible, Hidden]),
+        %% Print before the independent expected-set assertion so a failure
+        %% still identifies the actual registry projection.
+        Snapshot(connected),
+        KnownBefore = lists:sort(nodes(known)),
+        io:format("NODES=~w~n", [{{expected_known, Known =:= KnownBefore}}]),
+        KnownBefore = lists:sort(nodes([this, known, visible, hidden, connected])),
+        Badarg = fun(F) -> try F(), unexpected catch error:badarg -> badarg end end,
+        badarg = Badarg(fun() -> nodes([known | invalid]) end),
+        badarg = Badarg(fun() -> nodes(unknown) end),
+        badarg = Badarg(fun() -> nodes(known, #{{node_type => invalid}}) end),
+        badarg = Badarg(fun() -> nodes(known, []) end),
+        KnownBefore = lists:sort(nodes(known)),
+        ok = net_kernel:stop(),
+        Snapshot(stopped),
+        halt().
+        "#
+    );
+    let run = |program: PathBuf| {
+        let output = assert_cmd::Command::new(program)
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("ERL_FLAGS", "+S 2:2")
+            .args(["-noshell", "-eval", &expression])
+            .timeout(Duration::from_secs(25))
+            .output()
+            .expect("bounded node lifecycle command");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "node lifecycle failed: {}\nstdout: {stdout}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("NODES="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let expected = run(otp_root.join("bin/erl"));
+    assert!(expected.contains("{expected_known,true}"), "{expected}");
+    let actual = run(dream_bin());
+    assert_eq!(actual, expected);
 }
