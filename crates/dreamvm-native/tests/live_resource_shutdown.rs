@@ -1,0 +1,131 @@
+//! A synchronous SDK caller shuts down a VM whose native process owns live I/O.
+
+#![cfg(all(feature = "beam", unix))]
+
+use std::io::Read;
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::sync::mpsc;
+use std::thread::ThreadId;
+use std::time::Duration;
+
+use dreamvm_native::codec::{
+    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+};
+use dreamvm_native::prelude::*;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Decode)]
+#[term(tuple)]
+struct Ready {
+    pid: Pid,
+    listener_port: u16,
+    datagram_port: u16,
+}
+
+struct BodyDrop(mpsc::Sender<ThreadId>);
+
+impl Drop for BodyDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+fn decode_ready(source: OwnedTerm) -> Ready {
+    let mut session = OwnedDecodeSession::<Ready>::new(source);
+    loop {
+        session = match session.resume(64) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve readiness cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the real resource owner's readiness"),
+        };
+    }
+}
+
+#[test]
+fn vm_shutdown_closes_live_io_before_returning_to_a_synchronous_host() {
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let otp = dreamvm_test::otp_root().expect("pinned OTP installation");
+    let scratch = tempfile::tempdir().expect("on-disk fixture directory");
+    std::fs::write(
+        scratch.path().join("native_resource_shutdown.beam"),
+        dreamvm_test_fixtures::fixture_bytes("native_resource_shutdown"),
+    )
+    .expect("install the committed resource fixture");
+    let marker = scratch.path().join("port-closed");
+    let peer_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer_port = peer_listener.local_addr().unwrap().port();
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dirs([otp.join("lib"), scratch.path().to_path_buf()])
+            .start_application("kernel"),
+    )
+    .expect("boot the actual OTP socket wrappers");
+    let node = vm.node().clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let owner = node
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            let _body = BodyDrop(drop_tx);
+            let original_thread = std::thread::current().id();
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            ctx.ready();
+            let Some(Delivery::Info(arguments)) = ctx.recv::<OwnedTerm>() else {
+                panic!("the host sends the resource setup argument");
+            };
+            let source = ctx
+                .apply(
+                    Atom::from_utf8(b"native_resource_shutdown").unwrap(),
+                    Atom::from_utf8(b"open").unwrap(),
+                    vec![arguments],
+                )
+                .expect("open actual resources as this admitted thread process");
+            let ready = decode_ready(source);
+            assert_eq!(ready.pid, ctx.self_pid());
+            assert_eq!(std::thread::current().id(), original_thread);
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            ready_tx.send((ready, original_thread)).unwrap();
+            assert!(ctx.recv::<Atom>().is_none(), "VM close ends the real receive");
+            Ok(())
+        }))
+        .expect("admit the original resource owner");
+    owner
+        .send_blocking((
+            peer_port,
+            Bytes::from(marker.to_string_lossy().as_bytes().to_vec()),
+        ))
+        .expect("send setup through the owner's actual mailbox");
+    let (ready, original_thread) = ready_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(&ready.pid, owner.pid());
+    let (mut peer, _) = peer_listener.accept().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        peer.read(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)).is_err());
+    assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)).is_err());
+    assert!(!marker.exists(), "the live OS port still owns its stdin");
+
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    assert_eq!(drop_rx.recv_timeout(TIMEOUT).unwrap(), original_thread);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"closed");
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(peer.read(&mut byte).unwrap(), 0, "the TCP peer sees closure");
+    let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)).unwrap();
+    let _datagram = UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)).unwrap();
+    // Keep the original process handle and Node until after all I/O evidence.
+    drop(owner);
+    drop(node);
+}
