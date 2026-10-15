@@ -1182,3 +1182,12 @@ fn remote_beam_entry_and_native_tail_share_one_return_to() {
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("return_to_tail"), expected);
 }
+
+#[test]
+fn apply_instructions_trace_the_actual_callback_once_across_replay() {
+    let expected = "selected_apply_target_once";
+    let otp = run_pinned_otp("apply_trace")
+        .expect("pinned OTP is required for the apply target-tracing oracle");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("apply_trace"), expected);
+}

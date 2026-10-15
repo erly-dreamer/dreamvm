@@ -8,6 +8,9 @@
 -export([
     run/0,
     return_to/0,
+    apply_trace/0,
+    apply_trace_worker/1,
+    apply_trace_target/1,
     return_to_tail/0,
     return_to_tail_worker/1,
     return_to_external/0,
@@ -586,3 +589,55 @@ return_to_tail_worker(Parent) ->
     receive stop -> ok end.
 
 return_to_external() -> lists:reverse([b, a]).
+
+%% OTP lowers direct apply/2,3 calls to apply instructions. Only the actual
+%% callback entry is traced, including replay of its nonempty match program.
+apply_trace() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, apply_trace_worker, [Parent]),
+    1 = erlang:trace_pattern({erlang, apply, 2}, true, [local]),
+    1 = erlang:trace_pattern({erlang, apply, 3}, true, [local]),
+    1 = erlang:trace_pattern(
+        {?MODULE, apply_trace_target, 1},
+        [{'_', [], [{message, callback}]}],
+        [local]
+    ),
+    1 = erlang:trace(Worker, true, [call, arity, return_to, {tracer, Tracer}]),
+    Worker ! go,
+    receive {Worker, done} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    [
+        {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
+        {trace, Worker, return_to, {?MODULE, apply_trace_invoke2, 2}},
+        {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
+        {trace, Worker, return_to, {?MODULE, apply_trace_invoke3, 3}}
+    ] = Messages,
+    Worker ! stop,
+    Tracer ! stop,
+    selected_apply_target_once.
+
+apply_trace_worker(Parent) ->
+    receive go -> ok end,
+    {returned, first} = apply_trace_invoke2(fun apply_trace_target/1, [first]),
+    {returned, second} = apply_trace_invoke3(?MODULE, apply_trace_target, [second]),
+    second = erlang:get(apply_trace_body),
+    Parent ! {self(), done},
+    receive stop -> ok end.
+
+apply_trace_invoke2(Fun, Args) ->
+    Result = erlang:apply(Fun, Args),
+    {returned, Result}.
+
+apply_trace_invoke3(Module, Function, Args) ->
+    Result = erlang:apply(Module, Function, Args),
+    {returned, Result}.
+
+apply_trace_target(first) ->
+    undefined = erlang:put(apply_trace_body, first),
+    first;
+apply_trace_target(second) ->
+    first = erlang:put(apply_trace_body, second),
+    second.
