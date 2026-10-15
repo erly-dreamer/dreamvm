@@ -105,3 +105,140 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
         reference_expected
     );
 }
+
+// A launcher can wait before evaluating any BEAM expression. Keep that leg
+// bounded independently of nextest, and retain both streams on a boot failure.
+fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[&str]) -> Output {
+    let directory = support::tempdir("kernel-config-launcher");
+    let otp = mise_otp_erl().expect("pinned OTP launcher");
+    let root = otp.parent().unwrap().parent().unwrap();
+    let epmd_port = dreamvm_test_toolchain::free_port();
+    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, epmd_port)
+        .expect("start private epmd for synchronization");
+    let mut command = Command::new("timeout");
+    command
+        .args(["--signal=KILL", "20s"])
+        .arg(binary)
+        .args(prefix);
+    command.args(["+S", "2:2", "-noshell", "-sname", "kernel_sync_probe"]);
+    for (index, contents) in configs.iter().enumerate() {
+        let path = directory.join(format!("kernel-{index}.config"));
+        std::fs::write(&path, contents).expect("write kernel configuration");
+        command.arg("-config").arg(path);
+    }
+    command
+        .args(flags)
+        .args(["-eval", "io:format(\"CONFIG_READY~n\"),erlang:halt()."]);
+    command
+        .env("RUST_LOG", "off")
+        .env("DREAM_LOG", "off")
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .current_dir(&directory)
+        .output()
+        .expect("run bounded kernel configuration launcher")
+}
+
+fn assert_kernel_ready(configs: &[&str], flags: &[&str]) {
+    let Some(otp) = mise_otp_erl() else {
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        return;
+    };
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(&binary, prefix, configs, flags);
+        assert!(
+            output.status.success(),
+            "{} kernel boot failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            binary.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("CONFIG_READY"));
+    }
+}
+
+#[test]
+fn absent_sync_timeout_skips_node_list_validation() {
+    assert_kernel_ready(&["[{kernel,[{sync_nodes_mandatory,not_a_list}]}]."], &[]);
+}
+
+#[test]
+fn later_kernel_config_resets_sync_nodes_and_timeout() {
+    assert_kernel_ready(
+        &[
+            "[{kernel,[{sync_nodes_timeout,0},{sync_nodes_mandatory,[missing@localhost]}]}].",
+            "[{kernel,[{sync_nodes_timeout,infinity},{sync_nodes_mandatory,[]}]}].",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn command_kernel_environment_resets_file_sync_policy() {
+    assert_kernel_ready(
+        &["[{kernel,[{sync_nodes_timeout,1},{sync_nodes_mandatory,[missing@localhost]}]}]."],
+        &[
+            "-kernel",
+            "sync_nodes_timeout",
+            "infinity",
+            "sync_nodes_mandatory",
+            "[]",
+        ],
+    );
+}
+
+#[test]
+fn file_epmd_value_validation_precedes_init_argument_conflict() {
+    let Some(otp) = mise_otp_erl() else {
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        return;
+    };
+    let root = otp.parent().unwrap().parent().unwrap();
+    let port = dreamvm_test_toolchain::free_port();
+    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, port)
+        .expect("start private epmd for kernel configuration");
+    // Neither engine may fall back to erl_epmd and publish this named node.
+    // The non-atom environment value wins over the simultaneous init option.
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let directory = support::tempdir("epmd-config-launcher");
+        let path = directory.join("kernel.config");
+        std::fs::write(&path, "[{kernel,[{epmd_module,42}]}].")
+            .expect("write invalid module configuration");
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "20s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell", "-sname", "kernel_config_probe"])
+            .arg("-config")
+            .arg(path)
+            .args([
+                "-epmd_module",
+                "erl_epmd",
+                "-eval",
+                "io:format(\"CONFIG_READY~n\"),halt().",
+            ])
+            .env("ERL_EPMD_PORT", port.to_string())
+            .env("RUST_LOG", "off")
+            .env("DREAM_LOG", "off")
+            .current_dir(&directory)
+            .output()
+            .expect("run bounded named launcher");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} unexpectedly booted: {text}",
+            binary.display()
+        );
+        assert!(
+            text.contains("invalid_parameter_value"),
+            "{} failed with wrong cause: {:?}\n{text}",
+            binary.display(),
+            output.status
+        );
+        assert!(!text.contains("CONFIG_READY"));
+    }
+}
