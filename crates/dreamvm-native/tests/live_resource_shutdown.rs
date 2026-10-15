@@ -3,10 +3,11 @@
 #![cfg(all(feature = "beam", unix))]
 
 use std::io::Read;
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_native::codec::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
@@ -49,8 +50,40 @@ fn decode_ready(source: OwnedTerm) -> Ready {
     }
 }
 
+fn accept_peer(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((peer, _)) => return peer,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the actual owner never connected"
+                );
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("accept the real owner connection: {error}"),
+        }
+    }
+}
+
+fn await_port_marker(marker: &Path) {
+    // Port close releases descriptors asynchronously on its admitting runtime.
+    // Match the existing PortTable shutdown control's bounded EOF observation.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !marker.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the OS child never received command EOF"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(marker).unwrap(), b"closed");
+}
+
 #[test]
-fn vm_shutdown_closes_live_io_before_returning_to_a_synchronous_host() {
+fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
     assert!(tokio::runtime::Handle::try_current().is_err());
     let otp = dreamvm_test::otp_root().expect("pinned OTP installation");
     let scratch = tempfile::tempdir().expect("on-disk fixture directory");
@@ -104,7 +137,7 @@ fn vm_shutdown_closes_live_io_before_returning_to_a_synchronous_host() {
         .expect("send setup through the owner's actual mailbox");
     let (ready, original_thread) = ready_rx.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(&ready.pid, owner.pid());
-    let (mut peer, _) = peer_listener.accept().unwrap();
+    let mut peer = accept_peer(&peer_listener);
     peer.set_nonblocking(true).unwrap();
     let mut byte = [0];
     assert_eq!(
@@ -119,7 +152,7 @@ fn vm_shutdown_closes_live_io_before_returning_to_a_synchronous_host() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     assert!(tokio::runtime::Handle::try_current().is_err());
     assert_eq!(drop_rx.recv_timeout(TIMEOUT).unwrap(), original_thread);
-    assert_eq!(std::fs::read(&marker).unwrap(), b"closed");
+    await_port_marker(&marker);
     peer.set_nonblocking(false).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
     assert_eq!(peer.read(&mut byte).unwrap(), 0, "the TCP peer sees closure");
