@@ -45,10 +45,14 @@ VM isolation, GC and original-home terminals. Process-aware callbacks now
 select an owned same-pid MFA child and resume a one-shot Rust continuation
 after restoring the caller. Parked frames retain complete roots and executing
 code generations; close retires captures without invoking the continuation.
-Reuse their exact roots, resident leases, detached values and ordinary dispatch
-for reusable external process scopes, broader nested contracts and remaining
-release evidence.
-Do not restart these boundaries as inactive packages.
+`Node::with_process` lends one real Async caller context to a borrowed external
+Rust body, preserving its pid, dictionary, unread mail and resource owner.
+Borrowed non-Send source encoding and body/result retirement stay on the
+caller's executor; only the existing inert recipe crosses ingress. Ordinary
+admission, startup and terminal receipts own return, panic, cancellation and
+VM close. Reuse those roots, resident leases, detached values and ordinary
+dispatch for broader nested contracts and remaining release evidence. Do not
+restart these boundaries as inactive packages.
 
 A receive endpoint owns requests and independent results, not mutable process
 state or code generation. A parked apply parent owns continuation and roots.
@@ -129,10 +133,15 @@ serialize stateful callbacks. Ordinary deferred replies remain a separate
 service operation. New consumers must retire their superseded route directly,
 without retaining a helper or second receive queue as a selector.
 
-Include reusable external Rust process scopes. A scope creates one real pid,
-lends one exclusive context, and owns normal return, panic, cancellation,
-owner-drop, and VM-stop terminals. Sending addresses may be cloned; execution
-contexts may not. Off-VM Node routing cannot silently stand in for that caller.
+The reusable external Rust process scope is `Node::with_process`. It creates
+one real pid and lends one exclusive context through the existing Async home.
+Normal return closes that caller before exposing its result; uncaught BEAM
+failure and VM stop return `Closed`, while caught errors remain body values.
+Future drop requests kill without replacing an already selected terminal.
+Known inputs, the original body and unpublished results retire under
+containment, including unpolled and refused admission. Sending addresses may
+be cloned; execution contexts may not. Off-VM Node routing cannot silently
+stand in for that caller.
 
 Process-owned send, call, and global/via registry callbacks must be available
 through each activated home. Retain reply aliases, monitors, sequence tracing,
@@ -150,7 +159,7 @@ Ordinary BEAM code owns registry dispatch, monitor and reply alias, timeout and
 late-reply behavior. Homes retain exclusive waiting, service state and reply
 capability. The scheduler owns bounded preparation, complete roots and refusal.
 
-Preserve these controls as the remaining homes and external scopes activate:
+Preserve these controls as remaining nested and lifecycle consumers activate:
 original registry caller and dictionary, moving GC, unread mail, serialized
 callbacks, exact `DOWN` and timeout behavior, late replies, source retirement,
 native-only refusal, cancellation and ordinary initial-target loading.
@@ -158,9 +167,9 @@ Fiber call resolution now uses the original-process application consumer
 before its selected monitored request. Borrowed non-Send input, infinity,
 original dictionary/mail, moving GC and original-thread destruction have real
 consumers. Direct calls retain their native-only route. Registry-based Fiber
-send resolution remains a separate transient-process boundary to reconcile.
-Reusable external process scopes need their own actual caller and terminal
-consumer.
+sends share that original-process resolver before message publication. External
+scope controls exercise borrowed MFA/fun/registry calls and exact original
+resource, source-fault, cancellation and VM-close terminals.
 
 ### Funs, nesting, and generation lifetime
 

@@ -54,9 +54,14 @@ execute through selected provider and exact-generation module-load owners.
 Process-aware callbacks select an owned MFA child and restore the original
 caller before their one-shot Rust continuation. Roots, executing generations
 and independent cancellation retirement share the established handoff.
-Reusable external scopes, broader nested contracts, broad generated execution
-and integrated release qualification remain unfinished. Existing
-bounded mailbox detachment, parent roots and terminal owners are the basis for
+`Node::with_process` reuses the Async admission and terminal owners to lend an
+exclusive real caller context to a borrowed external body. MFA, fun, registry
+and mailbox operations share its pid, dictionary and resource owner. The body
+and unpublished result remain on the caller's executor through return,
+cancellation and VM close; known source retirement is independently contained.
+Broader nested contracts, broad generated execution and integrated release
+qualification remain unfinished. Existing bounded mailbox detachment, parent
+roots and terminal owners are the basis for
 those consumers. The [interop plan](rust-beam-process-convergence.md) owns the
 remaining boundaries; [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
 [performance status](../perf/status.md) own attribution and measured standing.

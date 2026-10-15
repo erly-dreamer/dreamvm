@@ -47,11 +47,18 @@ execute through existing provider and exact-generation module-load owners.
 Process-aware callbacks can select an owned same-pid MFA call and finish in a
 one-shot Rust continuation after the caller is restored. Parked caller frames
 retain roots and executing code generations; cancellation and close retire
-user-owned outcomes outside the heap lease. Reusable external process scopes,
-broader native/lifecycle qualification, integrated release checks, and original
-benchmark recovery remain unfinished. Bounded integer native execution and
-spike improvements do not close those boundaries. The old owning-value backend
-is removed.
+user-owned outcomes outside the heap lease.
+
+`Node::with_process` supplies a reusable real caller to external async Rust.
+Its body, call inputs and result may borrow non-Send local state on the
+caller's executor; the context remains exclusive. Calls share the original pid,
+dictionary, mailbox and resource owner. Normal return closes that caller; panic, future
+drop and VM stop retire its body under the existing terminal authority.
+Imported pid scopes remain sending addresses, and isolated eval keeps its own
+caller. Broader nested/native/lifecycle qualification, integrated release
+checks and original benchmark recovery remain unfinished. Bounded integer
+native execution and spike improvements do not close those boundaries. The
+old owning-value backend is removed.
 
 Native application uses a real embedded tail-call support module for owned
 funs and unresolved MFAs. Minimal application-only runtimes need

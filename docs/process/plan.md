@@ -43,9 +43,13 @@ committed message-publication transaction.
 
 Process-aware callbacks select an owned same-pid MFA call through the existing
 handoff. The restored caller supplies the result to a one-shot Rust continuation;
-parked roots and executing generations survive the child. Extend that boundary
-through reusable external process scopes and remaining nested contracts.
-Qualify supported homes together with actual hosted
+parked roots and executing generations survive the child.
+`Node::with_process` lends an actual Async caller context to borrowed external
+Rust bodies on their caller executor. Repeated calls share its pid, dictionary,
+mailbox and resource owner; return, panic, future drop and VM stop use the same
+original lifecycle owner. Imported pid scopes remain addresses and isolated
+eval remains a separate caller. Extend the existing handoff through remaining
+nested contracts and qualify supported homes together with actual hosted
 supervision, process-local state and resource terminals. Broader native
 execution consumes the same handoff. Integrated release qualification and
 attributed cost removal continue together.
