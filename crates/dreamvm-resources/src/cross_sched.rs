@@ -1927,8 +1927,7 @@ impl ResidentIntrospectReplyCell {
 /// closed with the OTP `undefined` result so no admitted trap can strand.
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyAck {
-    cell: ResidentIntrospectReplyCell,
-    armed: bool,
+    cell: Option<ResidentIntrospectReplyCell>,
 }
 
 impl ResidentIntrospectReplyAck {
@@ -1938,10 +1937,9 @@ impl ResidentIntrospectReplyAck {
         let cell = ResidentIntrospectReplyCell::new();
         (
             Self {
-                cell: ResidentIntrospectReplyCell {
+                cell: Some(ResidentIntrospectReplyCell {
                     state: Arc::clone(&cell.state),
-                },
-                armed: true,
+                }),
             },
             ResidentIntrospectReplyWait { cell },
         )
@@ -1949,12 +1947,16 @@ impl ResidentIntrospectReplyAck {
 
     /// Convert the accepted request into its stable caller-ingress terminal.
     #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "a consumed unique producer always owns its completion state"
+    )]
     pub fn into_reply_fence(mut self) -> ResidentIntrospectReplyFence {
-        self.armed = false;
         ResidentIntrospectReplyFence {
-            cell: ResidentIntrospectReplyCell {
-                state: Arc::clone(&self.cell.state),
-            },
+            cell: self
+                .cell
+                .take()
+                .expect("unique reply producer owns its cell"),
             result: ResidentIntrospectResult::Undefined,
             armed: true,
         }
@@ -1963,10 +1965,9 @@ impl ResidentIntrospectReplyAck {
 
 impl Drop for ResidentIntrospectReplyAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Some(waker) = self.cell.settle(ResidentIntrospectResult::Undefined) {
+        if let Some(cell) = &self.cell
+            && let Some(waker) = cell.settle(ResidentIntrospectResult::Undefined)
+        {
             waker.wake();
         }
     }
@@ -1976,7 +1977,7 @@ impl std::fmt::Debug for ResidentIntrospectReplyAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ResidentIntrospectReplyAck")
-            .field("armed", &self.armed)
+            .field("armed", &self.cell.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2134,8 +2135,7 @@ fn settle_process_liveness(
 /// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
 pub struct ProcessLivenessAck {
-    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
-    armed: bool,
+    state: Option<std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>>,
 }
 
 impl ProcessLivenessAck {
@@ -2145,8 +2145,7 @@ impl ProcessLivenessAck {
         let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessLivenessState::default()));
         (
             Self {
-                state: std::sync::Arc::clone(&state),
-                armed: true,
+                state: Some(std::sync::Arc::clone(&state)),
             },
             ProcessLivenessWait { state },
         )
@@ -2154,10 +2153,16 @@ impl ProcessLivenessAck {
 
     /// Convert the accepted request into its arrival reply fence.
     #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "a consumed unique producer always owns its completion state"
+    )]
     pub fn into_reply_fence(mut self) -> ProcessLivenessReplyFence {
-        self.armed = false;
         ProcessLivenessReplyFence {
-            state: std::sync::Arc::clone(&self.state),
+            state: self
+                .state
+                .take()
+                .expect("unique reply producer owns its state"),
             result: false,
             armed: true,
         }
@@ -2225,11 +2230,9 @@ impl std::fmt::Debug for ProcessLivenessReplyFence {
 
 impl Drop for ProcessLivenessAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let wake = settle_process_liveness(&self.state, false);
-        if let Some(waker) = wake {
+        if let Some(state) = &self.state
+            && let Some(waker) = settle_process_liveness(state, false)
+        {
             waker.wake();
         }
     }
@@ -2239,7 +2242,7 @@ impl std::fmt::Debug for ProcessLivenessAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProcessLivenessAck")
-            .field("armed", &self.armed)
+            .field("armed", &self.state.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2349,8 +2352,7 @@ fn settle_process_suspension(
 /// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
 pub struct ProcessSuspensionAck {
-    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
-    armed: bool,
+    state: Option<std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>>,
 }
 
 impl ProcessSuspensionAck {
@@ -2360,8 +2362,7 @@ impl ProcessSuspensionAck {
         let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessSuspensionState::default()));
         (
             Self {
-                state: std::sync::Arc::clone(&state),
-                armed: true,
+                state: Some(std::sync::Arc::clone(&state)),
             },
             ProcessSuspensionWait { state },
         )
@@ -2369,10 +2370,16 @@ impl ProcessSuspensionAck {
 
     /// Convert the accepted request into its arrival reply fence.
     #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "a consumed unique producer always owns its completion state"
+    )]
     pub fn into_reply_fence(mut self) -> ProcessSuspensionReplyFence {
-        self.armed = false;
         ProcessSuspensionReplyFence {
-            state: std::sync::Arc::clone(&self.state),
+            state: self
+                .state
+                .take()
+                .expect("unique reply producer owns its state"),
             result: ProcessSuspensionResult::Cancelled,
             armed: true,
         }
@@ -2437,11 +2444,10 @@ impl std::fmt::Debug for ProcessSuspensionReplyFence {
 
 impl Drop for ProcessSuspensionAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let wake = settle_process_suspension(&self.state, ProcessSuspensionResult::Cancelled);
-        if let Some(waker) = wake {
+        if let Some(state) = &self.state
+            && let Some(waker) =
+                settle_process_suspension(state, ProcessSuspensionResult::Cancelled)
+        {
             waker.wake();
         }
     }
@@ -2451,7 +2457,7 @@ impl std::fmt::Debug for ProcessSuspensionAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProcessSuspensionAck")
-            .field("armed", &self.armed)
+            .field("armed", &self.state.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -4863,10 +4869,50 @@ mod recipe_atom_teardown_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "reply_fence_perf.rs"]
 mod reply_fence_perf;
 
-#[cfg(test)]
-#[path = "reply_fence_candidate.rs"]
-mod reply_fence_candidate;
+#[cfg(all(test, not(loom)))]
+mod reply_fence_custody_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn conversion_retains_the_exact_liveness_wait() {
+        let (ack, mut wait) = ProcessLivenessAck::channel();
+        let (_, unrelated) = ProcessLivenessAck::channel();
+        let mut context = Context::from_waker(Waker::noop());
+        let mut fence = ack.into_reply_fence();
+        assert!(fence.matches_wait(&wait));
+        assert!(!fence.matches_wait(&unrelated));
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Pending);
+        fence.mark_alive();
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Pending);
+        fence.complete();
+        assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Ready(true));
+    }
+
+    #[test]
+    fn retired_waiters_allow_every_producer_terminal() {
+        macro_rules! retired {
+            ($ack:ty) => {
+                for end in 0..3 {
+                    let (ack, wait) = <$ack>::channel();
+                    drop(wait);
+                    match end {
+                        0 => drop(ack),
+                        1 => drop(ack.into_reply_fence()),
+                        2 => ack.into_reply_fence().complete(),
+                        _ => unreachable!(),
+                    }
+                }
+            };
+        }
+        retired!(ProcessLivenessAck);
+        retired!(ProcessSuspensionAck);
+        retired!(ResidentIntrospectReplyAck);
+    }
+}

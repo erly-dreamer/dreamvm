@@ -1,7 +1,5 @@
 //! Actual reply-cell lifecycles, including a registered cross-thread waiter.
-use super::reply_fence_candidate::{
-    ProcessLivenessAck, ProcessSuspensionAck, ResidentIntrospectReplyAck,
-};
+
 use super::*;
 use std::future::Future;
 use std::hint::black_box;
