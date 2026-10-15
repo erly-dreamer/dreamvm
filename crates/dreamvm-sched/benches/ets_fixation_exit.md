@@ -47,13 +47,16 @@ owner-exit/service holder or outstanding owner/action retry. Every original
 normal completion is counted once. Reused numeric target IDs are rejected
 across homes. Member rows retain 64 or 1024 background fixers; up to four target
 members may overlap and cause legitimate revision retries. They do not promise
-a constant 65/1025 copying length for every receipt. The ordinary-pairs control
+a constant 65/1025 copying length for every receipt. The nested-three row has
+no background fixers; four-home targets may overlap, so only the last current
+member performs final unfix, not necessarily every individual target. The ordinary-pairs control
 uses one target per home, verifies its exact pair count, and returns after
 removing its own fixation. Its fixed logical work is pairs, not 1024 exits.
 
-After all target work, a second real inspection requires exactly the original
-background fixer sets and all compound rows. A single common teardown deadline
-is then reused for every operation: background fixers receive `stop`, return
+After all target work, one common teardown deadline begins. Under that deadline,
+a second real inspection requires exactly the original background fixer sets
+and all compound rows. That same deadline is reused for every subsequent
+operation: background fixers receive `stop`, return
 normally, and release their own fixation through selected exit while the owner
 retains all tables. After every fixer physically retires, the third inspection
 requires full unchanged rows plus `fixed=false` and `safe_fixed=false`. Only
