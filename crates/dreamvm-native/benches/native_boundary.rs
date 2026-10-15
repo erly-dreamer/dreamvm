@@ -66,6 +66,7 @@
 #![allow(missing_docs)]
 #![recursion_limit = "256"]
 
+#[cfg(feature = "beam")]
 #[path = "native_boundary/mixed.rs"]
 mod mixed;
 
@@ -1340,6 +1341,7 @@ fn main() {
     bench_retained_sends(&mut criterion, &runtime);
     bench_same_pid_apply(&mut criterion, &runtime);
     bench_service_apply(&mut criterion, &runtime);
+    #[cfg(feature = "beam")]
     mixed::bench(&mut criterion, &runtime);
     criterion.final_summary();
 }
