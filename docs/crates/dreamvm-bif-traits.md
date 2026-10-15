@@ -157,6 +157,14 @@ loan. This original-owner API uses the shared-layer `dreamvm-trace` vocabulary;
 that crate depends only on terms and canonical symbols, preserving the layer
 DAG. It introduces no registry, callback collector, or opaque graph owner.
 
+The private default-off `bounded-sibling-cursors` decision keeps sequential
+comparison, hashing and canonical map-pair traversal on one immutable bounded
+document's sibling links. Constructed documents retain indexed child access,
+and public random child projection remains unchanged. Stable key sorting,
+last-duplicate selection and iterative task order are unchanged. Cursor/task
+layout and small constructed-path costs require matched owning-consumer
+measurements before selection; this is not the ordinary implementation.
+
 ## BEAM behavior
 
 `BifArgs` holds the exact evaluated argument cohort. `TermRef` equality,

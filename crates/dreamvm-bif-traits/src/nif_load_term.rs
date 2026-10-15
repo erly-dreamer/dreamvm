@@ -1235,6 +1235,63 @@ impl<'a> NifCallSemanticRef<'a> {
     }
 }
 
+// Sequential children remain tied to the original immutable document.
+// Constructed documents retain their existing indexed child projection.
+#[cfg(feature = "bounded-sibling-cursors")]
+enum NifCallChildCursor<'a> {
+    Bounded {
+        document: &'a NifLoadTermDocument,
+        next: Option<NifLoadTermNodeId>,
+        remaining: usize,
+    },
+    Indexed {
+        source: NifCallSemanticRef<'a>,
+        next: usize,
+        count: usize,
+    },
+}
+
+#[cfg(feature = "bounded-sibling-cursors")]
+impl<'a> NifCallChildCursor<'a> {
+    fn new(source: NifCallSemanticRef<'a>, count: usize) -> Self {
+        match source {
+            NifCallSemanticRef::Call(NifCallTermDocument::Bounded { document, node }) => Self::Bounded {
+                document,
+                next: document.first_child(*node),
+                remaining: count,
+            },
+            NifCallSemanticRef::Bounded(document, node) => Self::Bounded {
+                document,
+                next: document.first_child(node),
+                remaining: count,
+            },
+            _ => Self::Indexed { source, next: 0, count },
+        }
+    }
+
+    fn next(&mut self) -> Option<NifCallSemanticRef<'a>> {
+        match self {
+            Self::Bounded { document, next, remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let node = next.expect("validated compound has every child");
+                *next = document.next_sibling(node);
+                *remaining -= 1;
+                Some(NifCallSemanticRef::Bounded(document, node))
+            }
+            Self::Indexed { source, next, count } => {
+                if *next == *count {
+                    return None;
+                }
+                let child = source.child(*next).expect("validated compound has every child");
+                *next += 1;
+                Some(child)
+            }
+        }
+    }
+}
+
 type NifCallSemanticPair<'a> = (NifCallSemanticRef<'a>, NifCallSemanticRef<'a>);
 
 fn canonical_map_pairs(
@@ -1242,6 +1299,7 @@ fn canonical_map_pairs(
     pair_count: usize,
 ) -> Vec<NifCallSemanticPair<'_>> {
     let mut pairs = Vec::with_capacity(pair_count);
+    #[cfg(not(feature = "bounded-sibling-cursors"))]
     for index in 0..pair_count {
         pairs.push((
             value
@@ -1251,6 +1309,16 @@ fn canonical_map_pairs(
                 .child(index.saturating_mul(2).saturating_add(1))
                 .expect("a validated map has every value child"),
         ));
+    }
+    #[cfg(feature = "bounded-sibling-cursors")]
+    {
+        let mut children = NifCallChildCursor::new(value, pair_count.saturating_mul(2));
+        for _ in 0..pair_count {
+            pairs.push((
+                children.next().expect("a validated map has every key child"),
+                children.next().expect("a validated map has every value child"),
+            ));
+        }
     }
     pairs.sort_by(|left, right| compare_nif_call_semantics(left.0, right.0));
     let mut read = 0usize;
@@ -1302,11 +1370,17 @@ fn compare_binary_bits(
 
 enum NifCallCompareTask<'a> {
     Terms(NifCallSemanticRef<'a>, NifCallSemanticRef<'a>),
+    #[cfg(not(feature = "bounded-sibling-cursors"))]
     Children {
         left: NifCallSemanticRef<'a>,
         right: NifCallSemanticRef<'a>,
         next: usize,
         count: usize,
+    },
+    #[cfg(feature = "bounded-sibling-cursors")]
+    Children {
+        left: NifCallChildCursor<'a>,
+        right: NifCallChildCursor<'a>,
     },
     MapPairs {
         left: Vec<NifCallSemanticPair<'a>>,
@@ -1314,6 +1388,16 @@ enum NifCallCompareTask<'a> {
         next: usize,
         values: bool,
     },
+}
+
+impl<'a> NifCallCompareTask<'a> {
+    #[inline]
+    fn children(left: NifCallSemanticRef<'a>, right: NifCallSemanticRef<'a>, count: usize) -> Self {
+        #[cfg(not(feature = "bounded-sibling-cursors"))]
+        { Self::Children { left, right, next: 0, count } }
+        #[cfg(feature = "bounded-sibling-cursors")]
+        { Self::Children { left: NifCallChildCursor::new(left, count), right: NifCallChildCursor::new(right, count) } }
+    }
 }
 
 fn compare_nif_call_semantics(
@@ -1371,12 +1455,7 @@ fn compare_nif_call_semantics(
                         };
                         if ordering == Ordering::Equal && left_header.kind == NifLoadFunKind::Local
                         {
-                            pending.push(NifCallCompareTask::Children {
-                                left,
-                                right,
-                                next: 0,
-                                count: left_header.env_len,
-                            });
+                            pending.push(NifCallCompareTask::children(left, right, left_header.env_len));
                         }
                         ordering
                     }
@@ -1392,12 +1471,7 @@ fn compare_nif_call_semantics(
                     ) => {
                         let ordering = left_arity.cmp(&right_arity);
                         if ordering == Ordering::Equal {
-                            pending.push(NifCallCompareTask::Children {
-                                left,
-                                right,
-                                next: 0,
-                                count: left_arity,
-                            });
+                            pending.push(NifCallCompareTask::children(left, right, left_arity));
                         }
                         ordering
                     }
@@ -1422,12 +1496,7 @@ fn compare_nif_call_semantics(
                             .then_with(|| left_fields.len().cmp(&right_fields.len()))
                             .then_with(|| left_fields.cmp(right_fields));
                         if ordering == Ordering::Equal {
-                            pending.push(NifCallCompareTask::Children {
-                                left,
-                                right,
-                                next: 0,
-                                count: left_fields.len(),
-                            });
+                            pending.push(NifCallCompareTask::children(left, right, left_fields.len()));
                         }
                         ordering
                     }
@@ -1450,12 +1519,7 @@ fn compare_nif_call_semantics(
                     }
                     (NifCallSemanticKind::Nil, NifCallSemanticKind::Nil) => Ordering::Equal,
                     (NifCallSemanticKind::Cons, NifCallSemanticKind::Cons) => {
-                        pending.push(NifCallCompareTask::Children {
-                            left,
-                            right,
-                            next: 0,
-                            count: 2,
-                        });
+                        pending.push(NifCallCompareTask::children(left, right, 2));
                         Ordering::Equal
                     }
                     (
@@ -1474,6 +1538,7 @@ fn compare_nif_call_semantics(
                     return ordering;
                 }
             }
+            #[cfg(not(feature = "bounded-sibling-cursors"))]
             NifCallCompareTask::Children {
                 left,
                 right,
@@ -1494,6 +1559,14 @@ fn compare_nif_call_semantics(
                             .child(next)
                             .expect("validated compound has every child"),
                     ));
+                }
+            }
+            #[cfg(feature = "bounded-sibling-cursors")]
+            NifCallCompareTask::Children { mut left, mut right } => {
+                if let Some(left_term) = left.next() {
+                    let right_term = right.next().expect("validated equal-arity compound has every child");
+                    pending.push(NifCallCompareTask::Children { left, right });
+                    pending.push(NifCallCompareTask::Terms(left_term, right_term));
                 }
             }
             NifCallCompareTask::MapPairs {
@@ -1530,15 +1603,28 @@ fn compare_nif_call_semantics(
 
 enum NifCallHashTask<'a> {
     Term(NifCallSemanticRef<'a>),
+    #[cfg(not(feature = "bounded-sibling-cursors"))]
     Children {
         source: NifCallSemanticRef<'a>,
         next: usize,
         count: usize,
     },
+    #[cfg(feature = "bounded-sibling-cursors")]
+    Children { source: NifCallChildCursor<'a> },
     MapPairs {
         pairs: Vec<NifCallSemanticPair<'a>>,
         next: usize,
     },
+}
+
+impl<'a> NifCallHashTask<'a> {
+    #[inline]
+    fn children(source: NifCallSemanticRef<'a>, count: usize) -> Self {
+        #[cfg(not(feature = "bounded-sibling-cursors"))]
+        { Self::Children { source, next: 0, count } }
+        #[cfg(feature = "bounded-sibling-cursors")]
+        { Self::Children { source: NifCallChildCursor::new(source, count) } }
+    }
 }
 
 fn hash_binary_bits<H: Hasher>(bytes: &[u8], bit_len: u64, state: &mut H) {
@@ -1581,11 +1667,7 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                             header.index.hash(state);
                             header.old_uniq.hash(state);
                             header.env_len.hash(state);
-                            pending.push(NifCallHashTask::Children {
-                                source,
-                                next: 0,
-                                count: header.env_len,
-                            });
+                            pending.push(NifCallHashTask::children(source, header.env_len));
                         }
                         NifLoadFunKind::External => {
                             1u8.hash(state);
@@ -1606,11 +1688,7 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                 NifCallSemanticKind::Tuple(arity) => {
                     6u8.hash(state);
                     arity.hash(state);
-                    pending.push(NifCallHashTask::Children {
-                        source,
-                        next: 0,
-                        count: arity,
-                    });
+                    pending.push(NifCallHashTask::children(source, arity));
                 }
                 NifCallSemanticKind::NativeRecord {
                     module,
@@ -1623,11 +1701,7 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                     name.hash(state);
                     is_exported.hash(state);
                     field_names.hash(state);
-                    pending.push(NifCallHashTask::Children {
-                        source,
-                        next: 0,
-                        count: field_names.len(),
-                    });
+                    pending.push(NifCallHashTask::children(source, field_names.len()));
                 }
                 NifCallSemanticKind::Map(pair_count) => {
                     7u8.hash(state);
@@ -1638,17 +1712,14 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                 NifCallSemanticKind::Nil => 8u8.hash(state),
                 NifCallSemanticKind::Cons => {
                     9u8.hash(state);
-                    pending.push(NifCallHashTask::Children {
-                        source,
-                        next: 0,
-                        count: 2,
-                    });
+                    pending.push(NifCallHashTask::children(source, 2));
                 }
                 NifCallSemanticKind::Binary { bytes, bit_len } => {
                     10u8.hash(state);
                     hash_binary_bits(bytes, bit_len, state);
                 }
             },
+            #[cfg(not(feature = "bounded-sibling-cursors"))]
             NifCallHashTask::Children {
                 source,
                 next,
@@ -1665,6 +1736,13 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                             .child(next)
                             .expect("validated compound has every child"),
                     ));
+                }
+            }
+            #[cfg(feature = "bounded-sibling-cursors")]
+            NifCallHashTask::Children { mut source } => {
+                if let Some(child) = source.next() {
+                    pending.push(NifCallHashTask::Children { source });
+                    pending.push(NifCallHashTask::Term(child));
                 }
             }
             NifCallHashTask::MapPairs { pairs, next } => {
