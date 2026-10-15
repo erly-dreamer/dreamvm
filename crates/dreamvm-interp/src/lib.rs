@@ -59758,9 +59758,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|context| context.running_slot)
                 .is_some_and(|slot| slot.drain_high_priority_signals_before_dispatch)
         {
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             if let Some(context) = self.proc_ctx.as_deref_mut() {
-                drain_signals(context, &caller)?;
+                drain_signals(context, caller)?;
             }
         }
 
@@ -59822,9 +59822,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // own old-code kill. The scan is gone by this final completion
             // slot, so carry one exact drain obligation through the private
             // handshake and never execute post-load bytecode first.
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &caller)?;
+                drain_signals(ctx, caller)?;
             }
         }
 
@@ -59836,9 +59836,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // signal queued so neither soft-scan waits nor hard-purge victim
             // batches can be discarded. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &caller)?;
+                drain_signals(ctx, caller)?;
             }
         }
 
@@ -59849,16 +59849,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // slice returns the internal deferred-build yield, which `run()` maps
         // to the ordinary runnable-process continuation path.
         let deferred_message = {
-            let fallback = self.process.pid.clone();
+            let fallback = &self.process.pid;
             self.proc_ctx
                 .as_deref()
-                .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(&fallback))
+                .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(fallback))
         };
 
         if deferred_message {
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &caller)?;
+                drain_signals(ctx, caller)?;
             }
         }
 
@@ -59881,9 +59881,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // per victim. `ets_SUITE:evil_rename` kills 30 000 such processes
         // through `wait_for_test_procs(true)`.
         if self.process.hibernate_park.is_some() {
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &caller)?;
+                drain_signals(ctx, caller)?;
             }
         }
 
@@ -60220,8 +60220,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
                 if !receive_candidate_active && let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                    let caller_erl_pid = self.process.pid.clone();
-                    drain_signals(ctx, &caller_erl_pid)?;
+                    let caller_erl_pid = &self.process.pid;
+                    drain_signals(ctx, caller_erl_pid)?;
                 }
                 self.save_dispatch_module();
                 return Err(InterpError::Yielded { resume_ip: ip });
@@ -60589,8 +60589,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                let caller_erl_pid = self.process.pid.clone();
-                drain_signals(ctx, &caller_erl_pid)?;
+                let caller_erl_pid = &self.process.pid;
+                drain_signals(ctx, caller_erl_pid)?;
             }
         }
         Ok(self_signal_drain)
@@ -60713,8 +60713,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // converted to a mailbox message, or a normal exit silently consumed)
         // drains harmlessly and the process still Halts with X[0].
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            let caller_erl_pid = self.process.pid.clone();
-            drain_signals(ctx, &caller_erl_pid)?;
+            let caller_erl_pid = &self.process.pid;
+            drain_signals(ctx, caller_erl_pid)?;
         }
         Ok(DispatchStep::Halt)
     }
@@ -78900,9 +78900,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            let cur_pid = self.process.pid.clone();
+            let cur_pid = &self.process.pid;
             ctx.resident_ops.record_last_call(
-                &cur_pid,
+                cur_pid,
                 target_module.clone(),
                 target_function.clone(),
                 dest_arity,
@@ -79278,9 +79278,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            let cur_pid = self.process.pid.clone();
+            let cur_pid = &self.process.pid;
             ctx.resident_ops.record_last_call(
-                &cur_pid,
+                cur_pid,
                 target_module.clone(),
                 target_function.clone(),
                 dest.arity,
@@ -81801,7 +81801,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         {
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             let holder = self
                 .process
                 .resident_receive_candidate
@@ -81811,7 +81811,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
             };
             ctx.resident_ops
-                .advance_exact_current_receive_candidate(&caller, &holder.candidate)
+                .advance_exact_current_receive_candidate(caller, &holder.candidate)
                 .map_err(|_| ResidentReceiveFailure::MailboxChanged)?;
             self.process.resident_receive_candidate = None;
             self.process.charge_reductions(1);
@@ -81864,12 +81864,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            // Borrow (not clone) the caller pid for the signal drain: disjoint
-            // Dispatcher fields let the shared `self.process` borrow coexist with
-            // ctx's `&mut`, dropping one node-atom `Arc<str>` refcount churn per
-            // receive park.
-            let caller = self.process.pid.clone();
-            drain_signals(ctx, &caller)?;
+            // The PID stays borrowed while the disjoint context checks signals.
+            let caller = &self.process.pid;
+            drain_signals(ctx, caller)?;
         }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
@@ -82395,10 +82392,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            // Borrow (not clone) the caller pid -- disjoint Dispatcher fields;
-            // drops the node-atom `Arc<str>` churn on the receive-timeout park.
-            let caller = self.process.pid.clone();
-            drain_signals(ctx, &caller)?;
+            // The PID stays borrowed while the disjoint context checks signals.
+            let caller = &self.process.pid;
+            drain_signals(ctx, caller)?;
         }
 
         let has_msg = start_scans_mailbox
@@ -82449,8 +82445,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(timeout_ms) => timeout_ms,
                     Err(()) => {
                         if let Some(ctx) = self.proc_ctx.as_mut() {
-                            let caller = self.process.pid.clone();
-                            ctx.resident_ops.reset_receive_save(&caller);
+                            let caller = &self.process.pid;
+                            ctx.resident_ops.reset_receive_save(caller);
                         }
                         return Err(self
                             .process
@@ -82483,8 +82479,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // already set, park via `WaitingForMessage` (no re-arm).
                 Some(ms) => {
                     let already_armed = self.proc_ctx.as_mut().is_some_and(|ctx| {
-                        let caller = self.process.pid.clone();
-                        ctx.resident_ops.receive_timer_armed(&caller)
+                        let caller = &self.process.pid;
+                        ctx.resident_ops.receive_timer_armed(caller)
                     });
                     if already_armed {
                         self.alias_trace_receive_event("rcv-park", resume_ip);
@@ -82520,8 +82516,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         self.alias_trace_receive_event("rcv-timeout", self.process.ip);
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.clone();
-            ctx.resident_ops.reset_receive_save(&caller_erl_pid);
+            let caller_erl_pid = &self.process.pid;
+            ctx.resident_ops.reset_receive_save(caller_erl_pid);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)

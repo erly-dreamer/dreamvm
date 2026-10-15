@@ -4429,8 +4429,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             process.native_local_call.active = None;
             let receive_candidate_active = process.has_active_resident_receive_candidate();
             let result = if !receive_candidate_active {
-                let caller_erl_pid = process.pid.clone();
-                drain_signals(context, &caller_erl_pid)
+                let caller_erl_pid = &process.pid;
+                drain_signals(context, caller_erl_pid)
             } else {
                 Ok(())
             };
