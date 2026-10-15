@@ -1605,3 +1605,10 @@ skips binary contents, from persistent-term memory measurement, which retains
 its existing chunk charges. Both diagnostic purposes avoid MagicRef recovery
 publication; the source manifest remains retained through capacity requests,
 visitor refusal and completion.
+
+Lexical map fields can borrow original resident or immutable Store-backed
+values through a thread-bound field view. Atom and binary key selection
+preserves exact key families, caps synchronous candidate work at the caller's
+bound and reports exhaustion separately from absence. Tuple/cons children
+share the original immutable loan; no resident word, owner or raw address
+escapes. HAMT lookups use original hash routes and resident origin custody.

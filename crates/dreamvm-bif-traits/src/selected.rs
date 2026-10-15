@@ -83,6 +83,12 @@ pub trait TermScopeBackend {
     fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection>;
 }
 
+/// Nonowning field view lent by exact lexical map lookup.
+///
+/// Resident and immutable Store-backed children share this read-only surface.
+/// It grants no result installation, ownership conversion or thread transfer.
+pub use dreamvm_term::RegionSetMapValueRef as MapValueRef;
+
 /// Invariant identity shared by one call's arguments and installation target.
 #[doc(hidden)]
 pub struct NativeCallBrand {
@@ -1067,6 +1073,32 @@ impl<'view> TermRef<'view> {
     /// Returns a projection rejection when the resident graph is invalid.
     pub fn tuple_arity(self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         self.joined.tuple_arity()
+    }
+
+    /// Lend one exact atom-keyed map field within a synchronous work bound.
+    ///
+    /// # Errors
+    /// Returns a projection rejection for malformed storage or excess candidates.
+    pub fn with_atom_map_value<R>(
+        self,
+        key: &Atom,
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(MapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_atom_map_value(key, pair_limit, read)
+    }
+
+    /// Lend one exact binary-keyed map field within a synchronous work bound.
+    ///
+    /// # Errors
+    /// Returns a projection rejection for malformed storage or excess candidates.
+    pub fn with_binary_map_value<R>(
+        self,
+        key: &[u8],
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(MapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_binary_map_value(key, pair_limit, read)
     }
 
     /// Lend one direct tuple element.

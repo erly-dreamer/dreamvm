@@ -4910,6 +4910,13 @@ pub enum RegionSetTermProjectionRejection {
         /// Declared tuple arity.
         arity: usize,
     },
+    /// A lexical map lookup exceeds its caller-supplied pair bound.
+    MapLookupLimit {
+        /// Actual map size.
+        pair_count: usize,
+        /// Maximum admitted pairs.
+        limit: usize,
+    },
     /// The visitor requested children that the current value does not own.
     TraversalControlMismatch,
 }
@@ -14171,6 +14178,332 @@ pub struct RegionSetTermRef<'owner> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Nonowning lexical field view over resident or immutable Store-backed terms.
+///
+/// This view cannot be retained, sent, pinned, or converted to a resident word.
+#[doc(hidden)]
+pub struct RegionSetMapValueRef<'view> {
+    source: &'view SocketMessageSource<'view>,
+    value: SemanticValue<'view, SocketMessageObject<'view>>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum LexicalMapKey<'key> {
+    Atom(&'key str),
+    Binary(&'key [u8]),
+}
+
+impl<'key> LexicalMapKey<'key> {
+    fn scalar(self) -> SemanticScalar<'key> {
+        match self {
+            Self::Atom(atom) => SemanticScalar::Atom(atom),
+            Self::Binary(data) => SemanticScalar::Binary(SemanticBinary::Borrowed {
+                data,
+                bit_start: 0,
+                bit_len: data.len() as u64 * 8,
+            }),
+        }
+    }
+
+    fn matches(self, candidate: &SemanticValue<'_, SocketMessageObject<'_>>) -> bool {
+        match (self, candidate) {
+            (Self::Atom(key), SemanticValue::Scalar(SemanticScalar::Atom(candidate))) => {
+                *candidate == key
+            }
+            (Self::Binary(key), SemanticValue::Scalar(SemanticScalar::Binary(binary))) => {
+                binary.bit_len() == key.len() as u64 * 8
+                    && key.iter().enumerate().all(|(index, byte)| {
+                        binary
+                            .chunk_bits(index as u64 * 8)
+                            .is_some_and(|(bits, width)| width >= 8 && (bits >> 56) as u8 == *byte)
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl RegionSetMapValueRef<'_> {
+    /// Project a small integer.
+    pub fn as_small(&self) -> Option<i64> {
+        match &self.value {
+            SemanticValue::Scalar(SemanticScalar::Small(value)) => Some(value.value()),
+            _ => None,
+        }
+    }
+
+    /// Project an atom without retaining the source backing.
+    ///
+    /// # Errors
+    /// Returns a malformed-source rejection for an invalid atom name.
+    pub fn as_atom(&self) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        match &self.value {
+            SemanticValue::Scalar(SemanticScalar::Atom(value)) => Atom::from_utf8(value.as_bytes())
+                .map(Some)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            _ => Ok(None),
+        }
+    }
+
+    /// Test nil without traversing the source.
+    pub fn is_nil(&self) -> bool {
+        matches!(self.value, SemanticValue::Scalar(SemanticScalar::Nil))
+    }
+
+    /// Lend whole binary bytes. Only this field is copied when needed.
+    ///
+    /// # Errors
+    /// Returns the original projection or allocation rejection.
+    pub fn with_binary_bytes<R>(
+        &self,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = &self.value else {
+            return Ok(None);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(None);
+        }
+        let (bytes, _) = super::super::persistent_map_store::copy_semantic_binary(*binary)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(&bytes)))
+    }
+
+    /// Lend one tuple child under the same original source.
+    ///
+    /// # Errors
+    /// Returns a malformed-source or tuple-index rejection.
+    pub fn with_tuple_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Tuple { arity } = self
+            .source
+            .object_header(*object)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if index >= arity {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
+        }
+        let value = self
+            .source
+            .object_field_value(*object, index)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(RegionSetMapValueRef {
+            source: self.source,
+            value,
+            _thread_bound: PhantomData,
+        })))
+    }
+
+    /// Lend a cons head and tail without detaching either.
+    ///
+    /// # Errors
+    /// Returns the original source projection rejection.
+    pub fn with_cons<R>(
+        &self,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>, RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.source
+                .object_header(*object)
+                .map_err(map_live_semantic_rejection)?,
+            SemanticObjectHeader::Cons
+        ) {
+            return Ok(None);
+        }
+        let head = self
+            .source
+            .object_field_value(*object, 0)
+            .map_err(map_live_semantic_rejection)?;
+        let tail = self
+            .source
+            .object_field_value(*object, 1)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(
+            RegionSetMapValueRef {
+                source: self.source,
+                value: head,
+                _thread_bound: PhantomData,
+            },
+            RegionSetMapValueRef {
+                source: self.source,
+                value: tail,
+                _thread_bound: PhantomData,
+            },
+        )))
+    }
+
+    /// Look up one exact atom key under a caller-supplied map bound.
+    ///
+    /// # Errors
+    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    pub fn with_atom_map_value<R>(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.with_map_value(pair_limit, LexicalMapKey::Atom(key.as_str()), read)
+    }
+
+    /// Look up one exact binary key; atom keys never match binary names.
+    ///
+    /// # Errors
+    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    pub fn with_binary_map_value<R>(
+        &self,
+        key: &[u8],
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.with_map_value(pair_limit, LexicalMapKey::Binary(key), read)
+    }
+
+    fn with_store_value<R>(
+        &self,
+        store: &PersistentMapStore,
+        key: LexicalMapKey<'_>,
+        limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let hash = hash_scalar(
+            &FixedMapKeyState,
+            &key.scalar(),
+            &mut SemanticWork::default(),
+        )
+        .map_err(map_live_semantic_rejection)?;
+        let route = store
+            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+            .map_err(map_live_semantic_rejection)?;
+        let count = route.candidate_count();
+        if count > limit {
+            return Err(RegionSetTermProjectionRejection::MapLookupLimit {
+                pair_count: count,
+                limit,
+            });
+        }
+        for index in 0..count {
+            let candidate = self
+                .source
+                .persistent_value(
+                    route
+                        .candidate_key(index)
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+            if key.matches(&candidate) {
+                let value = self
+                    .source
+                    .persistent_value(
+                        route
+                            .candidate_value(index)
+                            .map_err(map_live_semantic_rejection)?,
+                    )
+                    .map_err(map_live_semantic_rejection)?;
+                return Ok(Some(read(RegionSetMapValueRef {
+                    source: self.source,
+                    value,
+                    _thread_bound: PhantomData,
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    fn with_map_value<R>(
+        &self,
+        limit: usize,
+        key: LexicalMapKey<'_>,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(map) = &self.value else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = self
+            .source
+            .object_header(*map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        // Immutable base Stores follow their original hash route. Resident
+        // origins remain owner-qualified and use their bounded overlay below.
+        if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
+            return self.with_store_value(store, key, limit, read);
+        }
+        if let SocketMessageObject::Live(LiveSemanticObject::Resident(
+            LiveResidentSemanticObject::Descriptor(reference),
+        )) = map
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .source
+                .live
+                .owner
+                .project_hamt_descriptor(*reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let base = descriptor.store.len();
+            let origins = pair_count - base;
+            if origins > limit {
+                return Err(RegionSetTermProjectionRejection::MapLookupLimit {
+                    pair_count: origins,
+                    limit,
+                });
+            }
+            for index in base..pair_count {
+                let candidate = self
+                    .source
+                    .object_field_value(*map, index)
+                    .map_err(map_live_semantic_rejection)?;
+                if key.matches(&candidate) {
+                    let value = self
+                        .source
+                        .object_field_value(*map, pair_count + index)
+                        .map_err(map_live_semantic_rejection)?;
+                    return Ok(Some(read(RegionSetMapValueRef {
+                        source: self.source,
+                        value,
+                        _thread_bound: PhantomData,
+                    })));
+                }
+            }
+            return self.with_store_value(&descriptor.store, key, limit - origins, read);
+        }
+        if pair_count > limit {
+            return Err(RegionSetTermProjectionRejection::MapLookupLimit { pair_count, limit });
+        }
+        for index in 0..pair_count {
+            let candidate = self
+                .source
+                .object_field_value(*map, index)
+                .map_err(map_live_semantic_rejection)?;
+            if key.matches(&candidate) {
+                let value = self
+                    .source
+                    .object_field_value(*map, pair_count + index)
+                    .map_err(map_live_semantic_rejection)?;
+                return Ok(Some(read(RegionSetMapValueRef {
+                    source: self.source,
+                    value,
+                    _thread_bound: PhantomData,
+                })));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// One lexical read loan that can reuse a qualified immutable B5 source
 /// across several argument reads.
 ///
@@ -14781,6 +15114,54 @@ impl<'owner> RegionSetTermRef<'owner> {
             &mut charge,
         )
         .map_err(map_live_semantic_rejection)
+    }
+
+    /// Lend a map field selected by exact atom identity.
+    ///
+    /// # Errors
+    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    pub fn with_atom_map_value<R>(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: self
+                .semantic_source()
+                .map_err(map_live_semantic_rejection)?,
+        };
+        let value = source.root_value().map_err(map_live_semantic_rejection)?;
+        RegionSetMapValueRef {
+            source: &source,
+            value,
+            _thread_bound: PhantomData,
+        }
+        .with_atom_map_value(key, pair_limit, read)
+    }
+
+    /// Lend a map field selected by exact binary bytes.
+    ///
+    /// # Errors
+    /// Returns MapLookupLimit before scanning an oversized map, or a source rejection.
+    pub fn with_binary_map_value<R>(
+        &self,
+        key: &[u8],
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: self
+                .semantic_source()
+                .map_err(map_live_semantic_rejection)?,
+        };
+        let value = source.root_value().map_err(map_live_semantic_rejection)?;
+        RegionSetMapValueRef {
+            source: &source,
+            value,
+            _thread_bound: PhantomData,
+        }
+        .with_binary_map_value(key, pair_limit, read)
     }
 
     /// Project one exact atom-keyed map value as an atom, a small integer, or

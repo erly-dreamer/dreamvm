@@ -73,7 +73,7 @@ pub use storage::{
     RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
     RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,
-    RegionSetMapUpdatePointRejection, RegionSetModuleLiteralTermBuildCommit,
+    RegionSetMapUpdatePointRejection, RegionSetMapValueRef, RegionSetModuleLiteralTermBuildCommit,
     RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwnedTermCohortInstallCommit,
     RegionSetOwnedTermTermBuildCommit, RegionSetOwner, RegionSetPersistentMapPairFailure,

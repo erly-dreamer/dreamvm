@@ -231,3 +231,10 @@ allocated for an accepted immediate return.
 Callback documents retain a canonical Port identity as a scalar subject.
 The semantic view and selected NIF builder consume that same identity, so
 Port trace_status probes use the actual Port rather than a substitute PID.
+
+`MapValueRef` lends fields whose storage may be a resident word or an
+immutable map Store root. Unlike a pinned native argument, it has no result
+installation or ownership conversion. Scalar reads and nested tuple/list/map
+reads remain inside higher-ranked callbacks and on the original thread.
+Map lookup takes an explicit work bound; exceeding it is an error rather than
+an absent field. Typed application decoders own only their decoded values.
