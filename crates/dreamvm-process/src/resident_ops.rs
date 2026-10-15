@@ -12678,11 +12678,33 @@ mod native_mailbox_tests {
         assert_eq!(process.inbox.resident_root_counts(), (0, 0));
     }
 
+    struct MetadataResourceDrop {
+        drops: Arc<AtomicUsize>,
+        inside_loan: Arc<core::sync::atomic::AtomicBool>,
+        wrong_scope: Arc<AtomicUsize>,
+    }
+    impl Drop for MetadataResourceDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            if self.inside_loan.load(Ordering::SeqCst) {
+                self.wrong_scope.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     #[test]
     fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         for cancel in [false, true] {
             let (mut process, mut heap, table) = fixture_process();
             let lease = table.term_domain_lease();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let inside_loan = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let wrong_scope = Arc::new(AtomicUsize::new(0));
+            let resource = dreamvm_resources::Resource::new_unregistered(MetadataResourceDrop {
+                drops: drops.clone(),
+                inside_loan: inside_loan.clone(),
+                wrong_scope: wrong_scope.clone(),
+            });
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let mut list = builder.nil()?;
                 for index in (0..1024).rev() {
@@ -12690,11 +12712,13 @@ mod native_mailbox_tests {
                     list = builder.cons(value, list)?;
                 }
                 let head = builder.small(73)?;
-                let payload = builder.tuple(&[head, list])?;
+                let resource = builder.resource(resource.as_resource_ref())?;
+                let payload = builder.tuple(&[head, list, resource])?;
                 builder.select_result(payload)
             })
             .unwrap();
             let payload = install_plan(&mut heap, lease, plan);
+            drop(resource);
             publish_message(
                 &mut process,
                 payload,
@@ -12713,7 +12737,8 @@ mod native_mailbox_tests {
             process.parent = Some(parent.clone());
             let before = process.inbox.native_receive_snapshot_for_test();
             let step = |process: &mut Process, heap: &mut ProcessHeap| {
-                heap.with_term_scope(|mut scope| {
+                inside_loan.store(true, Ordering::SeqCst);
+                let result = heap.with_term_scope(|mut scope| {
                     let context = ProcessTermContext::new(&mut scope);
                     take_native_mailbox_message_owned_from(
                         process,
@@ -12721,7 +12746,9 @@ mod native_mailbox_tests {
                         lease,
                         NativeMailboxTakeMode::Metadata,
                     )
-                })
+                });
+                inside_loan.store(false, Ordering::SeqCst);
+                result
             };
             assert!(matches!(
                 step(&mut process, &mut heap),
@@ -12735,6 +12762,8 @@ mod native_mailbox_tests {
                 assert!(process.cancel_resident_native_mailbox_detach(request));
                 assert!(process.resident_native_mailbox_detach_request().is_none());
                 assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+                assert_eq!(wrong_scope.load(Ordering::SeqCst), 0);
             }
             let metadata = loop {
                 match step(&mut process, &mut heap) {
@@ -12776,6 +12805,13 @@ mod native_mailbox_tests {
             process.restore_native_process_dictionary(dictionary);
             assert!(take(&mut process, &mut heap, &table).unwrap().is_some());
             assert!(!process.inbox.has_unscanned_message());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(metadata);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(process);
+            drop(heap);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(wrong_scope.load(Ordering::SeqCst), 0);
         }
     }
 
