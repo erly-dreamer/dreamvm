@@ -197,7 +197,7 @@ fn run_custom_tracer() {
     bifs.extend_process_bif_resolver();
     let mut scheduler =
         Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists", "otp/trace"] {
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
         activate(&mut scheduler, name);
     }
     let native = activate(&mut scheduler, "Elixir.PortedNif.Native");

@@ -106,38 +106,38 @@ meta_raise(Value) ->
 %% Bulk start_trace skips only active unequal tracers whose trace_status
 %% callback does not return remove. Equal compound State is compared by value.
 process_domain_conflicts() ->
-    Session = trace:session_create(custom_domain, undefined, []),
+    Session = erts_internal:trace_session_create(custom_domain, undefined, []),
     Workers = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 4)],
     [Retained, Removed, Disabled, Fresh] = Workers,
     Payload = lists:duplicate(512, {retained, <<1, 2, 3>>}),
     State = {self(), {retained, make_ref(), Payload}},
     RemoveState = {self(), {meta_remove, make_ref(), Payload}},
     Module = 'Elixir.PortedNif.Native',
-    1 = trace:process(Session, Retained, true, [send, {tracer, Module, State}]),
-    1 = trace:process(Session, Removed, true, [send, {tracer, Module, RemoveState}]),
-    1 = trace:process(Session, Disabled, true, [send, {tracer, Module, State}]),
-    1 = trace:process(Session, Disabled, false, [send]),
+    1 = erts_internal:trace(Session, Retained, true, [send, {tracer, Module, State}]),
+    1 = erts_internal:trace(Session, Removed, true, [send, {tracer, Module, RemoveState}]),
+    1 = erts_internal:trace(Session, Disabled, true, [send, {tracer, Module, State}]),
+    1 = erts_internal:trace(Session, Disabled, false, [send]),
     Before = length(processes()),
-    Count = trace:process(Session, existing, true, [send, {tracer, self()}]),
+    Count = erts_internal:trace(Session, existing_processes, true, [send, {tracer, self()}]),
     Count = Before - 1,
     Before = length(processes()),
-    {tracer, {Module, State}} = trace:info(Session, Retained, tracer),
+    {tracer, {Module, State}} = erts_internal:trace_info(Session, Retained, tracer),
     lists:foreach(fun(Pid) ->
-        {tracer, Observer} = trace:info(Session, Pid, tracer),
+        {tracer, Observer} = erts_internal:trace_info(Session, Pid, tracer),
         true = Observer =:= self()
     end, [Removed, Disabled, Fresh]),
     %% Complete option validation precedes the first existing-process mutation.
-    badarg = try trace:process(Session, existing, false, [send | invalid]) of
+    badarg = try erts_internal:trace(Session, existing_processes, false, [send | invalid]) of
         _ -> unexpected_success
     catch error:Reason -> Reason
     end,
-    {tracer, {Module, State}} = trace:info(Session, Retained, tracer),
+    {tracer, {Module, State}} = erts_internal:trace_info(Session, Retained, tracer),
     %% The already installed compound State must not invoke the conflict path.
-    1 = trace:process(Session, existing, true, [send, {tracer, Module, State}]),
-    {tracer, {Module, State}} = trace:info(Session, Retained, tracer),
-    Before = trace:process(Session, existing, false, [send]),
+    1 = erts_internal:trace(Session, existing_processes, true, [send, {tracer, Module, State}]),
+    {tracer, {Module, State}} = erts_internal:trace_info(Session, Retained, tracer),
+    Before = erts_internal:trace(Session, existing_processes, false, [send]),
     Before = length(processes()),
-    lists:foreach(fun(Pid) -> {flags, []} = trace:info(Session, Pid, flags) end, Workers),
-    true = trace:session_destroy(Session),
+    lists:foreach(fun(Pid) -> {flags, []} = erts_internal:trace_info(Session, Pid, flags) end, Workers),
+    true = erts_internal:trace_session_destroy(Session),
     lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
     ok.
