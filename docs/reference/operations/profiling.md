@@ -1,8 +1,8 @@
 # Profiling on DREAM
 
 DREAM runs the profiling modules included with its pinned OTP release. Most of
-the common profilers now work through their ordinary Erlang or Elixir APIs. The
-main exception is `fprof`'s file-backed trace mode.
+the common profilers work through their ordinary Erlang or Elixir APIs.
+`fprof` supports both tracer processes and nonwrapping regular-file traces.
 
 For logging, crash reports, runtime statistics, and tracing outside a profiler,
 see [Operator observability](observability.md).
@@ -15,7 +15,7 @@ see [Operator observability](observability.md).
 | `cprof` | Supported | Call-count reports are covered by an OTP differential test. |
 | `eprof` | Supported | Per-process call counts and time are covered by an OTP differential test. |
 | `fprof` with a tracer process | Supported for covered workflows | Profile expressions or scripts, expand callers, and sort by accumulated or own time; see [Report accuracy](#fprof-report-accuracy). |
-| `fprof:apply/3` and file traces | Not yet supported | These require the `trace_file_drv` linked-in driver. |
+| `fprof:apply/3` and file traces | Supported for nonwrapping regular files | Use `--trace-to-file` in Mix; see [File traces](#file-traces). |
 | `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
 | `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
 
@@ -114,7 +114,7 @@ compares its deterministic counts with OTP.
 
 ## `fprof`
 
-`fprof` has two trace sinks. Their status differs.
+`fprof` can send trace events to a process or a file.
 
 The tracer-process path works. It keeps the trace stream inside the VM and can
 produce the usual call-graph analysis:
@@ -153,11 +153,22 @@ is not inherently valid. Use an independent call-count profile from `cprof`,
 `eprof` or `tprof` with `:call_count` when investigating an unexpected report,
 and include the workload when reporting a difference.
 
-The file-backed path does not work yet. `fprof:apply/3` forces a file trace
-through `dbg:trace_port(file, ...)`, which opens OTP's `trace_file_drv`
-linked-in driver. DREAM does not currently implement that driver. Mix selects
-this path only with `--trace-to-file`; leave that option off for the supported
-tracer-process workflow.
+### File traces
+
+Add `--trace-to-file` to save the trace through OTP's `trace_file_drv`
+interface before analysis:
+
+```console
+dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers --trace-to-file
+```
+
+Nonwrapping regular files support ordinary writes, flush, close and readback.
+Flush completes the writes; it does not promise `fsync` durability. Wrapping
+trace files and special-file destinations are unsupported. Name-registration
+and process-exit trace events sent to a Port on another scheduler home remain
+unqualified. A Port `trace_delivered` barrier is not a qualified cutoff for
+unfinished trace encoding. The report-accuracy limits above also apply to file
+traces.
 
 ## `dbg`, `recon_trace`, and `redbug`
 
