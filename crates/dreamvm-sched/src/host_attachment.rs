@@ -2460,8 +2460,7 @@ mod selected_tests {
             .unwrap_or_else(|_| panic!("one exact exit owns the FIFO head"));
         let send = store
             .install_selected_send(&pid, directory, send)
-            .err()
-            .expect("another host's send cannot overtake an exit");
+            .expect_err("another host's send cannot overtake an exit");
         assert!(store.selected_operation_pending());
         assert!(!store.selected_send_pending());
         assert_eq!(
@@ -2507,8 +2506,7 @@ mod selected_tests {
         };
         let send = store
             .restore_selected_send(&pid, directory, stale, send)
-            .err()
-            .expect("a stale attachment cannot own the returned source");
+            .expect_err("a stale attachment cannot own the returned source");
         assert!(!store.selected_operation_pending());
         store
             .restore_selected_send(&pid, directory, key, send)
