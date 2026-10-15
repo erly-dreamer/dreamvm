@@ -1,12 +1,5 @@
 {
-  "purpose": "F0248: lazy per-drain child cleanup sender; prospective unmeasured inputs",
-  "baseline_features": [
-    "child-request-bench"
-  ],
-  "candidate_features": [
-    "child-request-bench",
-    "child-request-lazy-sender"
-  ],
+  "purpose": "Fixed-work scheduler child-request drain controls",
   "library_class": "ordinary release opt3 test=false no test-observability System allocator",
   "runner": "scripts/perf-fixed-compare.py",
   "repetitions": 7,
@@ -189,5 +182,8 @@
         "DREAM_CHILD_CPUS": "2,3,4,5"
       }
     }
+  ],
+  "features": [
+    "child-request-bench"
   ]
 }
