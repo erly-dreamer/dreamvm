@@ -66,7 +66,17 @@ peak RSS ranges overlap. The selected production path removes the private
 feature and obsolete probing. This is an attributed local improvement, not
 historical recovery or a refresh of the other rows.
 
-The same record measures Async and Thread same-pid apply inside the original
+The later [ETF string-projection comparison](runs/etf-list-string-projection-2026-10-15.md)
+removes disproved per-head classification with 0.50 percent fewer user-mode
+instructions; CPU and RSS ranges overlap. The
+[current-loan stamp comparison](runs/lexical-semantic-local-stamp-2026-10-15.md)
+measures 1.13 percent less child CPU and 0.26 percent fewer instructions with
+disjoint A/B ranges and overlapping A/A controls. RSS still overlaps. These
+same-source comparisons qualify their own narrow changes. Their ratios cannot
+be combined with earlier captures or substituted for historical recovery.
+
+The [rooted semantic comparison](runs/rooted-semantic-slices-2026-10-14.md)
+also measures Async and Thread same-pid apply inside the original
 Rust process: warm MFA means are about 23 to 26 microseconds, and queued send
 plus selective receive about 70 microseconds. These timings exclude VM startup
 and process creation. First calls, confidence intervals, and raw samples are
