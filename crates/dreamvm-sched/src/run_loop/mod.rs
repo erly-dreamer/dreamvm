@@ -10622,20 +10622,30 @@ impl Scheduler {
                         // Capture heap sizes for the system_monitor GC hooks below.
                         // Must happen inside this `proc` borrow before the borrow ends.
 
-                        if gc_did_run
-                            || !cfg!(test)
-                            || option_env!("DREAM_HEAP_MONITOR_ONLY_GC").is_none()
-                        {
+                        if cfg!(test) && option_env!("DREAM_HEAP_MONITOR_MERGED").is_some() {
+                            if did_gc_cell.get() {
+                                let observation = heap_scope.observation();
+                                gc_heap_young = observation.young_len;
+                                gc_heap_old = observation.old_len;
+                                if active_kernel
+                                    .complete_running_selected_system_gc(task, &mut heap_scope)
+                                    .is_err()
+                                {
+                                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                }
+                            } else {
+                                gc_heap_young = 0;
+                                gc_heap_old = 0;
+                            }
+                        } else {
                             let observation = heap_scope.observation();
                             gc_heap_young = observation.young_len;
                             gc_heap_old = observation.old_len;
-                        } else {
-                            gc_heap_young = 0;
-                            gc_heap_old = 0;
                         }
                     }
 
-                    if did_gc_cell.get()
+                    if (!cfg!(test) || option_env!("DREAM_HEAP_MONITOR_MERGED").is_none())
+                        && did_gc_cell.get()
                         && active_kernel
                             .complete_running_selected_system_gc(task, &mut heap_scope)
                             .is_err()
