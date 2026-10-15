@@ -326,5 +326,75 @@
       "cpus": "2,3,4,5"
     }
   ],
-  "stop_condition": "Retain the simpler no-layout cohort filter if large cohorts improve and single/fan/demonitor controls justify its cost; otherwise remove the private peer and record measured rejection. Do not add slot metadata or another representation without a separate named decision."
+  "stop_condition": "Retain the simpler no-layout cohort filter if large cohorts improve and single/fan/demonitor controls justify its cost; otherwise remove the private peer and record measured rejection. Do not add slot metadata or another representation without a separate named decision.",
+  "variants": {
+    "candidate": "Batch cohorts above one token; first qualified 38-row matrix retained in raw evidence. Small mixed cohorts cost 2.807%/10.467% CPU for final release, so do not select this cutoff.",
+    "candidate2": "Batch cohorts above 16 tokens, retaining original per-token cleanup for small cohorts; same full 38-row comparison to original baseline."
+  },
+  "boundary_rows": [
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 1,
+      "total": 65535,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 4,
+      "total": 65484,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 32,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 32,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 1,
+      "total": 65535,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 4,
+      "total": 65484,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 32,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 32,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    }
+  ]
 }

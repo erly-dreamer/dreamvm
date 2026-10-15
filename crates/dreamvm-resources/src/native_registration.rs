@@ -785,7 +785,9 @@ impl NativeResourceDomain {
             let Some(entry) = state.monitors.remove(&monitor) else {
                 continue;
             };
-            if monitors.len() <= 1 {
+            // Small cohorts retain single-token cleanup: batching searches cost
+            // more than their short compactions in mixed-index controls.
+            if monitors.len() <= 16 {
                 remove_monitor_from_target_locked(&mut state, entry.target_key, monitor);
             } else {
                 remove_monitor_cohort_from_index(
@@ -880,7 +882,9 @@ impl NativeResourceDomain {
             let Some(entry) = state.monitors.remove(&monitor) else {
                 continue;
             };
-            if monitors.len() <= 1 {
+            // Small cohorts retain single-token cleanup: batching searches cost
+            // more than their short compactions in mixed-index controls.
+            if monitors.len() <= 16 {
                 remove_monitor_from_allocation_locked(&mut state, entry.allocation_key, monitor);
             } else {
                 remove_monitor_cohort_from_index(

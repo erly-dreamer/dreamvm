@@ -444,7 +444,7 @@ fn run<const CHECK: bool>(
 fn actual_cohorts_preserve_indexes_order_and_reservations() {
     for action in [Action::Exit, Action::Drop, Action::Demonitor] {
         for shape in [Shape::Dense, Shape::Mixed, Shape::Crossed, Shape::Fan] {
-            for count in [1, 16, 256] {
+            for count in [1, 16, 17, 256] {
                 run::<true>(action, shape, count, count * 2, &[0]);
             }
         }
