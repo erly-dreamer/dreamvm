@@ -4588,6 +4588,13 @@ one guarded cohort, then installs the exact token metadata before making the
 child runnable. A failed activation restores those sources to the same claim;
 only successful child publication advances the parent serial.
 
+Non-wrapping file tracers retain their descriptor in the existing Port seat.
+Prepared mixed trace batches and ordinary output callbacks share the same
+serialized file frame write. The original driver channel retains a failed
+write's POSIX reason through canonical close, including link exits and monitor
+DOWN. A partial write is terminal rather than a retried output. These file
+writes do not add a Port trace-delivered cutoff or change timestamp selection.
+
 Built-in process call, return and exception trace delivery selects its event
 timestamp immediately before unpublished destination preparation. A refused
 attempt retains the same recipe, route and mode; a later attempt samples after

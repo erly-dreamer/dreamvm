@@ -632,7 +632,7 @@ struct RunningSelectedPortControlBuild<'table> {
 
 #[cfg(feature = "beam")]
 enum RunningSelectedPortControlEffect<'table> {
-    Ip(dreamvm_port::PreparedIpTracerPortControl<'table>),
+    Ip(dreamvm_port::PreparedTracerPortControl<'table>),
     Inet(dreamvm_port::PreparedInetPortControl<'table>),
 }
 
@@ -28598,7 +28598,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             containment,
                         )
                     }
-                    Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
+                    Ok(dreamvm_port::SelectedPortCommandPreparation::Tracer(prepared)) => {
                         if let Err(incident) =
                             self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                         {
@@ -37686,47 +37686,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::TerminalInstall);
                     }
                 };
-                let (output, control_effect, binary_reply) = if operation == u32::from(b'p') {
-                    let control = port_table
-                        .prepare_ip_tracer_control(&port, operation)
-                        .map_err(|failure| match failure {
-                            ResidentPortControlError::Badarg => {
-                                ResidentStatelessBifFailure::Dispatch
-                            }
-                            ResidentPortControlError::SystemLimit => {
-                                ResidentStatelessBifFailure::TerminalInstall
-                            }
-                        })?
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                    let mut reply = Vec::new();
-                    reply
-                        .try_reserve_exact(control.reply_bytes().len())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    reply.extend_from_slice(control.reply_bytes());
-                    (reply, RunningSelectedPortControlEffect::Ip(control), true)
-                } else {
-                    let control = port_table
-                        .prepare_inet_driver_control(&port, operation, &data)
-                        .map_err(|failure| match failure {
-                            ResidentPortControlError::Badarg => {
-                                ResidentStatelessBifFailure::Dispatch
-                            }
-                            ResidentPortControlError::SystemLimit => {
-                                ResidentStatelessBifFailure::TerminalInstall
-                            }
-                        })?
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                    let mut reply = Vec::new();
-                    reply
-                        .try_reserve_exact(control.reply_bytes().len())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    reply.extend_from_slice(control.reply_bytes());
-                    (
-                        reply,
-                        RunningSelectedPortControlEffect::Inet(control),
-                        false,
-                    )
-                };
+                let (output, control_effect, binary_reply) =
+                    if operation == u32::from(b'p') || operation == u32::from(b'f') {
+                        let control = port_table
+                            .prepare_tracer_control(&port, operation)
+                            .map_err(|failure| match failure {
+                                ResidentPortControlError::Badarg => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                                ResidentPortControlError::SystemLimit => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                            })?
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let mut reply = Vec::new();
+                        reply
+                            .try_reserve_exact(control.reply_bytes().len())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        reply.extend_from_slice(control.reply_bytes());
+                        {
+                            let binary = control.binary_reply();
+                            (reply, RunningSelectedPortControlEffect::Ip(control), binary)
+                        }
+                    } else {
+                        let control = port_table
+                            .prepare_inet_driver_control(&port, operation, &data)
+                            .map_err(|failure| match failure {
+                                ResidentPortControlError::Badarg => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                                ResidentPortControlError::SystemLimit => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                            })?
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let mut reply = Vec::new();
+                        reply
+                            .try_reserve_exact(control.reply_bytes().len())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        reply.extend_from_slice(control.reply_bytes());
+                        (
+                            reply,
+                            RunningSelectedPortControlEffect::Inet(control),
+                            false,
+                        )
+                    };
                 // inet_drv leaves PORT_CONTROL_FLAG_BINARY clear, so its
                 // private `prim_inet:ctl_cmd/3` protocol consumes a byte list.
                 // trace_ip_drv sets that flag and keeps the binary shape.
@@ -51614,7 +51618,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .finish_direct_port_return_word(armed, false_word);
                         return Ok(RunningSelectedPortSettlement::Continue);
                     }
-                    dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared) => {
+                    dreamvm_port::SelectedPortCommandPreparation::Tracer(prepared) => {
                         let request = pending_request.take();
                         let armed = match task.interp.arm_direct_port_call(request) {
                             Ok(armed) => armed,
@@ -70217,6 +70221,7 @@ impl ProcessKernel {
         target: &DreamPid,
         port: &dreamvm_term::Port,
         owner_linked: bool,
+        reason: Option<&OwnedTerm>,
     ) -> Result<Option<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
         if !owner_linked {
             return Ok(None);
@@ -70225,7 +70230,10 @@ impl ProcessKernel {
             target,
             target,
             port,
-            dreamvm_process::PreparedResidentPortExitReason::Normal,
+            reason.map_or(
+                dreamvm_process::PreparedResidentPortExitReason::Normal,
+                dreamvm_process::PreparedResidentPortExitReason::Abnormal,
+            ),
         ) {
             dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Ok(Some(delivery)),
             dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
@@ -84318,6 +84326,7 @@ impl ProcessKernel {
             // Accepted close/connect heads already authored their exact SEND event.
             PortMessage::Closed
             | PortMessage::Connected
+            | PortMessage::DriverExit(_)
             | PortMessage::Exit
             | PortMessage::ReadEpisode(_)
             | PortMessage::ReadProgress => return Ok(None),
@@ -84525,6 +84534,7 @@ impl ProcessKernel {
             // Accepted close/connect heads already authored their exact SEND event.
             PortMessage::Closed
             | PortMessage::Connected
+            | PortMessage::DriverExit(_)
             | PortMessage::Exit
             | PortMessage::ReadEpisode(_)
             | PortMessage::ReadProgress => return Ok(None),

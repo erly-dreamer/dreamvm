@@ -103,7 +103,8 @@ pub fn prepare_selected_port_message_plan(
                 let connected = builder.atom(Atom::known("connected"))?;
                 builder.tuple(&[port, connected])?
             }
-            crate::PortMessage::Exit
+            crate::PortMessage::DriverExit(_)
+            | crate::PortMessage::Exit
             | crate::PortMessage::ReadEpisode(_)
             | crate::PortMessage::ReadProgress => {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -192,6 +193,10 @@ fn prepare_selected_busy_monitor_plan(
 #[doc(hidden)]
 pub enum ResidentPortOpen {
     Spawn(PortConfig),
+    FileTracer {
+        config: PortConfig,
+        path: String,
+    },
     IpTracer {
         parallelism: bool,
         listen_port: u16,
@@ -222,7 +227,9 @@ impl ResidentPortOpen {
     #[must_use]
     pub(crate) fn parallelism(&self) -> bool {
         match self {
-            Self::Spawn(config) | Self::FileDescriptor { config, .. } => config.parallelism,
+            Self::Spawn(config)
+            | Self::FileDescriptor { config, .. }
+            | Self::FileTracer { config, .. } => config.parallelism,
             Self::IpTracer { parallelism, .. }
             | Self::RamFile { parallelism, .. }
             | Self::InetDriver { parallelism, .. } => *parallelism,
@@ -1337,6 +1344,21 @@ pub fn decode_owned_port_open(
             owned_port_open_string(cd)
                 .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
         );
+    }
+    if matches!(kind, NameKind::Spawn | NameKind::SpawnDriver)
+        && command.split(' ').next() == Some("trace_file_drv")
+    {
+        let path = command
+            .strip_prefix("trace_file_drv n ")
+            .filter(|path| !path.is_empty() && !path.contains('\0'))
+            .ok_or(ResidentPortOpenError::Badarg)?;
+        let path = owned_port_open_string_copy(path)
+            .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+        if config.exit_status || busy_limits_port_set {
+            return Err(ResidentPortOpenError::Badarg);
+        }
+        config.name = command;
+        return Ok(ResidentPortOpen::FileTracer { config, path });
     }
     let linked_name = command.split(' ').next();
     if matches!(kind, NameKind::Spawn | NameKind::SpawnDriver) {

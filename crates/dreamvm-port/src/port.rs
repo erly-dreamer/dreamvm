@@ -952,6 +952,9 @@ pub enum PortMessage {
     /// [`ExitStatus`]: Self::ExitStatus
     /// [`Closed`]: Self::Closed
     Exit,
+    /// A linked driver failed after an irreversible host output.
+    /// The original port delivery owns this POSIX reason until canonical close.
+    DriverExit(&'static str),
 }
 
 /// Shared delivery-side signals for a port reader.
@@ -1182,6 +1185,7 @@ impl PortMessage {
             Self::Closed => Self::Closed,
             Self::Connected => Self::Connected,
             Self::Exit => Self::Exit,
+            Self::DriverExit(reason) => Self::DriverExit(reason),
             Self::ReadEpisode(_) | Self::ReadProgress => {
                 return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
@@ -1313,6 +1317,13 @@ pub struct Port {
     /// shutdown before command-descriptor closure instead of relying on table
     /// entry drop.
     close_handle: tokio::runtime::Handle,
+    // Present only for the selected linked file driver. It has no async writer
+    // or child; the existing message channel retains its once-only failure.
+    trace_file: Option<(
+        crate::file_tracer::FileTracer,
+        mpsc::Sender<PortMessage>,
+        PortDeliverySignals,
+    )>,
 
     /// Whether the port has been marked as closed (eof or explicit close).
     pub closed: bool,
@@ -1391,6 +1402,85 @@ pub struct Port {
 }
 
 impl Port {
+    pub(crate) fn open_trace_file(
+        path: &str,
+        config: &PortConfig,
+        id: DreamPort,
+        owner_pid: DreamPid,
+        handle: &tokio::runtime::Handle,
+        signals: PortDeliverySignals,
+    ) -> std::io::Result<Self> {
+        let file = crate::file_tracer::FileTracer::open(path)?;
+        let (tx, rx) = mpsc::channel(1);
+        Ok(Self {
+            io_accounting: Arc::clone(&signals.io_accounting),
+            id,
+            owner_pid,
+            name: config.port_name().to_owned(),
+            os_pid: None,
+            binary_mode: config.binary_mode,
+            packet: PacketMode::Raw,
+            read_framing: crate::read_framing::OsReadFraming::new(PacketMode::Raw),
+            stdin: Arc::new(AsyncMutex::new(None)),
+            messages: rx,
+            child: None,
+            close_tx: None,
+            close_handle: handle.clone(),
+            trace_file: Some((file, tx, signals.clone())),
+            closed: false,
+            bytes_in: Arc::new(AtomicU64::new(0)),
+            bytes_out: Arc::new(AtomicU64::new(0)),
+            busy_limits: BusyLimits::DISABLED,
+            out_queue_bytes: Arc::new(AtomicU64::new(0)),
+            busy: Arc::new(AtomicBool::new(false)),
+            busy_notify: Arc::new(Notify::new()),
+            command_closed: Arc::new(AtomicBool::new(false)),
+            selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
+            profile_activity: None,
+            profile_active_workers: Arc::clone(&signals.profile_active_workers),
+        })
+    }
+
+    pub(crate) fn is_file_tracer(&self) -> bool {
+        self.trace_file.is_some()
+    }
+
+    pub(crate) fn file_tracer_is_live(&self) -> bool {
+        !self.closed
+            && self
+                .trace_file
+                .as_ref()
+                .is_some_and(|(file, _, _)| file.is_live())
+    }
+
+    pub(crate) fn write_file_trace(&mut self, payload: &[u8]) {
+        let Some((file, terminal, signals)) = self.trace_file.as_mut() else {
+            unreachable!("a prepared file output keeps its original driver");
+        };
+        if !file.is_live() {
+            return;
+        }
+        match file.write(payload) {
+            Ok(()) => {
+                self.bytes_out
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                self.io_accounting.record_output(payload.len());
+            }
+            Err(error) => {
+                let reason = error
+                    .raw_os_error()
+                    .and_then(crate::errno::errno_name)
+                    .unwrap_or("eio");
+                // The original channel has exactly one reserved terminal seat,
+                // created at file admission, and no reader or other producer.
+                terminal
+                    .try_send(PortMessage::DriverExit(reason))
+                    .expect("one failed file driver publishes its terminal once");
+                note_message_pending(&signals.pending_messages, &signals.data_notify);
+            }
+        }
+    }
+
     /// Bind this selected OS port to its table's retained activity source.
     pub(crate) fn bind_profile_activity(
         &mut self,
@@ -1913,6 +2003,7 @@ impl Port {
                 close_tx: Some(close_tx),
 
                 close_handle: handle.clone(),
+                trace_file: None,
                 closed: false,
                 bytes_in,
                 bytes_out,
@@ -1945,6 +2036,7 @@ impl Port {
             close_tx: None,
 
             close_handle: handle.clone(),
+            trace_file: None,
             closed: false,
             bytes_in,
             bytes_out,
@@ -2134,6 +2226,7 @@ impl Port {
             close_tx: Some(close_tx),
 
             close_handle: handle.clone(),
+            trace_file: None,
             closed: false,
             bytes_in,
             bytes_out,
@@ -2669,6 +2762,7 @@ impl Port {
     /// closing the command descriptor. Blocking the scheduler thread here
     /// would freeze every other BEAM process while the OS reaps the child.
     pub fn close(&mut self, handle: &tokio::runtime::Handle) {
+        self.trace_file.take();
         self.closed = true;
         self.command_closed.store(true, Ordering::Release);
         self.busy.store(false, Ordering::Release);

@@ -342,7 +342,7 @@ impl SelectedPortHomeCall {
                     commands.len() == 1 && commands[0].port() == port
                 }
                 dreamvm_port::SelectedFlatPortCommandDriver::Ram
-                | dreamvm_port::SelectedFlatPortCommandDriver::Ip => true,
+                | dreamvm_port::SelectedFlatPortCommandDriver::Tracer => true,
             },
             Self::ConnectAwait { prepared, .. } => prepared.port() == port,
             Self::Call(call) => match call {

@@ -5357,12 +5357,8 @@ impl Scheduler {
                 );
             }
         }
-        if operation == u32::from(b'p') {
-            let prepared = match self
-                .io
-                .port_table
-                .prepare_ip_tracer_control(port, operation)
-            {
+        if operation == u32::from(b'p') || operation == u32::from(b'f') {
+            let prepared = match self.io.port_table.prepare_tracer_control(port, operation) {
                 Ok(prepared) => prepared,
                 Err(Error::SystemLimit) => return Err(data),
                 Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
@@ -5376,6 +5372,7 @@ impl Scheduler {
                     return Err(data);
                 }
                 reply.extend_from_slice(prepared.reply_bytes());
+                let binary_reply = prepared.binary_reply();
                 let activity = prepared.into_profile_activity();
                 let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = activity.activate();
@@ -5386,7 +5383,7 @@ impl Scheduler {
                 {
                     retain_incident(&mut incident, payload);
                 }
-                return Ok((terminal(Ok(reply), true), incident));
+                return Ok((terminal(Ok(reply), binary_reply), incident));
             }
         }
         if operation == 0x03f1_a306 || operation == 0x03f1_a31b {
@@ -6107,10 +6104,10 @@ impl Scheduler {
                 }
                 Ok(Plan::Bool(true))
             }
-            Driver::Ip => {
+            Driver::Tracer => {
                 let mut owned = Vec::new();
                 if owned.try_reserve_exact(bytes.len()).is_err() {
-                    return Err(retry(Driver::Ip, bytes, source));
+                    return Err(retry(Driver::Tracer, bytes, source));
                 }
                 owned.extend_from_slice(&bytes);
                 let prepared = match self
@@ -6118,11 +6115,9 @@ impl Scheduler {
                     .port_table
                     .prepare_port_command_owned(port, owned, policy)
                 {
-                    Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
-                        prepared
-                    }
+                    Ok(dreamvm_port::SelectedPortCommandPreparation::Tracer(prepared)) => prepared,
                     Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
-                        return Err(retry(Driver::Ip, bytes, source));
+                        return Err(retry(Driver::Tracer, bytes, source));
                     }
                     Err(_) => {
                         return Self::retire_flat_command_result(
@@ -11247,15 +11242,23 @@ impl Scheduler {
             DistEvent::SpawnRequest {
                 request: dreamvm_resources::SelectedInboundDistSpawnRequest::Build { options, .. },
                 ..
-            } => options.scheduler
-                .filter(|requested| *requested != 0 && *requested <= self.scheduler_count() as usize)
+            } => options
+                .scheduler
+                .filter(|requested| {
+                    *requested != 0 && *requested <= self.scheduler_count() as usize
+                })
                 .map(|requested| requested - 1),
             _ => None,
         };
         if let Some(home) = requested_home
             && self.kernel.state().scheduler_home() != Some(home)
         {
-            let Some((destination, notify)) = self.io.dist_inbox_routes.as_ref().and_then(|routes| routes.get(home)) else {
+            let Some((destination, notify)) = self
+                .io
+                .dist_inbox_routes
+                .as_ref()
+                .and_then(|routes| routes.get(home))
+            else {
                 return Err(event);
             };
             destination.try_push_one(event)?;
@@ -14443,7 +14446,7 @@ impl Scheduler {
                     .selected_port_delivery_front()
                     .expect("same prepared delivery");
                 let (port, _owner, _binary_mode, _owner_linked, message) = front.parts();
-                if matches!(message, PortMessage::Exit) {
+                if matches!(message, PortMessage::Exit | PortMessage::DriverExit(_)) {
                     let port = port.clone();
                     if !self.settle_selected_natural_port_exit(&port) {
                         break;
@@ -14577,6 +14580,17 @@ impl Scheduler {
             }
             return true;
         }
+        let failure = match self
+            .io
+            .port_table
+            .selected_port_delivery_front()
+            .map(|front| front.parts().4)
+        {
+            Some(PortMessage::DriverExit(reason)) => {
+                Some(OwnedTerm::portable_atom(Atom::known(reason)))
+            }
+            _ => None,
+        };
         let linked = match self.io.port_table.linked_processes(port) {
             Ok(linked) => linked,
             Err(_) => return false,
@@ -14586,10 +14600,12 @@ impl Scheduler {
             return false;
         }
         for target in &linked {
-            match self
-                .kernel
-                .prepare_selected_natural_port_exit(target, port, true)
-            {
+            match self.kernel.prepare_selected_natural_port_exit(
+                target,
+                port,
+                true,
+                failure.as_ref(),
+            ) {
                 Ok(Some(route)) => links.push(route),
                 Ok(None) => {}
                 Err(()) => {
@@ -14598,7 +14614,7 @@ impl Scheduler {
                 }
             }
         }
-        let reason = OwnedTerm::portable_atom(Atom::known("normal"));
+        let reason = failure.unwrap_or_else(|| OwnedTerm::portable_atom(Atom::known("normal")));
         let vm = Arc::clone(&self.env.vm_registries);
         let mut sessions = vm
             .trace
@@ -15510,7 +15526,9 @@ impl Scheduler {
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    registered.into(), target, msg,
+                                    registered.into(),
+                                    target,
+                                    msg,
                                 )
                             }
                             _ => {
@@ -15537,7 +15555,9 @@ impl Scheduler {
                         match self.kernel.services.whereis_name(&registered) {
                             Some(RegName::Pid(target)) => {
                                 crate::task::PendingResidentSend::native_registered(
-                                    registered.into(), target, msg,
+                                    registered.into(),
+                                    target,
+                                    msg,
                                 )
                             }
                             _ => {
@@ -15774,11 +15794,7 @@ impl Scheduler {
         arguments: dreamvm_messaging::ProcessApplyArguments,
         caught: bool,
     ) -> bool {
-        let entered = match self.prepare_same_pid_apply_task(
-            pid,
-            target,
-            arguments,
-        ) {
+        let entered = match self.prepare_same_pid_apply_task(pid, target, arguments) {
             Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
             Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
                 if let Some(incident) = incident {
@@ -19018,10 +19034,20 @@ mod resident_locality_tests {
     }
 }
 
-#[cfg(all(feature = "os-signal-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[cfg(all(
+    feature = "os-signal-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
 #[path = "os_signal_perf.rs"]
 pub(crate) mod signal_perf;
 
-#[cfg(all(feature = "child-request-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[cfg(all(
+    feature = "child-request-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
 #[path = "child_request_perf.rs"]
 pub(crate) mod child_request_perf;

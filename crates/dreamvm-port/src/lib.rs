@@ -93,6 +93,7 @@
 #![warn(missing_docs)]
 
 mod errno;
+mod file_tracer;
 pub mod ip_tracer;
 pub mod ops;
 mod port;
@@ -144,12 +145,12 @@ pub use table::{
     GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns,
     PendingClassicAsyncAccept, PortInfoSnapshot, PreparedClassicAsyncAcceptSlot,
     PreparedClassicAsyncAcceptWork, PreparedClassicPortAdmission, PreparedInetPortActivity,
-    PreparedInetPortControl, PreparedIpTracerPortControl, PreparedOwnedPortCommand,
-    PreparedPortCommand, PreparedPortConnect, PreparedPortConnectedDelivery, PreparedPortDataSet,
-    PreparedPortDemonitor, PreparedPortInfoActivity, PreparedPortIpTracerCommand,
-    PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
-    PreparedPortOpenIdentity, PreparedPortRamCallback, PreparedPortRamCommand, PreparedPortUnlink,
-    PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
+    PreparedInetPortControl, PreparedOwnedPortCommand, PreparedPortCommand, PreparedPortConnect,
+    PreparedPortConnectedDelivery, PreparedPortDataSet, PreparedPortDemonitor,
+    PreparedPortInfoActivity, PreparedPortMonitor, PreparedPortMonitorNoproc,
+    PreparedPortOpenCommit, PreparedPortOpenIdentity, PreparedPortRamCallback,
+    PreparedPortRamCommand, PreparedPortTracerCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
+    PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, PreparedTracerPortControl,
     SelectedClosedPort, SelectedFlatPortCommandDriver, SelectedPortCommandPreparation,
     SelectedPortConnectCommit, SelectedPortDataPreparation, SelectedPortDataSet,
     SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortRemoval,

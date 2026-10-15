@@ -835,6 +835,12 @@ pub(crate) enum PreparedSelectedTracePortBatchEntry {
         Arc<crate::profile_activity::PortActivityToken>,
     ),
     Os(DreamPort, u64, crate::port::PreparedSelectedTraceOsWrite),
+    File(
+        DreamPort,
+        u64,
+        Vec<u8>,
+        Arc<crate::profile_activity::PortActivityToken>,
+    ),
 }
 
 impl PreparedSelectedTracePortBatchEntry {
@@ -845,7 +851,7 @@ impl PreparedSelectedTracePortBatchEntry {
                 drop(frame);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
             }
-            Self::Ram(_, _, payload, activity) => {
+            Self::Ram(_, _, payload, activity) | Self::File(_, _, payload, activity) => {
                 drop(payload);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
             }
@@ -861,7 +867,7 @@ impl PreparedSelectedTracePortBatchEntry {
             Self::Skipped(port, payload) | Self::InetUnconnected(port, _, payload) => {
                 (port, payload)
             }
-            Self::Ram(port, _, payload, _) => (port, payload),
+            Self::Ram(port, _, payload, _) | Self::File(port, _, payload, _) => (port, payload),
             Self::Ip(port, _, frame, _) => (port, frame.into_payload()),
             Self::Os(port, _, write) => (port, write.into_payload()),
         }
@@ -987,6 +993,7 @@ impl PreparedSelectedTracePortBatch {
                 frame.complete_trace_suffix(original_len, suffix)
             }
             PreparedSelectedTracePortBatchEntry::Ram(_, _, payload, _)
+            | PreparedSelectedTracePortBatchEntry::File(_, _, payload, _)
             | PreparedSelectedTracePortBatchEntry::Skipped(_, payload)
             | PreparedSelectedTracePortBatchEntry::InetUnconnected(_, _, payload) => {
                 let prefix = payload.len() - original_len;
@@ -1079,6 +1086,7 @@ impl PreparedSelectedTracePortBatch {
             | PreparedSelectedTracePortBatchEntry::InetUnconnected(port, _, _)
             | PreparedSelectedTracePortBatchEntry::Ip(port, _, _, _)
             | PreparedSelectedTracePortBatchEntry::Ram(port, _, _, _)
+            | PreparedSelectedTracePortBatchEntry::File(port, _, _, _)
             | PreparedSelectedTracePortBatchEntry::Os(port, _, _) => port,
         };
         if table.require_local_port(port).is_err() {
@@ -1125,6 +1133,22 @@ impl PreparedSelectedTracePortBatch {
                 }))
                 .err();
                 table.io_accounting.record_output(payload.len());
+                let mut outcome = SelectedTracePortCommitOutcome::complete(true, incident);
+                outcome.activity = Some(activity);
+                Some(outcome)
+            }
+            PreparedSelectedTracePortBatchEntry::File(port, id, payload, activity) => {
+                let Some(file) = table.ports.get_mut(&id).filter(|p| p.file_tracer_is_live())
+                else {
+                    return Some(SelectedTracePortCommitOutcome::uncommitted(
+                        PreparedSelectedTracePortBatchEntry::File(port, id, payload, activity),
+                    ));
+                };
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = activity.activate();
+                }))
+                .err();
+                file.write_file_trace(&payload);
                 let mut outcome = SelectedTracePortCommitOutcome::complete(true, incident);
                 outcome.activity = Some(activity);
                 Some(outcome)
@@ -1822,7 +1846,7 @@ pub enum SelectedFlatPortCommandDriver {
     /// Original RAM driver input; decode follows RECEIVE.
     Ram,
     /// Original IP tracer input; frame decode follows RECEIVE.
-    Ip,
+    Tracer,
 }
 
 impl SelectedFlatPortCommandDriver {
@@ -1839,7 +1863,7 @@ impl SelectedFlatPortCommandDriver {
                 }
                 incident.map_or(Ok(()), Err)
             }
-            Self::Ram | Self::Ip => Ok(()),
+            Self::Ram | Self::Tracer => Ok(()),
         }
     }
 }
@@ -1857,17 +1881,22 @@ pub struct PreparedPortRamCommand<'table, 'command> {
     payload_len: usize,
 }
 
+enum PreparedTracerFrame {
+    Ip(crate::ip_tracer::PreparedEncodedIpTrace),
+    File(Vec<u8>),
+}
+
 /// Allocation-complete immediate IP tracer output callback.
 #[doc(hidden)]
 #[must_use = "install the command return before committing the IP callback"]
-pub struct PreparedPortIpTracerCommand {
+pub struct PreparedPortTracerCommand {
     port_id: u64,
-    frame: crate::ip_tracer::PreparedEncodedIpTrace,
+    frame: PreparedTracerFrame,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
     payload_len: usize,
 }
 
-impl PreparedPortIpTracerCommand {
+impl PreparedPortTracerCommand {
     /// Return the exact unexecuted frame and observer outside its caller's loans.
     pub fn into_retirement(self) -> SelectedPortRetirement {
         let Self {
@@ -1890,7 +1919,12 @@ impl PreparedPortIpTracerCommand {
             profile_activity,
             payload_len,
         } = self;
-        if !table.ip_tracers.contains_key(&port_id) {
+        if !table.ip_tracers.contains_key(&port_id)
+            && !table
+                .ports
+                .get(&port_id)
+                .is_some_and(|p| p.file_tracer_is_live())
+        {
             return (
                 false,
                 SelectedPortRetirement::callback_sources(Some(frame), profile_activity, None, None),
@@ -1902,13 +1936,22 @@ impl PreparedPortIpTracerCommand {
             Ok(captured) => (captured, None),
             Err(incident) => (profile_activity.captured_activation(), Some(incident)),
         };
-        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (tracer, _, _, _) = table
-                .ip_tracers
-                .get_mut(&port_id)
-                .expect("the original prepared IP row remains installed");
-            let _ = frame.commit(tracer);
-            table.io_accounting.record_output(payload_len);
+        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match frame {
+            PreparedTracerFrame::Ip(frame) => {
+                let (tracer, _, _, _) = table
+                    .ip_tracers
+                    .get_mut(&port_id)
+                    .expect("the original prepared IP row remains installed");
+                let _ = frame.commit(tracer);
+                table.io_accounting.record_output(payload_len);
+            }
+            PreparedTracerFrame::File(payload) => {
+                table
+                    .ports
+                    .get_mut(&port_id)
+                    .expect("original file driver")
+                    .write_file_trace(&payload);
+            }
         }))
         .err();
         (
@@ -1924,13 +1967,15 @@ impl PreparedPortIpTracerCommand {
 /// installs the binary reply and commits the immediate callback.
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver callback"]
-pub struct PreparedIpTracerPortControl<'table> {
-    _tracer: &'table IpTracerPort,
+pub struct PreparedTracerPortControl<'table> {
+    _table_borrow: std::marker::PhantomData<&'table PortTable>,
     reply: [u8; 3],
+    reply_len: usize,
+    binary_reply: bool,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-impl PreparedIpTracerPortControl<'_> {
+impl PreparedTracerPortControl<'_> {
     /// Withdraw the original callback activity for guard-free observation.
     #[doc(hidden)]
     pub fn into_profile_activity(self) -> Arc<crate::profile_activity::PortActivityToken> {
@@ -1939,8 +1984,14 @@ impl PreparedIpTracerPortControl<'_> {
 
     /// OTP's `<<0, ListenPort:16>>` reply for `$p`.
     #[must_use]
-    pub fn reply_bytes(&self) -> &[u8; 3] {
-        &self.reply
+    pub fn reply_bytes(&self) -> &[u8] {
+        &self.reply[..self.reply_len]
+    }
+
+    /// Whether the original driver sets PORT_CONTROL_FLAG_BINARY.
+    #[must_use]
+    pub fn binary_reply(&self) -> bool {
+        self.binary_reply
     }
 
     /// Record the immediate driver callback after reply installation.
@@ -2453,7 +2504,7 @@ pub enum SelectedPortCommandPreparation<'table> {
     /// One OS-port command is fully admitted but remains dormant.
     Prepared(PreparedPortCommand<'table>),
     /// One linked IP tracer callback is admitted without a worker.
-    IpTracer(PreparedPortIpTracerCommand),
+    Tracer(PreparedPortTracerCommand),
 }
 
 /// Original committed unlink observer source, completed outside trace loans.
@@ -2771,7 +2822,8 @@ impl<'table> PreparedPortOpenIdentity<'table> {
         let slot_credit = slot_credit.unwrap_or_else(|| {
             let kind = match &target {
                 crate::ResidentPortOpen::Spawn(_)
-                | crate::ResidentPortOpen::FileDescriptor { .. } => SelectedPortSlotKind::Os,
+                | crate::ResidentPortOpen::FileDescriptor { .. }
+                | crate::ResidentPortOpen::FileTracer { .. } => SelectedPortSlotKind::Os,
                 crate::ResidentPortOpen::RamFile { .. } => SelectedPortSlotKind::Ram,
                 crate::ResidentPortOpen::InetDriver { .. } => SelectedPortSlotKind::Inet,
                 crate::ResidentPortOpen::IpTracer { .. } => SelectedPortSlotKind::Tracer,
@@ -2805,7 +2857,8 @@ impl<'table> PreparedPortOpenIdentity<'table> {
     pub fn trace_driver_name(&self) -> &str {
         match &self.target {
             crate::ResidentPortOpen::Spawn(config)
-            | crate::ResidentPortOpen::FileDescriptor { config, .. } => config.port_name(),
+            | crate::ResidentPortOpen::FileDescriptor { config, .. }
+            | crate::ResidentPortOpen::FileTracer { config, .. } => config.port_name(),
             crate::ResidentPortOpen::RamFile { name, .. }
             | crate::ResidentPortOpen::InetDriver { name, .. }
             | crate::ResidentPortOpen::IpTracer { name, .. } => name,
@@ -2831,7 +2884,9 @@ impl<'table> PreparedPortOpenIdentity<'table> {
         self,
         handle: &tokio::runtime::Handle,
     ) -> Result<PreparedPortOpenCommit<'table>, crate::ResidentPortOpenError> {
-        use crate::ResidentPortOpen::{FileDescriptor, InetDriver, IpTracer, RamFile, Spawn};
+        use crate::ResidentPortOpen::{
+            FileDescriptor, FileTracer, InetDriver, IpTracer, RamFile, Spawn,
+        };
 
         let Self {
             table,
@@ -2860,6 +2915,24 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                 .map_err(Self::map_open_io)?;
                 port_object.bind_profile_activity(Arc::clone(&table.profile_activity));
                 PreparedPortOpenSlot::Os(port_object)
+            }
+            FileTracer { config, path } => {
+                let signals = PortDeliverySignals::shared(
+                    Arc::clone(&table.data_notify),
+                    Arc::clone(&table.pending_messages),
+                    Arc::clone(&table.io_accounting),
+                );
+                let mut file = Port::open_trace_file(
+                    &path,
+                    &config,
+                    port.clone(),
+                    owner.clone(),
+                    handle,
+                    signals,
+                )
+                .map_err(Self::map_open_io)?;
+                file.bind_profile_activity(Arc::clone(&table.profile_activity));
+                PreparedPortOpenSlot::Os(file)
             }
             FileDescriptor {
                 input,
@@ -3123,7 +3196,7 @@ enum SelectedPortDriverRetirement {
     Ram(RamFilePort),
     Inet(InetDriverPort),
     Ip(IpTracerPort, String),
-    IpCommandFrame(crate::ip_tracer::PreparedEncodedIpTrace),
+    TracerCommandFrame(PreparedTracerFrame),
     RefusedCommandStart(crate::port::SelectedPortWriteStart),
     DormantCommand(crate::port::PreparedSelectedPortWrite),
     AcceptedCommand(SelectedTracePortCommitOutcome),
@@ -3149,7 +3222,7 @@ impl SelectedPortDriverRetirement {
             Self::RefusedCommandStart(source) => source.retire(),
             Self::DormantCommand(source) => source.retire(),
             Self::AcceptedCommand(source) => source.retire(),
-            Self::IpCommandFrame(frame) => {
+            Self::TracerCommandFrame(frame) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame)))
             }
             Self::Os(port) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))),
@@ -3217,13 +3290,13 @@ impl SelectedPortRetirement {
     }
 
     fn callback_sources(
-        frame: Option<crate::ip_tracer::PreparedEncodedIpTrace>,
+        frame: Option<PreparedTracerFrame>,
         activity: Arc<crate::profile_activity::PortActivityToken>,
         activation: Option<Box<dyn std::any::Any + Send>>,
         callback: Option<Box<dyn std::any::Any + Send>>,
     ) -> Self {
         Self {
-            driver_retirement: frame.map(SelectedPortDriverRetirement::IpCommandFrame),
+            driver_retirement: frame.map(SelectedPortDriverRetirement::TracerCommandFrame),
             closing_name_route: None,
             port_data: None,
             classic_resource: None,
@@ -4483,11 +4556,20 @@ impl GuardedPortDeliveries<'_> {
         let Some(front) = self.table.selected_port_delivery_front() else {
             return Ok(None);
         };
-        if !matches!(front.message, PortMessage::Exit) {
+        if !matches!(
+            front.message,
+            PortMessage::Exit | PortMessage::DriverExit(_)
+        ) {
             return Ok(None);
         }
         let port = front.port.clone();
-        let removal = self.table.remove_port(&port)?;
+        let reason = match front.message {
+            PortMessage::DriverExit(reason) => {
+                OwnedTerm::portable_atom(erly_symbols::Atom::known(reason))
+            }
+            _ => normal_owned_down_reason(),
+        };
+        let removal = self.table.remove_port_with_reason(&port, &reason)?;
         let delivery = self
             .table
             .take_selected_port_delivery_front()
@@ -5395,9 +5477,9 @@ impl PortTable {
         self.require_local_pid(&owner)
             .map_err(|_| crate::ResidentPortOpenError::Badarg)?;
         let kind = match &target {
-            crate::ResidentPortOpen::Spawn(_) | crate::ResidentPortOpen::FileDescriptor { .. } => {
-                SelectedPortSlotKind::Os
-            }
+            crate::ResidentPortOpen::Spawn(_)
+            | crate::ResidentPortOpen::FileDescriptor { .. }
+            | crate::ResidentPortOpen::FileTracer { .. } => SelectedPortSlotKind::Os,
             crate::ResidentPortOpen::RamFile { .. } => SelectedPortSlotKind::Ram,
             crate::ResidentPortOpen::InetDriver { .. } => SelectedPortSlotKind::Inet,
             crate::ResidentPortOpen::IpTracer { .. } => SelectedPortSlotKind::Tracer,
@@ -6288,6 +6370,28 @@ impl PortTable {
                     id,
                     payload,
                 ))
+            } else if let Some(file) = self.ports.get(&id).filter(|p| p.is_file_tracer()) {
+                if !file.file_tracer_is_live() {
+                    Ok(PreparedSelectedTracePortBatchEntry::Skipped(
+                        port.clone(),
+                        payload,
+                    ))
+                } else if u32::try_from(payload.len()).is_err() {
+                    Err((SelectedTracePortBatchError::InvalidPayload, payload))
+                } else {
+                    match self
+                        .profile_activity
+                        .reserve(port.clone(), file.profile_active_workers())
+                    {
+                        Ok(activity) => Ok(PreparedSelectedTracePortBatchEntry::File(
+                            port.clone(),
+                            id,
+                            payload,
+                            activity,
+                        )),
+                        Err(()) => Err((SelectedTracePortBatchError::Storage, payload)),
+                    }
+                }
             } else if let Some(os_port) = self.ports.get(&id).filter(|port| !port.closed) {
                 os_port
                     .prepare_selected_trace_write(payload)
@@ -6378,31 +6482,48 @@ impl PortTable {
     /// `Ok(None)` means this live local Port belongs to a different driver.
     /// An IP tracer rejects every other operation with `badarg`.
     #[doc(hidden)]
-    pub fn prepare_ip_tracer_control(
+    pub fn prepare_tracer_control(
         &mut self,
         port: &DreamPort,
         operation: u32,
-    ) -> Result<Option<PreparedIpTracerPortControl<'_>>, crate::ResidentPortControlError> {
+    ) -> Result<Option<PreparedTracerPortControl<'_>>, crate::ResidentPortControlError> {
         let id = self
             .require_local_port(port)
             .map_err(|_| crate::ResidentPortControlError::Badarg)?;
-        let Some((tracer, _, _, _)) = self.ip_tracers.get(&id) else {
-            return Ok(None);
-        };
-        if operation != u32::from(b'p') {
-            return Err(crate::ResidentPortControlError::Badarg);
-        }
-        let listen_port = tracer
-            .local_port()
-            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        let (reply, reply_len, binary_reply, workers) =
+            if let Some((tracer, _, _, _)) = self.ip_tracers.get(&id) {
+                if operation != u32::from(b'p') {
+                    return Err(crate::ResidentPortControlError::Badarg);
+                }
+                let port = tracer
+                    .local_port()
+                    .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+                let [high, low] = port.to_be_bytes();
+                (
+                    [0, high, low],
+                    3,
+                    true,
+                    Arc::clone(&tracer.profile_active_workers),
+                )
+            } else if let Some(file) = self.ports.get(&id).filter(|p| p.is_file_tracer()) {
+                if operation != u32::from(b'f') || !file.file_tracer_is_live() {
+                    return Err(crate::ResidentPortControlError::Badarg);
+                }
+                // Unbuffered regular-file writes complete in the same exclusive
+                // driver turn; there is no deferred writer to flush or overtake.
+                ([0, 0, 0], 1, false, file.profile_active_workers())
+            } else {
+                return Ok(None);
+            };
         let profile_activity = self
             .profile_activity
-            .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+            .reserve(port.clone(), workers)
             .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
-        let [high, low] = listen_port.to_be_bytes();
-        Ok(Some(PreparedIpTracerPortControl {
-            _tracer: tracer,
-            reply: [0, high, low],
+        Ok(Some(PreparedTracerPortControl {
+            _table_borrow: std::marker::PhantomData,
+            reply,
+            reply_len,
+            binary_reply,
             profile_activity,
         }))
     }
@@ -7269,8 +7390,10 @@ impl PortTable {
         if self.ram_files.contains_key(&id) {
             return Ok(Some(SelectedFlatPortCommandDriver::Ram));
         }
-        if self.ip_tracers.contains_key(&id) {
-            return Ok(Some(SelectedFlatPortCommandDriver::Ip));
+        if self.ip_tracers.contains_key(&id)
+            || self.ports.get(&id).is_some_and(|p| p.is_file_tracer())
+        {
+            return Ok(Some(SelectedFlatPortCommandDriver::Tracer));
         }
         let Some(port_object) = self.ports.get(&id) else {
             return Err(Error::Badarg);
@@ -7310,7 +7433,7 @@ impl PortTable {
                 commands.push(command.into_owned());
                 Ok(Some(SelectedFlatPortCommandDriver::Os(commands)))
             }
-            SelectedPortCommandPreparation::IpTracer(_) => {
+            SelectedPortCommandPreparation::Tracer(_) => {
                 unreachable!("the exact Home table admitted an OS command")
             }
         }
@@ -7349,10 +7472,28 @@ impl PortTable {
                 .profile_activity
                 .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
                 .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
-            return Ok(SelectedPortCommandPreparation::IpTracer(
-                PreparedPortIpTracerCommand {
+            return Ok(SelectedPortCommandPreparation::Tracer(
+                PreparedPortTracerCommand {
                     port_id,
-                    frame,
+                    frame: PreparedTracerFrame::Ip(frame),
+                    profile_activity,
+                    payload_len,
+                },
+            ));
+        }
+        if let Some(file) = self.ports.get(&port_id).filter(|p| p.is_file_tracer()) {
+            if !file.file_tracer_is_live() || u32::try_from(data.len()).is_err() {
+                return Err(crate::ResidentPortCommandError::Badarg);
+            }
+            let payload_len = data.len();
+            let profile_activity = self
+                .profile_activity
+                .reserve(port.clone(), file.profile_active_workers())
+                .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
+            return Ok(SelectedPortCommandPreparation::Tracer(
+                PreparedPortTracerCommand {
+                    port_id,
+                    frame: PreparedTracerFrame::File(data),
                     profile_activity,
                     payload_len,
                 },
@@ -8649,6 +8790,14 @@ impl PortTable {
         &mut self,
         port: &DreamPort,
     ) -> Result<SelectedPortRemoval, PortIdentityError> {
+        self.remove_port_with_reason(port, &normal_owned_down_reason())
+    }
+
+    fn remove_port_with_reason(
+        &mut self,
+        port: &DreamPort,
+        reason: &OwnedTerm,
+    ) -> Result<SelectedPortRemoval, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         let mut removal = SelectedPortRemoval {
             removed: false,
@@ -8672,7 +8821,6 @@ impl PortTable {
         let down_count = self.monitored_by.get(&port_id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
         removal.sources.port_data = self.port_data.remove(&port_id);
-        let reason = normal_owned_down_reason();
         let driver = if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
             Some(SelectedPortDriverRetirement::Os(port))
@@ -8689,7 +8837,7 @@ impl PortTable {
         if let Some(driver) = driver {
             removal.sources.driver_retirement = Some(driver);
             removal.sources.closing_name_route =
-                self.drain_monitors_to_downs_canonical(port_id, port, &reason);
+                self.drain_monitors_to_downs_canonical(port_id, port, reason);
             removal.callbacks_pending = true;
             removal.removed = true;
         }
@@ -11976,7 +12124,7 @@ mod tests {
             .commit();
 
         let rejected = table
-            .prepare_ip_tracer_control(&port, u32::from(b'p'))
+            .prepare_tracer_control(&port, u32::from(b'p'))
             .expect("prepare live tracer")
             .expect("IP tracer control");
         assert_eq!(rejected.reply_bytes()[0], 0);
@@ -11984,7 +12132,7 @@ mod tests {
         assert!(table.selected_port_profile_front().is_none());
 
         let prepared = table
-            .prepare_ip_tracer_control(&port, u32::from(b'p'))
+            .prepare_tracer_control(&port, u32::from(b'p'))
             .expect("prepare live tracer")
             .expect("IP tracer control");
         assert_eq!(prepared.reply_bytes().len(), 3);
@@ -12009,7 +12157,7 @@ mod tests {
             .expect("prepare arbitrary driver bytes");
         assert!(matches!(
             &rejected,
-            SelectedPortCommandPreparation::IpTracer(_)
+            SelectedPortCommandPreparation::Tracer(_)
         ));
         drop(rejected);
         assert!(table.selected_port_profile_front().is_none());
@@ -12024,7 +12172,7 @@ mod tests {
             0
         );
 
-        let SelectedPortCommandPreparation::IpTracer(prepared) = table
+        let SelectedPortCommandPreparation::Tracer(prepared) = table
             .prepare_port_command_owned(&port, vec![1], policy)
             .expect("prepare arbitrary driver bytes")
         else {

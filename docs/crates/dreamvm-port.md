@@ -472,7 +472,7 @@ non-trapping owner.
 spawning a child. It uses the same reader, framing, delivery, wakeup, and
 accounting machinery as child process ports.
 
-Two OTP linked-in drivers have native DREAM implementations:
+OTP linked-in drivers have native DREAM implementations:
 
 - `ram_file_drv` backs `file:open(Binary, [ram, ...])`, `ram_file`, and
   in-memory `erl_tar` extraction. It implements OTP's binary command protocol
@@ -482,6 +482,15 @@ Two OTP linked-in drivers have native DREAM implementations:
   flags, bytes, cursor, valid length, delivery accounting, or pending count.
   A storage rejection therefore returns before the in-memory file observes a
   partial command.
+- Non-wrapping `trace_file_drv n Path` uses the existing Port descriptor seat
+  and generic prepared trace batch. The regular-file callback writes OTP's
+  zero tag, big-endian length and exact ETF synchronously, sharing that framing
+  with ordinary `port_command`. The `$f` control acknowledges visibility of
+  prior writes, not filesystem durability; normal close releases the same
+  descriptor. Wrapped commands and special-file backings are refused.
+  A write failure retires the descriptor and retains one POSIX driver terminal
+  in the original port channel. The canonical close path publishes that reason
+  to linked processes and monitors; no partially written frame is replayed.
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler
@@ -501,7 +510,7 @@ Two OTP linked-in drivers have native DREAM implementations:
   upper integration work. The inverse raw-term trace drain is deleted.
 
 The selected generic trace Port batch accepts complete ETF bytes for live local
-OS, RAM, and IP ports. It prepares every packet header, IP frame, dormant OS
+OS, RAM, file-tracer and IP ports. It prepares every packet header, IP frame, dormant OS
 worker, and queue reservation before any route publishes. A refusal returns
 all original ETF sources in their input order. On commit, an OS trace command
 enters the same per-port write order as ordinary `port_command`; each worker
@@ -512,7 +521,7 @@ OTP's `ram_file_drv`. An IP port keeps its bounded drop and framing behavior.
 Closed local ports consume no event. The generic batch is a lower admission
 contract; selected built-in Module event routing remains to be joined above it.
 
-Both drivers use ordinary port identities, ownership, introspection, control,
+These drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.
 
 Selected host deliveries move into one table-owned FIFO only after its exact
