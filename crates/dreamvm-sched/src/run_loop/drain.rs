@@ -3690,7 +3690,10 @@ impl Scheduler {
         // `&mut Scheduler`, so the kernel must release its receiver borrow
         // before the factory runs.
 
+        #[cfg(not(feature = "child-request-lazy-sender"))]
         let cleanup = self.kernel.spawn_child_sender();
+        #[cfg(feature = "child-request-lazy-sender")]
+        let cleanup = std::cell::OnceCell::new();
         loop {
             // A selected source close may install the bounded off-VM build
             // cutoff. Consume the FIFO prefix request by request until the
@@ -3703,6 +3706,8 @@ impl Scheduler {
             else {
                 break;
             };
+            #[cfg(feature = "child-request-lazy-sender")]
+            let cleanup = cleanup.get_or_init(|| self.kernel.spawn_child_sender());
             match req.into_kind() {
                 crate::spawn_child::SpawnChildRequestKind::BeamBirthRelease {
                     pid,
@@ -19002,3 +19007,7 @@ mod resident_locality_tests {
 #[cfg(all(feature = "os-signal-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
 #[path = "os_signal_perf.rs"]
 pub(crate) mod signal_perf;
+
+#[cfg(all(feature = "child-request-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[path = "child_request_perf.rs"]
+pub(crate) mod child_request_perf;

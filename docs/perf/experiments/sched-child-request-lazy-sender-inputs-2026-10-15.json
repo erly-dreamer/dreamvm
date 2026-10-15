@@ -1,0 +1,193 @@
+{
+  "purpose": "F0248: lazy per-drain child cleanup sender; prospective unmeasured inputs",
+  "baseline_features": [
+    "child-request-bench"
+  ],
+  "candidate_features": [
+    "child-request-bench",
+    "child-request-lazy-sender"
+  ],
+  "library_class": "ordinary release opt3 test=false no test-observability System allocator",
+  "runner": "scripts/perf-fixed-compare.py",
+  "repetitions": 7,
+  "task_cpu": "wait4-total",
+  "peak_rss": true,
+  "rows": [
+    {
+      "name": "helper-empty-batch0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "4194304",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-cutoff-batch0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "cutoff",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "4194304",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-accepted-batch1-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "accepted",
+        "DREAM_CHILD_BATCH": "1",
+        "DREAM_CHILD_TOTAL": "8192",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-accepted-batch16-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "accepted",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "512",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-mixed-batch16-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "mixed",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "512",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-abandoned-batch16-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "abandoned",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "4096",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-empty-batch0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "slot",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "65536",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "compute-empty-batch0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_CHILD_WORK": "compute",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "1048576",
+        "DREAM_CHILD_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-empty-batch0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "4194304",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-cutoff-batch0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "cutoff",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "4194304",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-accepted-batch1-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "accepted",
+        "DREAM_CHILD_BATCH": "1",
+        "DREAM_CHILD_TOTAL": "8192",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-accepted-batch16-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "accepted",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "512",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-mixed-batch16-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "mixed",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "512",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-abandoned-batch16-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "helper",
+        "DREAM_CHILD_CASE": "abandoned",
+        "DREAM_CHILD_BATCH": "16",
+        "DREAM_CHILD_TOTAL": "4096",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-empty-batch0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "slot",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "65536",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "compute-empty-batch0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_CHILD_WORK": "compute",
+        "DREAM_CHILD_CASE": "empty",
+        "DREAM_CHILD_BATCH": "0",
+        "DREAM_CHILD_TOTAL": "1048576",
+        "DREAM_CHILD_CPUS": "2,3,4,5"
+      }
+    }
+  ]
+}

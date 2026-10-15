@@ -267,6 +267,19 @@ pub fn os_signal_drain_benchmark() {
     run_loop::drain::signal_perf::run_from_env();
 }
 
+/// Run the private child-request drain comparison.
+///
+/// # Panics
+/// Panics for invalid inputs or violated workload contracts.
+#[cfg(all(feature = "child-request-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn child_request_drain_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("child-request timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    run_loop::drain::child_request_perf::run_from_env();
+}
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 
