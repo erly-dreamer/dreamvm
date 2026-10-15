@@ -2933,7 +2933,10 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
-                    if matches!(target, dreamvm_error::YieldingTraceTarget::Port(_))
+                    // Clearing a recognized mask enables no event producer.
+                    // OTP start_trace applies the full mask on false requests.
+                    if enable
+                        && matches!(target, dreamvm_error::YieldingTraceTarget::Port(_))
                         && parsed.flags
                             & (dreamvm_trace::flags::TRACE_RECEIVE
                                 | dreamvm_trace::flags::TRACE_SCHED_PORTS)

@@ -632,15 +632,17 @@ exact_mask(Session, Port, Owner) ->
     receive {trace, Port, send, {Port, {data, <<"before">>}}, Owner} -> ok
     after 2000 -> error(trace_timeout)
     end,
-    badarg = try set(Session, Port, false, [all | invalid]) of
-        _ -> unexpected_success
-    catch error:Reason -> Reason
-    end,
+    badarg = rejected(fun() -> set(Session, Port, false, [all | invalid]) end),
     {flags, Initial} = info(Session, Port, flags),
-    badarg = try set(Session, Port, false, [all, cpu_timestamp]) of
-        _ -> unexpected_success
-    catch error:CpuReason -> CpuReason
-    end,
+    badarg = rejected(fun() -> set(Session, Port, false, [all, unknown_trace_flag]) end),
+    {flags, Initial} = info(Session, Port, flags),
+    badarg = rejected(fun() -> set(Session, Port, invalid, [all]) end),
+    {flags, Initial} = info(Session, Port, flags),
+    badarg = rejected(fun() -> set(Session, Port, false, [all, cpu_timestamp]) end),
+    {flags, Initial} = info(Session, Port, flags),
+    1 = set(Session, Port, false, ['receive']),
+    {flags, Initial} = info(Session, Port, flags),
+    1 = set(Session, Port, false, [running_ports]),
     {flags, Initial} = info(Session, Port, flags),
     1 = set(Session, Port, false, [all]),
     {flags, []} = info(Session, Port, flags),
@@ -652,6 +654,11 @@ exact_mask(Session, Port, Owner) ->
     after 0 -> ok
     end,
     true.
+
+rejected(Fun) ->
+    try Fun() of _ -> unexpected_success
+    catch error:Reason -> Reason
+    end.
 
 echo(Port, Owner, Data) ->
     true = port_command(Port, Data),

@@ -195,6 +195,18 @@ An empty flag list affects no process. Destroy the session when finished with
 These process selectors do not establish support for Port-domain bulk enable
 or legacy `erlang:trace(all, true, Flags)`.
 
+To remove an exact Port's current legacy trace association, clear all its flags:
+
+```erlang
+1 = erlang:trace(Port, false, [all]),
+{flags, []} = erlang:trace_info(Port, flags).
+```
+
+Use `trace:port(Session, Port, false, [all])` to clear a session association.
+The Port stays open and usable. This removal accepts recognized flags without
+enabling their event classes; exact Port `receive` and `running_ports` enable
+remain unsupported.
+
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
 does not fetch packages from Hex, so it verifies the underlying process-tracer

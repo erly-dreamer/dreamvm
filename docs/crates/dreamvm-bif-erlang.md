@@ -2469,7 +2469,11 @@ The selected call-trace surface uses explicit `VmRegistries` and the scoped
 native-call parser. Exact process changes publish session membership and the
 aggregate PCB event gate together under the target owner's transaction, then
 acknowledge through its original typed signal. Exact Port changes retain their
-original Home FIFO. Per-session membership and typed destinations reside in
+original Home FIFO. An exact Port disable accepts recognized masks including
+all, even when they contain event classes whose enable is still held. Complete
+option parsing, How and cpu_timestamp validation still precede publication;
+this clear does not enable a new event producer or a bulk Port domain.
+Per-session membership and typed destinations reside in
 `SessionMap`; module state and code admission retire after the original owner
 loan.
 
