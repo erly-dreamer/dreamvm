@@ -13,6 +13,12 @@ fn published_port_link_consumes_original_early_close_once() {
 }
 
 fn run_early_close() {
+    for trapping in [true, false] {
+        run_link_close(trapping);
+    }
+}
+
+fn run_link_close(trapping: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -29,7 +35,14 @@ fn run_early_close() {
     let module = scheduler
         .activate_portable_module(Arc::new(portable))
         .unwrap();
-    let function = scheduler.atom_table().intern("early_link_close").unwrap();
+    let function = scheduler
+        .atom_table()
+        .intern(if trapping {
+            "early_link_close"
+        } else {
+            "early_unlinked_close"
+        })
+        .unwrap();
     let caller = scheduler.spawn_activated_module(
         module,
         crate::EntryPoint {
@@ -54,7 +67,8 @@ fn run_early_close() {
         scheduler
             .kernel
             .with_resident(&caller, |process| {
-                process.status == dreamvm_process::ProcessStatus::Waiting && process.flags.trap_exit
+                process.status == dreamvm_process::ProcessStatus::Waiting
+                    && process.flags.trap_exit == trapping
             })
             .unwrap()
     );
@@ -63,6 +77,18 @@ fn run_early_close() {
         .port_table
         .register_ram_file(true, caller.clone())
         .unwrap();
+    if !trapping {
+        // No preexisting endpoint can deliver the Port's original close. A late
+        // failed first link must instead deliver noproc as a signal, not throw
+        // a catchable BIF exception into the fixture's error arm.
+        scheduler
+            .io
+            .port_table
+            .prepare_port_unlink(&port, &caller)
+            .unwrap()
+            .commit();
+        assert!(!scheduler.io.port_table.port_linked_to(&port, &caller));
+    }
     let input = erly_etf::Term::Tuple(vec![
         erly_etf::Term::Atom(Atom::known("link")),
         erly_etf::Term::Port(port.to_erly()),
@@ -127,12 +153,25 @@ fn run_early_close() {
                 result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
                 break;
             }
+            crate::RunResult::Exited(pid, crate::SchedulerExitReason::Abnormal(reason), _)
+                if pid == caller && !trapping =>
+            {
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(reason).unwrap(),
+                    erly_etf::Term::Atom(Atom::known("noproc"))
+                );
+                return;
+            }
             crate::RunResult::Exception(pid, failure) if pid == caller => {
                 panic!("original caller must finish: {failure:?}")
             }
             _ => {}
         }
     }
+    assert!(
+        trapping,
+        "late first-link failure must terminate its nontrapping caller"
+    );
     assert_eq!(
         result,
         Some(erly_etf::Term::Tuple(vec![

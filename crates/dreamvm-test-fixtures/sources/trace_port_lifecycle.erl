@@ -1,7 +1,7 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0, start_probe/2, early_link_close/0]).
+-export([run/0, start_probe/2, early_link_close/0, early_unlinked_close/0]).
 
 run() ->
     Me = self(),
@@ -52,8 +52,12 @@ start_probe(Observer, Executable) ->
 
 %% The original Home test closes the live Port after this real link request
 %% enters its existing ingress, before that request's callback runs.
-early_link_close() ->
-    process_flag(trap_exit, true),
+early_link_close() -> early_link_close(true).
+
+early_unlinked_close() -> early_link_close(false).
+
+early_link_close(Trap) ->
+    process_flag(trap_exit, Trap),
     receive
         {link, Port} ->
             Outcome = try link(Port) of

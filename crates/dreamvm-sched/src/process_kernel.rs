@@ -88884,7 +88884,7 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    fn record_consumed_port_link_exit(&mut self, caller: &DreamPid, port: &DreamPort) {
+    fn record_consumed_port_link_exit(&mut self, caller: &DreamPid, port: &dreamvm_term::Port) {
         self.with_beam_task_mut(caller, |task| {
             if let Some(crate::task::PendingResidentMaterialization::PortHome(pending)) =
                 task.pending_resident_materialization.as_mut()
