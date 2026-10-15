@@ -307,7 +307,7 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     let mut f = Fixture::new();
     let caller = f.caller();
     let before = f.table.classic_ports.len();
-    f.table.fail_next_port_delivery_reservation = true;
+    f.table.fail_next_port_data_reservation = true;
     let (reply, retirement) = f.table.prepare_classic_async_accept(
         &f.listener,
         &caller,
@@ -319,9 +319,21 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
         reply,
         Err(crate::ResidentPortControlError::SystemLimit)
     ));
+    assert!(!f.table.fail_next_port_data_reservation);
     retirement.retire().unwrap();
     count(&f.table, 0);
     assert_eq!(f.table.classic_ports.len(), before);
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
+    for seat in f.table.classic_ports.values() {
+        if let ClassicPortSeat::Live { accepts, .. } = seat {
+            assert_eq!(accepts.reserved.load(Ordering::Acquire), 0);
+        }
+    }
     f.install(&caller);
     let mut work = f.table.take_classic_async_accept_work().unwrap();
     assert!(work.operation_mut().poll_host().is_pending());
