@@ -69,7 +69,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("file-positioned-io", "prim_file", "pread", 3),
         ("jiffy-encode", "jiffy", "encode", 1),
         ("jiffy-decode", "jiffy", "decode", 1),
-        ("lists-construction", "lists", "reverse", 1),
+        ("lists-construction", "lists", "reverse", 2),
         ("lists-search", "lists", "member", 2),
         ("lists-sequence", "lists", "seq", 2),
         ("persistent-term", "persistent_term", "get", 0),
@@ -87,6 +87,19 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         assert!(
             table.entry_view(BifRef::new(bif.index())).is_some(),
             "{family} registration lacks an inspectable canonical row",
+        );
+    }
+
+    for (function, arity) in [("reverse", 1), ("suffix", 2)] {
+        assert_eq!(
+            table.lookup("lists", function, arity),
+            None,
+            "lists:{function}/{arity} retains its real OTP wrapper",
+        );
+        assert_eq!(
+            table.resolve_bif(&atom("lists"), &atom(function), arity),
+            None,
+            "lists:{function}/{arity} must not resolve a shadow native provider",
         );
     }
 
