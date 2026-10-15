@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Empty trace-retirement hint rejected, 2026-10-15](trace-retirement-empty-2026-10-15.md)
+
 - [Native population scaling blocker, 2026-10-15](native-population-scaling-2026-10-15.md)
 
 - [Gen_server retained-work attribution, 2026-10-15](genserver-attribution-2026-10-15.md)
