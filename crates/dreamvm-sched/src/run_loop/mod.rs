@@ -1331,6 +1331,49 @@ impl Encode for SelectedEmulatorErrorReportEncode {
     }
 }
 
+/// proc_lib:crash_report/4 suppresses only exit normal, shutdown and
+/// {shutdown, _}. Inspect at most the root and a tuple's first field; the
+/// shutdown detail graph is never visited. Allocation/projection refusal keeps
+/// the existing best-effort report policy without replacing the exception.
+fn native_exit_requires_crash_report(reason: &OwnedTerm) -> Result<bool, ()> {
+    use dreamvm_term::{
+        OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+        OwnedTermVisitCursorRejection,
+    };
+
+    struct ExitReasonTag {
+        tuple_tag: bool,
+    }
+    impl OwnedTermBoundedVisitor for ExitReasonTag {
+        type Error = bool;
+
+        fn visit(&mut self, event: Event) -> Result<(), bool> {
+            match event {
+                Event::BeginTuple { arity: 2 } if !self.tuple_tag => {
+                    self.tuple_tag = true;
+                    Ok(())
+                }
+                Event::Atom(atom) => Err(if self.tuple_tag {
+                    atom.as_str() != "shutdown"
+                } else {
+                    !matches!(atom.as_str(), "normal" | "shutdown")
+                }),
+                _ => Err(true),
+            }
+        }
+    }
+
+    let mut cursor = OwnedTermVisitCursor::new_for_diagnostic_observation(reason.clone());
+    cursor.reserve_work_capacity(4).map_err(|_| ())?;
+    match cursor.resume(&mut ExitReasonTag { tuple_tag: false }, 8) {
+        Err(failure) => match failure.rejection {
+            OwnedTermVisitCursorRejection::Visitor(required) => Ok(required),
+            _ => Err(()),
+        },
+        Ok(_) => Err(()),
+    }
+}
+
 /// Native homes have no proc_lib wrapper frame. Preserve its diagnostic
 /// core from the actual dying dictionary and original exception instead.
 struct SelectedNativeCrashReportEncode {
@@ -1963,7 +2006,12 @@ impl BeamSlotDriver<'_> {
             };
             return;
         }
-        let log_if_undelivered = matches!(class, ExceptionClass::Error | ExceptionClass::Throw);
+        let original_rust = task.original_rust_apply_parent().is_some();
+        let log_if_undelivered = if original_rust && class == ExceptionClass::Exit {
+            native_exit_requires_crash_report(&value).unwrap_or(false)
+        } else {
+            matches!(class, ExceptionClass::Error | ExceptionClass::Throw)
+        };
         let system_logger = self
             .env
             .vm_registries
@@ -1975,7 +2023,9 @@ impl BeamSlotDriver<'_> {
             .is_alive
             .load(std::sync::atomic::Ordering::Relaxed);
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
-        let emulator_report = if task.original_rust_apply_parent().is_some() {
+        let emulator_report = if original_rust && !log_if_undelivered {
+            None
+        } else if original_rust {
             SelectedNativeCrashReportEncode::snapshot(
                 active,
                 task,
@@ -1998,6 +2048,7 @@ impl BeamSlotDriver<'_> {
                 })?;
                 PendingEmulatorErrorReport::from_recipe(active, system_logger, recipe)
             })
+            .ok()
         } else {
             PendingEmulatorErrorReport::prepare(
                 active,
@@ -2006,8 +2057,8 @@ impl BeamSlotDriver<'_> {
                 distributed,
                 timestamp_us,
             )
-        }
-        .ok();
+            .ok()
+        };
         *post_effect = PostBeamSlotEffect::ApplyException {
             pid: pid.clone(),
             class,
@@ -2025,7 +2076,6 @@ impl BeamSlotDriver<'_> {
         // Native owners must receive their ordinary exit notification. Their
         // exact dictionary and original attachment return before that hook;
         // the suspended apply continuation never receives this settlement.
-        let original_rust = task.original_rust_apply_parent().is_some();
         if let Some(parent) = task
             .process_apply_parent
             .as_mut()
