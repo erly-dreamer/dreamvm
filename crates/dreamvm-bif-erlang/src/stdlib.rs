@@ -5912,7 +5912,9 @@ fn selected_integer_text(
         Ok(Err(rejection)) => return Err(crate::arith::selected_projection_exception(rejection)),
         Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
     };
-    Ok(integer.to_str_radix(radix).to_uppercase())
+    let mut text = integer.to_str_radix(radix);
+    text.make_ascii_uppercase();
+    Ok(text)
 }
 
 fn selected_integer_text_exception<'call>(
