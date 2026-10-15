@@ -77263,8 +77263,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // scheduler-owned recipe settlement consumes the retained holder here
         // and reaches the selected body exactly once.
 
-        if let Err(error) =
-            self.selected_named_call_trace_preflight(module, function, dest_arity, is_tail)
+        // OTP ops.tab lowers direct erlang:apply/2,3 calls to apply
+        // instructions. They trace the actual target, not an outer apply
+        // entry competing with that target's same-IP trace continuation.
+        // Dynamic invocation of an apply export keeps its ordinary entry.
+        let is_apply_instruction =
+            matches!(site, DispatchSite::CallExt | DispatchSite::CallExtOnly)
+                && matches!(
+                    native_entry_intercept_kind(module_name, func_name, arity),
+                    Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
+                );
+        if !is_apply_instruction
+            && let Err(error) =
+                self.selected_named_call_trace_preflight(module, function, dest_arity, is_tail)
         {
             return Handled(Err(error));
         }

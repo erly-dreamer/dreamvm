@@ -767,6 +767,11 @@ continuation, clearing native-only completion metadata. The real frame owns
 the original mark, so a later traced tail call can see and share that session's
 return-to continuation rather than publish a duplicate. This applies to both
 scheduler-backed and registry-free module dispatch.
+Direct `erlang:apply/2,3` calls are transparent apply instructions, matching
+OTP's loader rewrite. Only their actual target enters call-trace preflight;
+its same-instruction trace continuation replays under the existing dynamic
+argument owner without a competing outer apply admission. Dynamic calls to
+an apply export retain their ordinary entry semantics.
 Exception unwind and hibernate
 retire completed-entry metadata. Silent executes at its body expression and
 current session flags govern call and terminal emission. Enable, disable and
