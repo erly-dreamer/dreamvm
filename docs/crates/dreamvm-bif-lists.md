@@ -75,6 +75,14 @@ Check pinned OTP source for guard order, exception class, and
 reduction behavior before changing one of these paths. A direct
 Rust equality or a neighboring BIF is not sufficient precedent.
 
+The private direct `small-seq-admission` comparator reads physical small
+operands in their original argument order and falls back at the first other
+shape before projecting later operands. Widened count arithmetic may select
+the unchanged Small continuation; arbitrary-precision admission, error kinds,
+root seeds and grouped-loop charges remain unchanged. Extra branches and
+projection work on general inputs require measured controls. It adds no public
+API or retained state, and is not a selected policy.
+
 ## Verification
 
 The selected library tests enumerate the lexical inventory and

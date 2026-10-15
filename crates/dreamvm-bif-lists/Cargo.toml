@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Native implementations of Erlang list BIFs for DREAM"
 
+[features]
+# Private completed all-small sequence admission; no facade forwarding.
+small-seq-admission = []
+
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # dreamvm-bif-traits is required as an indirect dep: the #[bif] proc-macro

@@ -21,6 +21,57 @@ enum SelectedSequenceFailure {
     Invariant,
 }
 
+#[cfg(feature = "small-seq-admission")]
+fn selected_small_arguments<const N: usize>(
+    args: BifArgs<'_>,
+) -> Result<Option<[i64; N]>, BifArgAccessRejection> {
+    let mut values = [0; N];
+    for (index, value) in values.iter_mut().enumerate() {
+        let Some(small) = args.with_term_ref(index, |value| value.as_small())? else {
+            // The original integer admission handles this operand before any
+            // later operand is projected, including its exact exception kind.
+            return Ok(None);
+        };
+        *value = small;
+    }
+    Ok(Some(values))
+}
+
+#[cfg(feature = "small-seq-admission")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmallSequenceAdmission {
+    Invalid,
+    Ready { remaining: u64, next: i64, step: i64 },
+}
+
+#[cfg(feature = "small-seq-admission")]
+fn small_sequence_2(first: i64, last: i64) -> Option<SmallSequenceAdmission> {
+    let (f, l) = (i128::from(first), i128::from(last));
+    if f - 1 > l { return Some(SmallSequenceAdmission::Invalid) }
+    let remaining = u64::try_from(l - f + 1).ok()?;
+    Some(SmallSequenceAdmission::Ready { remaining, next: last, step: 1 })
+}
+
+#[cfg(feature = "small-seq-admission")]
+fn small_sequence_3(first: i64, last: i64, step: i64) -> Option<SmallSequenceAdmission> {
+    if step == 0 {
+        return Some(if first == last {
+            SmallSequenceAdmission::Ready { remaining: 1, next: last, step }
+        } else { SmallSequenceAdmission::Invalid });
+    }
+    let (f, l, i) = (i128::from(first), i128::from(last), i128::from(step));
+    if (i > 0 && f - i > l) || (i < 0 && f - i < l) {
+        return Some(SmallSequenceAdmission::Invalid);
+    }
+    let n = ((l - f + i) / i).max(0);
+    let remaining = u64::try_from(n).ok()?;
+    let next = if remaining == 0 { f } else { i * (n - 1) + f };
+    let next = i64::try_from(next).ok()?;
+    // For admitted physical small inputs, the actual last lies between the
+    // original endpoints. The existing Small builder therefore remains valid.
+    Some(SmallSequenceAdmission::Ready { remaining, next, step })
+}
+
 fn selected_integer_arg(
     args: BifArgs<'_>,
     index: usize,
@@ -60,6 +111,19 @@ pub fn bif_seq_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    #[cfg(feature = "small-seq-admission")]
+    match selected_small_arguments::<2>(args) {
+        Ok(Some([first, last])) => match small_sequence_2(first, last) {
+            Some(SmallSequenceAdmission::Ready { remaining, next, step }) => {
+                return dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_sequence(remaining, next, step));
+            }
+            Some(SmallSequenceAdmission::Invalid) => return selected_raise(call, ExceptionSpec::FunctionClause),
+            None => {},
+        },
+        Ok(None) => {},
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => return selected_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
+    }
     let f = match selected_integer_arg(args, 0) {
         Ok(value) => value,
         Err(SelectedSequenceFailure::Invalid) => {
@@ -120,6 +184,19 @@ pub fn bif_seq_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    #[cfg(feature = "small-seq-admission")]
+    match selected_small_arguments::<3>(args) {
+        Ok(Some([first, last, step])) => match small_sequence_3(first, last, step) {
+            Some(SmallSequenceAdmission::Ready { remaining, next, step }) => {
+                return dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_sequence(remaining, next, step));
+            }
+            Some(SmallSequenceAdmission::Invalid) => return selected_raise(call, ExceptionSpec::Badarg),
+            None => {},
+        },
+        Ok(None) => {},
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => return selected_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
+    }
     macro_rules! integer_argument {
         ($index:expr) => {
             match selected_integer_arg(args, $index) {
@@ -319,4 +396,42 @@ fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> 
         remaining,
         next: SequenceNext::Big { next, increment },
     })
+}
+
+#[cfg(all(test, feature = "small-seq-admission"))]
+mod small_admission_tests {
+    use super::*;
+    use dreamvm_term::fixnum::{FIXNUM_MIN, FIXNUM_MAX};
+
+    #[test]
+    fn sequence_admission_preserves_empty_direction_zero_and_physical_boundaries() {
+        use SmallSequenceAdmission::{Invalid, Ready};
+        for (first, last, expected) in [
+            (1, 0, Ready { remaining: 0, next: 0, step: 1 }),
+            (1, 1, Ready { remaining: 1, next: 1, step: 1 }),
+            (5, 3, Invalid),
+            (FIXNUM_MIN, FIXNUM_MIN, Ready { remaining: 1, next: FIXNUM_MIN, step: 1 }),
+            (FIXNUM_MAX, FIXNUM_MAX, Ready { remaining: 1, next: FIXNUM_MAX, step: 1 }),
+            (FIXNUM_MIN, FIXNUM_MAX, Ready { remaining: 1_u64 << 61, next: FIXNUM_MAX, step: 1 }),
+        ] { assert_eq!(small_sequence_2(first, last), Some(expected)); }
+        for (first, last, step, expected) in [
+            (1, 0, 1, Ready { remaining: 0, next: 1, step: 1 }),
+            (0, 1, -1, Ready { remaining: 0, next: 0, step: -1 }),
+            (5, 1, -2, Ready { remaining: 3, next: 1, step: -2 }),
+            (1, 10, 3, Ready { remaining: 4, next: 10, step: 3 }),
+            (2, 0, 1, Invalid),
+            (0, 2, -1, Invalid),
+            (1, 2, 0, Invalid),
+            (FIXNUM_MIN, FIXNUM_MIN, 0, Ready { remaining: 1, next: FIXNUM_MIN, step: 0 }),
+            (FIXNUM_MAX, FIXNUM_MAX, 0, Ready { remaining: 1, next: FIXNUM_MAX, step: 0 }),
+            (FIXNUM_MAX, FIXNUM_MIN, -1, Ready { remaining: 1_u64 << 61, next: FIXNUM_MIN, step: -1 }),
+        ] { assert_eq!(small_sequence_3(first, last, step), Some(expected)); }
+    }
+
+    #[test]
+    fn widened_count_refuses_u64_overflow_instead_of_wrapping() {
+        assert_eq!(small_sequence_2(i64::MIN, i64::MAX), None);
+        assert_eq!(small_sequence_3(i64::MIN, i64::MAX, 1), None);
+        assert_eq!(small_sequence_3(i64::MAX, i64::MIN, -1), None);
+    }
 }
