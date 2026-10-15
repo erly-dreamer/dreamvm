@@ -257,10 +257,10 @@ install(Owner, Path) ->
     {connected, Me} = erlang:port_info(Port, connected),
     Me = self(),
     1 = erlang:trace_pattern({?MODULE, work, 0},
-        [{'_', [], [{message, {{cp, {caller}}}}]}], [local]),
+        [{'_', [], [{message, {{cp, {caller}}}}, {return_trace}]}], [local]),
     1 = erlang:trace(Owner, true,
         [call, return_to, running, procs, garbage_collection, arity,
-         timestamp, set_on_spawn, {tracer, Port}]),
+         strict_monotonic_timestamp, set_on_spawn, {tracer, Port}]),
     Owner ! {armed, self()},
     Child = receive {stop, Pid} -> Pid after 5000 -> error(owner_timeout) end,
     1 = erlang:trace(Owner, false, [all]),
@@ -278,6 +278,12 @@ install(Owner, Path) ->
                         (_) -> false end, Events),
     true = lists:any(fun({trace_ts, Pid, gc_major_end, _, _}) -> Pid =:= Owner;
                         (_) -> false end, Events),
+    OwnerEvents = [Event || Event <- Events, element(2, Event) =:= Owner],
+    Clocks = [element(tuple_size(Event), Event) || Event <- OwnerEvents],
+    true = increasing(Clocks),
+    true = lists:any(fun({trace_ts, Pid, return_from, {?MODULE, work, 0}, 2, _}) ->
+                             Pid =:= Owner;
+                        (_) -> false end, Events),
     true = port_close(Port),
     Child ! stop,
     Owner ! {stopped, self()}.
@@ -287,6 +293,10 @@ work() ->
     put(file_child, Child),
     true = erlang:garbage_collect(),
     length([a,b]).
+increasing([]) -> true;
+increasing([_]) -> true;
+increasing([A,B|Rest]) when A < B -> increasing([B|Rest]);
+increasing(Clocks) -> error({unordered_file_trace, Clocks}).
 frames(<<>>, Acc) -> lists:reverse(Acc);
 frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->
     frames(Rest, [binary_to_term(Event) | Acc]).
