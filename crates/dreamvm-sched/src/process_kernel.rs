@@ -18701,9 +18701,71 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningRootInventory<'roots>,
         ) -> R,
     ) -> Result<R, TasklessGcBlock> {
-        self.with_running_root_scope(task, x_extent, y_extent, |lease, scope| {
-            run(lease, RunningRootInventory::new(scope, plan))
-        })
+        #[cfg(feature = "ets-binding-root-scope")]
+        {
+            self.with_running_root_scope(task, x_extent, y_extent, |lease, scope| {
+                run(lease, RunningRootInventory::new(scope, plan))
+            })
+        }
+        #[cfg(not(feature = "ets-binding-root-scope"))]
+        {
+            let Self {
+                context,
+                store_roots,
+                services: _,
+                hosts,
+                fibers,
+                native_executor: _,
+                vm_registries: _,
+                persistent_term_table: _,
+                terminal: _,
+                query_router: _,
+                query_sender: _,
+                query_wake: _,
+                tracer_scheduler_id: _,
+                beam_birth_routes: _,
+                beam_birth_cursor: _,
+                #[cfg(feature = "beam")]
+                    online_transitions: _,
+                dist_buf_busy_limit: _,
+                classic_datagram_home: _,
+                monitor_ingress_active: _,
+                host_op_router: _,
+                arrival_retirement: _,
+                port_birth_trace_head: _,
+            } = self;
+            let ResidentAccess::Current(resident) = &mut context.residents else {
+                unreachable!("an active BEAM root inventory owns its current resident")
+            };
+            let pid = &resident.process().pid;
+            if fibers.contains(pid) {
+                return Err(TasklessGcBlock::NativeFiber);
+            }
+            if hosts.contains(pid) {
+                return Err(TasklessGcBlock::RustHost);
+            }
+            let native_owner = TaskNativeOwnerAuthority {
+                absence: NativeOwnerAbsence {
+                    host_attachments: hosts,
+                    fibers,
+                },
+            };
+            let lease = context.state.term_domain_lease();
+            let authorities = BeamResidentRootAuthorities {
+                state: context.state.gc_root_authorities(),
+                store: store_roots.reborrow(),
+            };
+            let mut task = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            Ok(run(lease, RunningRootInventory::new(scope, plan)))
+        }
     }
 
     /// Lend the original running Task and owner guard without counting roots.
