@@ -2027,7 +2027,7 @@ impl<T: Encode> Encode for Option<T> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
             Some(value) => value.encode_selected(context),
-            None => context.nil(),
+            None => context.atom(Atom::known("nil")),
         }
     }
 }
@@ -2568,7 +2568,8 @@ impl<T: Decode> Decode for Option<T> {
             return SelectedDecodeProgress::Pending { work_charged: 0 };
         }
         if let SelectedOptionDecodeState::Start(node) = state {
-            if matches!(document.kind(*node), Some(SelectedNodeKind::Nil)) {
+            if matches!(document.kind(*node), Some(SelectedNodeKind::Atom(value)) if value.as_str() == "nil")
+            {
                 *state = SelectedOptionDecodeState::Terminal;
                 return SelectedDecodeProgress::Ready {
                     value: None,
@@ -4024,6 +4025,36 @@ mod tests {
 
     fn materialize(plan: PreparedTermBuildPlan) -> (OwnedTerm, OwnedFixture) {
         materialize_in_domain(plan, VmIdentityDomain::new(), None)
+    }
+
+    #[test]
+    fn selected_option_codec_distinguishes_nil_atom_from_empty_list() {
+        for expected in [None, Some(Vec::<u8>::new()), Some(vec![7])] {
+            let recipe = SelectedEncodeRecipe::try_from_owned(expected.clone())
+                .unwrap_or_else(|_| panic!("optional list recipe"));
+            let (roles, plan) = recipe.into_parts();
+            assert!(roles.is_empty());
+            let (source, _fixture) = materialize(plan);
+            let (_, document) = project_document(OwnedTermDocumentSession::new(source.clone()));
+            match &expected {
+                None => assert!(matches!(
+                    document.kind(document.root()),
+                    Some(SelectedNodeKind::Atom(value)) if value.as_str() == "nil"
+                )),
+                Some(values) if values.is_empty() => assert!(matches!(
+                    document.kind(document.root()),
+                    Some(SelectedNodeKind::Nil)
+                )),
+                Some(_) => {}
+            }
+            let mut state = Option::<Vec<u8>>::begin_decode(&document, document.root()).unwrap();
+            assert!(matches!(
+                Option::<Vec<u8>>::resume_decode(&mut state, &document, 0),
+                SelectedDecodeProgress::Pending { work_charged: 0 }
+            ));
+            let (_, actual) = drive::<Option<Vec<u8>>>(OwnedDecodeSession::new(source));
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

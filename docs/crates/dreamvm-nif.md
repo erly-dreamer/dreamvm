@@ -102,7 +102,7 @@ source projection; it is not another value owner.
 | `ByteList` | proper list of byte integers |
 | `Bytes` / `String` / `str` | binary |
 | `()` | empty tuple |
-| `Option<T>` | value or `nil` |
+| `Option<T>` | value or the atom `nil` |
 
 A `Vec<u8>` field requires `#[term(byte_list)]` to acknowledge its list
 shape. `Bytes` is the owned binary codec. Incoming map fields beyond those
