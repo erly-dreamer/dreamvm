@@ -3936,10 +3936,9 @@ fn prepare_send_postpublication_containment(
             _ => Failure::TerminalInstall,
         }
     }
-    let pid = sender.clone();
     let retry = context
         .residents
-        .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
+        .prepare_pending_pid(sender, PendingResidentKind::OwnerExit)
         .map_err(seat_failure)?;
     let terminal = {
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -4044,8 +4043,7 @@ fn commit_owner_local_send_copy(
     target_pid: DreamPid,
     action: PreparedPendingResident,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-    let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
-    let atoms = context.state.arc_atom_table();
+    let atoms = context.state.atom_table();
     let receive_vm = vm_registries;
     let lease = context.state.term_domain_lease();
     let mut published = false;
@@ -4066,7 +4064,7 @@ fn commit_owner_local_send_copy(
                         priority,
                         placeholder,
                         front_publication_ready,
-                        &from,
+                        sender,
                         receive_vm,
                         &mut published,
                     ) {
@@ -4084,10 +4082,11 @@ fn commit_owner_local_send_copy(
                 if storage.is_none() {
                     return (false, false);
                 }
-                let Some((locator, batch)) =
-                    peer.inbox
-                        .prepare_owner_local_same_owner_arrival(target.nil(), priority, from)
-                else {
+                let Some((locator, batch)) = peer.inbox.prepare_owner_local_same_owner_arrival(
+                    target.nil(),
+                    priority,
+                    dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                ) else {
                     return (false, false);
                 };
                 let accepted = target
@@ -4126,7 +4125,7 @@ fn commit_owner_local_send_copy(
                         peer,
                         &mut target,
                         lease,
-                        &atoms,
+                        atoms,
                         receive_vm,
                         &locator,
                     )
@@ -4189,7 +4188,7 @@ fn try_commit_owner_local_direct_message(
     priority: bool,
     placeholder: dreamvm_term::ExecutionWord,
     front_publication_ready: bool,
-    from: &dreamvm_resources::SelectedMessageFrom,
+    sender: &DreamPid,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     published: &mut bool,
 ) -> OwnerLocalDirectMessageAttempt {
@@ -4222,7 +4221,7 @@ fn try_commit_owner_local_direct_message(
     } else {
         Some(dreamvm_process::SelectedPendingReceiveTrace {
             bookmark,
-            from: from.clone(),
+            from: dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
             routes,
             message_source: None,
             batch_prepared: false,
@@ -80622,7 +80621,7 @@ impl ProcessKernel {
             SendDest::LocalName(name) => {
                 let target = self
                     .state()
-                    .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
                     .and_then(|target| match target {
                         RegName::Pid(pid) => Some(pid),
                         RegName::Port(_) => None,
