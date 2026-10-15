@@ -620,9 +620,9 @@ fn decode_one<'a>(env: Env<'a>, bytes: Binary<'a>) -> Option<(Term<'a>, usize)> 
 The returned `usize` is the exact number of bytes used by the first term;
 trailing bytes are allowed and ignored. There is no default size or nesting-depth
 policy ceiling. ETF wire widths, checked lengths and available storage still
-constrain decoding; scanning, construction, validation and cleanup are iterative. Safe decoding accepts only atoms that already exist
-in this VM. For external functions, it consults the VM's active export-entry
-table. That includes imports and inactive stubs, so successful decoding does
+constrain decoding; scanning, construction, validation and cleanup are iterative.
+Safe decoding accepts only atoms that already exist in this VM. For external
+functions, it consults the VM's active export-entry table. That includes imports and inactive stubs, so successful decoding does
 not promise that `function_exported/3` is true. Trusted decoding can stage a
 new entry; it becomes safe-visible only after a successful code-index commit.
 If a trusted internal protocol
