@@ -1519,8 +1519,9 @@ mod selected_port_owner_close_retry_tests {
         let first_delay_ms = u64::try_from(first_delay.as_millis()).unwrap();
         assert!(first_delay_ms > 0 && first_delay_ms < 512);
 
-        // The linked endpoint cursor is complete; a second refusal of this same
-        // original close must retain exponential backoff, not reset on a wait.
+        // The same original Home close remains refused and its receipt has not
+        // settled. Another failure at that head must retain exponential backoff,
+        // rather than treating an ordinary wait as endpoint progress.
         scheduler.io.port_table.fail_next_monitor_down_reservation_for_test();
         clock.advance(first_delay);
         for _ in 0..64 {
