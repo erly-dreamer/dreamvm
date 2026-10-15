@@ -10,19 +10,21 @@ use dreamvm_native::prelude::{Pid, atom};
 type Fields = Vec<(&'static str, Value)>;
 type Pushes = Vec<(String, Vec<(String, Value)>)>;
 type ClientReply = Option<Vec<(String, Value)>>;
+type EventCallback = for<'a> fn(
+    &str,
+    Payload<'a>,
+    Payload<'a>,
+    &mut ViewCtx<'_>,
+) -> Result<(ClientReply, Fields), ViewError>;
+type RenderCallback = fn(Payload<'_>, bool) -> Result<Vec<Option<String>>, ViewError>;
 /// Immutable, erased callback table. Register through `register_live_view!`.
 pub struct Registration {
     name: &'static str,
     template: fn() -> (&'static [&'static str], u64),
     mount: for<'a> fn(Payload<'a>, Payload<'a>, &mut ViewCtx<'_>) -> Result<Fields, ViewError>,
-    event: for<'a> fn(
-        &str,
-        Payload<'a>,
-        Payload<'a>,
-        &mut ViewCtx<'_>,
-    ) -> Result<(ClientReply, Fields), ViewError>,
+    event: EventCallback,
     info: for<'a> fn(&str, Payload<'a>, Payload<'a>, &mut ViewCtx<'_>) -> Result<Fields, ViewError>,
-    render: fn(Payload<'_>, bool) -> Result<Vec<Option<String>>, ViewError>,
+    render: RenderCallback,
 }
 inventory::collect!(Registration);
 impl Registration {
@@ -46,8 +48,10 @@ impl Registration {
                 Ok((reply, updates(before, assigns.fields())))
             },
             info: |name, payload, source, ctx| {
-                let Ok(info) = V::Info::decode(name, payload) else {
-                    return Ok(Vec::new());
+                let info = match V::Info::decode(name, payload) {
+                    Ok(info) => info,
+                    Err(ViewError::UnknownEvent) => return Ok(Vec::new()),
+                    Err(error) => return Err(error),
                 };
                 let mut assigns = V::Assigns::decode(source)?;
                 let before = assigns.fields();
