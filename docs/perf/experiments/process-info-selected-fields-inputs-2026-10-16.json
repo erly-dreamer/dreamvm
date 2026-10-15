@@ -1,0 +1,115 @@
+{
+  "crate": "dreamvm-sched",
+  "bench": "process_info_snapshot",
+  "baseline_features": [
+    "process-info-snapshot-bench"
+  ],
+  "candidate_features": [
+    "process-info-snapshot-bench",
+    "process-info-selected-fields"
+  ],
+  "reduced_total": 4,
+  "prep_seconds": 600,
+  "work_seconds": 180,
+  "teardown_seconds": 600,
+  "outer_timeout_seconds": 1500,
+  "outer_kill_after_seconds": 5,
+  "rows": [
+    {
+      "name": "status-0",
+      "case": "status",
+      "population": 0,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "status-64",
+      "case": "status",
+      "population": 64,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "status-4096",
+      "case": "status",
+      "population": 4096,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "message_queue_len-0",
+      "case": "message_queue_len",
+      "population": 0,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "message_queue_len-64",
+      "case": "message_queue_len",
+      "population": 64,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "message_queue_len-4096",
+      "case": "message_queue_len",
+      "population": 4096,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "all-collections-0",
+      "case": "all-collections",
+      "population": 0,
+      "total": 64,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "all-collections-4096",
+      "case": "all-collections",
+      "population": 4096,
+      "total": 64,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "default-0",
+      "case": "default",
+      "population": 0,
+      "total": 64,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "default-4096",
+      "case": "default",
+      "population": 4096,
+      "total": 64,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "dictionary-4096",
+      "case": "dictionary",
+      "population": 4096,
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "name": "status-4096-owners4",
+      "case": "status",
+      "population": 4096,
+      "total": 4096,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    }
+  ]
+}

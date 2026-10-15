@@ -67,6 +67,8 @@ callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
 # Private complete-consumer process-info collection policy; no forwarding.
 process-info-selected-fields = ["beam"]
+# Private ordinary-library real-BEAM process-info consumer.
+process-info-snapshot-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
@@ -298,6 +300,11 @@ harness = false
 [[bench]]
 name = "mailbox_await"
 required-features = ["mailbox-await-bench"]
+harness = false
+
+[[bench]]
+name = "process_info_snapshot"
+required-features = ["process-info-snapshot-bench"]
 harness = false
 
 [[bench]]

@@ -356,6 +356,19 @@ pub fn mailbox_await_benchmark() {
     process_kernel::mailbox_await_perf::run_from_env();
 }
 
+/// Run the private real-BEAM process-info collection comparison.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated source, result or cleanup laws.
+#[cfg(all(feature = "process-info-snapshot-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn process_info_snapshot_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("process-info timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::process_info_snapshot_perf::run_from_env();
+}
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

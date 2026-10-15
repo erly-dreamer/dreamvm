@@ -12,6 +12,11 @@ snapshots, message/sequence pins, port-link appending, ordered signal barrier,
 result allocation and retry semantics remain with their original owners. This
 unselected policy requires normal-library measurement including full-request
 controls; it adds no retained holder or process layout.
+The separate private `process-info-snapshot-bench` consumer uses genuine
+fixture-created relationships and normal process-info signals on one or four
+same-VM scheduler homes. Its [fixed workload contract](../perf/experiments/process-info-selected-fields-2026-10-16.md)
+requires actual owner preparation, full result validation and physical original
+birth retirement; a ready identity message alone never releases query work.
 
 A remote `process_flag/3` request changes save-calls state only under the
 original target signal owner. That owner reserves the replacement history

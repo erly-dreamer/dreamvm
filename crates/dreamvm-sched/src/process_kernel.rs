@@ -112048,6 +112048,15 @@ pub(crate) mod host_op_capture_perf;
 #[path = "process_kernel_mailbox_await_perf.rs"]
 pub(crate) mod mailbox_await_perf;
 
+#[cfg(all(
+    feature = "process-info-snapshot-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_process_info_snapshot_perf.rs"]
+pub(crate) mod process_info_snapshot_perf;
+
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel_ets_binding_tests.rs"]
 mod ets_binding_scope_tests;
