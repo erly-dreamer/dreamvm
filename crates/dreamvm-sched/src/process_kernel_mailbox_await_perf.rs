@@ -603,8 +603,9 @@ pub(crate) fn run_from_env() {
         Work::Empty | Work::DeadlineLive | Work::DeadlineMismatch | Work::DeadlineRetired
     );
     println!(
-        "ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper}",
-        cfg!(feature = "mailbox-await-borrowed-watch")
+        "ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper} worker_stack_bytes={}",
+        cfg!(feature = "mailbox-await-borrowed-watch"),
+        crate::BEAM_INTERP_STACK_SIZE
     );
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
@@ -637,7 +638,10 @@ pub(crate) fn run_from_env() {
             let report = report.clone();
             let (send, command) = std::sync::mpsc::channel();
             commands.push(send);
-            workers.push(scope.spawn(move || {
+            workers.push(std::thread::Builder::new()
+                .name(format!("mailbox-await-{owner}"))
+                .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+                .spawn_scoped(scope, move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pin(cpu);
                     let mut worker = Worker {
@@ -679,7 +683,7 @@ pub(crate) fn run_from_env() {
                         std::panic::resume_unwind(panic)
                     }
                 }
-            }));
+            }).unwrap());
         }
         for phase in [Phase::Ready, Phase::Done] {
             let mut seen = vec![false; owners];
