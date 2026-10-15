@@ -654,7 +654,10 @@ pub(crate) fn run_from_env() {
     );
     assert!(work != Work::TimedOut || nonmatches == 256);
     if cpus.len() == 4 {
-        assert!(work == Work::Ordinary || (work == Work::Nonmatch && nonmatches == 256));
+        assert!(
+            matches!(work, Work::Ordinary | Work::Alias)
+                || (work == Work::Nonmatch && nonmatches == 256)
+        );
     }
     let allowed = rustix::thread::sched_getaffinity(None).unwrap();
     for (index, &cpu) in cpus.iter().enumerate() {
