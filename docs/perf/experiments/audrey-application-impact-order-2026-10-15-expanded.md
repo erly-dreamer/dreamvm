@@ -51,12 +51,9 @@ New slot sender capture F0293 leads: every BEAM drive captures the complete
 HostOpSender before dequeue, even when no host effect runs. A private borrowed
 capture source must retain exact directory/accounting authority; its lazy cell
 and borrowed boundary need complete empty/compute and real effect/monitor
-controls. Literal-cohort installation F0275 follows because common list/tuple
-projection and map defaults unconditionally admit roots despite an existing
-nonmoving fitting installer. Keep the initial census and complete fallback.
-ETS binding publication F0274 then removes a complete root census that its
-noncollecting publication never uses, while preserving all execution exclusions
-and lexical authority guards. Neither root proposal grants unchecked heap access.
+controls. ETS binding publication F0274 follows and removes a complete root
+census that its noncollecting publication never uses, while preserving all execution exclusions
+and lexical authority guards. That root proposal grants no unchecked heap access.
 These larger hypotheses require measured positive-path and refusal controls.
 
 Relationship-trace existence
@@ -119,7 +116,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 48/58/60/37/77 entries in this snapshot.
+The five scheduler bands contain 47/58/60/37/78 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -161,7 +158,7 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0293, F0275, F0274, F0236 and F0291.
+The next scheduler findings are F0293, F0274, F0236, F0291 and F0248.
 Per-message split-table borrowing F0291 and native Build/Owned metric capture
 F0292 follow their actual producers. Native await reference projection F0273,
 ETF admission Boolean F0290 and limited-host PID lending F0303 remain shared
@@ -182,3 +179,15 @@ Four IDs from the preceding inventory are absent from the captured live reports
 live-input inventory without claiming them as work completed by this campaign.
 Every proposed fix still requires independent source verification and its owning
 correctness or matched measurement controls. The ranking is not a speedup claim.
+
+F0275 remains genuine cold public-IR work and is ranked after current ordinary
+and loading/diagnostic consumers. Pinned OTP validates list/tuple source operands
+as nonliteral; current lowering does not propagate register literals into them.
+Ordinary maps:get/3 call interception also uses register operands, and maps:get/3
+is not an OTP BIF for a valid Bif3/GcBif3 literal-default fixture. These facts
+refute the earlier claim of ordinary BEAM frequency. They do not make the
+branches dead: DreamModule instructions and portable module activation permit
+supported constructed IR. Qualify that real public boundary when this finding
+is reached; do not decline it for lacking a current OTP producer or benchmark
+an invalid .beam surrogate. The unmeasured prototype remains source history,
+not a measured rejection or completed finding.

@@ -1,6 +1,6 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "e94e0984b706f35fb6b312999a62bb1e0b16e2a5",
+  "base_source": "bea83056ee010c78005e4da51fe2194e62a07af0",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
   "pending_findings": 482,
   "reports": [
@@ -13,10 +13,6 @@
         {
           "id": "F-0293",
           "title": "Every BEAM slot captures a complete host sender before any resident or host effect is selected"
-        },
-        {
-          "id": "F-0275",
-          "title": "Literal list, tuple and map-default installation bypass an existing nonmoving installer"
         },
         {
           "id": "F-0274",
@@ -1129,6 +1125,10 @@
         {
           "id": "F-0313",
           "title": "Native crash-report source owns a class Atom only to clone it into its one-shot plan"
+        },
+        {
+          "id": "F-0275",
+          "title": "Literal list, tuple and map-default installation bypass an existing nonmoving installer"
         }
       ],
       "priority_bands": [
@@ -1136,7 +1136,6 @@
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
             "F-0293",
-            "F-0275",
             "F-0274",
             "F-0236",
             "F-0291",
@@ -1434,7 +1433,8 @@
             "F-0287",
             "F-0305",
             "F-0311",
-            "F-0313"
+            "F-0313",
+            "F-0275"
           ]
         }
       ]
@@ -2610,6 +2610,6 @@
     }
   ],
   "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign.",
-  "previous_snapshot_sha256": "d7fecfb9039c34ca36172de82ac2d7c4649761d7cf0e108b7237f39cd2fc8be8",
+  "previous_snapshot_sha256": "e7e3e2aba77a4bfedc183027f781a6728d2900faff12101ba4076477533373b1",
   "input_snapshot_captured_utc": "2026-10-15T09:16:27.806985+00:00"
 }
