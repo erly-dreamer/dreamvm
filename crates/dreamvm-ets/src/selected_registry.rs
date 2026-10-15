@@ -421,6 +421,9 @@ pub enum ResidentEtsRawKeyRejection {
 pub enum ResidentEtsSlotCursor {
     /// One of the canonical hash head's sixteen physical slots.
     Hash(dreamvm_term::ResidentEtsHashSlotCursor),
+    /// Singleton ordered nodes selected by their retained physical subtree ranks.
+    #[cfg(feature = "ordered-slot-rank")]
+    OrderedRank(crate::ResidentEtsOrderedSlotCursor),
     /// One zero-based ordered node rank.
     Ordered {
         /// Exact ordered source publication.
@@ -443,6 +446,14 @@ impl ResidentEtsSlotCursor {
     ) -> Result<dreamvm_term::ResidentEtsHashSlotStep, (ResidentEtsRawKeyRejection, usize)> {
         use dreamvm_term::ResidentEtsHashSlotStep as Step;
         match self {
+            #[cfg(feature = "ordered-slot-rank")]
+            Self::OrderedRank(cursor) => cursor.advance(budget).map_err(|(reason, work)| {
+                (if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                    ResidentEtsRawKeyRejection::Allocation
+                } else {
+                    ResidentEtsRawKeyRejection::Projection
+                }, work)
+            }),
             Self::Hash(cursor) => cursor.advance(budget).map_err(|failure| {
                 if failure.rejection == dreamvm_term::ResidentEtsSetStoreRejection::Allocation {
                     (ResidentEtsRawKeyRejection::Allocation, failure.work)
@@ -2355,6 +2366,17 @@ impl ResidentEtsTable {
                 if slot == count {
                     source.end_navigation();
                     return Ok(None);
+                }
+                #[cfg(feature = "ordered-slot-rank")]
+                if source.object_count() == source.key_count() {
+                    let cursor = source.begin_slot_rank(slot).map_err(|reason| {
+                        if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                            ResidentEtsRawKeyRejection::Allocation
+                        } else {
+                            ResidentEtsRawKeyRejection::Projection
+                        }
+                    })?;
+                    return Ok(Some(ResidentEtsSlotCursor::OrderedRank(cursor)));
                 }
                 let cursor = source.begin_navigation_objects(false).map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {

@@ -26,6 +26,9 @@
 #![forbid(unsafe_code)]
 
 mod selected_ordered_store;
+#[cfg(feature = "ordered-slot-rank")]
+#[doc(hidden)]
+pub use selected_ordered_store::ResidentEtsOrderedSlotCursor;
 
 mod selected_registry;
 

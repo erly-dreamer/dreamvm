@@ -702,6 +702,55 @@ impl ResidentEtsOrderedNeighborCursor {
     }
 }
 
+/// One bounded physical-rank lookup in an immutable singleton ordered version.
+#[cfg(feature = "ordered-slot-rank")]
+#[doc(hidden)]
+#[must_use = "an ordered slot cursor retains its exact immutable version"]
+pub struct ResidentEtsOrderedSlotCursor {
+    traversal: ResidentEtsOrderedTraversal,
+    rank: usize,
+    emitted: bool,
+}
+
+#[cfg(feature = "ordered-slot-rank")]
+impl ResidentEtsOrderedSlotCursor {
+    pub(crate) fn advance(
+        &mut self,
+        budget: usize,
+    ) -> Result<dreamvm_term::ResidentEtsHashSlotStep, (ResidentEtsOrderedRejection, usize)> {
+        use dreamvm_term::ResidentEtsHashSlotStep as Step;
+        if self.emitted {
+            return Ok(Step::End { work: 0 });
+        }
+        for index in 0..budget {
+            let work = index + 1;
+            let node = self.traversal.nodes.last()
+                .ok_or((ResidentEtsOrderedRejection::Invariant, work))?;
+            let left = key_count(&node.left);
+            if self.rank == left {
+                // Every admitted node has at least one object. Equal total
+                // object/key counts therefore prove one object in every node.
+                assert_eq!(node.objects.len(), 1, "rank traversal qualified singleton nodes");
+                let object = node.objects[0].clone();
+                self.emitted = true;
+                return Ok(Step::Object { object, work });
+            }
+            let (next, rank) = if self.rank < left {
+                (&node.left, self.rank)
+            } else {
+                (&node.right, self.rank - left - 1)
+            };
+            let next = Arc::clone(next.as_ref()
+                .ok_or((ResidentEtsOrderedRejection::Invariant, work))?);
+            assert!(self.traversal.nodes.len() < self.traversal.nodes.capacity(),
+                "qualified rank path fits reserved AVL height");
+            self.traversal.nodes.push(next);
+            self.rank = rank;
+        }
+        Ok(Step::Pending { work: budget })
+    }
+}
+
 /// One version-bound traversal of every object in an ordered table.
 #[must_use = "an ordered ETS traversal retains its exact immutable version"]
 pub struct ResidentEtsOrderedSnapshotCursor {
@@ -1028,6 +1077,21 @@ impl ResidentEtsOrderedTableSnapshot {
             object_position: 0,
             reverse,
         })
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    pub(crate) fn begin_slot_rank(
+        &self,
+        rank: usize,
+    ) -> Result<ResidentEtsOrderedSlotCursor, ResidentEtsOrderedRejection> {
+        if rank >= self.key_count() || self.object_count() != self.key_count() {
+            return Err(ResidentEtsOrderedRejection::Invariant);
+        }
+        // Keep the original allocation/seat-borrowing protocol. Rank descent
+        // itself happens one edge at a time in the charged advance operation.
+        let mut traversal = self.traversal(false)?;
+        traversal.reset_root();
+        Ok(ResidentEtsOrderedSlotCursor { traversal, rank, emitted: false })
     }
 
     fn invalidate_traversal(&self) {
