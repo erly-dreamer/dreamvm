@@ -116,9 +116,10 @@ pub enum PortableHashEvent<'a> {
     },
     /// Announce the atom-table index for the next native-record value.
     ///
-    /// Announcements must be strictly increasing and follow all field
-    /// metadata. This makes the OTP value-order law independently checkable
-    /// without retaining a field-sized allocation in the hash stream.
+    /// Announcements must be nondecreasing and follow all field
+    /// metadata. Equal-index occurrences follow original definition order.
+    /// This checks index order without retaining a field-sized allocation;
+    /// the adapter remains responsible for each supplied value occurrence.
     NativeRecordValue {
         /// Runtime atom-table index of the field whose value follows.
         atom_table_index: u32,
@@ -952,7 +953,7 @@ impl Hash2Stream {
         if *values_remaining == 0 || announced_value_index.is_some() {
             return Err(stream_error("native record supplied an extra value order"));
         }
-        if last_value_index.is_some_and(|last| atom_table_index <= last) {
+        if last_value_index.is_some_and(|last| atom_table_index < last) {
             return Err(PortableHashEventRejection::Hash(
                 HashError::NonPortableNativeRecordOrder {
                     field_count: *values_remaining,
@@ -2036,5 +2037,76 @@ mod tests {
                 HashError::NonPortableNativeRecordOrder { .. }
             ))
         ));
+    }
+    struct RepeatedNativeRecordSource;
+
+    impl<'a> crate::TermSource<'a> for RepeatedNativeRecordSource {
+        type Node = usize;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<crate::TermView<'a, usize>, HashError> {
+            if node == 0 {
+                Ok(crate::TermView::NativeRecord {
+                    module: b"m",
+                    name: b"r",
+                    exported: false,
+                    field_count: 4,
+                    value_order: crate::RecordValueOrder::AtomTableIndex,
+                })
+            } else {
+                Ok(crate::TermView::Integer([11, 22, 33, 44][node - 1]))
+            }
+        }
+
+        fn record_field(&'a self, _: usize, index: usize) -> Option<crate::RecordField<'a, usize>> {
+            let (name, atom_index) = [
+                (b"dream_native_record_dup_g".as_slice(), 9),
+                (b"dream_native_record_dup_f".as_slice(), 2),
+                (b"dream_native_record_dup_g".as_slice(), 9),
+                (b"dream_native_record_dup_f".as_slice(), 2),
+            ]
+            .get(index)
+            .copied()?;
+            Some(crate::RecordField {
+                name,
+                atom_table_index: Some(atom_index),
+                value: index + 1,
+            })
+        }
+    }
+
+    #[test]
+    fn repeated_native_record_occurrences_match_pinned_hash() {
+        // Actual OTP RECORD_EXT decoding and phash2 full-range oracle:
+        // definition [g,f,g,f], values [11,22,33,44], f interned before g.
+        let expected = 3_214_062_798;
+        let source = RepeatedNativeRecordSource;
+        assert_eq!(crate::make_hash2(&source).unwrap().hash, expected);
+        let mut events = vec![PortableHashEvent::BeginNativeRecord {
+            module: b"m",
+            name: b"r",
+            exported: false,
+            field_count: 4,
+        }];
+        for (name, atom_table_index) in [
+            (b"dream_native_record_dup_g".as_slice(), 9),
+            (b"dream_native_record_dup_f".as_slice(), 2),
+            (b"dream_native_record_dup_g".as_slice(), 9),
+            (b"dream_native_record_dup_f".as_slice(), 2),
+        ] {
+            events.push(PortableHashEvent::NativeRecordField {
+                name,
+                atom_table_index,
+            });
+        }
+        for (atom_table_index, value) in [(2, 22), (2, 44), (9, 11), (9, 33)] {
+            events.push(PortableHashEvent::NativeRecordValue { atom_table_index });
+            events.push(PortableHashEvent::Integer(value));
+        }
+        events.push(PortableHashEvent::End);
+        assert_eq!(run(PortableHashAlgorithm::Hash2, &events, 1), expected);
     }
 }

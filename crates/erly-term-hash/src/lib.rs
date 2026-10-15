@@ -57,7 +57,7 @@ pub enum RecordValueOrder {
     /// This is sufficient only for empty and single-field records because OTP
     /// reorders larger instances by atom-table index.
     Definition,
-    /// The adapter can provide each field atom's VM table index.
+    /// The adapter provides VM atom indexes and definition-order occurrences.
     AtomTableIndex,
     /// The source representation does not preserve OTP's value order.
     Unavailable,
@@ -912,17 +912,16 @@ where
         }
         RecordValueOrder::AtomTableIndex => {
             let mut ordered = Vec::with_capacity(field_count);
-            for field in fields {
+            for (ordinal, field) in fields.into_iter().enumerate() {
                 let atom_index = field
                     .atom_table_index
                     .ok_or_else(|| invalid("native-record atom-table index missing"))?;
-                ordered.push((atom_index, field.value));
+                ordered.push((atom_index, ordinal, field.value));
             }
-            ordered.sort_unstable_by_key(|(atom_index, _)| *atom_index);
-            if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                return Err(invalid("native-record atom-table indexes are not unique"));
-            }
-            for (_, value) in ordered.into_iter().rev() {
+            // The external decoder admits repeated names. Preserve their
+            // occurrence order instead of treating atom identity as uniqueness.
+            ordered.sort_unstable_by_key(|(atom_index, ordinal, _)| (*atom_index, *ordinal));
+            for (_, _, value) in ordered.into_iter().rev() {
                 stack.push(Hash2Work::Term(value));
             }
         }

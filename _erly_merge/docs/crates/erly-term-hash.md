@@ -61,8 +61,9 @@ time.
   bounded slices. `try_reserve_events` prepares the exact frame growth before
   a slice; a capacity refusal consumes no event and changes no hash state.
 - Native-record streams announce each value's atom-table index. The stream
-  rejects a non-increasing value schedule instead of silently hashing
-  definition-order values.
+  rejects a decreasing value schedule instead of silently hashing
+  definition-order values. Equal-index occurrences retain definition order
+  and multiplicity.
 - `HashError` reports an unsupported additive term, missing native-record
   ordering information, or a broken adapter invariant. It never substitutes
   a plausible-looking hash.
@@ -94,6 +95,13 @@ walked in VM atom-table-index order. `RECORD_EXT` preserves the former but not
 the latter. An ETF adapter therefore hashes empty and single-field records and
 returns `HashError::NonPortableNativeRecordOrder` for multi-field records.
 A VM adapter that retains atom-table indexes can cover that shape exactly.
+Repeated field names are accepted by pinned OTP's external decoder. The indexed
+walk sorts by atom index and original field ordinal, retaining every value.
+This reproduces the observed equal-key order of the pinned OTP build; its C
+`qsort` comparator returns equality without specifying a portable tie order.
+Streams accept nondecreasing indexes and rely on the adapter to provide equal
+occurrences in that original ordinal order. No atom-index registry or field
+value copy is introduced.
 
 Legacy `phash` native-record hashing is rejected explicitly until an adapter
 can reproduce OTP's internal record-definition term. Native records did not
