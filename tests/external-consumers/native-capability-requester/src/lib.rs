@@ -442,13 +442,27 @@ mod tests {
             call: Call,
             context: &mut Ctx<'_>,
         ) -> CallReply<Self::State> {
-            if matches!(&call.request,EtfTerm::Tuple(fields) if fields.first()==Some(&EtfTerm::Atom(atom("import_unavailable"))))
+            if let EtfTerm::Tuple(fields) = &call.request
+                && fields.first() == Some(&EtfTerm::Atom(atom("import_capability")))
             {
-                assert!(matches!(
-                    process_imports::length_prepare(context, vec![1, 2, 3]),
-                    Err(sdk::imports::ImportError::Unavailable)
-                ));
-                return call.reply(EtfTerm::Pid(context.self_pid()), state);
+                let beam = match fields.as_slice() {
+                    [_, EtfTerm::Atom(value)] if value == &atom("true") => true,
+                    [_, EtfTerm::Atom(value)] if value == &atom("false") => false,
+                    request => panic!("exact capability request: {request:?}"),
+                };
+                return match process_imports::length_prepare(context, vec![1, 2, 3]) {
+                    Ok(prepared) => {
+                        assert!(beam, "native-only raw preparation must refuse BEAM");
+                        CallReply::import(state, prepared, move |state, result, context| {
+                            assert_generated_length(result, true);
+                            call.reply(EtfTerm::Pid(context.self_pid()), state)
+                        })
+                    }
+                    Err(error) => {
+                        assert_generated_length(Err(error), beam);
+                        call.reply(EtfTerm::Pid(context.self_pid()), state)
+                    }
+                };
             }
             let next = state + 1;
             call.reply(
@@ -938,19 +952,46 @@ mod tests {
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
+    fn driver_has_beam(node: &Node) -> bool {
+        let (done, received) = std::sync::mpsc::channel();
+        let _reference = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            // Eval is an independent public isolated driver, available in
+            // both feature compositions. Do not infer dependency features.
+            let beam = match fiber.eval::<u64, _>(
+                "erlang", "length", &[vec![1_u64, 2, 3]], Duration::from_secs(5),
+            ) {
+                Ok(3) => true,
+                Err(sdk::process::FiberEvalError::Unavailable) => false,
+                result => panic!("builtin reference driver must return length 3 or typed Unavailable: {result:?}"),
+            };
+            done.send(beam).unwrap();
+            Ok(())
+        })).expect("reference Fiber completes its actual driver call");
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reference driver reports its capability")
+    }
+
+    fn assert_generated_length(result: Result<u64, sdk::imports::ImportError>, beam: bool) {
+        match (beam, result) {
+            (true, Ok(3)) | (false, Err(sdk::imports::ImportError::Unavailable)) => {}
+            (beam, result) => {
+                panic!("generated import must match reference driver (beam={beam}): {result:?}")
+            }
+        }
+    }
+
     #[test]
-    fn generated_process_import_is_unavailable_without_closing_native_homes() {
+    fn generated_process_import_matches_driver_without_closing_native_homes() {
         let vm = Vm::start_blocking(config()).unwrap();
+        let beam = driver_has_beam(vm.node());
         let (done, received) = std::sync::mpsc::channel();
         let asynchronous_done = done.clone();
         let asynchronous = vm
             .node()
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let values = vec![1_u64, 2, 3];
-                assert!(matches!(
-                    process_imports::length(&mut context, values).await,
-                    Err(sdk::imports::ImportError::Unavailable)
-                ));
+                assert_generated_length(process_imports::length(&mut context, values).await, beam);
                 context.send(context.self_pid(), 17_u64).unwrap();
                 assert!(matches!(
                     context.recv::<u64>().await,
@@ -965,10 +1006,10 @@ mod tests {
             .node()
             .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
                 let thread = std::thread::current().id();
-                assert!(matches!(
+                assert_generated_length(
                     process_imports::length_blocking(&mut context, vec![1, 2, 3]),
-                    Err(sdk::imports::ImportError::Unavailable)
-                ));
+                    beam,
+                );
                 context.send(context.self_pid(), 23_u64).unwrap();
                 assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(23))));
                 assert_eq!(std::thread::current().id(), thread);
@@ -982,10 +1023,7 @@ mod tests {
             .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
                 let thread = std::thread::current().id();
                 let original = fiber.self_pid();
-                assert!(matches!(
-                    process_imports::length_fiber(fiber, vec![1, 2, 3]),
-                    Err(sdk::imports::ImportError::Unavailable)
-                ));
+                assert_generated_length(process_imports::length_fiber(fiber, vec![1, 2, 3]), beam);
                 fiber.send(original.clone(), 29_u64).unwrap();
                 assert!(matches!(fiber.recv::<u64>(), Delivery::Info(29)));
                 assert_eq!(std::thread::current().id(), thread);
@@ -1077,32 +1115,43 @@ mod tests {
     }
     #[derive(Encode, Decode)]
     #[term(tuple)]
-    struct ImportUnavailable;
-    impl Request for ImportUnavailable {
+    struct ImportCapability {
+        beam: bool,
+    }
+    impl Request for ImportCapability {
         type Reply = Pid;
     }
     struct ImportCapabilityService;
     impl TypedGenServer for ImportCapabilityService {
-        type Calls = ImportUnavailable;
+        type Calls = ImportCapability;
         type Cast = NoMessage;
         type Info = NoMessage;
     }
-    impl HandleCall<ImportUnavailable> for ImportCapabilityService {
+    impl HandleCall<ImportCapability> for ImportCapabilityService {
         fn handle_call(
             &mut self,
-            _: ImportUnavailable,
+            request: ImportCapability,
             context: &mut SvcCtx<'_>,
         ) -> TypedCallReply<Pid, Self> {
-            assert!(matches!(
-                process_imports::length_prepare(context, vec![1, 2, 3]),
-                Err(sdk::imports::ImportError::Unavailable)
-            ));
-            TypedCallReply::Reply(context.self_pid().clone())
+            match process_imports::length_prepare(context, vec![1, 2, 3]) {
+                Ok(prepared) => {
+                    assert!(request.beam, "native-only preparation must refuse BEAM");
+                    TypedCallReply::<_, Self>::import(prepared, |_, result, context| {
+                        assert_generated_length(result, true);
+                        TypedCallReply::Reply(context.self_pid().clone())
+                    })
+                }
+                Err(error) => {
+                    assert_generated_length(Err(error), request.beam);
+                    TypedCallReply::Reply(context.self_pid().clone())
+                }
+            }
         }
     }
     #[test]
-    fn native_service_import_preparation_refuses_beam_and_preserves_both_callback_homes() {
+    fn generated_service_import_preparation_matches_driver_and_preserves_callback_homes() {
         let vm = Vm::start_blocking(config()).unwrap();
+        let beam = driver_has_beam(vm.node());
         let typed = vm
             .node()
             .spawn_service_blocking(ServiceSpec::typed(|| ImportCapabilityService))
@@ -1116,12 +1165,12 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 typed
-                    .call_blocking(ImportUnavailable, Duration::from_secs(5))
+                    .call_blocking(ImportCapability { beam }, Duration::from_secs(5))
                     .unwrap(),
                 *typed.pid()
             );
             assert_eq!(
-                raw.call_blocking(ImportUnavailable, Duration::from_secs(5))
+                raw.call_blocking(ImportCapability { beam }, Duration::from_secs(5))
                     .unwrap(),
                 *raw.pid()
             );
