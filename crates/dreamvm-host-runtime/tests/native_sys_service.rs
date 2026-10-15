@@ -424,7 +424,12 @@ fn probe(raw: bool, function: &str) {
         .unwrap();
     let result: (bool, bool, bool) = vm
         .node()
-        .eval_blocking("native_sys_service", function, &[service.clone()], TIMEOUT)
+        .eval_blocking(
+            "native_sys_service",
+            function,
+            std::slice::from_ref(&service),
+            TIMEOUT,
+        )
         .unwrap_or_else(|error| match error {
             dreamvm_host_runtime::EvalError::Raised(exception) => panic!(
                 "ordinary sys control raised {:?}: {:?}, {:?}",
