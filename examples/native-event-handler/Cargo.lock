@@ -1390,6 +1390,7 @@ dependencies = [
  "dreamvm-native",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
+ "tempfile",
 ]
 
 [[package]]

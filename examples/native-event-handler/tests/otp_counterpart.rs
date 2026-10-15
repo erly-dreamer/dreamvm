@@ -23,12 +23,17 @@ fn observations(output: &Output) -> Vec<String> {
 #[test]
 fn rust_callbacks_match_stock_otp_event_handler_ownership() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
-    let fixture = dreamvm_test_fixtures::fixture_path("native_event_handler");
+    let ebin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ebin.path().join("native_event_handler.beam"),
+        dreamvm_test_fixtures::fixture_bytes("native_event_handler"),
+    )
+    .unwrap();
     let stock = Command::new("timeout")
         .arg("15s")
         .arg(otp.executable("erl").unwrap())
         .args(["+S", "2", "-noshell", "-noinput", "-pa"])
-        .arg(fixture.parent().unwrap())
+        .arg(ebin.path())
         .args(["-eval", "ok=native_event_handler:run(),halt(0)."])
         .output()
         .unwrap();

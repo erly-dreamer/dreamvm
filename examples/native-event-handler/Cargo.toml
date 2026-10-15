@@ -11,5 +11,6 @@ publish = false
 dreamvm-native = { path = "../../crates/dreamvm-native" }
 
 [dev-dependencies]
+tempfile = "3"
 dreamvm-test-fixtures = { path = "../../crates/dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
