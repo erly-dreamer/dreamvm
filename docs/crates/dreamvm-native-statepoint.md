@@ -62,13 +62,15 @@ The scoped term-control compiler consumes source-bound tuple/map clauses and
 the maintained CallExt loop shape. Its plan owns the original
 CompilerExecutionIr, not runtime words or a reconstruction certificate. The
 existing must-initialized engine supplies operand proofs through the separate
-tuple/map and integer admission sets. Loop admission allows at most one Y slot
-and a backward CallOnly only when its exact arity, function entry, frame state,
-and source-atomic Deallocate/CallOnly pair agree. Other tail calls remain
-unpaid before-instruction escapes; handlers, larger frames, and other backward
-edges refuse. Function-clause failure retains original before-instruction
-deopt. Runtime operation receipts, paid-phase publication, helper layout and
-measured product qualification remain required.
+tuple/map and integer admission sets. The term-control transaction extension
+uses that engine's bounded register extent for ordinary frames and retains
+source-derived receive scan and message-resume backedges. A backward CallOnly
+still requires its exact arity, function entry, frame state and source-atomic
+Deallocate/CallOnly pair. Other tail calls remain unpaid before-instruction
+escapes; handlers and unrelated backward edges refuse. Function-clause failure
+retains original before-instruction deopt. Runtime operation receipts,
+paid-phase publication, helper layout and complete consumer qualification
+remain required before activating this extension.
 
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact

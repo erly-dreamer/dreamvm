@@ -245,7 +245,7 @@ impl TermControlDraft {
                 self.plan.read_span(ordinal as u32).map_or_else(
                     || {
                         success.map_or(
-                            if operation.is_some() {
+                            if operation == Some(TermControlOperation::Return) {
                                 self.exits[0]
                             } else {
                                 self.exits[3]
@@ -805,6 +805,22 @@ mod tests {
         draft
             .verify_operation_receipts(&module)
             .expect("original source, debit and poll obligations");
+        for required in [
+            TermControlOperation::Send,
+            TermControlOperation::LoopRec,
+            TermControlOperation::LoopRecEnd,
+            TermControlOperation::RemoveMessage,
+            TermControlOperation::Wait,
+            TermControlOperation::CallExt,
+            TermControlOperation::Badmatch,
+        ] {
+            assert!(
+                draft.plan.sites().iter().any(|site| matches!(site.flow,
+                    TermControlFlow::Operation { operation, .. } if operation == required
+                )),
+                "the complete callback retains {required:?}"
+            );
+        }
     }
 
     #[test]

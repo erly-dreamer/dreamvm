@@ -60106,6 +60106,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !module_arc.same_owner(self.cur_module.owner()) {
                 module_arc = self.cur_module.owner().dispatch_borrow();
             }
+            #[cfg(feature = "scoped-term-control-jit")]
+            if let Some(request) = self.selected_native_term_effect_resume(ip, fcalls, steps) {
+                return Err(InterpError::NativeLocalCallEntryRequested(request));
+            }
             let instr = match module_arc.instructions.get(ip) {
                 Some(i) => i,
                 None => {

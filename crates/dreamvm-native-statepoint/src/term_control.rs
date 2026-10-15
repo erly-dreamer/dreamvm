@@ -49,6 +49,22 @@ pub enum TermControlOperation {
     GcBif2,
     /// Source-atomic same-function tail call back to this plan's entry.
     CallOnly,
+    /// Initialize the original listed Y slots to nil.
+    InitYregs,
+    /// Original zero-argument BIF through its process-aware dispatcher.
+    Bif0,
+    /// Original message-send prepare and commit boundary.
+    Send,
+    /// Inspect the original receive candidate or take its empty branch.
+    LoopRec,
+    /// Advance the original receive cursor and return to its scan site.
+    LoopRecEnd,
+    /// Commit removal of the original receive candidate.
+    RemoveMessage,
+    /// Suspend the original process and resume its original receive loop.
+    Wait,
+    /// Raise the original badmatch with its original operand and stack.
+    Badmatch,
 }
 
 /// Source CFG control, with no runtime term or generation capability.
@@ -174,9 +190,9 @@ pub enum TermControlRejection {
 
 /// Bind source control and produce the plan used by its emitter.
 ///
-/// The bounded loop shape admits at most one Y slot and only a source-atomic
-/// same-function tail call to the bound function entry. Other tail calls,
-/// handlers, and backward control edges refuse.
+/// Frames share the bounded initialization producer's register extent. Only
+/// source-derived receive backedges and source-atomic same-function tail calls
+/// are admitted. Other tail calls, handlers, and backward control edges refuse.
 ///
 /// # Errors
 /// Returns typed source, unsupported, initialization or storage refusal.
@@ -226,7 +242,9 @@ fn prepare_term_control_plan_inner(
         };
         let frame_within_bound = match state.frame {
             dreamvm_ir::FrameState::NoFrame => true,
-            dreamvm_ir::FrameState::Open { slots } => slots <= 1,
+            dreamvm_ir::FrameState::Open { slots } => {
+                usize::from(slots) <= crate::integer_recursion_initialization::REGISTER_LIMIT
+            }
         };
         if state.active_handler.is_some() || !frame_within_bound {
             return Err(TermControlRejection::Unsupported);
@@ -303,13 +321,13 @@ fn prepare_term_control_plan_inner(
                 self_tail_target.map(|_| TermControlOperation::CallOnly)
             }
             Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
-            Instruction::Allocate { stack_need, .. } if *stack_need <= 1 => {
+            Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {
                 if state.frame != dreamvm_ir::FrameState::NoFrame {
                     return Err(TermControlRejection::Unsupported);
                 }
                 Some(TermControlOperation::Allocate)
             }
-            Instruction::Deallocate { n } if *n <= 1 => {
+            Instruction::Deallocate { n } => {
                 if state.frame != (dreamvm_ir::FrameState::Open { slots: *n }) {
                     return Err(TermControlRejection::Unsupported);
                 }
@@ -318,6 +336,14 @@ fn prepare_term_control_plan_inner(
             Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
             Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
             Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
+            Instruction::InitYregs { .. } => Some(TermControlOperation::InitYregs),
+            Instruction::Bif0 { .. } => Some(TermControlOperation::Bif0),
+            Instruction::Send => Some(TermControlOperation::Send),
+            Instruction::LoopRec { .. } => Some(TermControlOperation::LoopRec),
+            Instruction::LoopRecEnd { .. } => Some(TermControlOperation::LoopRecEnd),
+            Instruction::RemoveMessage => Some(TermControlOperation::RemoveMessage),
+            Instruction::Wait { .. } => Some(TermControlOperation::Wait),
+            Instruction::Badmatch { .. } => Some(TermControlOperation::Badmatch),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
             }
@@ -362,7 +388,12 @@ fn prepare_term_control_plan_inner(
                 }
                 ControlFlowEdgeKind::Resume {
                     kind: ResumeKind::RuntimeCompletion,
-                } if matches!(instruction, Instruction::GcBif2 { .. }) => {
+                } if matches!(instruction, Instruction::GcBif2 { .. } | Instruction::Send) => {
+                    success = target;
+                }
+                ControlFlowEdgeKind::Resume {
+                    kind: ResumeKind::Message,
+                } if matches!(instruction, Instruction::Wait { .. }) => {
                     success = target;
                 }
                 ControlFlowEdgeKind::BranchFailure => failure = target,
@@ -376,7 +407,13 @@ fn prepare_term_control_plan_inner(
         let target_ordinal = |target: usize,
                               allow_entry_backedge: bool|
          -> Result<u32, TermControlRejection> {
-            if target <= node.source.offset.index() && !(allow_entry_backedge && target == entry_ip)
+            let receive_backedge = matches!(
+                instruction,
+                Instruction::LoopRecEnd { .. } | Instruction::Wait { .. }
+            );
+            if target <= node.source.offset.index()
+                && !receive_backedge
+                && !(allow_entry_backedge && target == entry_ip)
             {
                 return Err(TermControlRejection::Unsupported);
             }
@@ -416,7 +453,12 @@ fn prepare_term_control_plan_inner(
                 match operation {
                     None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
                     Some(operation) => {
-                        if success.is_none() && operation != TermControlOperation::Return {
+                        if success.is_none()
+                            && !matches!(
+                                operation,
+                                TermControlOperation::Return | TermControlOperation::Badmatch
+                            )
+                        {
                             return Err(TermControlRejection::Semantic);
                         }
                         TermControlFlow::Operation {
@@ -557,6 +599,14 @@ fn prepare_term_control_plan_inner(
                     TermControlOperation::IsGe => 17,
                     TermControlOperation::GcBif2 => 18,
                     TermControlOperation::CallOnly => 19,
+                    TermControlOperation::InitYregs => 20,
+                    TermControlOperation::Bif0 => 21,
+                    TermControlOperation::Send => 22,
+                    TermControlOperation::LoopRec => 23,
+                    TermControlOperation::LoopRecEnd => 24,
+                    TermControlOperation::RemoveMessage => 25,
+                    TermControlOperation::Wait => 26,
+                    TermControlOperation::Badmatch => 27,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

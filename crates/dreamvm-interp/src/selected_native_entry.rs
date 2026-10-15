@@ -2080,6 +2080,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// or retry in the same execution owner retains the exact paid source.
     #[doc(hidden)]
     pub fn reconcile_completed_native_pending_source(&mut self) {
+        #[cfg(feature = "scoped-term-control-jit")]
+        if self
+            .native_local_call
+            .active
+            .as_ref()
+            .is_some_and(|state| state.entry_mode == NativeLocalCallEntryMode::TermControl)
+        {
+            // The Dispatcher joins the actual settled owner and successor
+            // before offering a fresh scoped operation loan.
+            return;
+        }
         if self.native_local_call.active.as_ref().is_some_and(|state| {
             state.paid.is_some()
                 && state.resume == state.source.offset.index() as u64 + 1
@@ -2108,11 +2119,65 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .is_some_and(|state| state.source.offset.index() == ip)
         {
+            #[cfg(feature = "scoped-term-control-jit")]
+            if self.native_local_call.active.as_ref().is_some_and(|state| {
+                state.entry_mode == NativeLocalCallEntryMode::TermControl && state.paid.is_some()
+            }) {
+                // A canonical pending operation may retry at this exact source.
+                // Its original debit remains consumed until actual completion.
+                return;
+            }
             self.native_local_call.active = None;
         }
     }
 }
 impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
+    #[cfg(feature = "scoped-term-control-jit")]
+    pub(super) fn selected_native_term_effect_resume(
+        &mut self,
+        ip: usize,
+        fcalls: i32,
+        steps: u32,
+    ) -> Option<NativeLocalCallEntryRequest> {
+        let state = self.process.native_local_call.active.as_ref()?;
+        if state.entry_mode != NativeLocalCallEntryMode::TermControl
+            || state.resume == 0
+            || state.source.offset.index() == ip
+        {
+            return None;
+        }
+        let original_source_is_current = state.owner.same_owner(self.cur_module.owner())
+            && state.observed == self.process.code_load_epoch().load()
+            && state
+                .owner
+                .module()
+                .function_at_ip(ip)
+                .is_some_and(|function| function.entry == state.source.function.entry);
+        if !original_source_is_current {
+            self.process.native_local_call.active = None;
+            return None;
+        }
+        let state = self.process.native_local_call.active.as_mut()?;
+        state.source.offset = InstructionOffset::new(ip);
+        state.paid = None;
+        // Reuse fresh admission's one-use decline cleanup. No source can
+        // nominate repeatedly if its exact provider or frame loan declines.
+        state.resume = 0;
+        self.process.ip = ip;
+        self.process.fcalls = fcalls;
+        self.slot_steps = steps;
+        Some(NativeLocalCallEntryRequest {
+            owner: state.owner.shared_dispatch_borrow(),
+            generation: state.generation,
+            entry_ip: state.entry_ip,
+            arity: state.arity,
+            kind: state.kind,
+            entry_mode: state.entry_mode,
+            return_resume: false,
+            slot_steps: steps,
+        })
+    }
+
     pub(super) fn native_term_call_only_entry_is_current(
         &self,
         arity: u32,
@@ -3721,12 +3786,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let matches_operation = matches!(
             (operation, instruction),
             (Operation::Move, Instruction::Move { .. })
-                | (Operation::Allocate, Instruction::Allocate { .. })
+                | (
+                    Operation::Allocate,
+                    Instruction::Allocate { .. } | Instruction::AllocateHeap { .. }
+                )
                 | (Operation::Deallocate, Instruction::Deallocate { .. })
                 | (Operation::IsInteger, Instruction::IsInteger { .. })
                 | (Operation::IsGe, Instruction::IsGe { .. })
                 | (Operation::GcBif2, Instruction::GcBif2 { .. })
                 | (Operation::CallOnly, Instruction::CallOnly { .. })
+                | (Operation::InitYregs, Instruction::InitYregs { .. })
+                | (Operation::Bif0, Instruction::Bif0 { .. })
+                | (Operation::Send, Instruction::Send)
+                | (Operation::LoopRec, Instruction::LoopRec { .. })
+                | (Operation::LoopRecEnd, Instruction::LoopRecEnd { .. })
+                | (Operation::RemoveMessage, Instruction::RemoveMessage)
+                | (Operation::Wait, Instruction::Wait { .. })
+                | (Operation::Badmatch, Instruction::Badmatch { .. })
         );
         if !matches_operation {
             return Err(NativeLocalCallEntryRefusal::Publication);
@@ -3794,7 +3870,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Step(step)) => pending_step = Some(step),
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     mut request,
-                })) if request.inline_admission.is_some() && operation == Operation::GcBif2 => {
+                })) if request.inline_admission.is_some()
+                    && matches!(operation, Operation::GcBif2 | Operation::Bif0) =>
+                {
                     match self.try_inline_stateless_bif_request(&mut request, true, None) {
                         Ok(InlineStatelessBifSettlement::Direct) => {
                             let Some(next_ip) = success_ip else {

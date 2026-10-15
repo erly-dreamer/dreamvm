@@ -158,11 +158,12 @@ scheduled invocation and measured performance acceptance remain open.
 
 The real `native_gen_server_transaction` callback retains a compound request
 through self-send, an externally released receive, forced collection, a linked
-Rustler function and dictionary update before replying. Its ordinary frame
-and receive loops exceed the current scoped plan. Complete qualification must
-join those original operation outcomes to source-bound native reentry after
-each effect, retaining the original register bank and scheduler task. Compiler
-admission alone cannot qualify the remaining callback suffix as native work.
+Rustler function and dictionary update before replying. The complete callback
+is not yet qualified for native execution. Its scoped extension must join
+original frame and receive outcomes to source-bound native reentry after each
+effect, including returning bytecode calls, while retaining the original
+register bank and scheduler task. Compiler admission alone cannot qualify the
+remaining callback suffix as native work.
 
 The ABI 3.3 mixed scalar and canonical CallExt experiment and the ABI 3.4
 complete borrowed-loop candidate were rejected after their complete-row CPU

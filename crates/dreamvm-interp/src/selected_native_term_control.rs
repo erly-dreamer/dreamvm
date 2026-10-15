@@ -1005,12 +1005,18 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if !workspace_ready {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let steps = match &loan.original {
+            NativeTermControlOriginal::Context(original) => original.dispatcher.slot_steps,
+            // A direct resume owns a fresh scheduler slot rather than the
+            // request's earlier caller slot.
+            NativeTermControlOriginal::Direct(_) => 0,
+        };
         Ok(Self {
             loan,
             lexical,
             atoms,
             escape: NativeTermControlInvocationEscape::default(),
-            steps: 0,
+            steps,
             epoch,
         })
     }
@@ -1402,6 +1408,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 | TermControlOperation::IsGe
                 | TermControlOperation::GcBif2
                 | TermControlOperation::CallOnly
+                | TermControlOperation::InitYregs
+                | TermControlOperation::Bif0
+                | TermControlOperation::Send
+                | TermControlOperation::LoopRec
+                | TermControlOperation::LoopRecEnd
+                | TermControlOperation::RemoveMessage
+                | TermControlOperation::Wait
+                | TermControlOperation::Badmatch
         ) {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -1640,7 +1654,15 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         | dreamvm_native_statepoint::TermControlOperation::IsInteger
                         | dreamvm_native_statepoint::TermControlOperation::IsGe
                         | dreamvm_native_statepoint::TermControlOperation::GcBif2
-                        | dreamvm_native_statepoint::TermControlOperation::CallOnly,
+                        | dreamvm_native_statepoint::TermControlOperation::CallOnly
+                        | dreamvm_native_statepoint::TermControlOperation::InitYregs
+                        | dreamvm_native_statepoint::TermControlOperation::Bif0
+                        | dreamvm_native_statepoint::TermControlOperation::Send
+                        | dreamvm_native_statepoint::TermControlOperation::LoopRec
+                        | dreamvm_native_statepoint::TermControlOperation::LoopRecEnd
+                        | dreamvm_native_statepoint::TermControlOperation::RemoveMessage
+                        | dreamvm_native_statepoint::TermControlOperation::Wait
+                        | dreamvm_native_statepoint::TermControlOperation::Badmatch,
                     ..
                 }
             ) || (matches!(
@@ -1792,7 +1814,15 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             | dreamvm_native_statepoint::TermControlOperation::IsInteger
                             | dreamvm_native_statepoint::TermControlOperation::IsGe
                             | dreamvm_native_statepoint::TermControlOperation::GcBif2
-                            | dreamvm_native_statepoint::TermControlOperation::CallOnly,
+                            | dreamvm_native_statepoint::TermControlOperation::CallOnly
+                            | dreamvm_native_statepoint::TermControlOperation::InitYregs
+                            | dreamvm_native_statepoint::TermControlOperation::Bif0
+                            | dreamvm_native_statepoint::TermControlOperation::Send
+                            | dreamvm_native_statepoint::TermControlOperation::LoopRec
+                            | dreamvm_native_statepoint::TermControlOperation::LoopRecEnd
+                            | dreamvm_native_statepoint::TermControlOperation::RemoveMessage
+                            | dreamvm_native_statepoint::TermControlOperation::Wait
+                            | dreamvm_native_statepoint::TermControlOperation::Badmatch,
                         ..
                     }
                 ) || matches!(
@@ -2191,6 +2221,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     /// Transfer original control and panic together after generated execution stops.
     #[must_use]
     pub fn take_output(&mut self) -> Option<NativeTermControlInvocationEscape> {
+        if let NativeTermControlOriginal::Context(original) = &mut self.loan.original {
+            original.dispatcher.slot_steps = self.steps;
+        }
         if self.escape.output.is_none() && self.escape.panic.is_none() {
             return None;
         }

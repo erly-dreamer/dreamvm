@@ -658,7 +658,7 @@ impl OwnedIntegerRecursionStatepoints {
                 .ok_or(IntegerRecursionBeforeInstructionRejection::Publication)?;
             encoding.source(site.source)?;
             encoding.length(ordinal)?;
-            encoding.action(action)?;
+            encoding.action(action, false)?;
             encoding.word(u64::from(site.debit.paid_reductions.is_some()));
             encoding.word(u64::from(site.debit.paid_reductions.unwrap_or(0)));
             if let Some(target) = action.target {
@@ -905,7 +905,7 @@ impl CanonicalIntegerEncoding {
             }
             self.length(node.actions().len())?;
             for action in node.actions() {
-                self.action(action)?;
+                self.action(action, term_consumption)?;
             }
             self.length(node.internal_subsites().len())?;
             for facts in node.internal_subsites() {
@@ -924,7 +924,7 @@ impl CanonicalIntegerEncoding {
                 self.word(0);
                 self.length(facts.actions().len())?;
                 for action in facts.actions() {
-                    self.action(action)?;
+                    self.action(action, term_consumption)?;
                 }
             }
         }
@@ -1032,6 +1032,17 @@ impl CanonicalIntegerEncoding {
                     }
                 });
             }
+            SemanticEffectKind::Mailbox(kind) if term_consumption => {
+                self.word(7);
+                self.word(match kind {
+                    MailboxEffect::Inspect => 1,
+                    MailboxEffect::Advance => 2,
+                    MailboxEffect::Commit => 3,
+                    MailboxEffect::Reset => 4,
+                });
+            }
+            SemanticEffectKind::SendCommit if term_consumption => self.word(8),
+            SemanticEffectKind::Suspend if term_consumption => self.word(9),
             SemanticEffectKind::Frame(FrameEffect::Trim { .. })
             | SemanticEffectKind::Handler(_)
             | SemanticEffectKind::Mailbox(_)
@@ -1075,6 +1086,7 @@ impl CanonicalIntegerEncoding {
     fn action(
         &mut self,
         action: &dreamvm_ir::ExecutionAction,
+        term_consumption: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         self.source(action.source.source())?;
@@ -1108,6 +1120,12 @@ impl CanonicalIntegerEncoding {
             } => {
                 self.word(10);
                 self.word(1);
+            }
+            ControlFlowEdgeKind::Resume {
+                kind: ResumeKind::Message,
+            } if term_consumption => {
+                self.word(10);
+                self.word(2);
             }
             ControlFlowEdgeKind::ExceptionToHandler { .. }
             | ControlFlowEdgeKind::Resume {

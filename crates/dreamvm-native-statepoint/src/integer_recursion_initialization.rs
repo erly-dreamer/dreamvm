@@ -6,7 +6,7 @@ use dreamvm_ir::{
 use std::collections::VecDeque;
 use thiserror::Error;
 
-const REGISTER_LIMIT: usize = 128;
+pub(crate) const REGISTER_LIMIT: usize = 128;
 const INSTRUCTION_LIMIT: usize = 4096;
 const WORK_LIMIT: usize = 1_000_000;
 
@@ -236,6 +236,13 @@ fn prove_initialization(
                     | Instruction::PutMapAssoc { .. }
                     | Instruction::PutMapExact { .. }
                     | Instruction::PutTuple { .. }
+                    | Instruction::Bif0 { .. }
+                    | Instruction::Send
+                    | Instruction::LoopRec { .. }
+                    | Instruction::LoopRecEnd { .. }
+                    | Instruction::RemoveMessage
+                    | Instruction::Wait { .. }
+                    | Instruction::Badmatch { .. }
             )))
         {
             return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
