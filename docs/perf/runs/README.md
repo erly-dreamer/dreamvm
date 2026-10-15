@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Caller/native integration basket screen, 2026-10-15](caller-native-basket-screen-2026-10-15.md)
+
 - [Native Fibonacci logical-work attribution, 2026-10-14](native-fib-attribution-2026-10-14.md)
 
 - [Cold-slot headroom in a compiler rebuild, 2026-10-14](cold-slot-headroom-compiler-2026-10-14.md)
