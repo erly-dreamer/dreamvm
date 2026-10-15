@@ -89679,6 +89679,45 @@ mod tests {
         assert_eq!(two.y_stack[0], original_destination);
     }
 
+    /// Constructed-input law for both original table resolution and the cached
+    /// static slot. The actual generic holder must retain the caller's X/Y
+    /// destination; this does not claim compiled-bytecode or runtime coverage.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn selected_bif0_static_hint_preserves_dictionary_route_and_xy_destination() {
+        let bifs = BifTable::new();
+        let bif = bifs.lookup("erlang", "get", 0).unwrap();
+        let module = activated_portable_test_module(
+            [erly_symbols::Atom::known("bif0_hint_test"),
+                erly_symbols::Atom::known("erlang"), erly_symbols::Atom::known("get")],
+            0, &[], |_| vec![Instruction::Return], dreamvm_ir::LabelOffsets::new(),
+        );
+        let erlang = module.module().atom_image.locus_of(&erly_symbols::Atom::known("erlang")).unwrap();
+        let get = module.module().atom_image.locus_of(&erly_symbols::Atom::known("get")).unwrap();
+        for hinted in [false, true] {
+            for destination in [Register::X(7), Register::Y(0)] {
+                let mut process = make_process();
+                process.y_stack.push(process.nil_word);
+                process.y_top = 1;
+                process.stack_words = 2;
+                let mut target = dreamvm_ir::ExtFunc::new(erlang, get, 0);
+                if hinted { target.set_bif_ref(bif); }
+                let request = {
+                    let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+                    resident_pdict_request(dispatcher.op_bif0(&target, &destination, &test_dispatch_borrow(&module))
+                        .expect_err("fresh static dictionary body requests original settlement"))
+                };
+                assert_eq!(request.target, ResidentBifTarget::ProcessDictionary {
+                    bif, operation: ProcessDictionaryOperation::GetAll,
+                });
+                assert_eq!(request.destination, destination);
+                assert_eq!(request.site, ResidentStatelessBifSite::Bif);
+                assert!(!request.tail);
+                assert!(process.resident_stateless_bif.as_ref().unwrap().arguments.is_empty());
+            }
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     fn arm_test_pdict_return(process: &mut Process, result: ProcessWord) {
         let holder = process
