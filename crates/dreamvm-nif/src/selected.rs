@@ -4075,6 +4075,16 @@ mod tests {
                 }
             ));
         }
+        let source = OwnedTerm::portable_small(-1).expect("negative canonical immediate");
+        let (_, document) = project_document(OwnedTermDocumentSession::new(source));
+        let mut state = u64::begin_decode(&document, document.root()).unwrap();
+        assert!(matches!(
+            u64::resume_decode(&mut state, &document, 1),
+            SelectedDecodeProgress::Failed {
+                work_charged: 1,
+                ..
+            }
+        ));
     }
 
     #[test]
