@@ -395,9 +395,6 @@ impl YieldingBifContinuation for SubtractContinuation {
                             .try_reserve(1)
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                         let bucket = self.removals.entry(hash).or_default();
-                        bucket
-                            .try_reserve(1)
-                            .map_err(|_| YieldingResumeFailure::Allocation)?;
                         let mut found = false;
                         for entry in bucket.iter_mut() {
                             if context.roots_equal(
@@ -411,6 +408,9 @@ impl YieldingBifContinuation for SubtractContinuation {
                             }
                         }
                         if !found {
+                            bucket
+                                .try_reserve(1)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
                             bucket.push(RemovalEntry {
                                 rhs_index,
                                 remaining: 1,
