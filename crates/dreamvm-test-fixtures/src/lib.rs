@@ -391,6 +391,10 @@ static JIT_CALLEXT_B_V2_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b_
 static JIT_CALLEXT_NATIVE_DRV_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_callext_native_drv.beam");
 static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_native_a.beam");
+static JIT_NESTED_EXTERNAL_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_nested_external_a.beam");
+static JIT_NESTED_EXTERNAL_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_nested_external_b.beam");
+static JIT_NESTED_EXTERNAL_DRV_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_nested_external_drv.beam");
 // Gate-2 A0 dispatch-slot workload: driver loop -> jit_slot_caller:hot/1
 // (K=4 slot-resolved cross-module calls) -> jit_slot_callee:mix/2 (a real,
 // non-inlinable, non-raw-fixnum leaf entered through its own frame). See each
@@ -2344,6 +2348,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_callext_b_v2" => JIT_CALLEXT_B_V2_BEAM,
         "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,
         "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
+        "jit_nested_external_a" => JIT_NESTED_EXTERNAL_A_BEAM,
+        "jit_nested_external_b" => JIT_NESTED_EXTERNAL_B_BEAM,
+        "jit_nested_external_drv" => JIT_NESTED_EXTERNAL_DRV_BEAM,
         "jit_slot_drv" => JIT_SLOT_DRV_BEAM,
         "jit_slot_caller" => JIT_SLOT_CALLER_BEAM,
         "jit_slot_callee" => JIT_SLOT_CALLEE_BEAM,
@@ -3150,6 +3157,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "init_get_argument_probe",
         "init_started_gate",
         "jit_bitmatch",
+        "jit_nested_external_a",
+        "jit_nested_external_b",
+        "jit_nested_external_drv",
         "jit_small_multiply",
         "json_decode_unicode",
         "json_differential",
