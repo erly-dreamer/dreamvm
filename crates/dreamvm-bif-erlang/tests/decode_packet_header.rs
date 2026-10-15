@@ -8,15 +8,11 @@ use erly_etf::Term;
 
 #[test]
 fn unknown_header_keeps_transformed_and_original_fields_in_both_modes() {
-    for (mode, fields) in [
-        ("httph", r#""X-Mixed-Header","x-miXeD-HeAdEr","v=1""#),
-        (
-            "httph_bin",
-            r#"<<"X-Mixed-Header">>,<<"x-miXeD-HeAdEr">>,<<"v=1">>"#,
-        ),
-    ] {
+    for mode in ["httph", "httph_bin"] {
         let mut harness = Harness::new();
-        harness.load_fixture("fun_call_test").expect("apply wrapper");
+        harness
+            .load_fixture("fun_call_test")
+            .expect("apply wrapper");
         let arguments = Term::List {
             elements: vec![
                 parse_term_notation(mode).expect("packet mode"),
@@ -37,7 +33,26 @@ fn unknown_header_keeps_transformed_and_original_fields_in_both_modes() {
                 arguments,
             ],
         );
-        let expected = format!(r#"{{ok,{{http_header,0,{fields}}},<<"next">>}}"#);
-        result.expect_value(parse_term_notation(&expected).expect("OTP result"));
+        let field = |bytes: &[u8]| {
+            if mode == "httph_bin" {
+                Term::Binary(bytes.to_vec())
+            } else {
+                Term::List {
+                    elements: bytes.iter().copied().map(Term::SmallInteger).collect(),
+                    tail: Box::new(Term::Nil),
+                }
+            }
+        };
+        result.expect_value(Term::Tuple(vec![
+            parse_term_notation("ok").expect("result atom"),
+            Term::Tuple(vec![
+                parse_term_notation("http_header").expect("header atom"),
+                Term::SmallInteger(0),
+                field(b"X-Mixed-Header"),
+                field(b"x-miXeD-HeAdEr"),
+                field(b"v=1"),
+            ]),
+            Term::Binary(b"next".to_vec()),
+        ]));
     }
 }
