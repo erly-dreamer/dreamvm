@@ -10,6 +10,8 @@ description = "Erlang Term Storage tables, match specifications, and ownership l
 default = []
 # Private bounded physical-rank slot traversal; no facade forwarding.
 ordered-slot-rank = []
+# Private bounded exit-only fixation membership probe; no facade forwarding.
+fixation-exit-presence = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }

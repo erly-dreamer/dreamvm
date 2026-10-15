@@ -1703,6 +1703,16 @@ struct ResidentEtsFixationPreparation {
     changed: bool,
     ready: bool,
     transition: Option<crate::selected_store::ResidentEtsHashVersionTransition>,
+    #[cfg(feature = "fixation-exit-presence")]
+    phase: ResidentEtsFixationPreparationPhase,
+}
+
+#[cfg(feature = "fixation-exit-presence")]
+#[derive(Clone, Copy)]
+enum ResidentEtsFixationPreparationPhase {
+    Probe,
+    AdmitCopy,
+    Copy,
 }
 
 fn fixation_store_rejection(
@@ -3396,9 +3406,16 @@ impl ResidentEtsRegistry {
                 .checked_add(usize::from(receipt.fix))
                 .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
             let mut processes = Vec::new();
+            #[cfg(not(feature = "fixation-exit-presence"))]
             processes
                 .try_reserve_exact(capacity)
                 .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+            #[cfg(feature = "fixation-exit-presence")]
+            if !receipt.release_all {
+                processes
+                    .try_reserve_exact(capacity)
+                    .map_err(|_| ResidentEtsFixationRejection::Allocation)?;
+            }
             receipt.prepared = Some(ResidentEtsFixationPreparation {
                 revision,
                 length,
@@ -3409,6 +3426,12 @@ impl ResidentEtsRegistry {
                 changed: false,
                 ready: false,
                 transition: None,
+                #[cfg(feature = "fixation-exit-presence")]
+                phase: if receipt.release_all {
+                    ResidentEtsFixationPreparationPhase::Probe
+                } else {
+                    ResidentEtsFixationPreparationPhase::Copy
+                },
             });
             return Ok(false);
         }
@@ -3418,6 +3441,54 @@ impl ResidentEtsRegistry {
             .expect("fixation preparation was admitted");
         if prepared.ready {
             return Ok(true);
+        }
+        #[cfg(feature = "fixation-exit-presence")]
+        match prepared.phase {
+            ResidentEtsFixationPreparationPhase::Probe => {
+                let metadata = receipt.table.metadata.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if metadata.fixation.revision != prepared.revision {
+                    return Err(ResidentEtsFixationRejection::Stale);
+                }
+                for _ in 0..budget {
+                    if prepared.next == prepared.length {
+                        break;
+                    }
+                    let (pid, _) = metadata.fixation.processes.get(prepared.next)
+                        .ok_or(ResidentEtsFixationRejection::Invariant)?;
+                    prepared.next += 1;
+                    if pid == &receipt.caller {
+                        // A member still uses the complete original copy and
+                        // release protocol; the probe grants no commit authority.
+                        prepared.phase = ResidentEtsFixationPreparationPhase::AdmitCopy;
+                        prepared.next = 0;
+                        return Ok(false);
+                    }
+                }
+                if prepared.next == prepared.length {
+                    // No PID owner or replacement buffer is needed. Commit
+                    // still revalidates the exact table/caller and revision.
+                    prepared.ready = true;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            ResidentEtsFixationPreparationPhase::AdmitCopy => {
+                let capacity = prepared.length.checked_add(usize::from(receipt.fix))
+                    .ok_or(ResidentEtsFixationRejection::SystemLimit)?;
+                // Preserve original capacity-before-copy-revision ordering.
+                // No directory/metadata/publication guard spans this reserve.
+                if prepared.processes.try_reserve_exact(capacity).is_err() {
+                    // The unpublished probe contains only scalars and an empty
+                    // Vec. Original allocation refusal leaves fresh capture for
+                    // retry rather than retaining a stale admitted copy seat.
+                    receipt.prepared = None;
+                    return Err(ResidentEtsFixationRejection::Allocation);
+                }
+                prepared.phase = ResidentEtsFixationPreparationPhase::Copy;
+                return Ok(false);
+            }
+            ResidentEtsFixationPreparationPhase::Copy => {},
         }
         if prepared.next < prepared.length {
             let metadata = receipt
