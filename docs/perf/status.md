@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [child-request cleanup sender](runs/sched-child-request-lazy-sender-2026-10-15.md)
+captures its owners only after the first dequeue. In the recorded comparison,
+empty-drain CPU falls 34.466%/34.101% and cutoff CPU falls 55.976%/55.738%
+for one/four sibling owners. Abandoned-request CPU rises 2.157%/2.021% and
+cycles rise 1.970%/1.871%; that measured cost is accepted for the recurring
+empty path. Accepted/compute CPU and all RSS ranges overlap. No application
+throughput or memory improvement is established.
+
 The selected [ETS match-binding scope](runs/sched-ets-binding-root-scope-2026-10-15.md)
 skips a discarded root census while retaining its lexical owner guards. Match
 workloads use 0.347–0.894% fewer instructions; CPU, cycle and RSS ranges overlap.

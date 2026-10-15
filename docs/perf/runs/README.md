@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Lazy scheduler child-request cleanup sender, 2026-10-15](sched-child-request-lazy-sender-2026-10-15.md)
+
 - [Scheduler host-sender capture qualification, 2026-10-15](sched-host-op-capture-2026-10-15.md)
 
 - [Relationship-trace read qualification, 2026-10-15](sched-relationship-trace-read-2026-10-15.md)

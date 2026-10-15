@@ -30,6 +30,11 @@ heads the child list. Private heap preparation installs `$ancestors` and
 original dictionary and ordinary same-PID apply handoff retain these roots.
 Startup metadata refusal rolls back the private admission.
 
+Child-request drains capture their cleanup sender and shutdown gate only after
+a successful dequeue, then reuse that capture through the batch. The kernel
+retains the original owners throughout; accepted children keep their required
+escaping captures. Cutoff checks, FIFO, admission and requeue are unchanged.
+
 Scheduler-local Rust host attachments use one ordered keyed store. The
 existing VM-local PID coordinate selects an entry without comparing unrelated
 PIDs; full PID, directory generation, attachment generation and phase still
