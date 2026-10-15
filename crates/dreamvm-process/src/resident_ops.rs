@@ -6953,6 +6953,32 @@ fn take_native_mailbox_message_owned_from(
         }
     };
 
+    // Signal folding runs between bounded detach turns. Its removals or a
+    // newly preferred receive lane can invalidate the original coordinate.
+    // Revalidate before doing more work, and retire only the duplicated detach
+    // roots on retry. The inbox payload and trace token remain unconsumed.
+    let session = process.take_resident_native_mailbox_detach(request)?;
+    let current = match &session.candidate {
+        ResidentNativeMailboxCandidate::Any(candidate) => process
+            .inbox
+            .with_resident_fiber_receive_candidate_words(candidate, |_, _| ())
+            .is_ok(),
+        ResidentNativeMailboxCandidate::Refs(candidate, _, _) => process
+            .inbox
+            .with_resident_mailbox_await_candidate_words(candidate, |_, _| ())
+            .is_ok(),
+    };
+    if !current {
+        if matches!(session.candidate, ResidentNativeMailboxCandidate::Refs(..)) {
+            process.clear_selected_native_ref_scan();
+        }
+        drop(session);
+        // Cancellation is a bounded transition. Keep the owner runnable so
+        // the current mailbox front is reconsidered without another arrival.
+        return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 });
+    }
+    process.install_resident_native_mailbox_detach(request, session);
+
     let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
         heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
     });
@@ -12158,6 +12184,144 @@ mod native_mailbox_tests {
         assert!(detached.1.is_none());
         assert!(process.resident_native_mailbox_detach_request().is_none());
         assert!(!process.inbox.has_unscanned_message());
+    }
+
+    #[test]
+    fn selected_native_receive_restarts_after_signal_removal_without_consuming_source() {
+        let (mut process, mut heap, table) = fixture_process();
+        let payload = install_compound(&mut heap, table.term_domain_lease());
+        publish_message(
+            &mut process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        let request = process.resident_native_mailbox_detach_request().unwrap();
+        let peer = table.identity_domain().mint_pid(79, 0).unwrap();
+        process.push_signal(Signal::link(peer));
+        assert!(matches!(
+            process.inbox.next_signal(),
+            Some(Signal::Link { .. })
+        ));
+        let before = process.inbox.native_receive_snapshot_for_test();
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert!(!process.cancel_resident_native_mailbox_detach(request));
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        assert!(take(&mut process, &mut heap, &table).unwrap().is_some());
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    }
+
+    #[test]
+    fn selected_native_receive_restarts_when_priority_publication_changes_front() {
+        let (mut process, mut heap, table) = fixture_process();
+        let payload = install_compound(&mut heap, table.term_domain_lease());
+        publish_message(
+            &mut process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        let priority = dreamvm_term::execution_word_proof().small(71).unwrap();
+        publish_message(
+            &mut process,
+            priority,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            true,
+        );
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        let (first, _) = take(&mut process, &mut heap, &table).unwrap().unwrap();
+        assert_eq!(first.as_portable_small(), Some(71));
+        assert_eq!(process.inbox.resident_root_counts(), (1, 0));
+        assert!(take(&mut process, &mut heap, &table).unwrap().is_some());
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    }
+
+    #[test]
+    fn selected_native_ref_detach_restarts_after_settled_prefix_signal() {
+        let (mut process, mut heap, table) = fixture_process();
+        let watched = table.identity_domain().mint_ref([99, 0, 0]).unwrap();
+        let matched =
+            install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), false);
+        let peer = table.identity_domain().mint_pid(79, 0).unwrap();
+        process.push_signal(Signal::link(peer));
+        publish_message(
+            &mut process,
+            matched,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        let other = dreamvm_term::execution_word_proof().small(73).unwrap();
+        publish_message(
+            &mut process,
+            other,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        assert!(matches!(
+            take_refs_step(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched)
+            ),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        let (index, signal) = process.inbox.take_next_queued_signal().unwrap();
+        assert!(matches!(signal, Signal::Link { .. }));
+        process.inbox.discard_signal_slot(index);
+        let before = process.inbox.native_receive_snapshot_for_test();
+        assert!(matches!(
+            take_refs_step(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched)
+            ),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        let mut reply = None;
+        for _ in 0..128 {
+            match take_refs_step(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+            ) {
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                Ok(Some(value)) => {
+                    reply = Some(value);
+                    break;
+                }
+                other => panic!("the exact reply must survive prefix signal removal: {other:?}"),
+            }
+        }
+        assert!(reply.is_some());
+        let (remaining, _) = take(&mut process, &mut heap, &table).unwrap().unwrap();
+        assert_eq!(remaining.as_portable_small(), Some(73));
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
     }
 
     #[test]

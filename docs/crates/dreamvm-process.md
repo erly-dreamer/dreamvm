@@ -5,6 +5,14 @@ Fiber completion carries the canonical detached `ProcessApplyResult` from
 ownership. The original future is restored before its one result enters the
 existing Fiber delivery state; unread mailbox values remain resident.
 
+Bounded native mailbox detach revalidates its original receive coordinate on
+every resumed turn before doing more detach work. Signal removals and a new
+preferred lane can invalidate that coordinate while the payload remains in the
+inbox. Cancellation retires only the duplicated detach roots and schedules a
+fresh selection, without consuming a message or installing its trace token.
+Settling a non-converting signal advances the same receive generation as an
+ordinary entry removal, including independent reference scans.
+
 A native home parks its original process-dictionary Vec in a lazy cold slot.
 The complete process inventory counts and relocates every key and value while
 Rust runs. An interpreted apply moves the same Vec into the interpreter under

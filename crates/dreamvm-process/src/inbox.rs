@@ -15900,8 +15900,6 @@ impl Inbox {
     /// Panics if the canonical receive generation is exhausted.
     #[doc(hidden)]
     pub fn commit_selected_trace_change_home_slot(&mut self, index: usize) {
-        self.bump_receive_generation()
-            .expect("resident inbox receive generation exhausted");
         self.discard_signal_slot(index);
     }
 
@@ -16255,6 +16253,8 @@ impl Inbox {
     /// value (the take did not adjust it), so this reproduces `remove_entry`'s
     /// condition exactly.
     pub fn discard_signal_slot(&mut self, index: usize) {
+        self.bump_receive_generation()
+            .expect("resident inbox receive generation exhausted");
         if index < self.save_ptr {
             self.save_ptr -= 1;
         }
