@@ -110,12 +110,7 @@ impl Drop for NativeResourceAllocation {
         // and therefore prevents this Drop from starting.
         // The allocation's immutable registration must have a DOWN callback
         // before monitor admission can publish any entry for it.
-        #[cfg(not(test))]
-        let cancel_monitors = self.lease.down_callback().is_some();
-        #[cfg(test)]
-        let cancel_monitors = option_env!("DREAM_NATIVE_DROP_BASELINE").is_some()
-            || self.lease.down_callback().is_some();
-        if cancel_monitors {
+        if self.lease.down_callback().is_some() {
             self.lease
                 .domain()
                 .cancel_allocation_monitors(self.allocation_key());
