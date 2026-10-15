@@ -1604,6 +1604,7 @@ dependencies = [
  "erly-io-lib",
  "erly-symbols",
  "futures-util",
+ "indexmap",
  "nix",
  "num-bigint",
  "rustix",

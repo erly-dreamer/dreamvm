@@ -381,6 +381,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "futures-util",
+ "indexmap",
  "nix",
  "num-bigint",
  "rustix",
