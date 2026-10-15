@@ -172,8 +172,8 @@ fn group_leader_2_waits_for_sibling_target_owner() {
                 .test_with_resident(&q, |process| {
                     assert_eq!(process.group_leader, original);
                     assert!(
-                        process.has_pending_signals(),
-                        "the original request was issued"
+                        process.pending_signal_len() > 0,
+                        "the original request was accepted by target ingress"
                     );
                 })
                 .expect("the undriven target still owns its original state");
