@@ -2427,7 +2427,14 @@ fn expand_beam_module(
         };
 
         let wrapper = if process {
-            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name, &fiber_fn_name, &prepare_fn_name)
+            process_import_wrapper(
+                f,
+                &reg_name,
+                &ok_ty,
+                &blocking_fn_name,
+                &fiber_fn_name,
+                &prepare_fn_name,
+            )
         } else {
             let blocking_arg_decls = arg_decls.clone();
             let fiber_arg_decls = arg_decls.clone();

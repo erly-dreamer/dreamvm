@@ -291,16 +291,14 @@ impl HandleCall<ApplyDiscount> for DiscountRules {
             .expect("live service queues its owned request");
         let prepared = process_rules::discount_in_process_prepare(context)
             .expect("live service prepares its argument-free import");
-        TypedCallReply::<_, Self>::import(prepared,
-            move |_, result, _| {
-                let discount = result.expect("BEAM returns the declared service discount");
-                assert_eq!(discount.caller, service_pid);
-                TypedCallReply::Reply(Discounted {
-                    net: discount.net,
-                    service_fee: discount.service_fee,
-                })
-            },
-        )
+        TypedCallReply::<_, Self>::import(prepared, move |_, result, _| {
+            let discount = result.expect("BEAM returns the declared service discount");
+            assert_eq!(discount.caller, service_pid);
+            TypedCallReply::Reply(Discounted {
+                net: discount.net,
+                service_fee: discount.service_fee,
+            })
+        })
     }
 }
 

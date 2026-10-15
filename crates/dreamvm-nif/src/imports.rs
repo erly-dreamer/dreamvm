@@ -288,7 +288,7 @@ impl Drop for PreparedProcessImport {
 ///
 /// A serialized service consumes this value in its state-aware Apply action.
 /// Preparation retains no borrowed callback context. Dropping an unused call
-/// independently retires its prepared argument roles without executing BEAM.
+/// releases its arguments without executing BEAM.
 pub struct ProcessImport<T> {
     registration: &'static BeamImportRegistration,
     arguments: PreparedProcessImport,
@@ -298,14 +298,26 @@ pub struct ProcessImport<T> {
 impl<T> ProcessImport<T> {
     /// Retain the generated target and its original argument recipe.
     #[doc(hidden)]
-    pub fn new(registration: &'static BeamImportRegistration, arguments: crate::SelectedEncodeRecipeTransfer) -> Self {
-        Self { registration, arguments: PreparedProcessImport::new(arguments), result: std::marker::PhantomData }
+    pub fn new(
+        registration: &'static BeamImportRegistration,
+        arguments: crate::SelectedEncodeRecipeTransfer,
+    ) -> Self {
+        Self {
+            registration,
+            arguments: PreparedProcessImport::new(arguments),
+            result: std::marker::PhantomData,
+        }
     }
 
     /// Transfer the exact original recipe into its existing Apply action.
     #[doc(hidden)]
-    pub fn into_parts(self) -> (&'static BeamImportRegistration, crate::SelectedEncodeRecipeTransfer) {
-        (self.registration,self.arguments.into_recipe())
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'static BeamImportRegistration,
+        crate::SelectedEncodeRecipeTransfer,
+    ) {
+        (self.registration, self.arguments.into_recipe())
     }
 }
 

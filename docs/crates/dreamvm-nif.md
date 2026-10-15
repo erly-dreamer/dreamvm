@@ -38,10 +38,10 @@ to read a process heap outside its destination scope.
   the owned Fragment root. Nested resources cannot enter the source-free
   semantic document.
 - `#[beam_module]` generates isolated blocking, async, and fiber imports.
-  Explicit `#[import(process)]` generates exclusive Async, Thread, Fiber and borrowed
-  service-init wrappers. Generated argument guards seal a proper argument list
+  Explicit `#[import(process)]` generates exclusive Async, Thread, Fiber and
+  borrowed service-init wrappers. Generated argument guards seal a proper argument list
   under the original VM identity and independently retire source fields before
-  returning the future. Generated `_prepare` retains that guarded recipe in a
+  suspension. Generated `_prepare` retains that guarded recipe in a
   typed `ProcessImport<T>` for serialized service actions, without a callback
   borrow. Runtime adapters reuse the existing Prepared apply transfer; NIF owns
   no scheduler endpoint or second resolver.

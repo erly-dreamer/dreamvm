@@ -430,6 +430,22 @@ Native-only apply settles `Unavailable`
 without seating BEAM. Ordinary deferred replies retain their existing
 independent callback-loop behavior.
 
+Generated process imports share the same original-process apply boundary.
+Their preparation-only trait seals borrowed arguments and releases source
+owners before an execution future or service action can retain the recipe.
+A generated `_prepare` returns `ProcessImport<T>` for typed and raw CallReply
+and Action consumers. It retains no callback borrow or second endpoint;
+contexts borrow the original router's optional mailbox. Effect-only contexts
+without that apply endpoint retain their existing effects and report Closed
+from preparation. The existing state-aware continuation decodes the caught
+result after original-home restoration. Unused descriptors independently
+release their argument owners without scheduling BEAM. A preparation incident
+closes effects and selects the original orderly terminal. Driver settlement
+retains the state while independently retiring unpublished replies, actions,
+results and continuations. A closed inbound endpoint waits for the original
+reason slot through the existing lifecycle watch; orderly delivery wakes that
+watch without clearing an earlier untrappable cancellation.
+
 Process-owned typed `call` uses the same apply packet and owner restoration.
 The upper argument source encodes one proper `[Destination, Request, Timeout]`
 list under the receiving VM identity domain; it is not an independently

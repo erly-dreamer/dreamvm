@@ -437,10 +437,18 @@ mod tests {
             }
         }
 
-        fn handle_call(state: Self::State, call: Call, context: &mut Ctx<'_>) -> CallReply<Self::State> {
-            if matches!(&call.request,EtfTerm::Tuple(fields) if fields.first()==Some(&EtfTerm::Atom(atom("import_unavailable")))) {
-                assert!(matches!(process_imports::length_prepare(context,vec![1,2,3]),Err(sdk::imports::ImportError::Unavailable)));
-                return call.reply(EtfTerm::Pid(context.self_pid()),state);
+        fn handle_call(
+            state: Self::State,
+            call: Call,
+            context: &mut Ctx<'_>,
+        ) -> CallReply<Self::State> {
+            if matches!(&call.request,EtfTerm::Tuple(fields) if fields.first()==Some(&EtfTerm::Atom(atom("import_unavailable"))))
+            {
+                assert!(matches!(
+                    process_imports::length_prepare(context, vec![1, 2, 3]),
+                    Err(sdk::imports::ImportError::Unavailable)
+                ));
+                return call.reply(EtfTerm::Pid(context.self_pid()), state);
             }
             let next = state + 1;
             call.reply(
@@ -1067,32 +1075,57 @@ mod tests {
         drop((process, observer));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
-    #[derive(Encode,Decode)]
+    #[derive(Encode, Decode)]
     #[term(tuple)]
     struct ImportUnavailable;
-    impl Request for ImportUnavailable {type Reply=Pid;}
+    impl Request for ImportUnavailable {
+        type Reply = Pid;
+    }
     struct ImportCapabilityService;
     impl TypedGenServer for ImportCapabilityService {
-        type Calls=ImportUnavailable;
-        type Cast=NoMessage;
-        type Info=NoMessage;
+        type Calls = ImportUnavailable;
+        type Cast = NoMessage;
+        type Info = NoMessage;
     }
     impl HandleCall<ImportUnavailable> for ImportCapabilityService {
-        fn handle_call(&mut self,_:ImportUnavailable,context:&mut SvcCtx<'_>) -> TypedCallReply<Pid,Self> {
-            assert!(matches!(process_imports::length_prepare(context,vec![1,2,3]),Err(sdk::imports::ImportError::Unavailable)));
+        fn handle_call(
+            &mut self,
+            _: ImportUnavailable,
+            context: &mut SvcCtx<'_>,
+        ) -> TypedCallReply<Pid, Self> {
+            assert!(matches!(
+                process_imports::length_prepare(context, vec![1, 2, 3]),
+                Err(sdk::imports::ImportError::Unavailable)
+            ));
             TypedCallReply::Reply(context.self_pid().clone())
         }
     }
     #[test]
     fn native_service_import_preparation_refuses_beam_and_preserves_both_callback_homes() {
-        let vm=Vm::start_blocking(config()).unwrap();
-        let typed=vm.node().spawn_service_blocking(ServiceSpec::typed(||ImportCapabilityService)).unwrap();
-        let raw=vm.node().spawn_service_blocking(ServiceSpec::gen_server::<RawHibernatingCounter>(EtfTerm::SmallInteger(0))).unwrap();
+        let vm = Vm::start_blocking(config()).unwrap();
+        let typed = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed(|| ImportCapabilityService))
+            .unwrap();
+        let raw = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<RawHibernatingCounter>(
+                EtfTerm::SmallInteger(0),
+            ))
+            .unwrap();
         for _ in 0..2 {
-            assert_eq!(typed.call_blocking(ImportUnavailable,Duration::from_secs(5)).unwrap(),*typed.pid());
-            assert_eq!(raw.call_blocking(ImportUnavailable,Duration::from_secs(5)).unwrap(),*raw.pid());
+            assert_eq!(
+                typed
+                    .call_blocking(ImportUnavailable, Duration::from_secs(5))
+                    .unwrap(),
+                *typed.pid()
+            );
+            assert_eq!(
+                raw.call_blocking(ImportUnavailable, Duration::from_secs(5))
+                    .unwrap(),
+                *raw.pid()
+            );
         }
-        assert_eq!(vm.stop_blocking(),ShutdownOutcome::Drained);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
-
 }

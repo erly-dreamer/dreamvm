@@ -744,13 +744,14 @@ pub fn beam_process_abs_blocking(context: &mut ThreadCtx) -> Result<i64, ImportE
 }
 
 /// Prepared service calls retain no borrowed callback context or Rc source.
-pub fn prepare_borrowed_service_import(context:&mut SvcCtx<'_>) -> Result<sdk::imports::ProcessImport<i64>,sdk::imports::ImportError> {
-    let value=std::rc::Rc::new(-42_i64);
-    let prepared=beam_process::abs_prepare(context,BorrowedImportValue(&value));
+pub fn prepare_borrowed_service_import(
+    context: &mut SvcCtx<'_>,
+) -> Result<sdk::imports::ProcessImport<i64>, sdk::imports::ImportError> {
+    let value = std::rc::Rc::new(-42_i64);
+    let prepared = beam_process::abs_prepare(context, BorrowedImportValue(&value));
     drop(value);
     prepared
 }
-
 
 /// Await a generated typed import without blocking a Tokio worker.
 pub async fn beam_length(

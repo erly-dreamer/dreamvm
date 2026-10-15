@@ -2084,8 +2084,6 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for Fiber<'_> {
 }
 
 impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
-
-
     fn invoke_process_import(
         &mut self,
         registration: &BeamImportRegistration,
