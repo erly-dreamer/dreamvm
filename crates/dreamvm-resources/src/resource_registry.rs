@@ -181,20 +181,29 @@ impl ResourceOwnerRegistry {
             .insert(identity, hook);
     }
 
-    fn unregister(&self, identity: usize) {
+    fn unregister(&self, identity: usize, lease_owner: LocalPidKey, lease: &Arc<OwnerLease>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(owner) = state.owner_by_hook.remove(&identity) else {
-            return;
-        };
-        let remove_owner = state.by_owner.get_mut(&owner).is_some_and(|hooks| {
-            hooks.remove(&identity);
-            hooks.is_empty()
-        });
-        if remove_owner {
-            state.by_owner.remove(&owner);
+        if let Some(owner) = state.owner_by_hook.remove(&identity) {
+            let remove_owner = state.by_owner.get_mut(&owner).is_some_and(|hooks| {
+                hooks.remove(&identity);
+                hooks.is_empty()
+            });
+            if remove_owner {
+                state.by_owner.remove(&owner);
+            }
+        }
+        // Owner exit may already have removed the hook. Its final registration
+        // still retires the exact lease while this same state guard is held.
+        if Arc::strong_count(lease) == 1
+            && state
+                .leases
+                .get(&lease_owner)
+                .is_some_and(|stored| std::ptr::eq(stored.as_ptr(), Arc::as_ptr(lease)))
+        {
+            state.leases.remove(&lease_owner);
         }
     }
 
@@ -409,8 +418,7 @@ impl OwnerRegistration {
 
     pub(crate) fn unregister(self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry.unregister(self.identity);
-            registry.remove_lease_if_last(self.owner, &self.lease);
+            registry.unregister(self.identity, self.owner, &self.lease);
         }
     }
 
