@@ -10,7 +10,10 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-#[cfg(all(test, feature = "pending-fifo-experiment"))]
+#[cfg(all(
+    any(test, feature = "pending-fifo-bench"),
+    feature = "pending-fifo-experiment"
+))]
 use std::collections::VecDeque as PendingOrder;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -19,7 +22,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
-#[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+#[cfg(not(all(
+    any(test, feature = "pending-fifo-bench"),
+    feature = "pending-fifo-experiment"
+)))]
 use std::vec::Vec as PendingOrder;
 
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
@@ -2977,9 +2983,15 @@ impl PendingResidentIndex {
 
     fn insert_prepared(&mut self, address: ResidentAddress) {
         if self.members.insert(address.slot) {
-            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+            #[cfg(not(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            )))]
             self.order.push(address);
-            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            #[cfg(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            ))]
             self.order.push_back(address);
         }
     }
@@ -2995,20 +3007,32 @@ impl PendingResidentIndex {
             inserted,
             "a withdrawn pending front is absent from membership"
         );
-        #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+        #[cfg(not(all(
+            any(test, feature = "pending-fifo-bench"),
+            feature = "pending-fifo-experiment"
+        )))]
         {
             self.order.push(address);
             self.order.rotate_right(1);
         }
-        #[cfg(all(test, feature = "pending-fifo-experiment"))]
+        #[cfg(all(
+            any(test, feature = "pending-fifo-bench"),
+            feature = "pending-fifo-experiment"
+        ))]
         self.order.push_front(address);
     }
 
     fn remove(&mut self, slot: SlotId) {
         if self.members.remove(&slot) {
-            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+            #[cfg(not(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            )))]
             self.order.retain(|address| address.slot != slot);
-            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            #[cfg(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            ))]
             if self
                 .order
                 .front()
@@ -3636,9 +3660,15 @@ impl ResidentStore {
                 .iter()
                 .position(|item| *item == address)
                 .expect("the selected local pending owner remains indexed");
-            #[cfg(not(all(test, feature = "pending-fifo-experiment")))]
+            #[cfg(not(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            )))]
             pending.order[index..].rotate_left(1);
-            #[cfg(all(test, feature = "pending-fifo-experiment"))]
+            #[cfg(all(
+                any(test, feature = "pending-fifo-bench"),
+                feature = "pending-fifo-experiment"
+            ))]
             {
                 let address = pending
                     .order
@@ -12678,9 +12708,14 @@ impl ResidentBodyOwnerTransfer {
     }
 }
 
-#[cfg(all(test, feature = "beam", target_os = "linux", not(loom)))]
+#[cfg(all(
+    any(test, feature = "pending-fifo-bench"),
+    feature = "beam",
+    target_os = "linux",
+    not(loom)
+))]
 #[path = "resident_store_pending_perf.rs"]
-mod pending_fifo_perf;
+pub(crate) mod pending_fifo_perf;
 
 #[cfg(test)]
 mod tests {

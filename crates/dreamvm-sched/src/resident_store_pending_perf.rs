@@ -234,6 +234,10 @@ fn fifo_contracts() {
 #[test]
 #[ignore = "fixed-work pending FIFO ordinary-release qualification"]
 fn fixed_work() {
+    run_from_env();
+}
+
+pub(crate) fn run_from_env() {
     let work = match std::env::var("DREAM_PENDING_WORK").unwrap().as_str() {
         "deferred" => Work::Deferred,
         "due" => Work::Due,

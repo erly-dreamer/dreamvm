@@ -28,8 +28,17 @@ queue lengths. Capacity checks preserve original retained backing throughout
 each fixed workload. Printed bytes are requested order capacity and header
 size, not allocator usable bytes, peak live allocation or RSS.
 
-Freeze the baseline source and default-release executable first. The private
-candidate must change only the owning test configuration until qualified:
+The unit-build guard and smoke executables retain the existing cfg(test)
+address-validation counter. They qualify ordering and inputs, not production
+Service timing. Decision timing uses the private `pending_fifo` owning-crate
+bench with the normal library: cfg(test) is false and optional observers are
+absent. The bench entry rejects test-configured or observer-enabled libraries. Both sides enable only the
+same direct-crate benchmark entry in addition to default features; the candidate
+also enables its private container selection. No facade forwards either feature.
+Ordinary runtime consumers retain Vec, even with the container feature alone.
+
+Freeze each normal-library baseline and candidate source/executable before
+decision timing. The private candidate selects only tests or this bench:
 use VecDeque storage, preadmitted push_front, front pop on completion with an
 order-preserving arbitrary-removal fallback, and remove(index)/push_back for
 rotation. Keep the separate repeated retry-prefix discovery unchanged so this
@@ -48,6 +57,6 @@ A correct, clearer container with a measured gain is eligible even when the
 gain is small. Unexplained regressions, capacity/refusal or custody failures
 stop promotion. A rejection deletes the candidate and records the exact
 measured shape and reopening condition. A retained change must also qualify
-the production build and affected semantic/failure consumers. No decision or
+the ordinary production selection and affected semantic/failure consumers. No decision or
 speedup is established by this input plan. Documentation effect: maintainer
 measurement only; no public behavior or API change is intended.

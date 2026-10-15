@@ -1,15 +1,10 @@
 {
   "classification": "Frozen prospective inputs; no measured decision or application speedup claim.",
-  "build": "cargo test --release -p dreamvm-sched --lib --no-run --message-format=json",
-  "features": "default beam; test build only; no test-observability; System allocator",
-  "test": "resident_store::pending_fifo_perf::fixed_work",
+  "build": "cargo bench -p dreamvm-sched --bench pending_fifo --features pending-fifo-bench --no-run --message-format=json",
+  "features": "default beam plus private owning-crate bench entry on both sides; candidate adds private container feature; normal library (cfg(test)=false), no test-observability, System allocator",
+  "test": "pending_fifo bench main (normal library); unit guard retained separately",
   "guard_test": "resident_store::pending_fifo_perf::fifo_contracts",
-  "arguments": [
-    "--ignored",
-    "--exact",
-    "resident_store::pending_fifo_perf::fixed_work",
-    "--nocapture"
-  ],
+  "arguments": [],
   "environment_mapping": {
     "work": "DREAM_PENDING_WORK",
     "population_per_owner": "DREAM_PENDING_POPULATION",
@@ -368,5 +363,13 @@
       "prefix": 64,
       "cpus": "2"
     }
-  ]
+  ],
+  "unit_build": "cargo test --release -p dreamvm-sched --lib --no-run --message-format=json",
+  "unit_arguments": [
+    "--ignored",
+    "--exact",
+    "resident_store::pending_fifo_perf::fixed_work",
+    "--nocapture"
+  ],
+  "candidate_features": "pending-fifo-bench,pending-fifo-experiment"
 }
