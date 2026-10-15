@@ -95,7 +95,8 @@ message remains unread in the same mailbox.
 `link(Port, [priority])` makes that Port's trapped EXIT a priority message in
 this caller. The Port's ordinary link graph is unchanged by the option. A
 later `link(Port)`, `link(Port, [])` or `unlink(Port)` clears this priority
-reception option. Receiving the linked exit also retires its live owner.
+reception option. A linked exit clears this option even while its message
+remains unread.
 
 `memory` covers VM-managed storage such as the mailbox. A native process
 holding a large `Vec` looks small here, so instrument the Rust side for
