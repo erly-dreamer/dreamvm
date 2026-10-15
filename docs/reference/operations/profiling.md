@@ -177,6 +177,10 @@ process. This is the VM behavior used by `dbg`, `recon_trace`, and `redbug`.
 The `dbg` path is checked by a dedicated tracer probe and the scheduler's trace
 differential tests.
 
+With `running`, intermediate scheduling episodes appear as `out,in` pairs.
+Normal return and uncaught exceptions leave a final `in` event without a
+trailing `out`. The separate `exiting` flag selects exit-scheduling events.
+
 Use session process selectors to configure processes across scheduler homes:
 
 ```erlang

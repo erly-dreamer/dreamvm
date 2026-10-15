@@ -783,8 +783,8 @@ suffix_wrapper_worker(Parent) ->
     receive stop -> ok end.
 
 
-%% Trace an already waiting worker so its complete final scheduling episode
-%% has one real entry and no yield-dependent setup events. Monitor completion
+%% Trace an already waiting worker so setup precedes its observed scheduling
+%% stream. Monitor completion
 %% and trace_delivered fence the original tracer mailbox before inspection.
 running_termination() ->
     lists:foreach(fun(Mode) ->
@@ -804,10 +804,23 @@ running_termination() ->
         Ref = erlang:trace_delivered(Worker),
         receive {trace_delivered, Worker, Ref} -> ok end,
         {messages, Messages} = erlang:process_info(Tracer, messages),
-        [{trace, Worker, in, {?MODULE, running_termination_worker, 2}}] = Messages,
+        running_termination_events(Worker, Messages),
         Tracer ! stop
     end, [normal, uncaught]),
     selected_running_termination_order.
+
+%% Intermediate real scheduling episodes need not have the same count on
+%% both VMs. Every complete tuple must still alternate IN,(OUT,IN)*, leaving
+%% the terminal IN unmatched. No event or MFA is filtered from this check.
+running_termination_events(Worker, Messages) ->
+    In = {trace, Worker, in, {?MODULE, running_termination_worker, 2}},
+    Out = {trace, Worker, out, {?MODULE, running_termination_worker, 2}},
+    [In | Rest] = Messages,
+    running_termination_pairs(Rest, In, Out).
+
+running_termination_pairs([], _In, _Out) -> ok;
+running_termination_pairs([Out, In | Rest], In, Out) ->
+    running_termination_pairs(Rest, In, Out).
 
 running_termination_waiting(Worker) ->
     case erlang:process_info(Worker, status) of

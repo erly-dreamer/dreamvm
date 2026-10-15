@@ -187,8 +187,11 @@ of those are required before any of these four cases can pass.
    `running` flag. That tripped the helper's pairing check before the yield
    count could be reached, and it MASKED the other two: the drain aborts at
    the unpaired event, so DREAM reported 0 pairs whether or not the BIF
-   yielded. `dream_sched_running_trace_diff` now pins the schedule-out and
-   exit-flag contract end to end against the pinned OTP.
+   yielded. The selected call-trace oracle's
+   `running_trace_ends_at_normal_and_uncaught_worker_termination` control
+   validates the complete original-PID scheduling stream through normal
+   return and an uncaught error against pinned OTP. The original maps suite
+   cases have not been rerun.
 
 2. OPEN. The maps BIFs do not yield at all. Over a 1M-element input OTP emits
    245 `{maps,from_list,1}` out/in pairs, 247 `{maps,from_keys,2}`, and 16
