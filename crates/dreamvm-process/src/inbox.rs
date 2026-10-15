@@ -441,29 +441,23 @@ impl ResidentSeqTraceMetadata {
         &self,
         owner: dreamvm_term::Pid,
     ) -> (i64, i64, dreamvm_term::Pid, i64) {
-        Self::snapshot_parts(self, owner)
-    }
-
-    fn snapshot_parts(
-        metadata: &Self,
-        owner: dreamvm_term::Pid,
-    ) -> (i64, i64, dreamvm_term::Pid, i64) {
-        Self::snapshot_from_metadata(metadata).into_wire_parts(owner)
-    }
-
-    fn snapshot_from_metadata(metadata: &Self) -> Self {
-        Self {
-            generation: metadata.generation.clone(),
-            serial_prev: metadata.serial_prev,
-            serial_curr: metadata.serial_curr,
-            send: metadata.send,
-            recv: metadata.recv,
-            print: metadata.print,
-            timestamp: metadata.timestamp,
-            monotonic_timestamp: metadata.monotonic_timestamp,
-            strict_monotonic_timestamp: metadata.strict_monotonic_timestamp,
-            sender: metadata.sender.clone(),
-        }
+        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
+            | (if self.strict_monotonic_timestamp {
+                0x10
+            } else {
+                0
+            })
+            | (if self.monotonic_timestamp { 0x20 } else { 0 });
+        let flags = (if self.send { 0x01 } else { 0 })
+            | (if self.recv { 0x02 } else { 0 })
+            | (if self.print { 0x04 } else { 0 })
+            | ts_bits;
+        (
+            flags,
+            self.serial_curr,
+            self.sender.clone().unwrap_or(owner),
+            self.serial_prev,
+        )
     }
 }
 

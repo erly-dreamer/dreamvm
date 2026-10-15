@@ -4918,7 +4918,7 @@ impl PreparedResidentSeqTraceSend {
     /// Retain the exact reset stamp through final trace-event publication.
     #[doc(hidden)]
     pub fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
-        self.token.fanout_parts().1.generation_stamp()
+        self.token.metadata.generation_stamp()
     }
 }
 
@@ -5813,7 +5813,7 @@ impl Process {
         let clock = prior_clock.wrapping_add(1);
         let prepared = token.prepared_for_send(sender, clock, lastcnt);
         let output = use_token(Some(&prepared))?;
-        self.rare_mut().seq_trace_counter_generation = prepared.fanout_parts().1.generation_stamp();
+        self.rare_mut().seq_trace_counter_generation = prepared.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = clock;
         self.flags.seq_trace_token = Some(prepared);
         Ok(output)
@@ -5950,7 +5950,7 @@ impl Process {
         }
 
         self.rare_mut().seq_trace_counter_generation =
-            prepared.token.fanout_parts().1.generation_stamp();
+            prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6824,7 +6824,7 @@ impl Process {
         }
 
         self.rare_mut().seq_trace_counter_generation =
-            prepared.token.fanout_parts().1.generation_stamp();
+            prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
