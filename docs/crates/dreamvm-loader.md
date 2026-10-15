@@ -136,6 +136,14 @@ fixed-size operands whose product is not representable.
 DREAM follows OTP in rejecting a module that has only the obsolete Latin-1
 `Atom` table. Modern modules use `AtU8`.
 
+Full executable admission also checks each `put_record` with a direct local
+atom identity and nil source against these decoded definitions. A missing
+name, absent chunk or empty chunk returns `MissingLocalRecordDefinition`
+before a replacement module is published. This follows OTP's
+`generators.tab::create_local_record` transformation. External or dynamic
+creation and updates retain their runtime validation. Structural module-digest
+queries do not inspect these instruction references.
+
 The native-record decoder accepts version 0 of the OTP 29 `Recs` format. It
 checks the definition opcode, operand shapes, table indices, boolean export
 marker, declared record and field counts, and end of input. Counts are bounded

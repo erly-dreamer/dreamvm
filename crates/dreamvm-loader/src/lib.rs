@@ -43,6 +43,8 @@
 //! incompatible versions use the executable any-type fallback. References to
 //! required table entries remain checked. Compile metadata is preserved as its
 //! raw decoded term, independently of executable source locations.
+//! Static local record creation requires its named `Recs` definition at load
+//! time. Dynamic or external creation retains runtime record validation.
 //!
 //! # Main entry points
 //!
@@ -361,6 +363,13 @@ pub enum LoaderError {
     /// The native-record `"Recs"` chunk (OTP 29 typed records) was malformed.
     #[error("native-record chunk error: {0}")]
     RecordChunk(#[from] RecordChunkError),
+
+    /// Static local record creation names a definition absent from `Recs`.
+    #[error("missing local native-record definition: {name}")]
+    MissingLocalRecordDefinition {
+        /// The local record name referenced by executable code.
+        name: Atom,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +573,25 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         None => Vec::new(),
     };
 
+    // OTP's create_local_record transformation resolves only direct local
+    // atom creation (nil source) during loading. Dynamic/external creation
+    // and record updates keep their ordinary runtime validation.
+    for instruction in functions.iter().flat_map(|function| &function.instructions) {
+        if instruction.op.name != "put_record" {
+            continue;
+        }
+        let (
+            Some(erly_beam_disasm::Operand::Atom(Some(name))),
+            Some(erly_beam_disasm::Operand::Atom(None)),
+        ) = (instruction.args.get(1), instruction.args.get(2))
+        else {
+            continue;
+        };
+        if !records.iter().any(|record| record.name == *name) {
+            return Err(LoaderError::MissingLocalRecordDefinition { name: name.clone() });
+        }
+    }
+
     // Compute the raw identity only after every fallible decode above has
     // succeeded. Hash the caller's complete accepted slice, including the IFF
     // header and padding, rather than a selected chunk set; artifact identity
@@ -640,6 +668,23 @@ mod tests {
     // -----------------------------------------------------------------------
     // Real-fixture tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn missing_local_record_definition_is_rejected_before_module_construction() {
+        let original = ParsedBeam::parse(dreamvm_test_fixtures::fixture_bytes("native_records"))
+            .expect("real compiler record fixture");
+        let mut chunks = original.to_chunks();
+        chunks.retain(|chunk| &chunk.id != b"Recs");
+        let bytes = erly_beam_format::encode_chunks(&chunks).expect("remove only Recs");
+        assert!(matches!(
+            parse_beam(&bytes),
+            Err(LoaderError::MissingLocalRecordDefinition { name }) if name.as_str() == "point"
+        ));
+        assert!(
+            beamfile_module_md5(&bytes).is_ok(),
+            "structural query does not admit instructions"
+        );
+    }
 
     #[test]
     fn factorial_module_name_is_factorial() {
