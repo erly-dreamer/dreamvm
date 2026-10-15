@@ -723,3 +723,82 @@ fn module_digest_query_matches_otp_structural_validation() {
         );
     }
 }
+
+#[test]
+fn local_native_record_creation_requires_its_definition_before_loading() {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+    let scratch = tempfile::tempdir().expect("on-disk record loader scratch");
+    let original = dreamvm_test_fixtures::fixture_bytes("native_records");
+    let module = dreamvm_loader::parse_beam(original).expect("valid record definitions");
+    let first_name = &module.records[0].name;
+    let atom_operand = |name: &erly_symbols::Atom| {
+        let index = module.atoms.iter().position(|atom| atom == name).unwrap() + 1;
+        assert!(index < 2048);
+        if index < 16 {
+            vec![((index as u8) << 4) | 2]
+        } else {
+            vec![(((index >> 8) as u8) << 5) | 10, index as u8]
+        }
+    };
+    let old_name = atom_operand(first_name);
+    let new_name = atom_operand(&module.name);
+    let chunks = fixture_chunks(original);
+    std::fs::write(scratch.path().join("original.beam"), original).unwrap();
+    for name in ["missing", "empty", "unrelated"] {
+        let mut changed = chunks.clone();
+        if name == "missing" {
+            changed.retain(|(id, _)| id != b"Recs");
+        } else {
+            let data = &mut changed.iter_mut().find(|(id, _)| id == b"Recs").unwrap().1;
+            if name == "empty" {
+                data.clear();
+            } else {
+                // The real Recs payload starts with its header and call_last
+                // opcode. Replace only the first definition's name operand.
+                assert_eq!(data[12], 5);
+                assert!(data[13..].starts_with(&old_name));
+                data.splice(13..13 + old_name.len(), new_name.iter().copied());
+            }
+        }
+        std::fs::write(
+            scratch.path().join(format!("{name}.beam")),
+            fixture_form(&changed),
+        )
+        .unwrap();
+    }
+    let eval = r#"
+        {ok,Good}=file:read_file("original.beam"),
+        {module,native_records}=code:load_binary(native_records,"original.beam",Good),
+        {3,4}=native_records:mk_get(3,4), Old=native_records:module_info(md5),
+        lists:foreach(fun(Name) ->
+            {ok,Bad}=file:read_file(Name++".beam"),
+            true=is_binary(code:module_md5(Bad)),
+            {error,badfile}=code:load_binary(native_records,Name++".beam",Bad),
+            {3,4}=native_records:mk_get(3,4), Old=native_records:module_info(md5)
+        end,["missing","empty","unrelated"]),
+        io:format("RECS|refused_preserves_module~n"),halt().
+    "#;
+    let paths = [scratch.path().to_path_buf(), scratch.path().to_path_buf()];
+    for (binary, dream) in [
+        (otp.executable("erl").expect("pinned erl"), false),
+        (PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")), true),
+    ] {
+        let output = run(
+            &binary,
+            dream,
+            otp.root(),
+            scratch.path(),
+            scratch.path(),
+            &paths,
+            eval,
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line == "RECS|refused_preserves_module"),
+            "{output}"
+        );
+    }
+}
