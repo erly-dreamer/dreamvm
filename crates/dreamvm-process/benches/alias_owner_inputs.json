@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "workload": "alias_owner",
+  "total": 8192,
+  "reduced_total": 8,
+  "retained_owners": 1,
+  "rows": [
+    {"label":"halt-empty-1","work":"halt","retained":0,"prefill":0,"target_aliases":0,"owners":1},
+    {"label":"halt-empty-4","work":"halt","retained":0,"prefill":0,"target_aliases":0,"owners":4},
+    {"label":"halt-one-1","work":"halt","retained":1,"prefill":1,"target_aliases":0,"owners":1},
+    {"label":"halt-one-4","work":"halt","retained":1,"prefill":1,"target_aliases":0,"owners":4},
+    {"label":"halt-4096-1","work":"halt","retained":4096,"prefill":4096,"target_aliases":0,"owners":1},
+    {"label":"halt-4096-4","work":"halt","retained":4096,"prefill":4096,"target_aliases":0,"owners":4},
+    {"label":"halt-65536-1","work":"halt","retained":65536,"prefill":65536,"target_aliases":0,"owners":1},
+    {"label":"halt-65536-4","work":"halt","retained":65536,"prefill":65536,"target_aliases":0,"owners":4},
+    {"label":"halt-owned-one-1","work":"halt","retained":4096,"prefill":4096,"target_aliases":1,"owners":1},
+    {"label":"halt-owned-one-4","work":"halt","retained":4096,"prefill":4096,"target_aliases":1,"owners":4},
+    {"label":"halt-owned-64-1","work":"halt","retained":4096,"prefill":4096,"target_aliases":64,"owners":1},
+    {"label":"halt-owned-64-4","work":"halt","retained":4096,"prefill":4096,"target_aliases":64,"owners":4},
+    {"label":"halt-sparse-1","work":"halt","retained":4096,"prefill":65536,"target_aliases":0,"owners":1},
+    {"label":"halt-sparse-4","work":"halt","retained":4096,"prefill":65536,"target_aliases":0,"owners":4},
+    {"label":"reply-churn-1","work":"reply","retained":4096,"prefill":4096,"target_aliases":1,"owners":1},
+    {"label":"reply-churn-4","work":"reply","retained":4096,"prefill":4096,"target_aliases":1,"owners":4}
+  ]
+}

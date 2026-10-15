@@ -51,6 +51,7 @@ inventory = { workspace = true }
 loom = { workspace = true }
 
 [dev-dependencies]
+core_affinity = "0.8.3"
 serde = { workspace = true }
 toml = { workspace = true }
 criterion = { workspace = true }
@@ -67,6 +68,10 @@ harness = false
 
 [[bench]]
 name = "live_set_contains"
+harness = false
+
+[[bench]]
+name = "alias_owner"
 harness = false
 
 # The process layer forbids unsafe code in every composition.

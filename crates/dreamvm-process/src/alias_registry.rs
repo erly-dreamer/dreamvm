@@ -881,10 +881,10 @@ impl AliasRegistry {
     }
 
     /// Drop every *process* alias owned by `owner` (process-exit / halt cleanup).
-    /// Mirrors the per-table `alias_table.retain(|_, o| o != pid)` sweep, and
-    /// clears the priority-alias flag for every alias it drops. Channel aliases
-    /// have no owning process, so an exit never sweeps them (they unregister on
-    /// reply or when the off-VM caller drops).
+    /// Retires both live aliases and unpublished process reservations, including
+    /// their priority and first-reply options. Channel aliases have no owning
+    /// process, so this cleanup leaves them intact (they unregister on reply,
+    /// monitored target exit, or when the off-VM caller drops).
     pub fn remove_owned_by(&mut self, owner: &Pid) {
         #[cfg(feature = "process-owner-alias-index")]
         {
