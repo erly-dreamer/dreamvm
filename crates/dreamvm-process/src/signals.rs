@@ -242,7 +242,7 @@ impl SignalDispatch {
             return;
         }
         // Idempotent insertion.
-        a.rare_mut().links.insert(b_pid.clone());
+        a.rare_mut().links.insert(b_pid);
         b.rare_mut().links.insert(a_pid);
     }
 

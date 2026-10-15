@@ -7167,7 +7167,7 @@ impl Process {
             };
             let process = Self {
                 pid,
-                identity_domain: identity_domain.clone(),
+                identity_domain,
                 parent: None,
                 scheduler_binding: opts.scheduler_binding,
 
@@ -7367,11 +7367,11 @@ impl Process {
     ///
     /// Panics if allocating the cold process state fails.
     pub fn rare_mut(&mut self) -> &mut ProcessRareState {
-        let identity_domain = self.identity_domain.clone();
+        let identity_domain = &self.identity_domain;
 
         {
             self.rare.get_or_insert_with(|| {
-                ProcessRareStateBox::try_new(identity_domain)
+                ProcessRareStateBox::try_new(identity_domain.clone())
                     .unwrap_or_else(|_| panic!("selected cold process state allocation failed"))
             })
         }

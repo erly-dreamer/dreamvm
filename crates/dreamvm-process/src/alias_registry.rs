@@ -532,8 +532,10 @@ impl AliasRegistry {
 
     /// Whether `alias` is a live priority alias (created with `[priority]`).
     pub fn is_priority(&self, alias: &Ref) -> bool {
-        self.alias_key(alias)
-            .is_some_and(|key| self.get(alias).is_some() && self.priority_aliases.contains(&key))
+        self.alias_key(alias).is_some_and(|key| {
+            matches!(self.alias_to_target.get(&key), Some((_, AliasTarget::Pid(_))))
+                && self.priority_aliases.contains(&key)
+        })
     }
 
     /// Resolve an alias ref to its owner pid, if it is a live *process* alias.
@@ -560,7 +562,9 @@ impl AliasRegistry {
         let Some(key) = self.alias_key(alias) else {
             return;
         };
-        if self.reply_aliases.contains(&key) && self.get(alias).as_ref() == Some(owner) {
+        if self.reply_aliases.contains(&key)
+            && matches!(self.alias_to_target.get(&key), Some((_, AliasTarget::Pid(pid))) if pid == owner)
+        {
             self.remove(alias);
         }
     }
