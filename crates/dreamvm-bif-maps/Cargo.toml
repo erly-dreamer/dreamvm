@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Resident Erlang map BIF admissions for DREAM"
 
+[features]
+# Private discarded-order comparator; no facade forwarding.
+unordered-map-representation-snapshot = []
+
 [dependencies]
 erly-symbols = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
