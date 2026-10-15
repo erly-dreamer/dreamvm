@@ -1283,6 +1283,15 @@ fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
         badarg = Badarg(fun() -> nodes(known, []) end),
         KnownBefore = lists:sort(nodes(known)),
         ok = net_kernel:stop(),
+        %% Stop may acknowledge before the old distribution incarnation has
+        %% physically retired. Observe the dormant state, not a time delay.
+        AwaitStopped = fun Await() ->
+            case {{node(), is_alive(), nodes(connected)}} of
+                {{'nonode@nohost', false, []}} -> ok;
+                _ -> erlang:yield(), Await()
+            end
+        end,
+        AwaitStopped(),
         Snapshot(stopped),
         halt().
         "#
