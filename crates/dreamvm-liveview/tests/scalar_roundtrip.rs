@@ -130,6 +130,23 @@ mod changed_view {
     ) -> (Vec<(String, String)>, HashMap<Atom, i64>, Vec<u64>);
 }
 
+#[beam_module("dreamvm_liveview")]
+mod optional_view {
+    #[import]
+    pub(super) fn render_dynamics(
+        key: String,
+        assigns: TrackedCounter<HashMap<Atom, bool>>,
+        track: bool,
+    ) -> Vec<Option<String>>;
+    #[import]
+    pub(super) fn handle_event(
+        key: String,
+        name: String,
+        payload: HashMap<String, i64>,
+        assigns: Counter,
+    ) -> (Option<Vec<(String, String)>>, HashMap<Atom, i64>, Vec<u64>);
+}
+
 #[test]
 fn tracked_render_and_event_outcome_use_elixir_nil() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("minimal VM");
@@ -206,6 +223,30 @@ fn tracked_render_and_event_outcome_use_elixir_nil() {
     )
     .expect("a present empty reply remains an empty list of pairs");
     assert!(reply.is_empty() && updates.is_empty() && pushes.is_empty());
+    let dynamics = optional_view::render_dynamics_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        TrackedCounter {
+            count: 7,
+            changes: HashMap::new(),
+        },
+        true,
+        deadline,
+    )
+    .expect("typed optional dynamics follow the exact atom wire contract");
+    assert_eq!(dynamics, vec![None]);
+    for (name, expected) in [("noop", None), ("empty_reply", Some(Vec::new()))] {
+        let (reply, _, _) = optional_view::handle_event_blocking(
+            vm.node(),
+            "scalar_range".into(),
+            name.into(),
+            HashMap::new(),
+            Counter { count: 7 },
+            deadline,
+        )
+        .expect("typed optional replies preserve absence versus a present empty reply");
+        assert_eq!(reply, expected);
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
