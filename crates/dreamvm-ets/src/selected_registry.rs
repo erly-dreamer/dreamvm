@@ -5226,6 +5226,45 @@ mod tests {
     }
 
     #[test]
+    fn ordered_slots_preserve_terminal_coordinates_and_multiobject_lower_versions() {
+        use dreamvm_term::ResidentEtsHashSlotStep as Step;
+        for copies in [1, 2] {
+            let vm = VmIdentityDomain::new();
+            let owner = vm.mint_pid(1, 0).unwrap();
+            let registry = ResidentEtsRegistry::new(vm);
+            let table = create_table(&registry, atom("slot_rank_lower_source"), owner,
+                ResidentEtsCreateOptions { table_type: TableType::OrderedSet, ..Default::default() }).unwrap();
+            assert!(matches!(table.begin_slot(0), Ok(None)), "empty terminal remains exact");
+            let ordered = table.ordered().unwrap();
+            let objects = (0..copies).map(|index| OwnedTerm::portable_small(10 + index as i64).unwrap()).collect();
+            let mutation = ordered.snapshot().query()
+                .prepare_put(OwnedTerm::portable_small(1).unwrap(), objects)
+                .unwrap_or_else(|_| panic!("nonempty lower object vector prepares"));
+            ordered.commit(mutation).unwrap_or_else(|_| panic!("lower version publishes"));
+            assert_eq!(ordered.snapshot().key_count(), 1);
+            assert_eq!(ordered.snapshot().object_count(), copies);
+            for slot in 0..copies {
+                let mut cursor = table.begin_slot(slot).unwrap().unwrap();
+                #[cfg(feature = "ordered-slot-rank")]
+                assert_eq!(matches!(&cursor, ResidentEtsSlotCursor::OrderedRank(_)), copies == 1);
+                assert!(matches!(cursor.advance(0), Ok(Step::Pending { work: 0 })));
+                let mut object = None;
+                for _ in 0..4 {
+                    match cursor.advance(1).unwrap_or_else(|_| panic!("unchanged lower slot advances")) {
+                        Step::Pending { work: 1 } => {}
+                        Step::Object { object: found, work: 1 } => { object = Some(found); break; }
+                        _ => panic!("exact lower slot object"),
+                    }
+                }
+                assert_eq!(object.unwrap().as_portable_small(), Some(10 + slot as i64));
+                assert!(matches!(cursor.advance(0), Ok(Step::End { work: 0 })));
+            }
+            assert!(matches!(table.begin_slot(copies), Ok(None)));
+            assert!(matches!(table.begin_slot(copies + 1), Err(ResidentEtsRawKeyRejection::Projection)));
+        }
+    }
+
+    #[test]
     fn ordered_table_type_selects_the_arithmetic_route_owner() {
         let vm = VmIdentityDomain::new();
         let owner = vm.mint_pid(1, 0).unwrap();

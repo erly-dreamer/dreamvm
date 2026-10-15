@@ -70,6 +70,16 @@ coordinates raise `badarg`. Deleted fixed anchors consume traversal work but
 never become returned objects. The complete object list uses the ordinary
 recoverable import and postlease source retirement, without a newer lookup.
 
+The private direct `ordered-slot-rank` experiment uses existing immutable AVL
+subtree key counts to choose singleton ordered slots. One charged advancement
+examines a node and follows at most one physical edge; zero budget performs
+no seek work. The original traversal allocation, path-seat borrowing and
+postlease source retention remain unchanged. Both insertion and replacement
+reject empty per-key object arrays, so equal object and key totals prove the
+singleton case. Lower multiobject versions retain the original linear slot
+cursor. The feature is default off and establishes no performance result;
+ordinary library and real interpreter-consumer qualification remain required.
+
 `next_lookup/2` and `prev_lookup/2` retain one immutable navigation version
 through key comparison and object traversal. Their canonical stored key and
 complete object list come from the same bucket or ordered node. Hash tables

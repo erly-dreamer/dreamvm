@@ -2091,6 +2091,179 @@ mod tests {
         drop(retired);
     }
 
+    #[cfg(feature = "ordered-slot-rank")]
+    fn rank_fixture() -> ResidentEtsOrderedTable {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(71), domain.clone());
+        let mut version = ResidentEtsOrderedStoreVersion::new(domain);
+        for (key, path) in [
+            (4, vec![]),
+            (2, vec![Ordering::Less]),
+            (6, vec![Ordering::Greater]),
+            (1, vec![Ordering::Less, Ordering::Less]),
+            (3, vec![Ordering::Less, Ordering::Greater]),
+            (5, vec![Ordering::Greater, Ordering::Less]),
+            (7, vec![Ordering::Greater, Ordering::Greater]),
+        ] {
+            version = insert(&version, &path, key, key * 10);
+        }
+        table.publication.write().unwrap().version = version;
+        table
+    }
+
+    #[test]
+    fn ordered_routes_refuse_empty_object_arrays_without_changing_source() {
+        let source = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let ResidentEtsOrderedQueryStep::Missing(route) = source.query() else { panic!("empty source") };
+        let Err(failure) = route.prepare_insert(small(1), Vec::new()) else { panic!("empty insertion refuses") };
+        assert_eq!(failure.rejection, ResidentEtsOrderedRejection::Invariant);
+        assert!(failure.objects.is_empty());
+        assert_eq!(source.key_count(), 0);
+        let one = insert(&source, &[], 1, 10);
+        let ResidentEtsOrderedQueryStep::Next(route) = one.query() else { panic!("one live node") };
+        let selected = route.advance(Ordering::Equal).unwrap_or_else(|_| panic!("one selected node"));
+        let ResidentEtsOrderedQueryStep::Selected(route) = selected else { panic!("exact row") };
+        let Err(failure) = route.prepare_replace(small(1), Vec::new()) else { panic!("empty replacement refuses") };
+        assert_eq!(failure.rejection, ResidentEtsOrderedRejection::Invariant);
+        assert!(failure.objects.is_empty());
+        assert_eq!((one.key_count(), one.object_count()), (1, 1));
+        assert_eq!(one.root.as_ref().unwrap().objects[0].as_portable_small(), Some(10));
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    fn finish_rank(cursor: &mut ResidentEtsOrderedSlotCursor, budget: usize) -> (OwnedTerm, usize) {
+        use dreamvm_term::ResidentEtsHashSlotStep as Step;
+        assert!(budget > 0);
+        let mut charged = 0;
+        for _ in 0..16 {
+            match cursor.advance(budget).unwrap_or_else(|_| panic!("valid rank advances")) {
+                Step::Pending { work } => {
+                    assert_eq!(work, budget);
+                    charged += work;
+                }
+                Step::Object { object, work } => {
+                    assert!((1..=budget).contains(&work));
+                    return (object, charged + work);
+                }
+                _ => panic!("the exact rank emits one original object"),
+            }
+        }
+        panic!("seven-node rank fixture has bounded depth")
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    #[test]
+    fn rank_slot_charges_edges_preserves_exact_root_and_exhausts_without_work() {
+        use dreamvm_term::ResidentEtsHashSlotStep as Step;
+        for budget in [1, 2, 64] {
+            let table = rank_fixture();
+            let source = table.snapshot();
+            for rank in 0..7 {
+                let mut cursor = source.begin_slot_rank(rank).unwrap();
+                assert!(Arc::ptr_eq(cursor.traversal.root.as_ref().unwrap(), source.version.root.as_ref().unwrap()));
+                assert!(matches!(cursor.advance(0), Ok(Step::Pending { work: 0 })));
+                assert_eq!(cursor.traversal.nodes.len(), 1);
+                let independent = source.traversal(true).unwrap();
+                assert!(independent.seat.is_none(), "concurrent borrower gets no static seat");
+                drop(independent);
+                let (object, work) = finish_rank(&mut cursor, budget);
+                assert_eq!(object.as_portable_small(), Some((rank as i64 + 1) * 10));
+                assert_eq!(work, cursor.traversal.nodes.len(), "one charge for each inspected physical node");
+                assert!(matches!(cursor.advance(0), Ok(Step::End { work: 0 })));
+                assert!(matches!(cursor.advance(64), Ok(Step::End { work: 0 })));
+            }
+        }
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    #[test]
+    fn partial_rank_path_remains_a_valid_read_and_neighbor_cache() {
+        let table = rank_fixture();
+        let source = table.snapshot();
+        let mut cursor = source.begin_slot_rank(0).unwrap();
+        assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
+        assert_eq!(cursor.traversal.nodes.last().unwrap().key.as_portable_small(), Some(2));
+        drop(cursor);
+        let query = source.read_query().unwrap();
+        let ResidentEtsOrderedTableQueryStep::Next { route, .. } = &query else { panic!("cached read candidate") };
+        assert_eq!(route.candidate().unwrap().key.as_portable_small(), Some(2));
+        let selected = query.advance(Ordering::Equal).unwrap_or_else(|_| panic!("exact cached row"));
+        assert_eq!(selected.objects().unwrap().next().unwrap().as_portable_small(), Some(20));
+        drop(selected);
+        let mut neighbor = source.neighbor(false).unwrap();
+        for _ in 0..16 {
+            if neighbor.ready() { break; }
+            let candidate = neighbor.candidate().unwrap().as_portable_small().unwrap();
+            neighbor.advance(2i64.cmp(&candidate));
+        }
+        assert!(neighbor.ready());
+        assert_eq!(neighbor.candidate().unwrap().as_portable_small(), Some(3));
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    #[test]
+    fn rank_borrow_survives_preserved_update_and_rebinds_after_partial_seek() {
+        for initial_steps in [0, 1] {
+            let table = rank_fixture();
+            let source = table.snapshot();
+            let mut cursor = source.begin_slot_rank(1).unwrap();
+            if initial_steps != 0 {
+                assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
+            }
+            let step = table.snapshot().query().advance(Ordering::Less)
+                .unwrap_or_else(|_| panic!("left row query"));
+            let step = step.advance(Ordering::Equal).unwrap_or_else(|_| panic!("left row selected"));
+            let mut mutation = step.prepare_put(small(2), vec![small(21)])
+                .unwrap_or_else(|_| panic!("same-sized update prepares"));
+            mutation.qualify_update_without_resize();
+            let (_, retired) = table.commit_retaining_version(mutation)
+                .unwrap_or_else(|_| panic!("preserving update publishes"));
+            let (object, _) = finish_rank(&mut cursor, 1);
+            assert_eq!(object.as_portable_small(), Some(20), "accepted cursor keeps original row");
+            drop(cursor);
+            let current = table.snapshot().traversal(true).unwrap();
+            assert_eq!(current.nodes.last().unwrap().objects[0].as_portable_small(), Some(21));
+            assert!(Arc::ptr_eq(current.nodes.first().unwrap(), current.root.as_ref().unwrap()));
+            drop(current);
+            drop(retired);
+        }
+    }
+
+    #[cfg(feature = "ordered-slot-rank")]
+    #[test]
+    fn rank_borrow_keeps_old_rows_but_cannot_restore_invalidated_path() {
+        for clear in [false, true] {
+            let table = rank_fixture();
+            let source = table.snapshot();
+            let mut cursor = source.begin_slot_rank(6).unwrap();
+            assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
+            if clear {
+                let mut empty = Some(ResidentEtsOrderedStoreVersion::new(source.version.vm.clone()));
+                let retired = table.commit_clear(&source, &mut empty).unwrap();
+                let (object, _) = finish_rank(&mut cursor, 1);
+                assert_eq!(object.as_portable_small(), Some(70));
+                drop(cursor);
+                drop(retired);
+            } else {
+                let selected = table.snapshot().mutation_query().advance(Ordering::Equal)
+                    .unwrap_or_else(|_| panic!("old root selected"));
+                let mutation = selected.prepare_remove().unwrap();
+                let (_, retired) = table.commit_retaining_version(mutation)
+                    .unwrap_or_else(|_| panic!("root deletion publishes"));
+                let (object, _) = finish_rank(&mut cursor, 1);
+                assert_eq!(object.as_portable_small(), Some(70));
+                drop(cursor);
+                drop(retired);
+            }
+            let current = table.snapshot().traversal(true).unwrap();
+            assert!(current.nodes.is_empty(), "invalidated borrower cannot republish old coordinates");
+            drop(current);
+            let mut stale = source.begin_slot_rank(0).unwrap();
+            assert!(stale.traversal.seat.is_none());
+            assert_eq!(finish_rank(&mut stale, 1).0.as_portable_small(), Some(10));
+        }
+    }
+
     #[test]
     fn borrowed_static_path_cannot_return_after_table_clear() {
         let domain = VmIdentityDomain::new();
