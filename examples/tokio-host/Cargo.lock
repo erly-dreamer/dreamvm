@@ -340,6 +340,7 @@ dependencies = [
  "inventory",
  "loom",
  "num-bigint",
+ "smallvec",
  "tokio",
  "tracing",
 ]
