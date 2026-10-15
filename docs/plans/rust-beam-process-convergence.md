@@ -145,9 +145,14 @@ stand in for that caller.
 
 Process-owned send, call, and global/via registry callbacks must be available
 through each activated home. Retain reply aliases, monitors, sequence tracing,
-and failures under the actual calling pid. Close group-leader inheritance,
-supervision ancestry, init acknowledgement, crash reports, and restart through
-real hosted-service and application consumers.
+and failures under the actual calling pid. Native hosted children inherit the
+actual parent's group leader and dictionary ancestry before initialization.
+The typed initializer owns the original readiness acknowledgement and moves
+its admitted resource capability into service state. The joined supervised
+service consumer preserves this metadata through nested linked Rust/BEAM
+execution, propagates the original exception and retires captures before a
+fresh replacement serves calls. Structured native crash reports and joined
+application ownership remain required boundaries.
 
 ### Caller-owned calls and registry resolution
 

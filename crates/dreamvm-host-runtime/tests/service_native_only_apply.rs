@@ -26,6 +26,7 @@ impl HandleCall<Apply> for NativeService {
             vec![],
             |_, result, context| {
                 assert!(matches!(result, Err(ProcessApplyError::Unavailable)));
+                assert_eq!(context.resource_owner().pid(), *context.self_pid());
                 TypedCallReply::Reply(context.self_pid().clone())
             },
         )
@@ -61,6 +62,7 @@ fn native_only_initializer_can_receive_without_publishing_early_ready() {
         .node()
         .spawn_service_blocking(ServiceSpec::typed_async(|context| {
             Box::pin(async move {
+                assert_eq!(context.resource_owner().pid(), *context.self_pid());
                 assert!(matches!(
                     context
                         .apply(Atom::known("no_beam"), Atom::known("target"), vec![])

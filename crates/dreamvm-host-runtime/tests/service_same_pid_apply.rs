@@ -1165,7 +1165,7 @@ struct SupervisedStartupMetadata {
 }
 
 #[test]
-fn supervised_service_inherits_startup_metadata_before_nested_execution() {
+fn supervised_service_preserves_nested_identity_and_restarts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     SUPERVISED_NESTED_DROPS.store(0, Ordering::SeqCst);
     SUPERVISED_NESTED_RETURNS.store(0, Ordering::SeqCst);
@@ -1330,11 +1330,29 @@ fn supervised_service_inherits_startup_metadata_before_nested_execution() {
     );
     assert_eq!(SUPERVISED_NESTED_RETURNS.load(Ordering::SeqCst), 1);
     assert_eq!(SUPERVISED_NESTED_DROPS.load(Ordering::SeqCst), 1);
-    assert!(
+    let Err(dreamvm_host_runtime::CallError::ServerDown(outward_reason)) =
         node.call_blocking(atom("supervised_policy"), Calls, TIMEOUT)
-            .is_err()
-    );
+    else {
+        panic!("the original monitored service exits without a reply")
+    };
+    let outward_reason = dreamvm_etf::owned_to_etf(outward_reason).unwrap();
     let (terminated_pid, reason) = termination.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(outward_reason, reason);
+    let Term::Tuple(ref exception) = reason else {
+        panic!("uncaught error reason and stack")
+    };
+    let Term::List {
+        elements: ref stack,
+        ..
+    } = exception[1]
+    else {
+        panic!("original nested stack")
+    };
+    let Term::Tuple(ref frame) = stack[0] else {
+        panic!("original nested frame")
+    };
+    assert_eq!(frame[0], Term::Atom(atom("convergence_mixed_target")));
+    assert_eq!(frame[1], Term::Atom(atom("nested_error_inner")));
     assert_eq!(terminated_pid, metadata.pid);
     assert!(
         matches!(reason, Term::Tuple(ref fields) if fields.first() == Some(&Term::Atom(atom("nested_error")))),

@@ -160,7 +160,7 @@ impl ServiceInitContext {
         self.mailbox
             .apply(
                 &self.router.host_op_tx,
-                &self.router.pid(),
+                self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
@@ -184,7 +184,7 @@ impl ServiceInitContext {
         self.mailbox
             .apply(
                 &self.router.host_op_tx,
-                &self.router.pid(),
+                self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
@@ -213,7 +213,7 @@ impl ServiceInitContext {
         self.mailbox
             .apply(
                 &self.router.host_op_tx,
-                &self.router.pid(),
+                self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
@@ -236,7 +236,7 @@ impl ServiceInitContext {
         self.mailbox
             .apply(
                 &self.router.host_op_tx,
-                &self.router.pid(),
+                self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
@@ -268,7 +268,7 @@ impl ServiceInitContext {
         self.mailbox
             .apply(
                 &self.router.host_op_tx,
-                &self.router.pid(),
+                self.router.pid(),
                 crate::process_tier::process_call_target(),
                 crate::process_tier::process_call_arguments(destination, request, timeout),
                 true,
