@@ -7,6 +7,13 @@ borrowed external asynchronous bodies. It lends the existing exclusive
 `AsyncCtx`; cloneable process handles remain sending addresses. The public
 process-home reference owns normal, panic, cancellation and VM-stop behavior.
 
+`register_service!("type_name", constructor)` publishes a typed service factory
+in the existing compiled native-child inventory. The constructor borrows a
+`Decode` initialization value and returns the ordinary `ServiceSpec`. BEAM
+`dreamvm:spawn_native/3` matches the exact type atom, chooses the registered
+name, and returns only after existing initialization readiness. No public
+runtime handle, child plan or scheduler refusal type enters author code.
+
 ## Purpose
 
 `dreamvm-native` is the public Rust SDK for native services and embedded DREAM

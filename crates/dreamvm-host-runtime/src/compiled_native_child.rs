@@ -29,6 +29,90 @@ pub struct CompiledNativeChildRegistration {
 }
 inventory::collect!(CompiledNativeChildRegistration);
 
+/// Decode one compiled service input without changing its canonical source.
+///
+/// Generated facade registrations use this adapter; runtime plans and the
+/// admitting Tokio handle remain implementation details.
+#[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the exact original argument graph"
+)]
+pub fn prepare_registered_service<T: dreamvm_nif::Decode>(
+    arguments: OwnedTerm,
+    name: Atom,
+    runtime: &Handle,
+    constructor: impl FnOnce(&T) -> crate::ServiceSpec,
+) -> Result<PlannedChild, SelectedNativeChildFactoryRefusal> {
+    use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
+    let mut session = OwnedDecodeSession::<T>::new(arguments);
+    let (source, value) = loop {
+        session = match session.resume(128) {
+            OwnedDecodeProgress::Ready { source, value, .. } => break (source, value),
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => match session.reserve_cursor_capacity(required) {
+                Ok(session) => session,
+                Err(failure) => {
+                    return Err(SelectedNativeChildFactoryRefusal {
+                        arguments: failure.session.into_source(),
+                        kind: SelectedNativeChildFactoryRefusalKind::Storage,
+                    });
+                }
+            },
+            OwnedDecodeProgress::NeedCapacity { session, .. } => {
+                return Err(SelectedNativeChildFactoryRefusal {
+                    arguments: session.into_source(),
+                    kind: SelectedNativeChildFactoryRefusalKind::Storage,
+                });
+            }
+            OwnedDecodeProgress::Failed {
+                source, rejection, ..
+            } => {
+                return Err(SelectedNativeChildFactoryRefusal {
+                    arguments: source,
+                    kind: if matches!(rejection, dreamvm_nif::OwnedDecodeRejection::Storage) {
+                        SelectedNativeChildFactoryRefusalKind::Storage
+                    } else {
+                        SelectedNativeChildFactoryRefusalKind::Badarg
+                    },
+                });
+            }
+        };
+    };
+    // Borrowed constructor inputs stay outside its unwind frame. Retire each
+    // independent owner before propagating the first incident to the existing
+    // compiled-child FactoryPanicked settlement.
+    let (spec, mut incident) =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| constructor(&value))) {
+            Ok(spec) => (Some(spec), None),
+            Err(incident) => (None, Some(incident)),
+        };
+    retain_registration_retirement(value, &mut incident);
+    retain_registration_retirement(source, &mut incident);
+    if let Some(incident) = incident {
+        crate::process_tier::retire_native_home_value(spec);
+        std::panic::resume_unwind(incident);
+    }
+    Ok(spec
+        .expect("a successful constructor retains its specification")
+        .registered(name)
+        .start(runtime))
+}
+
+fn retain_registration_retirement<T>(value: T, first: &mut Option<Box<dyn std::any::Any + Send>>) {
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        if first.is_none() {
+            *first = Some(incident);
+        } else {
+            crate::process_tier::retire_native_home_value(incident);
+        }
+    }
+}
+
 struct CompiledFactories {
     runtime: Handle,
 }

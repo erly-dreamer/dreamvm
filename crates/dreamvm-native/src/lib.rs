@@ -193,6 +193,7 @@ extern crate self as dreamvm_native;
 pub mod __private {
     pub use dreamvm_bif_traits as bif_traits;
     pub use dreamvm_error as error;
+    pub use dreamvm_host_runtime as host_runtime;
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
     pub use dreamvm_process as process;
@@ -201,6 +202,55 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
+}
+
+/// Register a typed Rust service that BEAM application code can start.
+///
+/// `type_name` is an exact atom name matched by
+/// `dreamvm:spawn_native(Type, Arguments, Name)`. The constructor borrows a
+/// decoded initialization value and returns the ordinary [`process::ServiceSpec`].
+/// Its specification must own everything needed after that call. `Name` from
+/// BEAM overrides any registration in the specification. The child links to
+/// its original caller and success follows initialization readiness.
+///
+/// Invalid arguments return `{error, badarg}` without starting a child;
+/// decoder storage refusal returns `{error, system_limit}`. Constructor or
+/// argument-retirement panic follows the existing factory-panic start error.
+/// Canonical argument graphs use the ordinary [`codec::Decode`] contract,
+/// including supported resources and funs; no ETF serialization is inserted.
+///
+/// ```no_run
+/// use dreamvm_native::prelude::*;
+/// #[derive(Decode)]
+/// #[term(tuple)]
+/// struct Init { initial: i64 }
+/// struct Counter(i64);
+/// impl TypedGenServer for Counter {
+///     type Calls = NoMessage;
+///     type Cast = NoMessage;
+///     type Info = NoMessage;
+/// }
+/// fn counter(init: &Init) -> ServiceSpec {
+///     let initial = init.initial;
+///     ServiceSpec::typed(move || Counter(initial))
+/// }
+/// dreamvm_native::register_service!("counter", counter);
+/// ```
+#[cfg(feature = "beam")]
+#[macro_export]
+macro_rules! register_service {
+    ($type_name:literal, $constructor:path) => {
+        $crate::__private::inventory::submit! {
+            $crate::__private::host_runtime::CompiledNativeChildRegistration {
+                name: $type_name,
+                prepare: |arguments, name, runtime| {
+                    $crate::__private::host_runtime::prepare_registered_service(
+                        arguments, name, runtime, $constructor,
+                    )
+                },
+            }
+        }
+    };
 }
 
 mod fixed_atom {

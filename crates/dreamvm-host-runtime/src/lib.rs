@@ -146,7 +146,7 @@ mod native_validation;
 #[doc(hidden)]
 pub use compiled_native_child::{
     CompiledNativeChildRegistration, install_compiled_native_child_factories,
-    selected_native_child_plan,
+    prepare_registered_service, selected_native_child_plan,
 };
 #[cfg(feature = "beam")]
 mod net_kernel_host;

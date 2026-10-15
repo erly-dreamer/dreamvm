@@ -1,5 +1,14 @@
 # dreamvm-host-runtime
 
+Compiled typed-service registrations use the existing immutable native-child
+inventory. The public facade macro supplies a constructor borrowing decoded
+initialization arguments and returning `ServiceSpec`; the private adapter
+uses canonical `OwnedDecodeSession` projection, preserving the original graph
+on type or storage refusal. The requested registered name overrides the
+specification's name. Child planning, PID admission, initialization readiness
+and OTP supervisor linkage remain in their existing owners. Constructor and
+independent argument retirement follow the existing panic containment policy.
+
 Typed service routers retain the original admitted resource capability.
 Asynchronous initialization owns that same router until it transfers into
 service state; initializer and callback contexts borrow its capability.
