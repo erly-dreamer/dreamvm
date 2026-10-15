@@ -87,6 +87,8 @@ def expected_digest(row, env):
 
 
 def check_stdout(stdout, row, env, leg):
+    driver_cpu = env["DREAM_HOST_CAPTURE_CPUS"].split(",")[0]
+    assert re.findall(r"^runtime=current-thread driver_cpu=(\d+) driver_threads=1$", stdout, re.M) == [driver_cpu], stdout
     digest = re.findall(r"^work_digest=(\S+)$", stdout, re.M)
     assert digest == [expected_digest(row, env)], (row["name"], stdout)
     lazy = "true" if leg == "candidate" else "false"

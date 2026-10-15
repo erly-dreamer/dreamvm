@@ -168,7 +168,28 @@ pub(crate) fn run_from_env() {
     let owners = cpus.len();
     let producer_done = AtomicBool::new(false);
     let (report, ready) = mpsc::channel();
+    // Match the synchronous VM facade: drive the reactor as well as entering
+    // its handle on every scheduler thread. An entered handle alone cannot
+    // service original host work. The runtime outlives every scheduler.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    println!("runtime=current-thread driver_cpu={} driver_threads=1", cpus[0]);
     let results = std::thread::scope(|scope| {
+        // This sender drops on unwind too, before the scope joins its driver.
+        let (stop_runtime, runtime_stop) = tokio::sync::oneshot::channel::<()>();
+        let (driver_ready, driver_started) = mpsc::sync_channel(0);
+        let driver_runtime = &runtime;
+        let driver_cpu = cpus[0];
+        let driver = scope.spawn(move || {
+            pin(driver_cpu);
+            driver_runtime.block_on(async {
+                driver_ready.send(()).unwrap();
+                let _ = runtime_stop.await;
+            });
+        });
+        driver_started.recv_timeout(DEADLINE).unwrap();
         let mut commands = Vec::new();
         let mut workers = Vec::new();
         for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
@@ -176,8 +197,10 @@ pub(crate) fn run_from_env() {
             commands.push(send);
             let report = report.clone();
             let producer_done = &producer_done;
+            let runtime = &runtime;
             workers.push(scope.spawn(move || {
                 pin(cpu);
+                let _runtime = runtime.handle().enter();
                 scheduler.kernel.claim_resident_home().unwrap();
                 report.send(Phase::Ready).unwrap();
                 start.recv_timeout(DEADLINE).unwrap();
@@ -257,10 +280,13 @@ pub(crate) fn run_from_env() {
         for command in commands {
             command.send(()).unwrap();
         }
-        workers
+        let results = workers
             .into_iter()
             .map(|worker| worker.join().unwrap())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        drop(stop_runtime);
+        driver.join().unwrap();
+        results
     });
     println!(
         "work={work:?} owners={} total={total} peer_total={peer_total}",

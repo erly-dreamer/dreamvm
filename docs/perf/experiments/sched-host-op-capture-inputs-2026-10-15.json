@@ -17,6 +17,7 @@
     "port checks all seven real trace_port_lifecycle results, including open/control-send/close event receipts",
     "four-owner effect rows have one actual producer and three fixed compute peers sharing the same VM; each reports a separate checked result digest",
     "fixture activation, scheduler construction and destruction and local post-result child draining remain included in whole-command metrics",
+    "all rows and both peers enter one actively driven current-thread Tokio runtime as the synchronous VM facade does; its single driver shares the first selected CPU with owner zero, so four owners use five serving threads on four CPUs; runtime setup, service and teardown CPU and RSS remain included",
     "no application throughput, parked-owner latency or allocation-saving claim",
     "all siblings stay attached through a terminal barrier; effect peers drive actual service after fixed compute until producer completion and local child retirement; variable slot/service-poll counts are reported separately from fixed result digests"
   ],
