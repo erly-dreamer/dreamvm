@@ -10,6 +10,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+const APPEND_FLUSH_BYTES: usize = 2048;
+
 /// A growable byte buffer, stored as a `Repr::Resource` term.
 ///
 /// The Mutex protects the byte queue across scheduler threads.
@@ -124,6 +126,20 @@ pub enum OwnedBufferAppendChunk {
 
 #[cfg(feature = "prim-buffer-owned-chunks")]
 impl OwnedBufferAppendChunk {
+    /// Shed collected spare capacity when this input guarantees direct append.
+    ///
+    /// A cohort containing this input is at least the flush threshold and
+    /// therefore also exceeds the direct-append minimum. Smaller inputs keep
+    /// their Vec until preparation qualifies the complete cohort geometry.
+    #[must_use]
+    pub fn from_collected_bytes(bytes: Vec<u8>) -> Self {
+        if bytes.len() >= APPEND_FLUSH_BYTES {
+            Self::Shared(Arc::from(bytes))
+        } else {
+            Self::Bytes(bytes)
+        }
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes,
@@ -204,7 +220,7 @@ impl SelectedBufferState {
             .generation
             .checked_add(1)
             .ok_or(YieldingResumeFailure::Build)?;
-        let flush = self.accumulator.len() + chunk_len >= 2048;
+        let flush = self.accumulator.len() + chunk_len >= APPEND_FLUSH_BYTES;
         let direct = flush && chunk_len >= 1024;
         let queue_growth = usize::from(flush && !self.accumulator.is_empty())
             + if direct {
@@ -272,7 +288,7 @@ impl SelectedBufferState {
             .generation
             .checked_add(1)
             .ok_or(YieldingResumeFailure::Build)?;
-        let flush = self.accumulator.len() + chunk_len >= 2048;
+        let flush = self.accumulator.len() + chunk_len >= APPEND_FLUSH_BYTES;
         let direct = flush && chunk_len >= 1024;
         let queue_growth = usize::from(flush && !self.accumulator.is_empty())
             + if direct {
