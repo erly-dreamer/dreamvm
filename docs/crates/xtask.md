@@ -754,3 +754,8 @@ active association replacement and builtin replacement after flags are disabled.
 Stock logger diagnostics go to stderr and remain visible, while stdout retains
 the exact fixture result protocol. The rejected active association emits an
 OTP diagnostic before raising the expected `badarg`.
+
+The SDK example inventory checks Tokenboard's public dependencies and compiles
+all its targets. Its real HTTP/WebSocket differential runs through the explicit
+pinned Phoenix preparation and wire command in the example README; ordinary
+SDK checks do not fetch or compile a Phoenix application implicitly.

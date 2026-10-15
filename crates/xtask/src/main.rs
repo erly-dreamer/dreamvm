@@ -888,6 +888,10 @@ fn cmd_preflight() -> Result<(), String> {
                 "--deny-lints",
                 "examples/native-event-handler/src",
                 "examples/native-event-handler/tests",
+                "examples/tokenboard/src",
+                "examples/tokenboard/tests",
+                "crates/dreamvm-liveview/src",
+                "crates/dreamvm-liveview/tests",
                 "examples/embedded-rules/src",
                 "examples/embedded-rules/tests",
                 "examples/embedded-elixir/src",
@@ -1729,6 +1733,31 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ]),
         ),
         (
+            "tokenboard",
+            "dreamvm-tokenboard-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
+                ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
+                ("dreamvm-atom-table".to_owned(), DependencyKind::Development),
+                (
+                    "dreamvm-distribution".to_owned(),
+                    DependencyKind::Development,
+                ),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("erly-symbols".to_owned(), DependencyKind::Development),
+                ("rustls".to_owned(), DependencyKind::Development),
+                ("rustls-pemfile".to_owned(), DependencyKind::Development),
+                ("tokio".to_owned(), DependencyKind::Development),
+                ("tokio-rustls".to_owned(), DependencyKind::Development),
+                ("serde_json".to_owned(), DependencyKind::Development),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
+        ),
+        (
             "embedded-rules",
             "dreamvm-embedded-rules-example",
             embedded_rules,
@@ -1977,7 +2006,8 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         let example_manifest = root
             .workspace_root
             .join(format!("examples/{name}/Cargo.toml"));
-        let example_status = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        command
             .current_dir(&root.workspace_root)
             .env("CARGO_TARGET_DIR", root.target_directory.as_str())
             .args([
@@ -1986,9 +2016,16 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
                 "--manifest-path",
                 example_manifest.as_str(),
                 "--all-targets",
-            ])
+            ]);
+        // Tokenboard's real HTTP/WebSocket differential needs an explicitly
+        // prepared Phoenix application. Compile it here; its documented wire
+        // command runs against that fixture without implicit network setup.
+        if name == "tokenboard" {
+            command.arg("--no-run");
+        }
+        let example_status = command
             .status()
-            .map_err(|error| format!("failed to run {name} example: {error}"))?;
+            .map_err(|error| format!("failed to check {name} example: {error}"))?;
         if !example_status.success() {
             return Err(format!(
                 "{name} example failed (exit {})",

@@ -58,8 +58,7 @@ flag unchanged into `render_dynamics`.
 
 Rust typed assigns are decoded from socket terms for each callback. A
 callback returns only changed application fields; unchanged fields do not
-force an unnecessary Phoenix diff. HTML escaping is the default, with an
-explicit raw opt-out. Unknown view keys, invalid callback inputs and failed
+force an unnecessary Phoenix diff. Dynamic text is HTML-escaped; raw HTML insertion is not exposed. Unknown view keys, invalid callback inputs and failed
 Rust callbacks raise through the existing linked-function exception path.
 
 ## Packaging and limits
