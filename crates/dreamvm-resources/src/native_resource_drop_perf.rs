@@ -150,7 +150,8 @@ fn fixed_work() {
     let vm = VmIdentityDomain::new();
     let domain = Arc::new(NativeResourceDomain::new());
     domain.bind_identity_domain(&vm);
-    let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+    let notifier = Arc::new(tokio::sync::Notify::new());
+    let _scheduler = domain.attach_scheduler(true, Arc::clone(&notifier));
     let live = Arc::new(LivePid {
         pid: vm.mint_pid(17, 0).unwrap(),
         alive: AtomicBool::new(true),
@@ -243,6 +244,7 @@ fn fixed_work() {
     assert_eq!(DOWN_CALLS.load(Ordering::Relaxed), retained.len());
     drop(retained);
     assert!(!domain.has_pending_finalizers());
+    assert_eq!(Arc::strong_count(&notifier), 1);
     println!(
         "work_digest={iterations}:{}",
         DOWN_CALLS.load(Ordering::Relaxed)
@@ -253,7 +255,8 @@ fn fixed_work() {
 fn final_drop_removes_the_monitor_before_target_exit() {
     let vm = VmIdentityDomain::new();
     let domain = Arc::new(NativeResourceDomain::new());
-    let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+    let notifier = Arc::new(tokio::sync::Notify::new());
+    let _scheduler = domain.attach_scheduler(true, Arc::clone(&notifier));
     let live = Arc::new(LivePid {
         pid: vm.mint_pid(17, 0).unwrap(),
         alive: AtomicBool::new(true),
