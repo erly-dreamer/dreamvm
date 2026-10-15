@@ -1244,6 +1244,114 @@ mod tests {
         assert!(aliases.is_empty());
     }
 
+    #[test]
+    fn channel_overwrite_discards_process_options_across_channel_reservation() {
+        for monitored in [false, true] {
+            for commit_channel in [false, true] {
+                let domain = VmIdentityDomain::new();
+                let registry = new_shared(domain.clone());
+                let alias = alias_ref(&domain, 73);
+                let owner = pid(&domain, 55);
+                let target = pid(&domain, 56);
+                assert!(
+                    reserve_selected_process_alias_options(
+                        &registry, alias.clone(), owner.clone(), true, true,
+                    )
+                    .unwrap()
+                    .commit()
+                );
+                {
+                    let mut aliases = registry.write().unwrap();
+                    if monitored {
+                        aliases.insert_monitored_channel(
+                            alias.clone(), target.clone(), CompletionSender::new_owned(drop),
+                        );
+                    } else {
+                        aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+                    }
+                }
+                let reservation = reserve_selected_channel_alias(&registry, &alias)
+                    .unwrap()
+                    .expect("the replacement is a live channel");
+                if commit_channel {
+                    drop(reservation.commit().expect("the exact channel commits"));
+                } else {
+                    drop(reservation);
+                }
+                let mut aliases = registry.write().unwrap();
+                aliases.insert(alias.clone(), owner.clone());
+                assert!(!aliases.is_priority(&alias), "channel overwrite clears priority");
+                aliases.consume_reply(&alias, &owner);
+                assert_eq!(aliases.get(&alias), Some(owner), "channel overwrite clears reply");
+                assert!(aliases.take_channel_monitors(&target).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn channel_overwrite_survives_stale_process_reservation_commit_or_drop() {
+        for monitored in [false, true] {
+            for commit_process in [false, true] {
+                let domain = VmIdentityDomain::new();
+                let registry = new_shared(domain.clone());
+                let alias = alias_ref(&domain, 74);
+                let owner = pid(&domain, 57);
+                let target = pid(&domain, 58);
+                let reservation = reserve_selected_process_alias_options(
+                    &registry, alias.clone(), owner.clone(), true, true,
+                )
+                .unwrap();
+                {
+                    let mut aliases = registry.write().unwrap();
+                    if monitored {
+                        aliases.insert_monitored_channel(
+                            alias.clone(), target.clone(), CompletionSender::new_owned(drop),
+                        );
+                    } else {
+                        aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
+                    }
+                }
+                if commit_process {
+                    assert!(!reservation.commit(), "a stale process claim cannot replace a channel");
+                } else {
+                    drop(reservation);
+                }
+                let mut aliases = registry.write().unwrap();
+                assert!(aliases.contains_channel(&alias));
+                aliases.insert(alias.clone(), owner.clone());
+                assert!(!aliases.is_priority(&alias));
+                aliases.consume_reply(&alias, &owner);
+                assert_eq!(aliases.get(&alias), Some(owner));
+                assert!(aliases.take_channel_monitors(&target).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn process_overwrite_retains_options_and_refused_channel_admission() {
+        let domain = VmIdentityDomain::new();
+        let registry = new_shared(domain.clone());
+        let alias = alias_ref(&domain, 75);
+        let owner = pid(&domain, 59);
+        let replacement = pid(&domain, 60);
+        assert!(
+            reserve_selected_process_alias_options(
+                &registry, alias.clone(), owner, true, true,
+            )
+            .unwrap()
+            .commit()
+        );
+        let mut aliases = registry.write().unwrap();
+        assert!(aliases.try_insert_channel(alias.clone(), CompletionSender::new_owned(drop)).is_err());
+        assert!(aliases.try_insert_monitored_channel(
+            alias.clone(), replacement.clone(), CompletionSender::new_owned(drop),
+        ).is_err());
+        aliases.insert(alias.clone(), replacement.clone());
+        assert!(aliases.is_priority(&alias));
+        aliases.consume_reply(&alias, &replacement);
+        assert_eq!(aliases.get(&alias), None);
+    }
+
     /// `take_channel` leaves a live *process* alias untouched. The hot BEAM
     /// send path never disturbs a pid alias through the channel arm.
     #[test]
