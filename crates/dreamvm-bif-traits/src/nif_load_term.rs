@@ -2651,7 +2651,7 @@ mod call_document_tests {
 
     #[test]
     fn wide_bounded_children_keep_cross_representation_order_and_hash() {
-        for count in [0, 1, 16, 1024] {
+        for count in [0_usize, 1, 16, 1024] {
             let values = (0..count).map(|index| index as i64).collect::<Vec<_>>();
             let bounded = bounded_tuple(&values);
             let constructed = NifCallTermDocument::Tuple(
