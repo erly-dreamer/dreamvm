@@ -7,12 +7,8 @@
 //! exception edge, fun identity and higher-order provenance, and the
 //! application-shaped yielding/receiving targets.
 //!
-//! They are deliberately pure BEAM. A native process's apply is routed
-//! through a transient helper today (`spawn_apply_trampoline`), and the
-//! Rust-side record of that CURRENT behaviour lives in
-//! `crates/dreamvm-host-runtime/tests/convergence_current_behaviour.rs`. The
-//! two halves are the mismatch the plan wants visible: this file is the
-//! contract, that file is where DREAM stands against it.
+//! These pure BEAM consumers pin the process semantics shared with native
+//! same-pid application: one caller, dictionary, ordered mailbox and terminal.
 //!
 //! Every fixture returns relations, counts and normalised shapes rather than
 //! pids, refs or stacktrace locations, so a DREAM/OTP comparison is a
@@ -480,24 +476,14 @@ fn fun_metadata_purged_generation_matches_pinned_otp() {
 /// `erlang:send(Alias, Msg, [priority])` is not), selective-receive
 /// preference, and the drop of a priority send to a deactivated alias.
 ///
-/// One row is registered as divergent: `process_info(P, priority_messages)`
-/// reports `false` on DREAM after a priority alias is created, so the
-/// introspection that describes the second arrival class is missing even
-/// though the class itself works. That matters for convergence because ADR
-/// 0045 requires standard introspection to observe ONE logical queue; an
-/// arrival class invisible to `process_info` cannot be reconciled with a Rust
-/// receiver's view of the same queue.
+/// Reception readback follows live priority owners even while an already
+/// accepted priority message remains unread after the final owner retires.
 #[test]
-fn priority_message_semantics_match_pinned_otp_except_the_registered_flag() {
-    assert_matches_otp_except(
+fn priority_message_semantics_match_pinned_otp() {
+    assert_matches_otp(
         "convergence_priority_messages",
         "convergence_priority_messages:run()",
-        "Ordering rows are the load-bearing ones: both sides must opt in, and \
-         a priority message jumps messages ALREADY queued, not just later ones.",
-        &[(
-            "flag_after_alias",
-            "process_info(P, priority_messages) stays false after alias([priority])",
-        )],
+        "Both sides must opt in; original mailbox ordering and live-owner readback agree.",
     );
 }
 

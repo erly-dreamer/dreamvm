@@ -69,6 +69,17 @@ run() ->
     self() ! {ordinary, 2},
     AfterUnaliasOrder = drain([]),
 
+    %% Reception follows live owners, not unread messages in the priority lane.
+    First = alias([priority]),
+    Last = alias([priority]),
+    true = unalias(First),
+    AfterFirstOfTwo = flag(),
+    _ = erlang:send(Last, retained_priority, [priority]),
+    {messages, [retained_priority]} = process_info(self(), messages),
+    true = unalias(Last),
+    LastOwnerReadback = process_info(self(), [priority_messages, messages]),
+    Retained = receive retained_priority -> true after 0 -> false end,
+
     {
         {alias_is_a_reference, is_reference(Alias)},
         {flag_before_alias, Before},
@@ -80,7 +91,10 @@ run() ->
         {selective_receive_remainder, SelectedRest},
         {unalias_result, Unaliased},
         {flag_after_unalias, AfterUnalias},
-        {priority_send_after_unalias_is_ordinary, AfterUnaliasOrder}
+        {priority_send_after_unalias_is_ordinary, AfterUnaliasOrder},
+        {flag_after_first_of_two, AfterFirstOfTwo},
+        {last_owner_readback_with_unread, LastOwnerReadback},
+        {retained_priority_message, Retained}
     }.
 
 flag() ->
