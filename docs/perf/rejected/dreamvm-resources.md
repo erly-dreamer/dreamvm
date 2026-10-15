@@ -1,5 +1,133 @@
 # dreamvm-resources rejected performance changes
 
+## Deferring every prim_buffer binary freeze until append preparation
+
+- **Idea:** In the real `prim_buffer:write/2` producer, retain each collected
+  binary as `OwnedBufferAppendChunk::Bytes(Vec<u8>)` instead of immediately
+  converting it to `Arc<[u8]>`. At the original resource append preparation,
+  copy small cohorts into the accumulator and freeze only direct cohorts.
+  Retain already-frozen chunks across result-admission refusal. Keep original
+  generation/length checks, bounded work, 64-element partial commits and the
+  actual registered provider, resource and interpreter roots.
+- **Verdict:** `not worth its complexity` in this fully deferred shape. It
+  saves actual allocations and improves the many-small-input control, but
+  retains spare Vec capacity for an entire large cohort, increasing its
+  measured producer-origin peak by about 47.4%. Reject this unbounded-by-input-
+  length deferral, not the genuine redundant-freeze finding or every narrower
+  ownership design. The candidate remains unselected; its complete source is
+  preserved in experiment history and frozen source/binary bindings.
+- **Evidence:** 2026-10-15, Linux x86-64, Intel Core Ultra 9 285HX, System
+  allocator. Matched ordinary release BIF, resource and scheduler libraries
+  used opt3/debug0/test=false without observers. The sole candidate feature
+  difference was direct `prim-buffer-owned-chunks` on BIF and resources; the
+  same benchmark-only scheduler helper returned same-VM owned inputs for both.
+  The maintained `prim_buffer_write` benchmark executes the actual registered
+  provider via committed `fun_call_test:apply_sequence/3`, validates exact
+  results, FIFO bytes, generation and cleanup, and retains original resources
+  and input roots. One/four independent VMs and the separately identified
+  one-VM/four-home shared-buffer controls must not be conflated.
+
+Sixteen fixed-work rows each ran a warm pair, seven A/A pairs and seven
+interleaved A/B pairs, pinned to CPU2 or CPUs2/3/4/5 after a serialized quiet
+host gate. All480 records validated; all1440 active instructions/cycles/task-
+clock PMU observations ran100%, excluding960 inactive hybrid rows. Instructions
+and cycles include the Python wait4 wrapper plus child and workers; CPU is the
+child's user+system time, and RSS is its peak. Whole-command setup, publication,
+validation and destruction remain included. These are component measurements,
+not application throughput or isolated copy latency.
+
+| Case / owners | Instructions delta | Cycles delta | CPU delta | A/A CPU delta | RSS delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| small8 /1 | -0.195% | -0.105% | -0.399% | +0.543% | +0.295% |
+| small8 /4 | -0.113% | -0.982% | -0.834% | +0.106% | +0.732% |
+| flush700 /1 | -0.197% | +0.182% | -0.322% | -0.642% | -0.257% |
+| flush700 /4 | -0.207% | +0.814% | +0.929% | -0.267% | +1.316% |
+| below1023 /1 | -0.641% | -0.415% | -0.168% | -0.685% | -0.197% |
+| below1023 /4 | -0.529% | -0.047% | -0.148% | +0.758% | +0.617% |
+| seeded1024 /1 | -0.199% | +0.260% | +0.449% | -0.143% | -0.255% |
+| seeded1024 /4 | -0.204% | +0.248% | +0.648% | -0.435% | +0.765% |
+| direct2048 /1 | -0.035% | +0.543% | +0.357% | -0.491% | +1.115% |
+| direct2048 /4 | +0.082% | -0.502% | -0.385% | -0.082% | +0.615% |
+| large65536 /1 | +0.004% | -0.066% | -0.271% | -0.280% | +0.219% |
+| large65536 /4 | +0.007% | +0.072% | +0.063% | -0.087% | +0.517% |
+| partial65x8 /1 | -2.595% | -3.631% | -4.006% | +0.353% | +0.020% |
+| partial65x8 /4 | -2.505% | -3.228% | -2.573% | -1.781% | +1.124% |
+| shared direct2048 /4 | +0.015% | +0.320% | +0.160% | -0.032% | +0.508% |
+| shared large65536 /4 | +0.012% | -0.863% | +0.068% | +0.305% | +0.265% |
+
+Original processes perform32 writes. Small, flush, below, seeded, direct and
+large inputs contain one binary of the named length; partial contains65
+8-byte binaries. Aggregate batches are1024 for small,512 for flush/below/direct,
+256 for seeded/partial and16 for large, evenly divided among workers. The
+seeded case adds actual4096-byte then1024-byte setup writes, included in CPU
+but excluded from target receipts. Shared rows retain32MiB output until all
+four homes finish:512 direct batches or16 large batches. Shared output is
+verified once globally, with no midwrite discard. The single-owner partial
+CPU medians are218.947→210.175ms, disjoint ranges and all seven pairs improve;
+four-owner partial has overlapping ranges and two adverse pairs. All sixteen
+RSS ranges overlap. Small positive seeded/flush medians are retained as costs
+or uncertainty, not claimed parity. Neither direct nor shared timing shows a
+qualified direct-freeze benefit.
+
+Separate heaptrack diagnostics used the exact frozen ordinary ELFs, serially,
+with16 and32 aggregate batches for small8, direct2048 and partial65x8, both
+peers: twelve profiles with exact receipts. Producer-origin traces contain the
+actual `PrimBufferWriteContinuation::resume`; cumulative requested-byte slopes
+include its nested admission/flush allocations, not only raw input storage.
+
+| Case | Baseline calls/write | Candidate calls/write | Baseline requested B/write | Candidate requested B/write |
+| --- | ---: | ---: | ---: | ---: |
+| small8 | 7 | 6 | 728 | 736 |
+| direct2048 | 7 | 7 | 4808 | 4840 |
+| partial65x8 | 139.3125 | 74.3125 | 5188.5 | 4620.5 |
+
+Fractional common costs reflect actual flush amortization across32 writes.
+The actual64-seat chunk slab grows1024→1536B: baseline allocation requests
+64/128/256/512/1024B, candidate96/192/384/768/1536B. Thus removing one temporary
+Arc per small input does not prove lower cumulative requested bytes. Producer-
+origin simultaneous peaks for small/direct/partial are976→992B,
+69440→69472B and21272→20752B. These origins include backings subsequently held
+by the resource; whole-process setup peaks around3.13–3.20MB dominate and vary.
+No process-memory saving is claimed.
+
+A separately rebuilt matched supplement adds64 binaries of65536 bytes with
+one actual write per process, using the same fixture/provider and ownership.
+All eighteen reduced shapes pass each peer at that source. Four additional
+heaptrack profiles use one and two real cohort writes on one owner. For one
+write, producer-origin live peak is4321800→6371656B (+47.431%); intercepted
+whole-process heap peak is11665265→13715122B (+17.572%). Two writes reproduce
++47.378% producer and+17.570% whole-process peaks. Allocation counts are
+unchanged (268/535 producer-origin calls); requested bytes increase992B per
+write from slab growth. Source-buffer allocation requests reach130096B, with
+varying capacities because source windows share the32k work budget. Original
+collection freezes and releases spare capacity per binary; full deferral holds
+all64 Vec allocations until preparation. These are actual requested-heap peaks,
+not allocator-resident/RSS estimates. No extra cohort timing was run: the
+original sixteen numerical rows retain their original source scope.
+
+- **Source:**
+
+  ```text
+  original collection: collect bytes -> Arc::from(Vec) per binary
+  rejected collection: collect bytes -> Bytes(Vec), retain up to64 inputs
+  rejected preparation under original resource mutex:
+      validate length/generation; reserve same queue/accumulator geometry
+      if direct: freeze each Bytes(Vec) -> Shared(Arc), retaining on refusal
+      else: copy bytes directly into accumulator after terminal admission
+  ```
+
+  Frozen bindings, original sixteen AA/AB packets, twelve initial profiles and
+  four supplementary profiles preserve exact source, tools, ELF hashes and
+  original outputs. Retry pointer-identity and actual scheduler RootInventory
+  refusal/resume laws are separate functional evidence, not profiler outcomes.
+- **Reopen when:** A narrower producer freezes inputs whose own length already
+  guarantees direct append before retaining the cohort, and a new matched
+  comparison preserves the small-input benefit without the measured large-
+  cohort retention cost. Keep the exact runtime/refusal/partial-commit laws,
+  populated/shared controls and explicit layout/requested-byte costs. No
+  universal impossibility or deferred/backlog disposition follows from this
+  candidate rejection.
+
 ## Batching every resource-monitor cohort above one token
 
 - **Idea:** Use the already sorted owning monitor vector to filter each
