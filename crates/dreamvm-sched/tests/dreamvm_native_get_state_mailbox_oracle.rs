@@ -636,6 +636,9 @@ fn unrelated_messages_keep_mailbox_order_around_the_await() {
 #[test]
 fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_token() {
     on_beam_scheduler_stack(|| {
+        let integer = |value: i32| {
+            u8::try_from(value).map_or_else(|_| EtfTerm::Integer(value), EtfTerm::SmallInteger)
+        };
         for count in [0, 1, 256] {
             let mut scenario = Scenario::new();
             let (target, target_observer) = scenario.live_target();
@@ -646,7 +649,7 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
                     EtfTerm::Pid(target.to_erly()),
                     atom("infinity"),
                     EtfTerm::Pid(result_observer.to_erly()),
-                    EtfTerm::SmallInteger(count),
+                    integer(count),
                 ],
                 &target,
                 &target_observer,
@@ -668,7 +671,7 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
                             atom("unrelated"),
                             atom("owner"),
                             atom("round"),
-                            EtfTerm::SmallInteger(index),
+                            integer(index),
                         ]),
                     ]),
                 );
@@ -678,7 +681,7 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
                 &tuple([
                     atom("reply_traced"),
                     tuple([atom("ok"), atom("qualified_state")]),
-                    EtfTerm::SmallInteger(53127),
+                    EtfTerm::Integer(53127),
                 ]),
             );
             scenario.drive_until_status(&caller, ProcessStatus::Waiting);
@@ -696,13 +699,14 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
             let EtfTerm::Tuple(fields) = &result else {
                 panic!("the real scan fixture returns its exact receipt")
             };
+            assert_eq!(fields.len(), 7, "exact fixture receipt arity");
             assert_eq!(
                 &fields[..6],
                 &[
                     atom("done"),
                     atom("qualified_state"),
                     atom("token"),
-                    EtfTerm::SmallInteger(count),
+                    integer(count),
                     atom("owner"),
                     atom("round"),
                 ]
@@ -710,10 +714,8 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
             let EtfTerm::Tuple(token) = &fields[6] else {
                 panic!("token observation tuple")
             };
-            assert_eq!(
-                token[0],
-                tuple([atom("label"), EtfTerm::SmallInteger(53127)])
-            );
+            assert_eq!(token.len(), 2, "label and serial observations");
+            assert_eq!(token[0], tuple([atom("label"), EtfTerm::Integer(53127)]));
             let EtfTerm::Tuple(serial) = &token[1] else {
                 panic!("serial observation tuple")
             };
