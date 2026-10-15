@@ -4,7 +4,7 @@
   "build": "cargo test -p dreamvm-sched --release --lib --no-run --message-format=json",
   "features": "default",
   "allocator": "System",
-  "selector": "Test-only compile-time DREAM_HEAP_MONITOR_ONLY_GC=1 will select conditional capture; unset keeps original.",
+  "selector": "Historical first peer, now deleted: test-only compile-time DREAM_HEAP_MONITOR_ONLY_GC=1 selected a separate conditional capture; its eight measured rows are retained.",
   "runner": "scripts/perf-fixed-compare.py",
   "repetitions": 7,
   "task_cpu": "wait4-total",
@@ -74,5 +74,56 @@
   "semantic_controls": "Run owning GC/monitor/max-heap/self-GC tests with the candidate and preserve capture before self-GC replies. Inspect optimized observation calls; never infer a cost from an eliminated expression.",
   "stop_condition": "Select only if source-level avoided work survives compilation and matched quiet-slot gains or comparable performance with clearer capture semantics justify the branch and collecting controls. Otherwise delete private candidate and record measured rejection; no cache/new authority/layout change.",
   "second_selector": "Test-only DREAM_HEAP_MONITOR_MERGED=1 replaces the first peer: fold capture into existing did_gc_cell completion branch; original production remains unchanged when unset. The first peer is deleted while source/eight rawrows retain it.",
-  "first_comparison": "Independent guard has no clear matched yield gain; tailCPU+1.731/+0.711%, yieldCPU-0.013/-0.178% and cycles-0.064/+0.796%. Compare branch-sharing peer before deciding."
+  "first_comparison": "Independent guard has no clear matched yield gain; tailCPU+1.731/+0.711%, yieldCPU-0.013/-0.178% and cycles-0.064/+0.796%. Compare branch-sharing peer before deciding.",
+  "followup_rows": [
+    {
+      "work": "tail",
+      "total": 4194304,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "tail",
+      "total": 4194304,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "yield",
+      "total": 32768,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "yield",
+      "total": 32768,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "allocate",
+      "total": 32,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "allocate",
+      "total": 32,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "self-gc",
+      "total": 8192,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "self-gc",
+      "total": 8192,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "followup": "Bounded longer comparison of the same frozen original and MERGED binaries after both short-input peers establish no qualified time improvement. Retain all earlier rows separately. Smoke every longer input against both binaries before timing; phase deadline stays10s. No further layout or policy experiment is opened."
 }
