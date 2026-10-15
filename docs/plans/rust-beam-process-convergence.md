@@ -145,8 +145,9 @@ stand in for that caller.
 
 Process-owned send, call, and global/via registry callbacks must be available
 through each activated home. Retain reply aliases, monitors, sequence tracing,
-and failures under the actual calling pid. Native hosted children inherit the
-actual parent's group leader and dictionary ancestry before initialization.
+and failures under the actual calling pid. Native children inherit the actual
+parent's group leader. Services and supervisors also install proc_lib-style
+dictionary ancestry before initialization; plain process homes stay empty.
 The typed initializer owns the original readiness acknowledgement and moves
 its admitted resource capability into service state. The joined supervised
 service consumer preserves this metadata through nested linked Rust/BEAM
