@@ -89,8 +89,8 @@ share the same terms, pids, and processes.
 - [Move a hot path to Rust](move-a-hot-path-to-rust.md): reimplement one slow
   function in Rust without changing its callers, and prove it returns the same
   answers.
-- [Phoenix and LiveView](phoenix-liveview.md): run the BEAM-only clustered
-  Phoenix application.
+- [Phoenix and LiveView](phoenix-liveview.md): write a typed Rust counter
+  view or run the Elixir Phoenix acceptance application.
 - [Migrating Rustler NIFs](migrating-nifs.md): preserve a stock OTP oracle and
   plan a selected port.
 - [Rustler or DREAM-native?](rustler-vs-native.md): the detailed comparison

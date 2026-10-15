@@ -10,7 +10,7 @@ defmodule Tokenboard.MixProject do
   end
 
   defp paths do
-    paths = ["lib", "../../../crates/dreamvm-liveview/sources"]
+    paths = ["lib", Path.expand("../../../crates/dreamvm-liveview/sources", __DIR__)]
     if Mix.env() == :test, do: paths ++ ["test_support"], else: paths
   end
 

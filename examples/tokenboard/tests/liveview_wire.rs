@@ -182,6 +182,11 @@ async fn exercise(
     let join = frame(&mut ws, Some("1"), "phx_reply", deadline).await;
     assert_eq!(join[4]["status"], "ok", "{join}");
     let rendered = &join[4]["response"]["rendered"];
+    assert!(
+        rendered.get("r").is_none(),
+        "multi-root template advertised one root: {join}"
+    );
+    assert_eq!(rendered["s"].as_array().unwrap().len(), 4);
     assert_eq!(rendered["0"], "0", "{join}");
     assert_eq!(rendered["1"], "&lt;Rust &amp; Phoenix&gt;", "{join}");
     let owner = unescape(rendered["2"].as_str().unwrap());

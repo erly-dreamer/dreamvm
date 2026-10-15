@@ -2,22 +2,36 @@ defmodule Tokenboard.Application do
   use Application
 
   def start(_, _) do
-    port = System.fetch_env!("TOKENBOARD_PORT") |> String.to_integer()
+    port = System.get_env("TOKENBOARD_PORT", "4000") |> String.to_integer()
     Application.put_env(:phoenix, :json_library, Jason)
 
-    Application.put_env(:tokenboard, Tokenboard.Endpoint,
-      adapter: Bandit.PhoenixAdapter,
-      url: [host: "localhost"],
-      https: [
-        ip: {127, 0, 0, 1},
-        port: port,
-        certfile: System.fetch_env!("TOKENBOARD_CERT"),
-        keyfile: System.fetch_env!("TOKENBOARD_KEY")
-      ],
-      secret_key_base: String.duplicate("tokenboard-example-not-for-production", 2),
-      pubsub_server: Tokenboard.PubSub,
-      live_view: [signing_salt: "tokenboard"],
-      server: true
+    listener =
+      case System.get_env("TOKENBOARD_CERT") do
+        nil ->
+          [http: [ip: {127, 0, 0, 1}, port: port]]
+
+        cert ->
+          [
+            https: [
+              ip: {127, 0, 0, 1},
+              port: port,
+              certfile: cert,
+              keyfile: System.fetch_env!("TOKENBOARD_KEY")
+            ]
+          ]
+      end
+
+    Application.put_env(
+      :tokenboard,
+      Tokenboard.Endpoint,
+      [
+        adapter: Bandit.PhoenixAdapter,
+        url: [host: "localhost"],
+        secret_key_base: String.duplicate("tokenboard-example-not-for-production", 2),
+        pubsub_server: Tokenboard.PubSub,
+        live_view: [signing_salt: "tokenboard"],
+        server: true
+      ] ++ listener
     )
 
     Supervisor.start_link(
