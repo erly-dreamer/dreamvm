@@ -81143,7 +81143,8 @@ impl ProcessKernel {
             self.retry_selected_off_vm_local_send(from, target, message);
             return true;
         }
-        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let payload =
+            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let staged = payload.into_local_message_with_storage(
             false,
             dreamvm_resources::SelectedMessageFrom::Process(from.clone()),

@@ -37,11 +37,18 @@ impl WorkerDiagnostic {
         match step {
             crate::RunResult::Exited(pid, reason, _) => {
                 self.service_exits.set(self.service_exits.get() + 1);
-                eprintln!("diagnostic owner={} external-service exit pid={pid:?} reason={reason:?}", self.owner);
+                eprintln!(
+                    "diagnostic owner={} external-service exit pid={pid:?} reason={reason:?}",
+                    self.owner
+                );
             }
             crate::RunResult::Exception(pid, error) => {
-                self.service_exceptions.set(self.service_exceptions.get() + 1);
-                eprintln!("diagnostic owner={} external-service exception pid={pid:?} error={error:?}", self.owner);
+                self.service_exceptions
+                    .set(self.service_exceptions.get() + 1);
+                eprintln!(
+                    "diagnostic owner={} external-service exception pid={pid:?} error={error:?}",
+                    self.owner
+                );
             }
             _ => {}
         }
@@ -53,8 +60,13 @@ impl Drop for WorkerDiagnostic {
         if self.enabled {
             // run_entry drives internally; these counts cover only the explicit
             // post-result/peer service calls observed by this harness.
-            eprintln!("diagnostic owner={} external-service-only steps={} exits={} exceptions={}",
-                self.owner, self.service_steps.get(), self.service_exits.get(), self.service_exceptions.get());
+            eprintln!(
+                "diagnostic owner={} external-service-only steps={} exits={} exceptions={}",
+                self.owner,
+                self.service_steps.get(),
+                self.service_exits.get(),
+                self.service_exceptions.get()
+            );
         }
     }
 }
@@ -115,7 +127,10 @@ fn run_fixture(
     };
     let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
     if diagnostic.enabled {
-        eprintln!("diagnostic owner={} fixture={module} round={round:?} start pid={pid:?}", diagnostic.owner);
+        eprintln!(
+            "diagnostic owner={} fixture={module} round={round:?} start pid={pid:?}",
+            diagnostic.owner
+        );
     }
     let value = scheduler.run_entry(&pid).unwrap_or_else(|error| match error {
         dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
@@ -134,7 +149,10 @@ fn run_fixture(
     });
     let result = dreamvm_etf::owned_to_etf(value).unwrap();
     if diagnostic.enabled {
-        eprintln!("diagnostic owner={} fixture={module} round={round:?} returned {result:?}", diagnostic.owner);
+        eprintln!(
+            "diagnostic owner={} fixture={module} round={round:?} returned {result:?}",
+            diagnostic.owner
+        );
     }
     // The monitor parent can return before its child finishes. Complete that
     // original computation before installing another global monitor recipient.
@@ -149,8 +167,20 @@ fn run_fixture(
     result
 }
 
-fn compute(scheduler: &mut crate::Scheduler, count: usize, service_polls: &mut usize, diagnostic: &WorkerDiagnostic) {
-    let result = run_fixture(scheduler, "jit_tailchain", Some(count), service_polls, diagnostic, None);
+fn compute(
+    scheduler: &mut crate::Scheduler,
+    count: usize,
+    service_polls: &mut usize,
+    diagnostic: &WorkerDiagnostic,
+) {
+    let result = run_fixture(
+        scheduler,
+        "jit_tailchain",
+        Some(count),
+        service_polls,
+        diagnostic,
+        None,
+    );
     assert!(
         matches!(result, erly_etf::Term::Integer(n) if i64::from(n)==count as i64)
             || matches!(result, erly_etf::Term::SmallInteger(n) if usize::from(n)==count)
