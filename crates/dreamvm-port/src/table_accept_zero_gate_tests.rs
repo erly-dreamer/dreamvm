@@ -80,7 +80,7 @@ impl Drop for ResetTls {
     fn drop(&mut self) {
         dreamvm_resources::async_bif::clear_current_pid();
         dreamvm_resources::socket_delivery::clear_current_registry();
-        dreamvm_bif_inet::tcp::clear_current_tcp_registry();
+        dreamvm_bif_inet::clear_current_tcp_registry();
     }
 }
 
@@ -89,7 +89,7 @@ struct Fixture {
     table: PortTable,
     processes: ProcessTable,
     listener: DreamPort,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 impl Fixture {
     fn new() -> Self {
@@ -108,7 +108,7 @@ impl Fixture {
         let monitors = Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new_in_domain(
             domain.clone(),
         ));
-        let registry = Arc::new(dreamvm_bif_inet::tcp::TcpRegistry::new());
+        let registry = Arc::new(dreamvm_bif_inet::TcpRegistry::new());
         registry.bind_classic_membership(domain, Arc::clone(&table.membership));
         let mut admission = table
             .prepare_classic_port_admission(owner.clone(), monitors, Arc::clone(&deliveries))
@@ -121,7 +121,7 @@ impl Fixture {
             let _reset = ResetTls;
             dreamvm_resources::async_bif::set_current_pid(owner);
             dreamvm_resources::socket_delivery::set_current_registry(deliveries);
-            dreamvm_bif_inet::tcp::set_current_tcp_registry(registry);
+            dreamvm_bif_inet::set_current_tcp_registry(registry);
             let plan = heap.with_term_scope(|mut scope| {
                 let words = [scope.small(0).unwrap(), scope.nil()];
                 let brand = NativeCallBrand::new();
@@ -170,7 +170,7 @@ impl Fixture {
             table,
             processes,
             listener,
-            _runtime: runtime,
+            runtime,
         }
     }
     fn caller(&mut self) -> DreamPid {
@@ -185,7 +185,7 @@ impl Fixture {
             caller,
             &u32::MAX.to_be_bytes(),
             self.processes.pid_directory_handle(),
-            self._runtime.handle().clone(),
+            self.runtime.handle().clone(),
         );
         retirement.retire().unwrap();
         let reply = reply.unwrap().unwrap();
@@ -313,7 +313,7 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
         &caller,
         &u32::MAX.to_be_bytes(),
         f.processes.pid_directory_handle(),
-        f._runtime.handle().clone(),
+        f.runtime.handle().clone(),
     );
     assert!(matches!(
         reply,
