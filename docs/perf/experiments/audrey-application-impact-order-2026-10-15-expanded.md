@@ -1,7 +1,7 @@
 # Application-impact execution order
 
 The current frozen input snapshot contains 404 unresolved findings across
-22 reports: 207 scheduler findings through F0228, 84 interpreter findings
+22 reports: 207 scheduler findings through F0232, 84 interpreter findings
 through F0084, and eighteen xtask findings through F0018. The complete IDs,
 titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
@@ -46,7 +46,11 @@ searches every preceding prefix. The proposed increasing-prefix shortcut adds
 a branch and needs small/unordered/error-precedence controls. It does not
 remove backing storage or qualify a new root authority. Port DOWN identity
 borrowing joins I/O; native child output/worker ownership joins lifecycle;
-scheduler-online acknowledgements remain infrequent control work.
+scheduler-online acknowledgements remain infrequent control work. Process-close
+eval-runner scans scale with the active eval population and belong beside
+other teardown fanout, followed by the untraced-close PID retain. Child receipt
+activation ownership belongs to lifecycle; its autoload candidate counterpart
+stays in loading.
 
 Custom-tracer descriptor lookup, argument-plan backing and completed-plan
 retirement stay conditional on tracing. Exact-module trace enumeration is a
@@ -54,7 +58,7 @@ query, not every event. Code-status snapshots and mutex-held filesystem work,
 metadata-path copies, activation retries and queue partitioning remain loading
 or code-query work. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 38/46/42/24/57 entries in this snapshot.
+The five scheduler bands contain 34/46/45/24/58 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -87,7 +91,7 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0095, F0185, F0096, F0094 and F0123: ownership
-work on ordinary send preparation. The alias-reply scan F0189 is fixed and its
-block removed after correctness, matched experiments, final production replay
-and review. Its component measurements do not establish application throughput.
+The next scheduler findings are F0123, F0134, F0188, F0173 and F0009: send and
+receive identity borrowing, native signal/arrival construction and host driving.
+Every proposed fix still requires independent source verification and its
+owning correctness or matched measurement controls.
