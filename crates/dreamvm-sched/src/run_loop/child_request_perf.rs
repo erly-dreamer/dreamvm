@@ -35,7 +35,11 @@ fn step(scheduler: &mut Scheduler, work: Work) {
     std::hint::black_box(&mut *scheduler);
     match work {
         Work::Helper => scheduler.drain_spawn_child_requests(),
-        Work::Slot => { std::hint::black_box(scheduler.run_one()); }
+        Work::Slot => {
+            let result = scheduler.run_one();
+            assert!(!matches!(result, crate::RunResult::Exception(..)), "{result:?}");
+            std::hint::black_box(result);
+        }
         Work::Compute => unreachable!(),
     }
 }

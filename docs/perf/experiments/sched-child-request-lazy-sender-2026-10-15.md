@@ -29,7 +29,8 @@ resident count. Child destructor counts must match accepted children exactly.
 
 Complete-slot empty and committed jit_tailchain.beam controls qualify the
 surrounding scheduler. The fixture result is checked, not mocked. Main-phase
-slot counts are printed. Whole-command counters include VM setup, source and
+slot counts are printed. Four compute workers divide the fixed aggregate input;
+they do not establish application throughput. Whole-command counters include VM setup, source and
 reply construction, callback-order assertions, child cleanup and destruction;
 this is neither isolated clone timing nor application throughput. No memory
 or speed claim is inferred from source. Retained state, allocations and RSS
