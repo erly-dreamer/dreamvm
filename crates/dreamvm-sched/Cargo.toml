@@ -55,6 +55,7 @@ child-request-bench = ["beam"]
 # Same-VM owned arguments for the BIF crate's private buffer workload.
 prim-buffer-write-bench = ["beam"]
 ets-binding-bench = ["beam"]
+ets-slot-rank-bench = ["beam"]
 
 # Owning-crate sender capture qualification; no facade forwarding.
 host-op-capture-bench = ["beam"]
@@ -310,6 +311,11 @@ harness = false
 [[bench]]
 name = "ets_binding_scope"
 required-features = ["ets-binding-bench"]
+harness = false
+
+[[bench]]
+name = "ets_slot_rank"
+required-features = ["ets-slot-rank-bench"]
 harness = false
 
 [[bench]]

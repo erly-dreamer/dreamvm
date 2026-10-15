@@ -112139,3 +112139,12 @@ mod port_exit_progress_tests;
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/map_snapshot_source_tests.rs"]
 mod map_snapshot_source_tests;
+
+#[cfg(all(
+    feature = "ets-slot-rank-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_ets_slot_rank_perf.rs"]
+pub(crate) mod ets_slot_rank_perf;

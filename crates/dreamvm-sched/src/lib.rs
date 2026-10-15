@@ -369,6 +369,19 @@ pub fn process_info_snapshot_benchmark() {
     process_kernel::process_info_snapshot_perf::run_from_env();
 }
 
+/// Run the private selected-interpreter ETS slot comparison.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated source, output or cleanup laws.
+#[cfg(all(feature = "ets-slot-rank-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn ets_slot_rank_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("ETS slot timing requires normal libraries without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::ets_slot_rank_perf::run_from_env();
+}
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

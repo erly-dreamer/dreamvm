@@ -1,0 +1,249 @@
+{
+  "schema": 1,
+  "rows": [
+    {
+      "name": "first-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "first",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "first-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "first",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "middle-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "middle",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "middle-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "middle",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "final-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "final",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "final-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "final",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "fullwalk-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "fullwalk",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 512,
+      "additional_terminal_calls": 512
+    },
+    {
+      "name": "fullwalk-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "fullwalk",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 512,
+      "additional_terminal_calls": 512
+    },
+    {
+      "name": "first-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "first",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "first-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "first",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "middle-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "middle",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "middle-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "middle",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "final-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "final",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "final-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "final",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0
+    },
+    {
+      "name": "fullwalk-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "fullwalk",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 4,
+      "additional_terminal_calls": 4
+    },
+    {
+      "name": "fullwalk-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "fullwalk",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 4,
+      "additional_terminal_calls": 4
+    },
+    {
+      "name": "lookup-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0,
+      "initial_hash_vector_calls": 0
+    },
+    {
+      "name": "lookup-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0,
+      "initial_hash_vector_calls": 0
+    },
+    {
+      "name": "hashslot-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "hashslot",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0,
+      "initial_hash_vector_calls": 17
+    },
+    {
+      "name": "hashslot-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "hashslot",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "aggregate_object_or_point_calls": 4096,
+      "aggregate_walks": 0,
+      "additional_terminal_calls": 0,
+      "initial_hash_vector_calls": 68
+    }
+  ]
+}
