@@ -209,6 +209,8 @@ pub mod __private {
 /// `type_name` is an exact atom name matched by
 /// `dreamvm:spawn_native(Type, Arguments, Name)`. The constructor borrows a
 /// decoded initialization value and returns the ordinary [`process::ServiceSpec`].
+/// Choose a unique type name in the executable. Keep this synchronous
+/// constructor short; use `ServiceSpec::typed_async` for asynchronous initialization.
 /// Its specification must own everything needed after that call. `Name` from
 /// BEAM overrides any registration in the specification. The child links to
 /// its original caller and success follows initialization readiness.
