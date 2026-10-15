@@ -143,7 +143,7 @@ fn parked(scheduler: &mut crate::Scheduler, module: &str, function: &str) -> Dre
             return pid;
         }
         assert!(!matches!(
-            scheduler.run_one(),
+            wait_step(scheduler),
             crate::RunResult::Exception(..) | crate::RunResult::Exited(..)
         ));
     }
@@ -281,6 +281,18 @@ fn step(scheduler: &mut crate::Scheduler) {
             | crate::RunResult::HaltRequested(_)
     ));
 }
+// Real completion waits park on the scheduler's original notifier and nearest
+// actual timer. Fixed Idle/Pending target-poll loops continue using step().
+fn wait_step(scheduler: &mut crate::Scheduler) -> crate::RunResult {
+    let outcome = scheduler.run_one();
+    if matches!(&outcome, crate::RunResult::Drained) {
+        let wait_ms = scheduler.time_until_next_timer().map_or(10, |delay| {
+            delay.as_nanos().div_ceil(1_000_000).min(10) as u64
+        });
+        scheduler.park_for_io_public(wait_ms);
+    }
+    outcome
+}
 fn result(scheduler: &mut crate::Scheduler, expected: &DreamPid) -> Term {
     let started = Instant::now();
     let deadline = started + DEADLINE;
@@ -298,7 +310,7 @@ fn result(scheduler: &mut crate::Scheduler, expected: &DreamPid) -> Term {
             Instant::now() < deadline,
             "real interpreted result deadline"
         );
-        let outcome = scheduler.run_one();
+        let outcome = wait_step(scheduler);
         if diagnostics {
             calls += 1;
             let now = Instant::now();
@@ -504,7 +516,13 @@ fn work(
                         .unwrap();
                     while scheduler.io.port_table.len() != idle + 2 {
                         assert!(Instant::now() < deadline);
-                        step(scheduler);
+                        assert!(!matches!(
+                            wait_step(scheduler),
+                            crate::RunResult::Exception(..)
+                                | crate::RunResult::Exited(..)
+                                | crate::RunResult::NodeTerminated(_)
+                                | crate::RunResult::HaltRequested(_)
+                        ));
                     }
                     // collect2 has consumed inet_async but waits for done, keeping
                     // the accepted original Port live long enough to qualify it.

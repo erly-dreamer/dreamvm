@@ -15128,6 +15128,7 @@ impl PreparedSelectedResidentTerminal {
         }
         Ok(false)
     }
+
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn reason(&self) -> &OwnedTerm {
         self.prepared.cleanup.owner_exit().external_reason()

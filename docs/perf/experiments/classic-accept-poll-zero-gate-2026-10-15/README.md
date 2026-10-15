@@ -47,6 +47,14 @@ FIFO before ordinary scheduler delivery and the real receive consumer. This
 neither injects a production destination failure nor claims runtime automatic
 retry. It is priced as its own whole-command control.
 
+Real completion, initial caller parking and positive accept-readiness waits
+use the scheduler's public I/O park helper on `Drained`, capped by its actual
+nearest timer and a ten-millisecond fallback. They preserve the same notifier,
+original timer deadlines and sixty-second phase bound. The explicit fixed
+Idle and Pending target-poll loops remain exactly the requested `run_one`
+count. The controller still exits normally with every original unrelated Port
+installed; no explicit early descriptor close replaces owner-exit cleanup.
+
 All commands include construction, descriptor birth, host I/O, barriers,
 validation and teardown. No result is an isolated scan/kernel cost, loaded OTP
 wrapper result, application throughput, scheduler scaling ratio or memory gain.
