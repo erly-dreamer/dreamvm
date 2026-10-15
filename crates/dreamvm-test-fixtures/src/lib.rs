@@ -243,6 +243,7 @@ static SELECTED_SEND_DESTINATIONS_BEAM: &[u8] =
 // supplies the inventory registration; this bytecode calls the public
 // dreamvm:spawn_native/2,3 BIFs and observes exact failures and name cleanup.
 static NATIVE_SPAWN_CONTRACT_BEAM: &[u8] = include_bytes!("../fixtures/native_spawn_contract.beam");
+static NATIVE_SYS_SERVICE_BEAM: &[u8] = include_bytes!("../fixtures/native_sys_service.beam");
 static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
 // Live two-node host-call probe. The bytecode supplies process-context BIF
 // calls that cannot be invoked directly through the off-VM eval facade.
@@ -2282,6 +2283,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_send_destinations" => SELECTED_SEND_DESTINATIONS_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
+        "native_sys_service" => NATIVE_SYS_SERVICE_BEAM,
         "net_kernel_value_probe" => NET_KERNEL_VALUE_PROBE_BEAM,
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
         "remote_call_probe_helper" => REMOTE_CALL_PROBE_HELPER_BEAM,
@@ -3178,6 +3180,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "native_records",
         "native_resource_shutdown",
         "native_spawn_contract",
+        "native_sys_service",
         "native_tls_shutdown",
         "native_wrapper_call",
         "nested_ho_bif_test",
