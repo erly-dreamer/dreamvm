@@ -1798,6 +1798,15 @@ impl ReceiveTimeout {
         }
     }
 
+    /// Restart the retained relative interval, or keep an infinite wait.
+    /// False means the owner can no longer accept the timer effect.
+    fn restart_relative(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid) -> bool {
+        match self.relative {
+            Some(after) => self.arm(tx, owner, after) == ReceiveTimeoutArm::Armed,
+            None => true,
+        }
+    }
+
     fn cancel(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid) {
         self.relative = None;
         self.pause_for_system(tx, owner);
@@ -2043,9 +2052,8 @@ async fn drive_inner<D: HostedDriver>(
                 let served = if system
                     && !suspended
                     && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
-                    && timer.relative.is_some_and(|after| {
-                        timer.arm(&mut tx, &pid, after) == ReceiveTimeoutArm::SubstrateClosed
-                    }) {
+                    && !timer.restart_relative(&mut tx, &pid)
+                {
                     match served {
                         Served::Continue(state) | Served::Hibernate(state) => {
                             Served::SubstrateClosed(state)
@@ -2260,9 +2268,8 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 let served = if system
                     && !suspended
                     && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
-                    && timer.relative.is_some_and(|after| {
-                        timer.arm(&mut tx, &pid, after) == ReceiveTimeoutArm::SubstrateClosed
-                    }) {
+                    && !timer.restart_relative(&mut tx, &pid)
+                {
                     match served {
                         Served::Continue(state) | Served::Hibernate(state) => {
                             Served::SubstrateClosed(state)
