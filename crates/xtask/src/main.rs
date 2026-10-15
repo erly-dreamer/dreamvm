@@ -886,6 +886,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "--",
                 "lint",
                 "--deny-lints",
+                "examples/native-event-handler/src",
+                "examples/native-event-handler/tests",
                 "examples/embedded-rules/src",
                 "examples/embedded-rules/tests",
                 "examples/embedded-elixir/src",
@@ -1709,6 +1711,22 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             "native-supervision",
             "dreamvm-native-supervision-example",
             native_only.clone(),
+        ),
+        (
+            "native-event-handler",
+            "dreamvm-native-event-handler-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                (
+                    "dreamvm-test-fixtures".to_owned(),
+                    DependencyKind::Development,
+                ),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
         ),
         (
             "embedded-rules",
