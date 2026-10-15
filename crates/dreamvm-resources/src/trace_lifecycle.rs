@@ -69,6 +69,41 @@ pub struct TraceLifecycleProcessOperation {
     pub admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
 }
 
+impl TraceLifecycleProcessOperation {
+    /// Retire the original immutable input outside all owner loans.
+    /// Temporary shares release no user source while the issuer retains it.
+    ///
+    /// # Errors
+    /// Returns the first cleanup incident after attempting independent roles.
+    pub fn retire(self: Arc<Self>) -> std::thread::Result<()> {
+        let Ok(Self {
+            request,
+            session,
+            admission,
+        }) = Arc::try_unwrap(self)
+        else {
+            return Ok(());
+        };
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session))),
+            admission.retire(),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    core::mem::forget(payload);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 #[derive(Clone)]
 struct ProcessDomainSpec {
     session_id: u64,

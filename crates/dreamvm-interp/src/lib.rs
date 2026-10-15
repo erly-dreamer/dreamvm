@@ -7117,7 +7117,7 @@ pub struct ResidentTraceRetirement {
     stateless: Option<StatelessRetirement>,
     port_sources: Option<dreamvm_port::SelectedPortRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
-    source: Option<dreamvm_process::SelectedTraceChangeRequest>,
+    source: Option<ResidentTraceSource>,
     incident: Option<Box<dyn std::any::Any + Send>>,
     notification: Option<ResidentInitNotificationRetirement>,
     meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
@@ -7132,6 +7132,20 @@ pub struct ResidentTraceRetirement {
         dreamvm_code_server::ModuleNifLoadAttempt,
         Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     )>,
+}
+
+enum ResidentTraceSource {
+    Target(dreamvm_process::SelectedTraceChangeRequest),
+    ProcessDomain(Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation>),
+}
+
+impl ResidentTraceSource {
+    fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Target(source) => source.retire(),
+            Self::ProcessDomain(source) => source.retire(),
+        }
+    }
 }
 
 impl ResidentTraceRetirement {
@@ -14848,9 +14862,11 @@ struct ResidentYieldingTraceChange {
 
 enum ResidentYieldingTraceChangePurpose {
     Target(dreamvm_process::SelectedTraceChangeContinuation),
-    DisableAllProcesses {
+    ProcessDomain {
         reservation: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleReservation>,
         exclusive: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive>,
+        // Controls precede source retirement on every cancellation path.
+        operation: Option<Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation>>,
         include_ports: bool,
         completed: Option<usize>,
         failed: bool,
@@ -14861,7 +14877,7 @@ impl ResidentYieldingTraceChangePurpose {
     fn take_unsubmitted_source(&mut self) -> Option<dreamvm_process::SelectedTraceChangeRequest> {
         match self {
             Self::Target(continuation) => continuation.take_unsubmitted_source(),
-            Self::DisableAllProcesses { .. } => None,
+            Self::ProcessDomain { .. } => None,
         }
     }
 }
@@ -31271,6 +31287,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if let Some(source) = source {
             self.retain_unsubmitted_trace_source(source);
         }
+        if let Some(change) = self
+            .yielding_bif
+            .as_mut()
+            .and_then(|wrapper| wrapper.trace_change.take())
+        {
+            self.retain_trace_process_domain_source(change.continuation);
+        }
         if let Some(admission) = self
             .yielding_bif
             .as_mut()
@@ -31296,7 +31319,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         source: dreamvm_process::SelectedTraceChangeRequest,
     ) {
         let mut cleanup = ResidentTraceRetirement::empty();
-        cleanup.source = Some(source);
+        cleanup.source = Some(ResidentTraceSource::Target(source));
         self.retain_resident_code_mutation_retirement(
             ResidentCodeMutationRetirement::TraceCleanup(cleanup),
         );
@@ -51376,6 +51399,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             self.retain_unsubmitted_trace_source(source);
         }
+        if let Some(change) = wrapper.trace_change.take() {
+            self.retain_trace_process_domain_source(change.continuation);
+        }
         if let Some(admission) = wrapper.trace_admission.take() {
             self.retain_resident_code_mutation_retirement(
                 ResidentCodeMutationRetirement::TraceAdmission(admission),
@@ -52219,7 +52245,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentYieldingTraceChangePurpose::Target(continuation) => {
                 continuation.step(residents)
             }
-            ResidentYieldingTraceChangePurpose::DisableAllProcesses { .. } => Ok(None),
+            ResidentYieldingTraceChangePurpose::ProcessDomain { .. } => Ok(None),
         }
     }
 
@@ -52228,12 +52254,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// This prepares only the process visit domain; it cannot publish an all
     /// terminal until canonical port and future-default work is joined.
     #[doc(hidden)]
-    pub fn prepare_resident_yielding_trace_disable_all_processes(
+    pub fn prepare_resident_yielding_trace_process_domain(
         &mut self,
         reservation: dreamvm_resources::trace_lifecycle::TraceLifecycleReservation,
         target: PreparedYieldingBuildTarget,
         returned: dreamvm_error::YieldingRootId,
         include_ports: bool,
+        operation: Option<Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation>>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         let holder = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
@@ -52245,9 +52272,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             target,
             returned,
             unchanged: None,
-            continuation: ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            continuation: ResidentYieldingTraceChangePurpose::ProcessDomain {
                 reservation: Some(reservation),
                 exclusive: None,
+                operation,
                 include_ports,
                 completed: None,
                 failed: false,
@@ -52260,7 +52288,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The original holder keeps the exclusive owner on Pending and completion;
     /// caller cancellation releases that same reservation through holder cleanup.
     #[doc(hidden)]
-    pub fn step_resident_yielding_trace_disable_all_processes(
+    pub fn step_resident_yielding_trace_process_domain(
         &mut self,
     ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
@@ -52272,7 +52300,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(Failure::InvalidRoot)?
             .continuation;
-        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+        let ResidentYieldingTraceChangePurpose::ProcessDomain {
             reservation,
             exclusive,
             completed,
@@ -52307,7 +52335,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Service only the exact retained global-control purpose at a restored seat.
     /// This advances reservation state, never the continuation, opcode or result.
     #[doc(hidden)]
-    pub fn poll_resident_yielding_trace_disable_all_processes(
+    pub fn poll_resident_yielding_trace_process_domain(
         &mut self,
         request: &dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
     ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
@@ -52316,11 +52344,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .and_then(|holder| holder.trace_change.as_ref())
             .is_some_and(|change| match &change.continuation {
-                ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                ResidentYieldingTraceChangePurpose::ProcessDomain {
                     reservation: Some(original),
                     ..
                 } => request.matches_reservation(original),
-                ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                ResidentYieldingTraceChangePurpose::ProcessDomain {
                     reservation: None,
                     exclusive: Some(original),
                     ..
@@ -52330,19 +52358,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !exact {
             return Ok(None);
         }
-        self.step_resident_yielding_trace_disable_all_processes()
+        self.step_resident_yielding_trace_process_domain()
+    }
+
+    /// Borrow a strong share of the original issuer's process-domain input.
+    #[doc(hidden)]
+    pub fn resident_trace_process_domain_operation(
+        &self,
+    ) -> Option<Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation>> {
+        match &self
+            .yielding_bif
+            .as_ref()?
+            .trace_change
+            .as_ref()?
+            .continuation
+        {
+            ResidentYieldingTraceChangePurpose::ProcessDomain { operation, .. } => {
+                operation.clone()
+            }
+            _ => None,
+        }
     }
 
     /// Whether this original operation counts the canonical Live port domain.
     #[doc(hidden)]
-    pub fn resident_trace_disable_all_includes_ports(&self) -> bool {
+    pub fn resident_trace_process_domain_includes_ports(&self) -> bool {
         self.yielding_bif
             .as_ref()
             .and_then(|holder| holder.trace_change.as_ref())
             .is_some_and(|change| {
                 matches!(
                     &change.continuation,
-                    ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                    ResidentYieldingTraceChangePurpose::ProcessDomain {
                         include_ports: true,
                         ..
                     }
@@ -52353,7 +52400,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Borrow only the original exclusive publication authority. The callback
     /// must return every displaced owner for retirement after this task loan.
     #[doc(hidden)]
-    pub fn with_resident_trace_disable_all_exclusive<R>(
+    pub fn with_resident_trace_process_domain_exclusive<R>(
         &self,
         publish: impl FnOnce(&dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive) -> R,
     ) -> Option<R> {
@@ -52363,7 +52410,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .trace_change
             .as_ref()?
             .continuation;
-        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+        let ResidentYieldingTraceChangePurpose::ProcessDomain {
             exclusive: Some(exclusive),
             ..
         } = purpose
@@ -52376,7 +52423,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Capture the exact blocked count and return the scalar exclusion owner.
     /// The caller releases it only after displaced default sources retire.
     #[doc(hidden)]
-    pub fn complete_resident_trace_disable_all_processes(
+    pub fn complete_resident_trace_process_domain(
         &mut self,
         count: usize,
     ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive> {
@@ -52386,7 +52433,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .trace_change
             .as_mut()?
             .continuation;
-        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+        let ResidentYieldingTraceChangePurpose::ProcessDomain {
             completed,
             exclusive,
             ..
@@ -52400,7 +52447,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Preserve the original call while returning revoked scalar control owners.
     #[doc(hidden)]
-    pub fn fail_resident_trace_disable_all_processes(
+    pub fn fail_resident_trace_process_domain(
         &mut self,
     ) -> (
         Option<dreamvm_resources::trace_lifecycle::TraceLifecycleReservation>,
@@ -52413,7 +52460,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         else {
             return (None, None);
         };
-        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+        let ResidentYieldingTraceChangePurpose::ProcessDomain {
             reservation,
             exclusive,
             failed,
@@ -52428,7 +52475,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Publish the prepared captured count through the original return root.
     #[doc(hidden)]
-    pub fn finish_resident_trace_disable_all_processes(
+    pub fn finish_resident_trace_process_domain(
         &mut self,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
@@ -52440,7 +52487,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(Failure::InvalidRoot)?;
         if !matches!(
             &change.continuation,
-            ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            ResidentYieldingTraceChangePurpose::ProcessDomain {
                 completed: Some(_),
                 exclusive: None,
                 reservation: None,
@@ -52464,7 +52511,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .take()
             .expect("completed process control");
         self.publish_resident_yielding_return_root(change.target, change.returned);
+        self.retain_trace_process_domain_source(change.continuation);
         Ok(())
+    }
+
+    fn retain_trace_process_domain_source(&mut self, purpose: ResidentYieldingTraceChangePurpose) {
+        if let ResidentYieldingTraceChangePurpose::ProcessDomain {
+            reservation,
+            exclusive,
+            operation,
+            ..
+        } = purpose
+        {
+            // Revoke before the original strong input can be retired.
+            drop(reservation);
+            drop(exclusive);
+            if let Some(operation) = operation {
+                let mut cleanup = ResidentTraceRetirement::empty();
+                cleanup.source = Some(ResidentTraceSource::ProcessDomain(operation));
+                self.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::TraceCleanup(cleanup),
+                );
+            }
+        }
     }
 
     /// Publish an acknowledged change through its preadmitted scalar terminal.
@@ -97546,7 +97615,7 @@ pub(crate) struct ResidentTraceRetirementOwnerFlight {
     stateless: crate::resident_owner_transfer::Flight<Option<StatelessRetirement>>,
     port_sources: Option<dreamvm_port::SelectedPortRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
-    source: Option<dreamvm_process::SelectedTraceChangeRequest>,
+    source: Option<ResidentTraceSource>,
     incident: Option<Box<dyn std::any::Any + Send>>,
     notification: Option<ResidentInitNotificationRetirement>,
     meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,

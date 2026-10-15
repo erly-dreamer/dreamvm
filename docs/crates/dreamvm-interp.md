@@ -3613,3 +3613,10 @@ Register swaps reuse the canonical resident register writer. Exact guards share 
 the mutable Task workspace, instruction barrier, resident roots and original
 per-quantum read allowance. Pending compound comparisons retain their original
 holder and work debit for ordinary same-slot service.
+
+Process-domain trace controls retain their immutable parsed operation in the
+original yielding trace purpose. The same reservation owns Gathering and
+Exclusive progress. Terminal cleanup revokes that control before transferring
+its strong input into the existing postlease trace-source retirement seat;
+no module-state finalizer runs through a resident heap loan. Completed results
+use the existing preadmitted return root and never replay a committed visit.

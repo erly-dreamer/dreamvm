@@ -59098,10 +59098,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
         if matches!(
             request.target,
-            dreamvm_error::YieldingTraceTarget::DisableAllProcesses
+            dreamvm_error::YieldingTraceTarget::Processes { .. }
+                | dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll
         ) {
-            if request.enable || !matches!(request.purpose, YieldingTrace4Purpose::Ordinary) {
+            if (!matches!(
+                request.target,
+                dreamvm_error::YieldingTraceTarget::Processes { .. }
+            ) && request.enable)
+                || !matches!(request.purpose, YieldingTrace4Purpose::Ordinary)
+            {
                 self.install_badarg()?;
                 return Ok(YieldingTrace4Settlement::Raised);
             }
@@ -59122,13 +59128,47 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
                 };
-                if !reservation.prepare_disable_all(request.session_id, request.flags) {
+                let operation = if matches!(
+                    request.target,
+                    dreamvm_error::YieldingTraceTarget::Processes { .. }
+                ) {
+                    let session = self.resident.vm_registries.and_then(|vm| {
+                        vm.trace
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .selected_session_handle(request.session_id)
+                    });
+                    if session.is_none() {
+                        self.task.interp.release_resident_yielding_root(returned)?;
+                        drop(reservation);
+                        self.install_trace_session_badarg()?;
+                        return Ok(YieldingTrace4Settlement::Raised);
+                    }
+                    Some(Arc::new(
+                        dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation {
+                            request: request.clone(),
+                            session,
+                            admission: self
+                                .task
+                                .interp
+                                .resident_yielding_trace_admission()
+                                .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let configured = match operation.as_ref() {
+                    Some(operation) => reservation.prepare_process_domain(operation),
+                    None => reservation.prepare_disable_all(request.session_id, request.flags),
+                };
+                if !configured {
                     self.task.interp.release_resident_yielding_root(returned)?;
                     return Err(YieldingResumeFailure::BackendInvariant);
                 }
                 self.task
                     .interp
-                    .prepare_resident_yielding_trace_disable_all_processes(
+                    .prepare_resident_yielding_trace_process_domain(
                         reservation,
                         target,
                         returned,
@@ -59136,13 +59176,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             request.target,
                             dreamvm_error::YieldingTraceTarget::DisableAll
                         ),
+                        operation,
                     )?;
                 return Ok(YieldingTrace4Settlement::Pending);
             }
             let Some(count) = self
                 .task
                 .interp
-                .step_resident_yielding_trace_disable_all_processes()?
+                .step_resident_yielding_trace_process_domain()?
             else {
                 return Ok(YieldingTrace4Settlement::Pending);
             };
@@ -59156,12 +59197,13 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             let built = self.build_plan(plan, &[])?;
             self.task
                 .interp
-                .finish_resident_trace_disable_all_processes(built)?;
+                .finish_resident_trace_process_domain(built)?;
             return Ok(YieldingTrace4Settlement::Returned);
         }
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
-                dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                dreamvm_error::YieldingTraceTarget::Processes { .. }
+                | dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
                 | dreamvm_error::YieldingTraceTarget::NewPorts
                 | dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll => {
@@ -62440,6 +62482,8 @@ pub struct ProcessKernel {
     /// Exact VM trace registries used by selected terminal route snapshots.
     #[cfg(feature = "beam")]
     vm_registries: Option<Arc<dreamvm_bif_erlang::VmRegistries>>,
+    #[cfg(feature = "beam")]
+    exclusive_trace_probe: Option<ExclusiveTraceProcessProbe>,
     /// Existing callback services and actual scheduler identity for post-lease
     /// event delivery, including owner-exit retries without an outer slot.
     #[cfg(feature = "beam")]
@@ -62450,6 +62494,14 @@ pub struct ProcessKernel {
     /// VM-wide selected persistent-term owner used by stopped settlements.
     #[cfg(feature = "beam")]
     persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
+}
+
+#[cfg(feature = "beam")]
+struct ExclusiveTraceProcessProbe {
+    request: dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
+    seat: usize,
+    pid: DreamPid,
+    probe: Box<dreamvm_process::SelectedTraceChangeProbe>,
 }
 
 #[cfg(feature = "beam")]
@@ -63394,6 +63446,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             persistent_term_table,
 
+            exclusive_trace_probe: _,
             selected_tracer_runtime,
             selected_ingress_gate,
         } = self;
@@ -64062,6 +64115,7 @@ impl ProcessKernel {
 
             persistent_term_table: _persistent_term_table,
 
+            exclusive_trace_probe: _,
             selected_tracer_runtime: _,
             selected_ingress_gate: _,
             #[cfg(feature = "beam")]
@@ -64176,6 +64230,7 @@ impl ProcessKernel {
             gc_accounting: _,
             vm_registries: _,
             persistent_term_table: _,
+            exclusive_trace_probe: _,
             selected_tracer_runtime: _,
             selected_ingress_gate: _,
             #[cfg(feature = "beam")]
@@ -72664,6 +72719,8 @@ impl ProcessKernel {
             vm_registries: None,
             #[cfg(feature = "beam")]
             selected_tracer_runtime: None,
+            #[cfg(feature = "beam")]
+            exclusive_trace_probe: None,
             #[cfg(feature = "beam")]
             persistent_term_table: None,
         }
@@ -90761,7 +90818,9 @@ impl ProcessKernel {
         };
         let Some(Some(Some((session_id, mask)))) = self.with_beam_task(pid, |task| {
             task.interp
-                .with_resident_trace_disable_all_exclusive(|exclusive| exclusive.disable_all_spec())
+                .with_resident_trace_process_domain_exclusive(|exclusive| {
+                    exclusive.disable_all_spec()
+                })
         }) else {
             return Ok(Ok(false));
         };
@@ -90769,7 +90828,7 @@ impl ProcessKernel {
         // Port tracee/default setters have no active selected authority today;
         // Port tracer destinations remain ordinary process associations.
         let count = if self.with_beam_task(pid, |task| {
-            task.interp.resident_trace_disable_all_includes_ports()
+            task.interp.resident_trace_process_domain_includes_ports()
         }) == Some(true)
         {
             count.checked_add(live_ports).ok_or(Outcome::Retired)?
@@ -90806,7 +90865,7 @@ impl ProcessKernel {
             });
             self.with_beam_task(pid, |task| {
                 task.interp
-                    .with_resident_trace_disable_all_exclusive(|exclusive| {
+                    .with_resident_trace_process_domain_exclusive(|exclusive| {
                         exclusive.with_current(|| {
                             displaced = sessions
                                 .publish_selected_new_process_trace(
@@ -90835,9 +90894,8 @@ impl ProcessKernel {
             &mut first,
         );
         if let Some(incident) = first {
-            let controls = self.with_beam_task_mut(pid, |task| {
-                task.interp.fail_resident_trace_disable_all_processes()
-            });
+            let controls = self
+                .with_beam_task_mut(pid, |task| task.interp.fail_resident_trace_process_domain());
             drop(controls);
             return Ok(Err(incident));
         }
@@ -90845,8 +90903,7 @@ impl ProcessKernel {
             return Ok(Ok(false));
         }
         let exclusive = self.with_beam_task_mut(pid, |task| {
-            task.interp
-                .complete_resident_trace_disable_all_processes(count)
+            task.interp.complete_resident_trace_process_domain(count)
         });
         drop(exclusive);
         Ok(Ok(true))
@@ -90883,7 +90940,7 @@ impl ProcessKernel {
             {
                 match self.with_beam_task_mut(&pid, |task| {
                     task.interp
-                        .poll_resident_yielding_trace_disable_all_processes(request)
+                        .poll_resident_yielding_trace_process_domain(request)
                 }) {
                     Some(Ok(Some(count))) => {
                         match self.complete_exclusive_trace_process_domain(&pid, count, live_ports)
@@ -90893,7 +90950,7 @@ impl ProcessKernel {
                             Ok(Err(incident)) => return Ok(Err(incident)),
                             Err(error) => {
                                 let controls = self.with_beam_task_mut(&pid, |task| {
-                                    task.interp.fail_resident_trace_disable_all_processes()
+                                    task.interp.fail_resident_trace_process_domain()
                                 });
                                 drop(controls);
                                 return Err(error);
@@ -90903,7 +90960,7 @@ impl ProcessKernel {
                     Some(Err(_)) => {
                         let _ = owner.fail_process_visit(request);
                         let controls = self.with_beam_task_mut(&pid, |task| {
-                            task.interp.fail_resident_trace_disable_all_processes()
+                            task.interp.fail_resident_trace_process_domain()
                         });
                         drop(controls);
                         return Err(Outcome::Retired);
@@ -91772,6 +91829,11 @@ impl ProcessKernel {
         port_table: Option<&dreamvm_port::PortTable>,
         admission: Option<&Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
         probe: Option<&dreamvm_process::SelectedTraceChangeProbe>,
+        mut bulk: Option<(
+            &mut dreamvm_resources::trace_lifecycle::TraceLifecycleOwnerGrant,
+            &dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
+            usize,
+        )>,
     ) -> Option<(
         dreamvm_error::SelectedTraceChangeOutcome,
         Option<crate::host_attachment::HostPanic>,
@@ -91945,20 +92007,32 @@ impl ProcessKernel {
                     let changed = change.changed;
                     let aggregate = change.aggregate_process_flags;
                     let effective_session_flags = change.effective_session_flags;
-                    let applied = self.with_resident_ops(|ops| {
-                        ops.with_selected_tracee_aggregate(target, aggregate, || {
-                            let change = prepared
-                                .take()
-                                .expect("one target publication consumes the change");
-                            displaced = sessions
-                                .publish_selected_tracee(
-                                    &reservation,
-                                    target.clone(),
-                                    change.publication,
-                                )
-                                .expect("the same guard retains the reserved session row");
+                    let mut publish = || {
+                        self.with_resident_ops(|ops| {
+                            ops.with_selected_tracee_aggregate(target, aggregate, || {
+                                let change = prepared
+                                    .take()
+                                    .expect("one target publication consumes the change");
+                                displaced = sessions
+                                    .publish_selected_tracee(
+                                        &reservation,
+                                        target.clone(),
+                                        change.publication,
+                                    )
+                                    .expect("the same guard retains the reserved session row");
+                            })
                         })
-                    });
+                    };
+                    let applied = match bulk.as_mut() {
+                        Some((owner, request, seat)) => {
+                            match owner.commit_process_visit(request, *seat, 1, publish) {
+                                Ok(Some(applied)) => applied,
+                                Ok(None) => return Outcome::Retired,
+                                Err(_) => return Outcome::Retired,
+                            }
+                        }
+                        None => publish(),
+                    };
                     if applied.is_some() {
                         trace_route_published = effective_session_flags != 0 || displaced.is_some();
                         Outcome::Applied { changed }
@@ -92474,6 +92548,7 @@ impl ProcessKernel {
                                     port_table.as_deref(),
                                     Some(admission),
                                     Some(probe),
+                                    None,
                                 ),
                             Ok(Err(outcome)) => Some((outcome, None)),
                             Err(incident) => Some((
@@ -92487,6 +92562,7 @@ impl ProcessKernel {
                         &resident_pid,
                         &snapshot,
                         port_table.as_deref(),
+                        None,
                         None,
                         None,
                     )

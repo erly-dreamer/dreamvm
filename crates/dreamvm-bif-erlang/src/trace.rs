@@ -2976,7 +2976,9 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                     let destination = if enable
                         || matches!(
                             target,
-                            dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                            dreamvm_error::YieldingTraceTarget::Processes {
+                                include_future: true
+                            } | dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
                                 | dreamvm_error::YieldingTraceTarget::NewPorts
                                 | dreamvm_error::YieldingTraceTarget::Port(_)
                         ) {
@@ -3440,6 +3442,12 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
         } else {
             term.as_atom().map(|atom| {
                 atom.and_then(|atom| match atom.as_str() {
+                    "processes" => Some(dreamvm_error::YieldingTraceTarget::Processes {
+                        include_future: true,
+                    }),
+                    "existing_processes" => Some(dreamvm_error::YieldingTraceTarget::Processes {
+                        include_future: false,
+                    }),
                     "all" => Some(dreamvm_error::YieldingTraceTarget::DisableAll),
                     "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: true,

@@ -6972,3 +6972,19 @@ the actual reservation-failure law separately requires exponential delay for
 repeated refusal at the same original head. Normal-release qualification with
 real interpreted controllers covers zero, one, eight and sixteen UDP Ports
 across one or four shared-VM scheduler homes.
+
+### Session process-domain trace changes
+
+Session process-domain trace changes use the original global lifecycle
+reservation and topology-minted home grants. Each grant owns its sole physical
+seat cursor and count. One optional home-local existing trace probe is scratch
+for that exact request, seat and PID; it cannot advance independently or survive
+revocation. Source comparison and old-tracer callbacks advance outside owner
+loans. Canonical trace-row and aggregate process-flag publication then revalidate
+the original generation and seat under the same grant. Active conflicting
+tracers are skipped without a match, as in OTP's bulk start_trace walk.
+Future-process defaults publish only after all existing visits and only for the
+processes domain, while existing_processes leaves them intact. Normal issuer
+signals wait behind Exclusive; terminal VM takeover revokes every later commit
+before the original input retires. This does not activate Port-domain enable or
+legacy all-domain enable.

@@ -2869,6 +2869,8 @@ pub enum YieldingTraceTarget {
     Port(dreamvm_term::Port),
     /// A registered process name resolved at the mutation boundary.
     Registered(erly_symbols::Atom),
+    /// Existing processes across homes, optionally including future defaults.
+    Processes { include_future: bool },
     /// Future processes, optionally requested through the all-domain `new` atom.
     NewProcesses { include_ports: bool },
     /// Future Ports in the canonical session default.
