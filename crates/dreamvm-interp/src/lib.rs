@@ -46075,31 +46075,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             Ok((invocation, process.take_effect()))
         })();
-        if transaction.is_err() {
-            if let Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request)) =
+        if transaction.is_err()
+            && let Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request)) =
                 process.take_effect()
-            {
-                if matches!(
-                    request.disposition,
-                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready
-                ) {
-                    request.disposition =
-                        dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
-                            incident: None,
-                            outcome: None,
-                        };
-                }
-                return Ok((
-                    ResidentStatelessBifInvocation::Synchronous {
-                        terminal: call_backend
-                            .terminal
-                            .take()
-                            .expect("an owned application retains its unpublished lexical marker"),
-                        retained_pins: std::mem::take(&mut call_backend.retained_pins),
-                    },
-                    Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
-                ));
+        {
+            if matches!(
+                request.disposition,
+                dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready
+            ) {
+                request.disposition =
+                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
+                        incident: None,
+                        outcome: None,
+                    };
             }
+            return Ok((
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: call_backend
+                        .terminal
+                        .take()
+                        .expect("an owned application retains its unpublished lexical marker"),
+                    retained_pins: std::mem::take(&mut call_backend.retained_pins),
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
+            ));
         }
         transaction
     }

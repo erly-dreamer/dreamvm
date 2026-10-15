@@ -1590,7 +1590,9 @@ impl PostBeamSlotEffect {
     pub(crate) fn into_owner_transfer(self) -> PostBeamSlotEffectFlight {
         match self {
             Self::None => PostBeamSlotEffectFlight::None,
-            Self::CallbackApply { pid, request } => PostBeamSlotEffectFlight::CallbackApply { pid, request },
+            Self::CallbackApply { pid, request } => {
+                PostBeamSlotEffectFlight::CallbackApply { pid, request }
+            }
             Self::ApplyResult { pid, result } => {
                 PostBeamSlotEffectFlight::ApplyResult { pid, result }
             }
@@ -1629,7 +1631,9 @@ impl PostBeamSlotEffectFlight {
     pub(crate) fn restore(self) -> PostBeamSlotEffect {
         match self {
             Self::None => PostBeamSlotEffect::None,
-            Self::CallbackApply { pid, request } => PostBeamSlotEffect::CallbackApply { pid, request },
+            Self::CallbackApply { pid, request } => {
+                PostBeamSlotEffect::CallbackApply { pid, request }
+            }
             Self::ApplyResult { pid, result } => PostBeamSlotEffect::ApplyResult { pid, result },
             Self::ApplyException {
                 pid,
@@ -2554,7 +2558,9 @@ fn settle_running_non_send_materialization<'scope>(
         PendingResidentMaterialization::CallbackResume(future) => {
             match active_kernel.install_pending_direct_process_bif_trap(&task.pid, future) {
                 Ok(()) => PendingResidentMaterializationAttempt::CallbackTrapInstalled,
-                Err(future) => PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::CallbackResume(future)),
+                Err(future) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::CallbackResume(future),
+                ),
             }
         }
         PendingResidentMaterialization::MailboxAwaitStart(pending) => {

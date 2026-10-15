@@ -4488,13 +4488,22 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 
     /// Scan the current bank and every actual caller retained by native entry.
-    pub(crate) fn scan_process_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> dreamvm_interp::ProcessCodeScan {
-        let current = self.interp.current_dispatch_matches_old_code(&self.module, old);
+    pub(crate) fn scan_process_code(
+        &self,
+        old: &dreamvm_code_server::OldCodeScanIdentity,
+    ) -> dreamvm_interp::ProcessCodeScan {
+        let current = self
+            .interp
+            .current_dispatch_matches_old_code(&self.module, old);
         let mut scan = dreamvm_interp::scan_process_code(&self.interp, current, old);
         let mut parked = self.parked_apply_task();
         while !scan.has_live_frame {
-            let Some(caller) = parked else { break; };
-            let current = caller.interp.current_dispatch_matches_old_code(&caller.module, old);
+            let Some(caller) = parked else {
+                break;
+            };
+            let current = caller
+                .interp
+                .current_dispatch_matches_old_code(&caller.module, old);
             let parent = dreamvm_interp::scan_process_code(&caller.interp, current, old);
             scan.has_live_frame = parent.has_live_frame;
             scan.reductions = scan.reductions.saturating_add(parent.reductions);
@@ -4518,11 +4527,18 @@ impl<P: SchedulingPolicy> Task<P> {
     pub(crate) fn take_original_rust_apply_parent(&mut self) -> ProcessApplyParent {
         let mut node = &mut self.process_apply_parent;
         loop {
-            if matches!(node.as_ref().map(|parent| &parent[0].home), Some(ProcessApplyHome::Rust { .. })) {
+            if matches!(
+                node.as_ref().map(|parent| &parent[0].home),
+                Some(ProcessApplyHome::Rust { .. })
+            ) {
                 let [parent] = *node.take().expect("one original Rust parent");
                 return parent;
             }
-            node = match &mut node.as_mut().expect("an applied task retains its original home")[0].home {
+            node = match &mut node
+                .as_mut()
+                .expect("an applied task retains its original home")[0]
+                .home
+            {
                 ProcessApplyHome::Fiber { boot, .. } => &mut boot.process_apply_parent,
                 ProcessApplyHome::Callback { caller, .. } => &mut caller.process_apply_parent,
                 ProcessApplyHome::Rust { .. } => unreachable!(),
@@ -4531,7 +4547,9 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 
     /// Retire independent callback captures after the execution lease ends.
-    pub(crate) fn retire_apply_continuations(&mut self) -> Option<crate::host_attachment::HostPanic> {
+    pub(crate) fn retire_apply_continuations(
+        &mut self,
+    ) -> Option<crate::host_attachment::HostPanic> {
         let mut first = None;
         let mut node = &mut self.process_apply_parent;
         while let Some(parent) = node.as_mut() {
@@ -4539,7 +4557,11 @@ impl<P: SchedulingPolicy> Task<P> {
                 ProcessApplyHome::Rust { .. } => break,
                 ProcessApplyHome::Fiber { boot, .. } => &mut boot.process_apply_parent,
                 ProcessApplyHome::Callback { caller, resume } => {
-                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume.take()))) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(resume.take())
+                        }))
+                    {
                         if first.is_none() {
                             first = Some(incident);
                         } else {
@@ -5716,7 +5738,9 @@ impl PendingResidentMaterialization {
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
-            Self::CallbackResume(future) => PendingResidentMaterializationFlight::CallbackResume(future),
+            Self::CallbackResume(future) => {
+                PendingResidentMaterializationFlight::CallbackResume(future)
+            }
             Self::Send(value) => {
                 let (value, inverse) = value.into_owner_transfer(
                     containment_forward.take(),

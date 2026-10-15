@@ -1654,10 +1654,6 @@ impl<'resident> ProcessBifContext<'resident> {
     /// # Errors
     ///
     /// Rejects a second selected effect or a refused lexical return marker.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the exact lexical call, MFA, owned arguments and one-shot continuation are distinct callback admission inputs"
-    )]
     pub fn apply<'call>(
         &mut self,
         call: &mut NativeCall<'call>,

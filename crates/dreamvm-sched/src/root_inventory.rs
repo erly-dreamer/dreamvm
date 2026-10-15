@@ -5993,7 +5993,11 @@ fn visit_parked_apply_tasks<'roots, const HEAP_BEARING_ONLY: bool>(
     sink: &mut impl RootSink<'roots, RootWord>,
 ) {
     while let Some(task) = parked {
-        let TaskGcRootParts { interp, parked_task, detached } = task.split_gc_roots();
+        let TaskGcRootParts {
+            interp,
+            parked_task,
+            detached,
+        } = task.split_gc_roots();
         detached.retain();
         interp.gc_root_authorities().into_public_call().retain();
         visit_parked_interpreter::<HEAP_BEARING_ONLY>(Some(interp), sink);
