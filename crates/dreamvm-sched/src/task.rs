@@ -248,7 +248,9 @@ pub(crate) enum PendingNativeBuildPurpose {
         remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
-    ResolverName { module: erly_symbols::Atom },
+    ResolverName {
+        module: erly_symbols::Atom,
+    },
     Exit {
         destination: PendingResidentFiberExitDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -407,9 +409,9 @@ impl PendingNativeBuildRetirement {
                     || drop((module, function, deadline_ms)),
                 )));
             }
-            PendingNativeBuildPurpose::ResolverName { module } => retain(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
-            ),
+            PendingNativeBuildPurpose::ResolverName { module } => retain(std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| drop(module)),
+            )),
             PendingNativeBuildPurpose::Exit {
                 destination,
                 trace_target,
@@ -610,18 +612,29 @@ impl PendingResidentFiberResolver {
         Self::from_parts(module, PendingNativeResidentSendSource::Encode(name))
     }
 
-    pub(crate) fn from_parts(module: erly_symbols::Atom, name: PendingNativeResidentSendSource) -> Self {
-        Self { module: Some(module), name: Some(name) }
+    pub(crate) fn from_parts(
+        module: erly_symbols::Atom,
+        name: PendingNativeResidentSendSource,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            name: Some(name),
+        }
     }
 
     pub(crate) fn into_parts(mut self) -> (erly_symbols::Atom, PendingNativeResidentSendSource) {
-        (self.module.take().expect("one resolver module"), self.name.take().expect("one resolver name"))
+        (
+            self.module.take().expect("one resolver module"),
+            self.name.take().expect("one resolver name"),
+        )
     }
 }
 
 impl Drop for PendingResidentFiberResolver {
     fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.name.take()))) {
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.name.take())))
+        {
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
@@ -1817,19 +1830,6 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: target.into(),
             source: PendingNativeResidentSendSource::Encode(recipe),
-            completion: PendingResidentSendCompletion::NativeFiber(
-                PendingNativeFiberSendContinuation::EffectDone,
-            ),
-        }
-    }
-
-    pub(crate) fn native_owned(
-        target: dreamvm_messaging::runtime::ReplyTarget,
-        message: dreamvm_term::OwnedTerm,
-    ) -> Self {
-        Self::NativeUnprepared {
-            target: target.into(),
-            source: PendingNativeResidentSendSource::Owned(message),
             completion: PendingResidentSendCompletion::NativeFiber(
                 PendingNativeFiberSendContinuation::EffectDone,
             ),
@@ -7817,7 +7817,9 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
         remaining: dreamvm_nif::SelectedEncodeRecipeCohortTransfer,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
-    ResolverName { module: erly_symbols::Atom },
+    ResolverName {
+        module: erly_symbols::Atom,
+    },
     Exit {
         destination: PendingResidentFiberExitDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -7884,7 +7886,8 @@ impl PendingNativeBuildPurpose {
                 )
             }
             Self::ResolverName { module } => (
-                PendingNativeBuildPurposeFlight::ResolverName { module }, None,
+                PendingNativeBuildPurposeFlight::ResolverName { module },
+                None,
             ),
             Self::Exit {
                 destination,
@@ -8163,7 +8166,10 @@ impl PendingResidentFiberResolver {
     fn into_owner_transfer(mut self) -> PendingResidentFiberResolverFlight {
         PendingResidentFiberResolverFlight {
             module: self.module.take(),
-            name: self.name.take().map(PendingNativeResidentSendSource::into_owner_transfer),
+            name: self
+                .name
+                .take()
+                .map(PendingNativeResidentSendSource::into_owner_transfer),
         }
     }
 }
@@ -8172,7 +8178,10 @@ impl PendingResidentFiberResolverFlight {
     fn restore(mut self) -> PendingResidentFiberResolver {
         PendingResidentFiberResolver {
             module: self.module.take(),
-            name: self.name.take().map(PendingNativeResidentSendSourceFlight::restore),
+            name: self
+                .name
+                .take()
+                .map(PendingNativeResidentSendSourceFlight::restore),
         }
     }
 }
@@ -8422,8 +8431,6 @@ impl Drop for PendingResidentFiberResolverFlight {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(self.name.take());
-            drop(self.built_name.take());
-            drop(self.operation.take());
         })) {
             crate::host_attachment::retire_panic_contained(incident);
         }

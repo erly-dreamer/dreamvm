@@ -20177,20 +20177,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::{PendingResidentFiberResolver, PreparedResidentFiberResolver};
         let (module, name) = pending.into_parts();
         match self.build_running_native_send_source(task, heap_scope, name) {
-            RunningNativeEncodeBuild::Ready { source, retirement_incident: false } => {
-                RunningResidentFiberResolverSettlement::Ready(PreparedResidentFiberResolver { module, name: source })
-            }
-            RunningNativeEncodeBuild::Ready { source, retirement_incident: true } => {
-                Self::retain_failed_native_build(task,
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: false,
+            } => RunningResidentFiberResolverSettlement::Ready(PreparedResidentFiberResolver {
+                module,
+                name: source,
+            }),
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: true,
+            } => {
+                Self::retain_failed_native_build(
+                    task,
                     Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
-                    crate::task::PendingNativeBuildPurpose::ResolverName { module });
+                    crate::task::PendingNativeBuildPurpose::ResolverName { module },
+                );
                 RunningResidentFiberResolverSettlement::Fatal
             }
             RunningNativeEncodeBuild::Retry(name) => RunningResidentFiberResolverSettlement::Retry(
-                PendingResidentFiberResolver::from_parts(module, name)),
+                PendingResidentFiberResolver::from_parts(module, name),
+            ),
             RunningNativeEncodeBuild::Fatal(source) => {
-                Self::retain_failed_native_build(task, source,
-                    crate::task::PendingNativeBuildPurpose::ResolverName { module });
+                Self::retain_failed_native_build(
+                    task,
+                    source,
+                    crate::task::PendingNativeBuildPurpose::ResolverName { module },
+                );
                 RunningResidentFiberResolverSettlement::Fatal
             }
         }

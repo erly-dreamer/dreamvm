@@ -10374,6 +10374,28 @@ impl Scheduler {
         }
     }
 
+    fn fail_selected_eval_alias(&mut self, alias: DreamRef) {
+        self.complete_selected_eval_alias(
+            alias,
+            dreamvm_process::SelectedEvalCompletion::SystemLimit,
+        );
+    }
+
+    fn complete_selected_eval_alias(
+        &mut self,
+        alias: DreamRef,
+        completion: dreamvm_process::SelectedEvalCompletion,
+    ) {
+        if let Some(alias_key) = self.local_ref_registry_key(&alias) {
+            self.io.eval_runners.remove(&alias_key);
+        }
+        if let Some(sender) = self.kernel.state_mut().take_channel_alias(&alias) {
+            sender.complete_eval(completion);
+        } else {
+            drop(completion);
+        }
+    }
+
     /// Route one selected transient-applier exception through the same
     /// destination-owned device terminal as a normal return.
     pub(super) fn route_transient_apply_exception(
@@ -18069,7 +18091,6 @@ mod selected_apply_route_fail_close_tests {
             })
             .expect("the selected fiber remains resident");
     }
-
 
     #[test]
     fn selected_eval_alias_publishes_each_typed_terminal_once() {

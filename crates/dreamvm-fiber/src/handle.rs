@@ -715,7 +715,10 @@ impl<'y> Fiber<'y> {
             Dest::Via(module, name) => self.resolve_send_destination(module, name)?,
             destination => destination,
         };
-        self.yield_send(Desire::Send { dest: destination, msg })
+        self.yield_send(Desire::Send {
+            dest: destination,
+            msg,
+        })
     }
 
     fn resolve_send_destination(
@@ -723,31 +726,45 @@ impl<'y> Fiber<'y> {
         module: Atom,
         name: SelectedEncodeRecipe,
     ) -> Result<Dest, ProcessEffectError> {
-        self.resolve_name_owned(module, name).map(Dest::Pid).map_err(|error| {
-            let refusal = match &error {
-                CallError::Resolve(dreamvm_messaging::ProcessApplyError::Closed) => ProcessEffectError::ProcessGone,
-                CallError::Resolve(dreamvm_messaging::ProcessApplyError::Resources | dreamvm_messaging::ProcessApplyError::Arguments)
+        self.resolve_name_owned(module, name)
+            .map(Dest::Pid)
+            .map_err(|error| {
+                let refusal = match &error {
+                    CallError::Resolve(dreamvm_messaging::ProcessApplyError::Closed) => {
+                        ProcessEffectError::ProcessGone
+                    }
+                    CallError::Resolve(
+                        dreamvm_messaging::ProcessApplyError::Resources
+                        | dreamvm_messaging::ProcessApplyError::Arguments,
+                    )
                     | CallError::EncodingUnavailable => ProcessEffectError::EncodingUnavailable,
-                _ => ProcessEffectError::UnroutableDestination,
-            };
-            // A send retains its routing-error contract. Retire the owned
-            // resolver exception fields independently after the heap loan.
-            fn retire(value: OwnedTerm) {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
-                    && let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-                    std::mem::forget(later);
+                    _ => ProcessEffectError::UnroutableDestination,
+                };
+                // A send retains its routing-error contract. Retire the owned
+                // resolver exception fields independently after the heap loan.
+                fn retire(value: OwnedTerm) {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+                        && let Err(later) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                    {
+                        std::mem::forget(later);
+                    }
                 }
-            }
-            match error {
-                CallError::Resolve(dreamvm_messaging::ProcessApplyError::Exception { reason, stacktrace, .. }) => {
-                    retire(reason);
-                    retire(stacktrace);
+                match error {
+                    CallError::Resolve(dreamvm_messaging::ProcessApplyError::Exception {
+                        reason,
+                        stacktrace,
+                        ..
+                    }) => {
+                        retire(reason);
+                        retire(stacktrace);
+                    }
+                    CallError::ServerDown(reason) => retire(reason),
+                    _ => {}
                 }
-                CallError::ServerDown(reason) => retire(reason),
-                _ => {}
-            }
-            refusal
-        })
+                refusal
+            })
     }
 
     /// Answer a selected gen-call through one destination-owned recipe.
@@ -1145,10 +1162,13 @@ impl<'y> Fiber<'y> {
             Resume::CallUnroutable => return Err(CallError::Unroutable(UnroutableDest)),
             other => unreachable!("selected resolver resumed with {other:?}"),
         };
-        self.decode_owned::<Pid>(result).map_err(|error| match error {
-            CallError::Decode(_) => CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc"))),
-            error => error,
-        })
+        self.decode_owned::<Pid>(result)
+            .map_err(|error| match error {
+                CallError::Decode(_) => {
+                    CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
+                }
+                error => error,
+            })
     }
 
     fn gen_call_owned(

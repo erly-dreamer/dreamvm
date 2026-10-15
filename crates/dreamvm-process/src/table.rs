@@ -5497,9 +5497,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 rare.dist_busy_ports.iter().cloned().collect()
             });
             let fiber_apply_runner = process.fiber_park().and_then(|park| match park {
-                FiberPark::EvalPending { runner, .. } => {
-                    runner.clone()
-                }
+                FiberPark::EvalPending { runner, .. } => runner.clone(),
                 _ => None,
             });
             let dist_spawn_reply_count = process
@@ -17351,9 +17349,7 @@ pub(crate) fn release_remote_suspends_by(owner: &mut impl ResidentOwner, suspend
 pub(crate) fn queue_fiber_apply_cancel(owner: &mut impl ResidentOwner, pid: &Pid) {
     let runner = owner
         .with_resident(pid, |process| match process.fiber_park()? {
-            FiberPark::EvalPending { runner, .. } => {
-                runner.clone()
-            }
+            FiberPark::EvalPending { runner, .. } => runner.clone(),
             _ => None,
         })
         .flatten();

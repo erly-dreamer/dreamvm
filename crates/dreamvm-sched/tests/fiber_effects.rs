@@ -1107,9 +1107,11 @@ fn exiting_a_fiber_cancels_its_original_resolver() {
     (0..40_000)
         .find_map(|_| {
             let _ = sched.run_one();
-            sched.test_with_resident(&fiber, |process| {
-                process.status == ProcessStatus::Waiting && process.inbox.message_len() == 1
-            }).filter(|waiting| *waiting)
+            sched
+                .test_with_resident(&fiber, |process| {
+                    process.status == ProcessStatus::Waiting && process.inbox.message_len() == 1
+                })
+                .filter(|waiting| *waiting)
         })
         .expect("the original resolver reaches receive with its own witness mail");
 
