@@ -12,6 +12,9 @@ default = []
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
 
+# Private complete prim_buffer write producer/consumer peer.
+prim-buffer-owned-chunks = ["dreamvm-resources/prim-buffer-owned-chunks"]
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [

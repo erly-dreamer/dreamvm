@@ -113,6 +113,31 @@ pub struct PreparedBufferAppend {
     pub direct: bool,
 }
 
+/// One experimental write chunk, frozen only when direct publication needs it.
+/// A refused terminal keeps the same chunk and any already-frozen backing.
+#[cfg(feature = "prim-buffer-owned-chunks")]
+#[doc(hidden)]
+pub enum OwnedBufferAppendChunk {
+    Bytes(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+#[cfg(feature = "prim-buffer-owned-chunks")]
+impl OwnedBufferAppendChunk {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
+    fn freeze(&mut self) {
+        if let Self::Bytes(bytes) = self {
+            *self = Self::Shared(Arc::from(std::mem::take(bytes)));
+        }
+    }
+}
+
 impl SelectedBufferState {
     pub fn prepare_flush(&mut self) -> Result<Option<Arc<[u8]>>, YieldingResumeFailure> {
         if self.accumulator.is_empty() {
@@ -218,6 +243,84 @@ impl SelectedBufferState {
         } else {
             for item in chunk {
                 self.accumulator.extend_from_slice(item);
+            }
+        }
+        self.len = prepared.next_len;
+        self.generation = prepared.next_generation;
+    }
+
+    /// Admit the experimental owned producer's same append geometry.
+    /// Freezing changes only unpublished chunk ownership and survives retry.
+    #[cfg(feature = "prim-buffer-owned-chunks")]
+    #[doc(hidden)]
+    pub fn prepare_owned_append(
+        &mut self,
+        chunk: &mut [OwnedBufferAppendChunk],
+        chunk_len: usize,
+    ) -> Result<Option<PreparedBufferAppend>, YieldingResumeFailure> {
+        if chunk_len == 0 {
+            return Ok(None);
+        }
+        let next_len = self
+            .len
+            .checked_add(chunk_len)
+            .ok_or(YieldingResumeFailure::Build)?;
+        let next_generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(YieldingResumeFailure::Build)?;
+        let flush = self.accumulator.len() + chunk_len >= 2048;
+        let direct = flush && chunk_len >= 1024;
+        let queue_growth = usize::from(flush && !self.accumulator.is_empty())
+            + if direct {
+                chunk.iter().filter(|item| !item.bytes().is_empty()).count()
+            } else {
+                0
+            };
+        self.queue
+            .try_reserve(queue_growth)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        if !flush {
+            self.accumulator
+                .try_reserve(chunk_len)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+        }
+        let flush_backing = if flush { self.prepare_flush()? } else { None };
+        if direct {
+            for item in chunk.iter_mut().filter(|item| !item.bytes().is_empty()) {
+                item.freeze();
+            }
+        }
+        Ok(Some(PreparedBufferAppend {
+            next_len,
+            next_generation,
+            flush_backing,
+            direct,
+        }))
+    }
+
+    /// Publish after terminal admission using only preadmitted queue storage.
+    #[cfg(feature = "prim-buffer-owned-chunks")]
+    #[doc(hidden)]
+    pub fn commit_owned_append(
+        &mut self,
+        chunk: &[OwnedBufferAppendChunk],
+        prepared: PreparedBufferAppend,
+    ) {
+        self.commit_flush(prepared.flush_backing);
+        if prepared.direct {
+            for item in chunk.iter().filter(|item| !item.bytes().is_empty()) {
+                let OwnedBufferAppendChunk::Shared(backing) = item else {
+                    unreachable!("direct append preparation freezes every nonempty chunk");
+                };
+                self.queue.push_back(SelectedBufferSegment {
+                    backing: Arc::clone(backing),
+                    offset: 0,
+                });
+            }
+        } else {
+            for item in chunk {
+                self.accumulator.extend_from_slice(item.bytes());
             }
         }
         self.len = prepared.next_len;
