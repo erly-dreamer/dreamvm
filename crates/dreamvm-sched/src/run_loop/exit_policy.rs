@@ -1481,6 +1481,8 @@ mod selected_port_owner_close_retry_tests {
     async fn refusal_keeps_process_and_port_live_until_exact_retry_commits() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+        let clock = scheduler.enable_virtual_clock();
+        clock.freeze();
         let owner = scheduler.test_admit_resident(SpawnOpts::default());
         let port = scheduler
             .io
@@ -1498,25 +1500,49 @@ mod selected_port_owner_close_retry_tests {
         assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
         assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
 
-        let due = scheduler
-            .kernel
-            .pending_owner_exit_retry_deadline()
-            .expect("the refused owner close retains one exact retry");
-        let prepared = match scheduler.kernel.drive_due_pending_owner_exit(due) {
-            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
-            Some(PendingSelectedOwnerExitDrive::Contained(_)) => {
-                panic!("ordinary port-capacity refusal preserves ordinary exit policy")
+        // Ordinary receipt-pending is not evidence that close preparation ran.
+        // Drive the actual Home ingress and original receipt at real VM-clock
+        // deadlines until the named capacity refusal is actually consumed.
+        for _ in 0..128 {
+            scheduler.run_one();
+            if !scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test() {
+                break;
             }
-            Some(PendingSelectedOwnerExitDrive::Deferred)
-            | Some(PendingSelectedOwnerExitDrive::Reparked)
-            | None => panic!("released port capacity makes the exact terminal ready"),
-        };
-        assert!(
-            scheduler
-                .finish_prepared_selected_process_immediately(prepared)
-                .is_none()
-        );
+            clock.advance(std::time::Duration::from_millis(2));
+        }
+        assert!(!scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test());
+        assert!(scheduler.test_contains_resident(&owner));
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
+        let first_due = scheduler.kernel.pending_owner_exit_retry_deadline().unwrap();
+        let first_delay = scheduler.time_until_next_timer().unwrap();
+        let first_delay_ms = u64::try_from(first_delay.as_millis()).unwrap();
+        assert!(first_delay_ms > 0 && first_delay_ms < 512);
 
+        // The linked endpoint cursor is complete; a second refusal of this same
+        // original close must retain exponential backoff, not reset on a wait.
+        scheduler.io.port_table.fail_next_monitor_down_reservation_for_test();
+        clock.advance(first_delay);
+        for _ in 0..64 {
+            scheduler.run_one();
+            if !scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test() {
+                break;
+            }
+        }
+        assert!(!scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test());
+        assert!(scheduler.test_contains_resident(&owner));
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_deadline(),
+            Some(first_due + 2 * first_delay_ms));
+
+        // Release only the injected failure. The same retained terminal drives
+        // its original Home/receipt and physical cleanup through run_one.
+        for _ in 0..128 {
+            if !scheduler.test_contains_resident(&owner) { break; }
+            if let Some(delay) = scheduler.time_until_next_timer() { clock.advance(delay); }
+            scheduler.run_one();
+        }
         assert!(!scheduler.test_contains_resident(&owner));
         assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(false));
         assert!(scheduler.io.port_table.is_empty());

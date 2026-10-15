@@ -4799,6 +4799,14 @@ impl PortTable {
         self.fail_next_monitor_down_reservation = true;
     }
 
+    /// Observe whether the original injected DOWN reservation refusal is unspent.
+    #[cfg(feature = "fault-inject")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn monitor_down_reservation_failure_pending_for_test(&self) -> bool {
+        self.fail_next_monitor_down_reservation
+    }
+
     /// Panic after the next prepared OS port arms descriptor closure.
     #[cfg(test)]
     fn fail_next_shutdown_port_close_for_test(&mut self) {
