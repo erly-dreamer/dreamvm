@@ -6557,9 +6557,9 @@ impl ProcessTermContext<'_> {
                 );
             }
         } else {
-            for _ in 0..ordinary_trace_count {
-                ordinary_trace_messages.push(payload_message.clone());
-            }
+            ordinary_trace_messages.extend(
+                std::iter::repeat_n(&payload_message, ordinary_trace_count).cloned(),
+            );
         }
         let seq_trace_event = token_parts.map(|(_, metadata)| {
             let message = if resident_payload {
@@ -6786,9 +6786,8 @@ impl ProcessTermContext<'_> {
                 None
             };
 
-            for _ in 0..ordinary_trace_count {
-                ordinary_trace_messages.push(source.clone());
-            }
+            ordinary_trace_messages
+                .extend(std::iter::repeat_n(&source, ordinary_trace_count).cloned());
             let (delivery_token, seq_trace_event) = match (token, labels) {
                 (None, None) => (None, None),
                 (Some(token), Some(labels)) => {
@@ -6851,9 +6850,8 @@ impl ProcessTermContext<'_> {
                 failure: ResidentSendSourcePreparationFailure::Storage,
             });
         }
-        for _ in 0..ordinary_trace_count {
-            ordinary_trace_messages.push(source.clone());
-        }
+        ordinary_trace_messages
+            .extend(std::iter::repeat_n(&source, ordinary_trace_count).cloned());
         Ok(ResidentSendSources {
             payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
                 source, None,
