@@ -479,10 +479,23 @@ queue outside timing; stop-with-reply and exit waiting prevent accumulated
 services across samples. Ordinary codec and native message rows retain their
 empty-code VM configuration.
 
-These are boundary measurements. Mixed linked-Rust work, collection, tails
-and scaling require their own qualification. The
-[public performance reference](../reference/rust-sdk/performance.md) explains
-what each row includes; measured runs belong under `docs/perf/runs/`.
+The companion mixed group uses complete incoming calls through Async,
+Thread, Fiber and typed service homes. Four callers each keep one operation
+outstanding while the original process applies bounded BEAM work beside a
+separate runnable sibling. A consumed self-message remains live across full
+collection; exact work, checksum, sequence, identity and empty-mailbox checks
+qualify the operation. The sibling is monitored through normal exit and the
+original home is awaited before VM shutdown. Existing fixture bytes remain
+unchanged.
+
+Scheduler counts one and four are configuration, not placement proof. Warm
+operations expose actual caller and sibling scheduler IDs outside timing.
+Full host call, apply, checks, reply, and caller task creation/join are timed;
+boot, admission, warm probes, mailbox cutoffs and teardown are not. These rows
+support complete-operation mean and throughput observations at bounded load.
+Linked-Rust work, latency tails, saturation and broader scaling remain open.
+The [public performance reference](../reference/rust-sdk/performance.md)
+explains what each row includes; measured runs belong under `docs/perf/runs/`.
 
 Process-aware `bif` declarations use the facade's `bif::ProcessBifContext` and
 can select an owned same-pid application. `bif::ProcessApplyResult`,
