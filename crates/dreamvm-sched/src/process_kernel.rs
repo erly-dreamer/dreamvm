@@ -91148,10 +91148,10 @@ impl ProcessKernel {
                             && probe.pid == pid
                     });
                     if !matching {
-                        if let Some(probe) = self.exclusive_trace_probe.take() {
-                            if let Err(incident) = probe.probe.retire() {
-                                return Ok(Err(incident));
-                            }
+                        if let Some(probe) = self.exclusive_trace_probe.take()
+                            && let Err(incident) = probe.probe.retire()
+                        {
+                            return Ok(Err(incident));
                         }
                         let Some(probe) =
                             self.prepare_selected_trace_change_probe(&pid, &operation.request)?
