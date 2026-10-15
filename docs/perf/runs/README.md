@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Gen_server retained-work attribution, 2026-10-15](genserver-attribution-2026-10-15.md)
+
 - [Reuse a current-loan semantic stamp, 2026-10-15](lexical-semantic-local-stamp-2026-10-15.md)
 
 - [Stop disproved ETF string projections, 2026-10-15](etf-list-string-projection-2026-10-15.md)
