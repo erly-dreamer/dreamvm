@@ -179,7 +179,7 @@ fn check_fun_result(result: OwnedTerm, pid: erly_symbols::Pid) {
 }
 impl HandleCall<Prepare> for State {
     fn handle_call(&mut self, _: Prepare, _: &mut ServiceContext<'_>) -> TypedCallReply<Pid, Self> {
-        TypedCallReply::apply(
+        TypedCallReply::<_, Self>::apply(
             atom("convergence_mixed_target"),
             atom("cached_policy_fun"),
             vec![],
@@ -198,12 +198,12 @@ impl HandleCall<Invoke> for State {
     ) -> TypedCallReply<Pid, Self> {
         context.send_self(atom("unread_before_policy")).unwrap();
         let capture = Continuation;
-        TypedCallReply::apply_fun(
+        TypedCallReply::<_, Self>::apply_fun(
             self.fun.take().unwrap(),
             vec![],
             move |_, result, context| {
                 check_fun_result(result.unwrap(), context.self_pid().to_erly());
-                TypedCallReply::apply(
+                TypedCallReply::<_, Self>::apply(
                     atom("convergence_apply_pdict"),
                     atom("read"),
                     vec![OwnedTerm::portable_atom(atom("nested_fun_state"))],
@@ -326,10 +326,10 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for Raw {
         info: Term,
         _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::Action<State> {
-        state.seen.push(match info {
-            Term::Atom(tag) if tag == atom("unread_before_policy") => Info::UnreadBeforePolicy,
+        state.seen.push(match &info {
+            Term::Atom(tag) if *tag == atom("unread_before_policy") => Info::UnreadBeforePolicy,
             Term::Tuple(fields)
-                if fields
+                if fields.as_slice()
                     == [
                         Term::Atom(atom("started")),
                         Term::Atom(atom("nested_fun_release")),
@@ -480,6 +480,25 @@ fn run(home: Home, finish: Finish) {
     executor
         .block_on(node.with_process(async |controller| {
             controller
+                .send(
+                    controller.self_pid(),
+                    (atom("service_gc_target"), service.pid().clone()),
+                )
+                .unwrap();
+            let target = controller
+                .apply(
+                    atom("convergence_apply_mailbox"),
+                    atom("take_wait"),
+                    vec![OwnedTerm::portable_atom(atom("service_gc_target"))],
+                )
+                .await
+                .unwrap();
+            let collected = controller
+                .apply(atom("erlang"), atom("garbage_collect"), vec![target])
+                .await
+                .unwrap();
+            assert_eq!(portable(collected), Term::Atom(atom("true")));
+            controller
                 .send(controller.self_pid(), service.pid().clone())
                 .unwrap();
             let old = controller
@@ -520,6 +539,14 @@ fn run(home: Home, finish: Finish) {
                 );
             }
             assert_eq!(service.call_blocking(Status, TIMEOUT).unwrap(), 1);
+            assert_eq!(
+                service
+                    .summary_blocking()
+                    .unwrap()
+                    .unwrap()
+                    .message_queue_len,
+                0
+            );
             executor
                 .block_on(node.with_process(async |controller| {
                     let purge = controller
@@ -558,10 +585,10 @@ fn run(home: Home, finish: Finish) {
                     assert_eq!(portable(reason), Term::Atom(atom("killed")));
                 }))
                 .unwrap();
-            assert!(matches!(
-                reply.take().unwrap().join().unwrap(),
-                Err(CallError::ServerDown(_))
-            ));
+            let Err(CallError::ServerDown(reason)) = reply.take().unwrap().join().unwrap() else {
+                panic!("the original service call observes its kill reason");
+            };
+            assert_eq!(portable(reason), Term::Atom(atom("killed")));
         }
         Finish::VmClose => {
             assert_eq!(
@@ -596,6 +623,9 @@ fn run(home: Home, finish: Finish) {
             dreamvm_host_runtime::ShutdownOutcome::Drained
         );
     }
+    assert_eq!(STATE_DROPPED.load(Ordering::SeqCst), 1);
+    assert_eq!(NATIVE_DROPPED.load(Ordering::SeqCst), 1);
+    assert_eq!(CONTINUATION_DROPPED.load(Ordering::SeqCst), 1);
 }
 #[test]
 fn typed_owned_fun_returns_through_nested_current_code() {

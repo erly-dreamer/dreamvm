@@ -16,6 +16,16 @@ scheduler's existing uncaught completion, not a service-side logging task.
 Abnormal BEAM exit exceptions preserve that report, while proc_lib's normal
 and shutdown exclusions remain quiet.
 
+Serialized typed and raw service actions can retain an owned local fun in
+state, invoke it after a distinct module reload and suspend beneath a linked
+Rust callback and another BEAM child. The active old caller prevents soft
+purge until it returns; the service retains its original PID, dictionary,
+captured graph and unread mailbox order. Successful target collection while
+both callers are parked preserves those roots and defining-code observation.
+Caller timeout removes the reply alias without canceling that service action. Monitored kill and VM close
+retire the one-shot service and linked callback captures without resuming
+them. This does not assign an OS-thread affinity to serialized service state.
+
 Async and admitted thread homes share one receive intent/completion endpoint.
 Unread mail stays under the resident inbox authority. Receive, cancellation and
 deadline changes prompt the exact resident's existing service membership. One
