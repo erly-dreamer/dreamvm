@@ -21,7 +21,7 @@ from common import SCRIPT_NAMES, check_stdout, sha, utc, write_json
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("leg", choices=("baseline", "candidate"))
+    parser.add_argument("leg", choices=("baseline", "candidate", "production"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     out = args.out.resolve()

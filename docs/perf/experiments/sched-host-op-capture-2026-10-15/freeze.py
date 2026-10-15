@@ -24,7 +24,7 @@ from common import (FIXTURES, INPUT, OTP_FIXTURES, SCRIPT_NAMES, SOURCE_FILES,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("leg", choices=("baseline", "candidate"))
+    parser.add_argument("leg", choices=("baseline", "candidate", "production"))
     for name in ("root", "out", "target", "build-log"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expected-source", required=True)
@@ -46,6 +46,9 @@ def main():
     bench, lib = benches[0], libraries[0]
     assert lib["profile"]["opt_level"] == "3"
     assert not lib["profile"]["debug_assertions"] and not lib["profile"]["overflow_checks"]
+    assert bench["profile"]["opt_level"] == "3"
+    assert not bench["profile"]["debug_assertions"] and not bench["profile"]["overflow_checks"]
+    assert lib["profile"]["debuginfo"] == bench["profile"]["debuginfo"] == 0
     assert lib["features"] == bench["features"]
     assert "host-op-capture-bench" in lib["features"]
     assert ("host-op-capture-lazy" in lib["features"]) == (args.leg == "candidate")
@@ -101,7 +104,7 @@ def main():
         "cargo_build_json_sha256": sha(out / (args.leg + "-build.jsonl")),
         "expected_build_command": ["cargo", "bench", "-p", "dreamvm-sched", "--bench",
                                    "host_op_capture", "--no-run", "--message-format=json", "--features",
-                                   ",".join(inputs[args.leg + "_features"])],
+                                   ",".join(inputs[("baseline" if args.leg == "production" else args.leg) + "_features"])],
         "rustc": subprocess.check_output(["rustc", "-Vv"], cwd=root, text=True),
         "cargo": subprocess.check_output(["cargo", "-V"], cwd=root, text=True),
         "build_environment": build_env, "cpu_binding": cpu_binding(cpus),

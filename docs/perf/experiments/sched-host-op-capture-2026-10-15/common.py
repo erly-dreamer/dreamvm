@@ -12,7 +12,7 @@ import time
 INPUT = "docs/perf/experiments/sched-host-op-capture-inputs-2026-10-15.json"
 FIXTURES = ("jit_tailchain", "system_monitor_large_heap", "trace_port_lifecycle")
 OTP_FIXTURES = ("erlang", "erts_internal", "lists")
-SCRIPT_NAMES = ("common.py", "freeze.py", "smoke.py", "controller.py")
+SCRIPT_NAMES = ("common.py", "freeze.py", "smoke.py", "controller.py", "production_replay.py")
 SOURCE_FILES = (
     "Cargo.toml", "Cargo.lock", "mise.toml", "rust-toolchain.toml",
     "crates/dreamvm-sched/Cargo.toml", "crates/dreamvm-sched/src/lib.rs",
@@ -91,7 +91,7 @@ def check_stdout(stdout, row, env, leg):
     assert re.findall(r"^runtime=current-thread driver_cpu=(\d+) driver_threads=1$", stdout, re.M) == [driver_cpu], stdout
     digest = re.findall(r"^work_digest=(\S+)$", stdout, re.M)
     assert digest == [expected_digest(row, env)], (row["name"], stdout)
-    lazy = "true" if leg == "candidate" else "false"
+    lazy = "true" if leg in {"candidate", "production"} else "false"
     assert re.search(rf"^ordinary_library=true test=false observers=false lazy={lazy} "
                      r"scope_bytes=\d+ eager_sender_bytes=\d+$", stdout, re.M), stdout
     match = re.search(r"^slots_and_service_polls=(.+)$", stdout, re.M)
