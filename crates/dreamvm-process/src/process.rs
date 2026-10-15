@@ -3172,6 +3172,15 @@ impl<V> RefRegistryMap<V> {
         self.entries.get(&key).map(|(_, value)| value)
     }
 
+    /// Look up the retained reference and value by their VM-qualified identity.
+    #[cfg(feature = "alias-entry-experiment")]
+    pub fn get_key_value(&self, reference: &DreamRef) -> Option<(&DreamRef, &V)> {
+        let key = RefRegistryKey::for_domain(reference, self.domain())?;
+        self.entries
+            .get(&key)
+            .map(|(reference, value)| (reference, value))
+    }
+
     pub fn get_mut(&mut self, reference: &DreamRef) -> Option<&mut V> {
         let key = RefRegistryKey::for_domain(reference, self.domain())?;
         self.entries.get_mut(&key).map(|(_, value)| value)

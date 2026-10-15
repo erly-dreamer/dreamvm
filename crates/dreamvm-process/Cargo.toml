@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
+# Private borrowed-entry peer for the scheduler's alias lookup comparison.
+alias-entry-experiment = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]

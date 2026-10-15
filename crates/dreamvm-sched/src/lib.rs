@@ -128,6 +128,22 @@ mod port_home_operation;
 #[cfg(feature = "beam")]
 mod primitive_port_connect;
 mod process_kernel;
+
+/// Run the private fixed-work alias-reply lookup comparison.
+///
+/// # Panics
+/// Panics when workload inputs or a retained identity contract are invalid.
+#[cfg(all(feature = "alias-lookup-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn alias_reply_lookup_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("alias lookup timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    {
+        println!("library_test_cfg=false test_observability=false");
+        process_kernel::alias_lookup_perf::run_from_env();
+    }
+}
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.
 mod resident_store;
