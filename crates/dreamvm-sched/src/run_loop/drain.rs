@@ -8632,33 +8632,62 @@ impl Scheduler {
         pid: DreamPid,
         request: dreamvm_process::SelectedProcessApply,
     ) {
-        let dreamvm_process::SelectedProcessApply {
-            target,
-            arguments,
-            resume,
-            disposition,
-        } = request;
-        if let dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
-            mut incident,
-            outcome,
-        } = disposition
-        {
-            for later in [
-                crate::process_kernel::retire_selected_send_values(outcome),
-                crate::process_kernel::retire_selected_send_values(target),
-                crate::process_kernel::retire_selected_send_values(arguments),
-                crate::process_kernel::retire_selected_send_values(resume),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if incident.is_none() {
-                    incident = Some(later);
-                } else {
-                    crate::host_attachment::retire_panic_contained(later);
+        if matches!(
+            request.disposition,
+            dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected { .. }
+        ) {
+            let mut pending = Some(dreamvm_process::SelectedProcessBifEffect::Apply(request));
+            let mut first = None;
+            while let Some(effect) = pending {
+                let dreamvm_process::SelectedProcessBifEffect::Apply(request) = effect else {
+                    if let Some(incident) =
+                        crate::process_kernel::retire_selected_send_values(effect)
+                    {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    break;
+                };
+                let dreamvm_process::SelectedProcessApply {
+                    target,
+                    arguments,
+                    resume,
+                    disposition,
+                } = request;
+                let (incident, outcome, prior) = match disposition {
+                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Ready => {
+                        (None, None, None)
+                    }
+                    dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
+                        incident,
+                        outcome,
+                        prior,
+                    } => (incident, outcome, prior),
+                };
+                // Take the earlier owner before containing each independent
+                // source. No destructor recursively walks the rejected chain.
+                pending = prior.map(|prior| *prior);
+                for incident in [
+                    incident,
+                    crate::process_kernel::retire_selected_send_values(outcome),
+                    crate::process_kernel::retire_selected_send_values(target),
+                    crate::process_kernel::retire_selected_send_values(arguments),
+                    crate::process_kernel::retire_selected_send_values(resume),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             }
-            if let Some(incident) = incident {
+            if let Some(incident) = first {
                 self.terminate_process_immediately_with_incident(
                     &pid,
                     ExitReason::SystemLimit,
@@ -8669,6 +8698,12 @@ impl Scheduler {
             }
             return;
         }
+        let dreamvm_process::SelectedProcessApply {
+            target,
+            arguments,
+            resume,
+            disposition: _,
+        } = request;
         match self.prepare_same_pid_apply_task(
             &pid,
             target,

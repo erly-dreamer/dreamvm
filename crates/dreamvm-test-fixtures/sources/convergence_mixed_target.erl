@@ -77,7 +77,8 @@ run() ->
         %% SEPARATE long-lived process answers with that process's identity,
         %% not the caller's. This is the semantic control R1 item 5 requires;
         %% it must never collapse into the same-pid rows above.
-        {served_call_is_a_different_process, served_probe(Self)}
+        {served_call_is_a_different_process, served_probe(Self)},
+        {cached_fun_retains_identity_state_and_capture, nested_fun_control()}
     }.
 
 %% Application-shaped work: enough reductions to be preempted at least once

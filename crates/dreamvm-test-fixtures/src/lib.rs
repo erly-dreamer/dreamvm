@@ -2198,6 +2198,9 @@ static CONVERGENCE_FUN_DIST_BEAM: &[u8] = include_bytes!("../fixtures/convergenc
 // sources/convergence_mixed_target.erl.
 static CONVERGENCE_MIXED_TARGET_BEAM: &[u8] =
     include_bytes!("../fixtures/convergence_mixed_target.beam");
+// A distinct defining generation for cached local closure lifecycle tests.
+static CONVERGENCE_MIXED_TARGET_V2_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_mixed_target_v2.beam");
 // Priority message reception: the two-sided opt-in rule, queue jumping,
 // selective-receive preference and the process_info flag that reports the
 // state. Source: sources/convergence_priority_messages.erl.
@@ -2807,6 +2810,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_fun_dist" => CONVERGENCE_FUN_DIST_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
         "native_boundary_mixed" => include_bytes!("../fixtures/native_boundary_mixed.beam"),
+        "convergence_mixed_target_v2" => CONVERGENCE_MIXED_TARGET_V2_BEAM,
         "convergence_priority_messages" => CONVERGENCE_PRIORITY_MESSAGES_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",

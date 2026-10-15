@@ -49,5 +49,7 @@ from a borrowed lexical argument; a term view must stay inside its callback.
 Target loading and custom error handlers follow ordinary BEAM rules. The
 selected call may yield, receive, or collect without blocking a scheduler
 thread. Exit, enclosing-call abandonment, and VM shutdown retire the pending
-continuation without invoking it. This owned operation does not provide a
-blocking call from a synchronous Rust callback.
+continuation without invoking it. A refused second selection or return marker
+also retains each owned source until the lexical callback loan ends; source
+retirement cannot reenter the callback or resume the refused call. This owned
+operation does not provide a blocking call from a synchronous Rust callback.

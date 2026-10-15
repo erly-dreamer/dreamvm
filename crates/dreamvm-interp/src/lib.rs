@@ -46087,15 +46087,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
                         incident: None,
                         outcome: None,
+                        prior: None,
                     };
             }
             return Ok((
-                ResidentStatelessBifInvocation::Synchronous {
-                    terminal: call_backend
-                        .terminal
-                        .take()
-                        .expect("an owned application retains its unpublished lexical marker"),
-                    retained_pins: std::mem::take(&mut call_backend.retained_pins),
+                match call_backend.terminal.take() {
+                    Some(terminal) => ResidentStatelessBifInvocation::Synchronous {
+                        terminal,
+                        retained_pins: std::mem::take(&mut call_backend.retained_pins),
+                    },
+                    None => ResidentStatelessBifInvocation::NotHandled,
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
             ));

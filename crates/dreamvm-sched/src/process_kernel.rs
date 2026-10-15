@@ -47733,13 +47733,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if marker_matches && ready {
                     if task.interp.arm_direct_process_bif_trap(call).is_err() {
                         request.disposition =
-                            dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {incident:None,outcome:None};
+                            dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {incident:None,outcome:None,prior:None};
                     }
                 } else if ready {
                     request.disposition =
                         dreamvm_process::process_bif::SelectedProcessApplyDisposition::Rejected {
                             incident: None,
                             outcome: None,
+                            prior: None,
                         };
                 }
                 self.process_mut().status = ProcessStatus::Waiting;

@@ -99,7 +99,9 @@ fn otp_oracle(call: &str) -> EtfTerm {
 /// process's entry point.
 fn dream_result(fixture: &str, function: &str) -> EtfTerm {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
-    let otp_ebins = otp.ebin_dirs().expect("pinned OTP code path must exist");
+    let mut otp_ebins = otp.ebin_dirs().expect("pinned OTP code path must exist");
+    // Match the oracle's appended fixture directory for fixture callees.
+    otp_ebins.push(fixtures_dir());
 
     let mut vm = Vm::new();
     vm.configure_code_path(CodePath::from_dirs(otp_ebins));
@@ -512,5 +514,62 @@ fn mixed_target_matches_pinned_otp() {
         "convergence_mixed_target:run()",
         "These are the same exports the Rust-side native loop calls, so a \
          divergence here invalidates that evidence too.",
+    );
+}
+
+/// Identical BEAM bytes keep a dormant local fun's code identity. A genuinely
+/// different module generation must retain the old active closure until return.
+#[test]
+fn cached_fun_generation_identity_matches_pinned_otp() {
+    let directory = fixtures_dir();
+    let quoted_directory = format!("{:?}", directory.to_str().unwrap());
+    let call = format!(
+        r#"begin
+            D = {quoted_directory},
+            {{ok, Original}} = file:read_file(filename:join(D, "convergence_mixed_target.beam")),
+            {{ok, Changed}} = file:read_file(filename:join(D, "convergence_mixed_target_v2.beam")),
+            {{ok, Mailbox}} = file:read_file(filename:join(D, "convergence_apply_mailbox.beam")),
+            {{module,convergence_apply_mailbox}} = code:load_binary(convergence_apply_mailbox,"fixture",Mailbox),
+            Run = fun(Replacement) ->
+                {{module,convergence_mixed_target}} = code:load_binary(convergence_mixed_target,"fixture",Original),
+                Parent = self(),
+                {{P, Monitor}} = spawn_monitor(fun() ->
+                    F = convergence_mixed_target:cached_policy_fun(),
+                    Parent ! ready,
+                    receive go -> ok end,
+                    put(cached_policy_resource,stock_control),
+                    {{Pid,42,after_second,{{fun_capture,Captured}}}} = F(),
+                    Parent ! {{done, Pid =:= self() andalso Captured =:= lists:seq(1,256)}}
+                end),
+                receive ready -> ok after 5000 -> error(no_ready) end,
+                {{module,convergence_mixed_target}} = code:load_binary(convergence_mixed_target,"fixture",Replacement),
+                P ! go,
+                Wait = fun Again(0) -> error(no_started);
+                           Again(N) -> case process_info(P,messages) of
+                               {{messages,[{{started,nested_fun_release}}]}} -> ok;
+                               _ -> timer:sleep(1), Again(N-1)
+                           end end,
+                Wait(5000),
+                Old = erlang:check_process_code(P,convergence_mixed_target),
+                Purge = code:soft_purge(convergence_mixed_target),
+                P ! {{nested_fun_release,42}},
+                Captured = receive {{done, Valid}} -> Valid after 5000 -> error(no_done) end,
+                receive {{'DOWN',Monitor,process,P,normal}} -> ok after 5000 -> error(no_exit) end,
+                {{Old,Purge,Captured,code:soft_purge(convergence_mixed_target)}}
+            end,
+            {{Run(Original),Run(Changed)}}
+        end"#
+    );
+    let row = |old, purge| {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::known(old)),
+            EtfTerm::Atom(erly_symbols::Atom::known(purge)),
+            EtfTerm::Atom(erly_symbols::Atom::known("true")),
+            EtfTerm::Atom(erly_symbols::Atom::known("true")),
+        ])
+    };
+    assert_eq!(
+        otp_oracle(&call),
+        EtfTerm::Tuple(vec![row("false", "true"), row("true", "false")])
     );
 }

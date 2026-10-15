@@ -61,6 +61,7 @@ pub enum SelectedProcessApplyDisposition {
     Rejected {
         incident: Option<Box<dyn std::any::Any + Send>>,
         outcome: Option<RejectedProcessApplyOutcome>,
+        prior: Option<Box<SelectedProcessBifEffect>>,
     },
 }
 
@@ -1654,6 +1655,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// # Errors
     ///
     /// Rejects a second selected effect or a refused lexical return marker.
+    /// The runtime retains the owned inputs for independent retirement after
+    /// the callback's lexical loan ends, without invoking the continuation.
     pub fn apply<'call>(
         &mut self,
         call: &mut NativeCall<'call>,
@@ -1693,6 +1696,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// # Errors
     ///
     /// Rejects a second selected effect or a refused lexical return marker.
+    /// The runtime retains the owned inputs for independent retirement after
+    /// the callback's lexical loan ends, without invoking the continuation.
     pub fn apply_fun<'call>(
         &mut self,
         call: &mut NativeCall<'call>,
@@ -1726,19 +1731,30 @@ impl<'resident> ProcessBifContext<'resident> {
         + Send
         + 'static,
     ) -> Result<SelectedNativeOutcome<'call>, dreamvm_bif_traits::NativeCallInstallRejection> {
-        if self.effect.is_some() {
-            return Err(dreamvm_bif_traits::NativeCallInstallRejection::BackendInvariant);
-        }
-        // This private proof is intercepted before synchronous publication.
-        // The child recipe, rather than nil, completes the original call.
-        let outcome = call.return_nil(lexical_arguments)?;
+        let prior = self.effect.take();
+        let refused = prior.is_some();
+        // The existing cold rejection owner retains every accepted input even
+        // when a callback selects another effect or already has a terminal.
         self.effect = Some(SelectedProcessBifEffect::Apply(SelectedProcessApply {
             target,
             arguments,
             resume: Box::new(resume),
-            disposition: SelectedProcessApplyDisposition::Ready,
+            disposition: if refused {
+                SelectedProcessApplyDisposition::Rejected {
+                    incident: None,
+                    outcome: None,
+                    prior: prior.map(Box::new),
+                }
+            } else {
+                SelectedProcessApplyDisposition::Ready
+            },
         }));
-        Ok(outcome)
+        if refused {
+            return Err(dreamvm_bif_traits::NativeCallInstallRejection::BackendInvariant);
+        }
+        // This private proof is intercepted before synchronous publication.
+        // The child recipe, rather than nil, completes the original call.
+        call.return_nil(lexical_arguments)
     }
 
     /// Select one process-group host request with an optional arbitrary group.
@@ -2913,10 +2929,6 @@ impl<'resident> ProcessBifContext<'resident> {
         let Some(SelectedProcessBifEffect::Apply(request)) = self.effect.as_mut() else {
             return false;
         };
-        assert!(matches!(
-            request.disposition,
-            SelectedProcessApplyDisposition::Ready
-        ));
         let outcome = match outcome {
             Some(SelectedNativeOutcome::TrapFuture(future)) => {
                 Some(RejectedProcessApplyOutcome::Trap(future))
@@ -2935,7 +2947,24 @@ impl<'resident> ProcessBifContext<'resident> {
             )
             | None => None,
         };
-        request.disposition = SelectedProcessApplyDisposition::Rejected { incident, outcome };
+        match &mut request.disposition {
+            SelectedProcessApplyDisposition::Ready => {
+                request.disposition = SelectedProcessApplyDisposition::Rejected {
+                    incident,
+                    outcome,
+                    prior: None,
+                };
+            }
+            SelectedProcessApplyDisposition::Rejected {
+                incident: retained_incident,
+                outcome: retained_outcome,
+                ..
+            } => {
+                assert!(retained_incident.is_none() && retained_outcome.is_none());
+                *retained_incident = incident;
+                *retained_outcome = outcome;
+            }
+        }
         true
     }
 
