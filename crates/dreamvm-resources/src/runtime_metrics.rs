@@ -365,13 +365,6 @@ impl Drop for DirtyWorkScope {
             .dirty_work
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = self.seat {
-            let enabled = counts.wall_enabled;
-            let seat = &mut counts.seats[self.index][index];
-            seat.settle(Instant::now(), enabled);
-            seat.running = None;
-            seat.occupied = false;
-        }
         let count = &mut counts.counts[self.index];
         let occupied = if self.executing {
             &mut count.executing
@@ -381,8 +374,16 @@ impl Drop for DirtyWorkScope {
         *occupied = occupied
             .checked_sub(1)
             .expect("one exact dirty admission retires once");
-        drop(counts);
-        self.metrics.dirty_notify.notify_waiters();
+        if let Some(index) = self.seat {
+            let enabled = counts.wall_enabled;
+            let seat = &mut counts.seats[self.index][index];
+            seat.settle(Instant::now(), enabled);
+            seat.running = None;
+            seat.occupied = false;
+            drop(counts);
+            // Only releasing a seat can make a seat waiter runnable here.
+            self.metrics.dirty_notify.notify_waiters();
+        }
     }
 }
 
