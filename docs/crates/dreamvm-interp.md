@@ -772,6 +772,12 @@ OTP's loader rewrite. Only their actual target enters call-trace preflight;
 its same-instruction trace continuation replays under the existing dynamic
 argument owner without a competing outer apply admission. Dynamic calls to
 an apply export retain their ordinary entry semantics.
+The actual Mix fprof callers consumer still reports negative-counter
+accounting after completing successfully, despite correct MapSet entry counts.
+Its trace-event chronology remains an unresolved correctness boundary. A
+reduced ordered-event law must establish the producer before timestamp or
+scheduling semantics change; no diagnostic suppression or counter clamp is
+part of the selected trace contract.
 Exception unwind and hibernate
 retire completed-entry metadata. Silent executes at its body expression and
 current session flags govern call and terminal emission. Enable, disable and

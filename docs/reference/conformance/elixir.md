@@ -852,15 +852,12 @@ which is a layout question rather than an all-or-nothing one.
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`**: ADDRESS. The original Mix case needs current qualification.
+- **`test expands callers`**: ADDRESS. The actual task completes with invalid accounting.
 
-`fprof` reconstructs its callgraph from ordered `call` and `return_to`
-messages. Locally traced BEAM functions and synchronous native BIFs report
-their original caller, whether or not that caller is itself traced.
-For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
-count 5 and return-to count 10 on both runtimes. Whole eval trace totals
-still differ, with no isolated cause. Per-MFA agreement does not establish
-complete callgraph parity or requalify this profiling case.
+The original `--callers` invocation reports `MapSet.new/1` CNT 5, matching OTP,
+but emits negative-counter diagnostics and negative accounting values. Its
+original output assertion therefore still fails. Correct per-MFA entry counts
+do not establish valid event chronology or complete callgraph parity.
 
 - **`test profiles evaluated expression`**: ADDRESS. The original Mix case needs current qualification.
 
