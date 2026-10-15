@@ -14904,8 +14904,8 @@ impl PreparedSelectedResidentTerminal {
     }
 
     /// Transfer original process-death signals through each Port's immutable
-    /// home. Nonclassic endpoints are no-ops there and retain their existing
-    /// ordinary owner cleanup; no weak provider index selects membership.
+    /// home. That Home rechecks the original link and connected-owner semantics
+    /// before driver close; no weak provider index selects membership.
     #[cfg(feature = "beam")]
     pub(crate) fn advance_classic_port_exit(
         &mut self,
