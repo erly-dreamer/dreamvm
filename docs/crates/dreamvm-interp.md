@@ -3470,6 +3470,12 @@ branch. Intermediate sites remain individually resumable with a fresh
 view. The span does not retain a source across generated helper returns
 or extend the map lookup's backing loan into tuple mutation.
 
+A native heap-check miss returns the existing pending helper receipt, keeping
+the original source, paid opcode and recorded live registers for ordinary
+collection and replay. It is not an intentional before-instruction escape.
+Both single operations and fused tuple reads use that same pending receipt;
+the generated status must agree with the retained heap-check result.
+
 Fresh native term nomination observes only an exact ready sealed body for
 the original callable generation, entry and arity. A cold observation can
 submit that original source but cannot enter the optional term product until

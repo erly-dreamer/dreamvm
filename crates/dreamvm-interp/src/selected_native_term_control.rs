@@ -1831,8 +1831,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             }
             NativeTermControlResult::BudgetBeforeInstruction => NativeTermControlStep::Yield,
             NativeTermControlResult::EpochBeforeInstruction => NativeTermControlStep::Interrupt,
-            NativeTermControlResult::HeapCheckPending
-            | NativeTermControlResult::BeforeInstructionDeopt => {
+            NativeTermControlResult::HeapCheckPending => NativeTermControlStep::Pending,
+            NativeTermControlResult::BeforeInstructionDeopt => {
                 NativeTermControlStep::BeforeInstructionDeopt
             }
         };
@@ -2170,6 +2170,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     NativeTermControlResult::EpochBeforeInstruction => {
                         NativeTermControlStep::Interrupt
                     }
+                    NativeTermControlResult::HeapCheckPending => NativeTermControlStep::Pending,
                     _ => NativeTermControlStep::BeforeInstructionDeopt,
                 };
                 self.escape.output = Some(stop);
