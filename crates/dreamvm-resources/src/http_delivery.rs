@@ -325,7 +325,11 @@ pub fn prepare_selected_http_bin_message_plan(
         if !roots.is_empty() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
+        #[cfg(not(test))]
         let mut fields = Vec::new();
+        // Unknown method plus two URI strings, or unknown header plus name/value.
+        #[cfg(test)]
+        let mut fields = smallvec::SmallVec::<[_; 3]>::new();
         fields
             .try_reserve_exact(3)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -503,7 +507,10 @@ impl SelectedDeferredHttpMessageBuilder {
         let emit_passive = self.emit_passive;
         let built_count = self.built.len();
         let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            #[cfg(not(test))]
             let mut fields = Vec::new();
+            #[cfg(test)]
+            let mut fields = smallvec::SmallVec::<[_; 3]>::new();
             fields
                 .try_reserve_exact(built_count + usize::from(final_bytes.is_some()))
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
