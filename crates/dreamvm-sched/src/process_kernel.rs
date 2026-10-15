@@ -28415,6 +28415,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     home,
                     request: None,
                     link_trace: None,
+                    link: None,
                     demonitor_ack: None,
                     bang: Some(crate::port_home_operation::PortHomeBangCaller {
                         request: Some(request),
@@ -49668,8 +49669,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if matches!(
                 &completion.result,
                 ResultSource::Call(Err(dreamvm_port::ResidentPortCallError::NoProc))
-            ) && self.process().flags.trap_exit
+            ) && (self.process().flags.trap_exit
+                || pending
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.live_at_admission))
             {
+                // A live-at-admission Port operation replies true even if the
+                // target later closes (OTP io.c:port_sig_link). Its original
+                // linked EXIT may already have folded before this Home reply.
+                // Home close publishes its link cohort before the next callback;
+                // slot signal service folds accepted arrivals before this purpose.
+                if pending.link.as_ref().is_some_and(|link| link.exit_consumed) {
+                    return Ok((
+                        fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?,
+                        false,
+                    ));
+                }
                 let caller = self.process().pid.clone();
                 let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"));
                 missing_link_exit = match self.context.state.prepare_resident_port_exit(
@@ -50735,6 +50751,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let link = link_trace
+            .as_ref()
+            .map(|_| crate::port_home_operation::PortHomeLinkCaller {
+                live_at_admission: original_home.is_some(),
+                exit_consumed: false,
+            });
         if original_home.is_none()
             && let ResidentPortCallRecipe::Link { port } = &recipe
         {
@@ -50765,6 +50787,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     bang: None,
                     demonitor_ack: None,
                     link_trace,
+                    link,
                 },
             ));
         }
@@ -50895,6 +50918,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     request: Some(request),
                     demonitor_ack,
                     link_trace,
+                    link,
                     bang: None,
                     phase: crate::port_home_operation::PortHomePhase::Admission(source),
                 },
@@ -52081,6 +52105,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             home,
                             request: Some(request),
                             link_trace: None,
+                            link: None,
                             demonitor_ack: None,
                             bang: None,
                             phase: crate::port_home_operation::PortHomePhase::Admission(source),
@@ -88859,6 +88884,19 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    fn record_consumed_port_link_exit(&mut self, caller: &DreamPid, port: &DreamPort) {
+        self.with_beam_task_mut(caller, |task| {
+            if let Some(crate::task::PendingResidentMaterialization::PortHome(pending)) =
+                task.pending_resident_materialization.as_mut()
+                && pending.port == *port
+                && let Some(link) = &mut pending.link
+            {
+                link.exit_consumed = true;
+            }
+        });
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_port_home_completion(
         &mut self,
         caller: DreamPid,
@@ -90616,7 +90654,9 @@ impl ProcessKernel {
                     SelectedSignalFoldService::Exited
                 }
             }
-            ResidentSignalFoldSnapshot::PortExit { reason, .. } => {
+            ResidentSignalFoldSnapshot::PortExit { from, reason } => {
+                #[cfg(not(feature = "beam"))]
+                let _ = &from;
                 let trapping = self
                     .with_resident(pid, |process| process.flags.trap_exit)
                     .unwrap_or(false);
@@ -90631,14 +90671,20 @@ impl ProcessKernel {
                                 self.exit_process(resident_pid, ExitReason::SystemLimit);
                                 SelectedSignalFoldService::Exited
                             } else {
+                                #[cfg(feature = "beam")]
+                                self.record_consumed_port_link_exit(pid, &from);
                                 SelectedSignalFoldService::Progressed
                             }
                         }
                     }
                 } else if reason == ResidentSignalFoldReason::Normal {
-                    let _ = self.with_resident_mut(pid, |process| {
+                    let consumed = self.with_resident_mut(pid, |process| {
                         process.take_discarded_resident_signal_fold(request)
                     });
+                    if matches!(consumed, Some(Ok(_))) {
+                        #[cfg(feature = "beam")]
+                        self.record_consumed_port_link_exit(pid, &from);
+                    }
                     SelectedSignalFoldService::Progressed
                 } else {
                     let source = self
@@ -102975,6 +103021,7 @@ mod tests {
                                     }),
                                     phase: crate::port_home_operation::PortHomePhase::Withdrawn,
                                     link_trace: None,
+                                    link: None,
                                     demonitor_ack: None,
                                 },
                             ),

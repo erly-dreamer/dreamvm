@@ -6997,4 +6997,13 @@ Live-row endpoint and its newly inserted `getting_linked` trace together.
 Completion follows existing accepted trace receipts and the original caller
 generation; cancellation retires only unaccepted sources. Connected ownership
 is independent of the link cohort, including after an unlinked owner exits.
+The original pending link also retains whether its Port was live at admission
+and whether the caller consumed that Port's authoritative EXIT. These facts
+travel with the same purpose through owner transfer. A late missing-Port Home
+reply returns true without synthesizing another EXIT after the original close
+reason was consumed. Initial nontrapping absence remains a catchable `noproc`;
+an admitted operation's late failure follows linked-signal semantics. Home
+close publishes its complete link cohort before serving later callbacks, and
+slot arrival/signal service precedes pending BIF settlement. Neither the reply
+nor a retry recreates a consumed terminal.
 This boundary concerns `link/1`, not the priority option of `link/2`.

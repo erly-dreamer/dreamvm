@@ -32,6 +32,12 @@ pub(crate) struct PortHomeDemonitorQualifier {
     pub(crate) options: dreamvm_port::ResidentPortDemonitorOptions,
 }
 
+/// Caller-side facts from this one link request, not a Port link registry.
+pub(crate) struct PortHomeLinkCaller {
+    pub(crate) live_at_admission: bool,
+    pub(crate) exit_consumed: bool,
+}
+
 pub(crate) struct PendingResidentPortHome {
     pub(crate) port: dreamvm_term::Port,
     pub(crate) home: usize,
@@ -40,6 +46,7 @@ pub(crate) struct PendingResidentPortHome {
     pub(crate) phase: PortHomePhase,
     pub(crate) demonitor_ack: Option<PortHomeDemonitorQualifier>,
     pub(crate) link_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    pub(crate) link: Option<PortHomeLinkCaller>,
 }
 
 impl PendingResidentPortHome {
@@ -141,6 +148,7 @@ pub(crate) struct PendingResidentPortHomeFlight {
     phase: PortHomePhase,
     demonitor_ack: Option<PortHomeDemonitorQualifier>,
     link_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    link: Option<PortHomeLinkCaller>,
 }
 impl PendingResidentPortHome {
     pub(crate) fn into_owner_transfer(
@@ -156,6 +164,7 @@ impl PendingResidentPortHome {
             phase,
             demonitor_ack,
             link_trace,
+            link,
         } = self;
         let request =
             request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
@@ -177,6 +186,7 @@ impl PendingResidentPortHome {
             phase,
             demonitor_ack,
             link_trace,
+            link,
         }
     }
 }
@@ -193,6 +203,7 @@ impl PendingResidentPortHomeFlight {
             phase,
             demonitor_ack,
             link_trace,
+            link,
         } = self;
         let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
         let bang = bang.map(|flight| PortHomeBangCaller {
@@ -212,6 +223,7 @@ impl PendingResidentPortHomeFlight {
             phase,
             demonitor_ack,
             link_trace,
+            link,
         }
     }
 }

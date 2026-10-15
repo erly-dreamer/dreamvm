@@ -19105,5 +19105,5 @@ pub(crate) mod signal_perf;
 pub(crate) mod child_request_perf;
 
 #[cfg(test)]
-#[path = "port_link_priority_tests.rs"]
-mod port_link_priority_tests;
+#[path = "port_link_tests.rs"]
+mod port_link_tests;
