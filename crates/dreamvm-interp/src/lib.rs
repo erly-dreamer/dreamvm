@@ -48875,8 +48875,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 args = builder.cons(value, args)?;
             }
             let reason = builder.atom(Atom::known("undef"))?;
-            let module = builder.atom(module.clone())?;
-            let function = builder.atom(function.clone())?;
+            let module = builder.atom(module)?;
+            let function = builder.atom(function)?;
             let roles = builder.tuple(&[reason, module, function, args])?;
             builder.select_result(roles)
         })
@@ -49120,10 +49120,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let module = builder.atom(module.clone())?;
-            let name = builder.atom(name.clone())?;
+            let module = builder.atom(module)?;
+            let name = builder.atom(name)?;
             let identity = builder.tuple(&[module, name])?;
-            let field = builder.atom(field.clone())?;
+            let field = builder.atom(field)?;
             let value = builder.tuple(&[identity, field])?;
             let tag = builder.atom(Atom::known("badfield"))?;
             let reason = builder.tuple(&[tag, value])?;
