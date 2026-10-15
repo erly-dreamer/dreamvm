@@ -17938,8 +17938,8 @@ impl ErlDebuggerBreakpointVerdict {
         matches!(self, Self::MatchCount { .. })
     }
 
-    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
-        if matches!(&self, Self::Accepted { .. }) {
+    fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if matches!(self, Self::Accepted { .. }) {
             return PreparedTermBuildPlan::build(0, |builder, roots| {
                 if !roots.is_empty() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -17948,7 +17948,7 @@ impl ErlDebuggerBreakpointVerdict {
                 builder.select_result(result)
             });
         }
-        if let Self::MatchCount { count, .. } = &self {
+        if let Self::MatchCount { count, .. } = self {
             let count =
                 i64::try_from(*count).map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             return PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -17972,13 +17972,13 @@ impl ErlDebuggerBreakpointVerdict {
                             builder.tuple(&[error, badkey])?
                         }
                         ErlDebuggerBreakpointEnumeration::FunctionModuleMissing(module) => {
-                            let module = builder.atom(module)?;
+                            let module = builder.atom(module.clone())?;
                             let reason = builder.tuple(&[badkey, module])?;
                             builder.tuple(&[error, reason])?
                         }
                         ErlDebuggerBreakpointEnumeration::FunctionMissing { function, arity } => {
-                            let function = builder.atom(function)?;
-                            let arity = builder.small(i64::from(arity))?;
+                            let function = builder.atom(function.clone())?;
+                            let arity = builder.small(i64::from(*arity))?;
                             let function = builder.tuple(&[function, arity])?;
                             let reason = builder.tuple(&[badkey, function])?;
                             builder.tuple(&[error, reason])?
@@ -17988,7 +17988,7 @@ impl ErlDebuggerBreakpointVerdict {
                             pairs
                                 .try_reserve_exact(functions.len())
                                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                            for snapshot in &functions {
+                            for snapshot in functions {
                                 let function = builder.atom(snapshot.function.clone())?;
                                 let arity = builder.small(i64::from(snapshot.arity))?;
                                 let key = builder.tuple(&[function, arity])?;
@@ -18004,7 +18004,7 @@ impl ErlDebuggerBreakpointVerdict {
                             builder.tuple(&[ok, map])?
                         }
                         ErlDebuggerBreakpointEnumeration::Function(lines) => {
-                            let map = build_debugger_breakpoint_lines(builder, &lines)?;
+                            let map = build_debugger_breakpoint_lines(builder, lines)?;
                             let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
                             builder.tuple(&[ok, map])?
                         }
@@ -18025,16 +18025,16 @@ impl ErlDebuggerBreakpointVerdict {
                         erly_symbols::Atom::from_utf8(b"badkey")
                             .expect("the debugger rejection is a valid atom"),
                     )?;
-                    let module = builder.atom(module)?;
+                    let module = builder.atom(module.clone())?;
                     builder.tuple(&[badkey, module])?
                 }
                 Self::LineRejected { unsupported, line } => {
-                    let reason = if unsupported { "unsupported" } else { "badkey" };
+                    let reason = if *unsupported { "unsupported" } else { "badkey" };
                     let reason = builder.atom(
                         erly_symbols::Atom::from_utf8(reason.as_bytes())
                             .expect("the debugger rejection is a valid atom"),
                     )?;
-                    let line = builder.small(line)?;
+                    let line = builder.small(*line)?;
                     builder.tuple(&[reason, line])?
                 }
                 Self::Accepted { .. } => {
@@ -45607,7 +45607,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .erl_debugger_breakpoint
-                        .clone()
+                        .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
