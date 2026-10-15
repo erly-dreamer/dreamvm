@@ -1709,6 +1709,8 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Return an owned selected state value for `sys:get_state`.
+    /// Used by both `sys:get_state` and the native `sys:get_status` report.
+    /// A missing representation is reported as `$opaque`.
     fn inspect_state(&self) -> Option<OwnedTerm> {
         None
     }

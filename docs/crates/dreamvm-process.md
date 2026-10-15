@@ -13,6 +13,16 @@ fresh selection, without consuming a message or installing its trace token.
 Settling a non-converting signal advances the same receive generation as an
 ordinary entry removal, including independent reference scans.
 
+The native mailbox endpoint also serves the hosted driver's suspended
+system receive and status metadata read. System selection leaves ordinary
+mail and unrelated trapped exits in the original inbox. A metadata request
+uses the same bounded detach slot for paired dictionary keys and values,
+without removing an inbox entry or installing a receive trace. The complete
+inventory relocates its retained cohort through collection; cancellation
+retires only duplicated roots. Parent metadata comes from the original
+process parent retained at proc_lib admission, independently of any mutable
+registered name in the dictionary ancestry.
+
 A native home parks its original process-dictionary Vec in a lazy cold slot.
 The complete process inventory counts and relocates every key and value while
 Rust runs. An interpreted apply moves the same Vec into the interpreter under

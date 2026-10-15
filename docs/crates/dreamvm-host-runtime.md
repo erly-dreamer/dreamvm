@@ -426,6 +426,26 @@ until the driver invokes termination; untrappable kill instead cancels the
 drive without invoking termination. Service timeout and system-message
 classification stay in the existing serialized driver.
 
+Hosted typed and raw services process OTP suspend, resume and status requests
+at the serialized callback boundary. The driver retains suspension state and
+selects only supported system envelopes and its exact parent's trapped exit
+while paused. Ordinary mail remains in the original inbox; pending callback
+work and relative receive timeouts do not execute during suspension. Returning
+to the running receive loop starts the original relative timeout again,
+matching OTP's plain gen_server timeout contract. Independent explicit timer
+messages remain ordinary queued mail.
+
+Status uses the standard sys tuple with the real process dictionary, original
+parent and running or suspended state. The diagnostic module descriptor is
+`dreamvm_native_service`, not an executable Erlang callback module. Typed
+state uses `inspect_state` or `$opaque`; the raw default is `$opaque`.
+Explicit raw system replies and their returned state are preserved. Raw system
+hooks can run while suspended, but ordinary callbacks cannot; suspension and
+resumption remain driver-owned transitions. Status metadata moves through the
+same endpoint generation and process-owned cohort detach, so native-only
+services need no BEAM helper. Parent exit, kill and VM shutdown retain the
+existing first-terminal and state-retirement authority.
+
 The bridge owns the BEAM-visible pid and mailbox. Off-scheduler host state asks
 the scheduler to send, reply, register, exit, or manage timers through queued
 effects. An explicit query channel covers the small set of authoritative reads

@@ -1725,6 +1725,7 @@ where
 #[derive(Default)]
 pub(crate) struct ReceiveTimeout {
     pending: Option<DreamRef>,
+    relative: Option<Duration>,
 }
 
 impl ReceiveTimeout {
@@ -1748,6 +1749,7 @@ impl ReceiveTimeout {
             OpenGenServerDelivery::Timeout { reference, message } => match &self.pending {
                 Some(pending) if pending == &reference => {
                     self.pending = None;
+                    self.relative = None;
                     Some(OpenGenServerDelivery::Info(message))
                 }
                 _ => None,
@@ -1776,6 +1778,7 @@ impl ReceiveTimeout {
             true,
         ) {
             Ok(timer) => {
+                self.relative = Some(after);
                 self.pending = Some(
                     tx.identity_domain()
                         .classify_ref(timer, None)
@@ -1796,6 +1799,13 @@ impl ReceiveTimeout {
     }
 
     fn cancel(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid) {
+        self.relative = None;
+        self.pause_for_system(tx, owner);
+    }
+
+    // OTP sys carries a plain relative receive timeout through Misc. Resuming
+    // the ordinary loop starts that interval again; it is not an absolute timer.
+    fn pause_for_system(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid) {
         if let Some(timer) = self.pending.take() {
             let _ = tx.cancel_timer(owner.to_erly(), &timer.to_erly());
         }
@@ -2013,7 +2023,14 @@ async fn drive_inner<D: HostedDriver>(
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
-                match D::serve_one_owned(
+                let system = matches!(
+                    &delivery,
+                    dreamvm_messaging::OpenGenServerDelivery::System { .. }
+                );
+                if system {
+                    timer.pause_for_system(&mut tx, &pid);
+                }
+                let served = D::serve_one_owned(
                     &mut tx,
                     &mut timer,
                     &pid,
@@ -2022,8 +2039,23 @@ async fn drive_inner<D: HostedDriver>(
                     &mut suspended,
                     delivery,
                 )
-                .await
-                {
+                .await;
+                let served = if system
+                    && !suspended
+                    && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
+                    && timer.relative.is_some_and(|after| {
+                        timer.arm(&mut tx, &pid, after) == ReceiveTimeoutArm::SubstrateClosed
+                    }) {
+                    match served {
+                        Served::Continue(state) | Served::Hibernate(state) => {
+                            Served::SubstrateClosed(state)
+                        }
+                        other => other,
+                    }
+                } else {
+                    served
+                };
+                match served {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::SubstrateClosed(state) => {
                         D::shutdown(&mut tx, &pid, state);
@@ -2208,7 +2240,14 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
-                match D::serve_one_owned(
+                let system = matches!(
+                    &delivery,
+                    dreamvm_messaging::OpenGenServerDelivery::System { .. }
+                );
+                if system {
+                    timer.pause_for_system(&mut tx, &pid);
+                }
+                let served = D::serve_one_owned(
                     &mut tx,
                     &mut timer,
                     &pid,
@@ -2217,8 +2256,23 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                     &mut suspended,
                     delivery,
                 )
-                .await
-                {
+                .await;
+                let served = if system
+                    && !suspended
+                    && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
+                    && timer.relative.is_some_and(|after| {
+                        timer.arm(&mut tx, &pid, after) == ReceiveTimeoutArm::SubstrateClosed
+                    }) {
+                    match served {
+                        Served::Continue(state) | Served::Hibernate(state) => {
+                            Served::SubstrateClosed(state)
+                        }
+                        other => other,
+                    }
+                } else {
+                    served
+                };
+                match served {
                     Served::Continue(nxt) => state = nxt,
                     Served::Hibernate(nxt) => {
                         state = nxt;

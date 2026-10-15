@@ -1585,7 +1585,14 @@ pub trait GenServer: Send + 'static {
         context: &mut Context<'_>,
     ) -> Action<Self::State>;
 
-    /// Handle an OTP `sys` request. The default ignores it.
+    /// Handle an OTP `sys` request under the serialized service owner.
+    ///
+    /// Explicit replies and the returned state are preserved. An ignored
+    /// suspend, resume or status request uses the driver's standard response.
+    /// Suspend and resume always change the driver's receive mode, including
+    /// when this hook returns its own reply. This hook remains available while
+    /// suspended; ordinary call, cast, info and continue callbacks do not run.
+    /// Other ignored system requests receive no reply.
     fn handle_sys(
         state: Self::State,
         _message: SystemMessage,

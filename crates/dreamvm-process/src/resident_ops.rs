@@ -4539,7 +4539,9 @@ pub enum ResidentNativeMailboxTakeFailure {
 /// Original native process metadata detached under its existing heap loan.
 #[doc(hidden)]
 pub struct ResidentNativeSysMetadata {
+    /// The exact admitting parent; a root retains no parent.
     pub parent: Option<Pid>,
+    /// Alternating original key and value owners, in dictionary order.
     pub dictionary_roles: Vec<OwnedTerm>,
 }
 
@@ -6973,6 +6975,14 @@ fn take_native_mailbox_message_owned_from(
             let (candidate, detach, live_token) = match mode {
                 NativeMailboxTakeMode::Metadata => {
                     let dictionary = process.native_process_dictionary();
+                    if dictionary.is_empty() {
+                        return Ok(Some(NativeMailboxTaken::Metadata(
+                            ResidentNativeSysMetadata {
+                                parent: process.parent.clone(),
+                                dictionary_roles: Vec::new(),
+                            },
+                        )));
+                    }
                     let mut roots = Vec::new();
                     roots
                         .try_reserve_exact(
@@ -11549,7 +11559,14 @@ mod native_mailbox_tests {
                 lease,
                 NativeMailboxTakeMode::Any,
             )
-            .map(|message| message.map(|(message, token, _)| (message, token)))
+            .map(|message| {
+                message.map(|taken| match taken {
+                    NativeMailboxTaken::Message(message, token, _) => (message, token),
+                    NativeMailboxTaken::Metadata(_) => {
+                        unreachable!("ordinary take selects a message")
+                    }
+                })
+            })
         })
     }
 
@@ -12659,6 +12676,107 @@ mod native_mailbox_tests {
             .expect("the other tuple remains first");
         assert!(remaining.1.is_none());
         assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    }
+
+    #[test]
+    fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
+        for cancel in [false, true] {
+            let (mut process, mut heap, table) = fixture_process();
+            let lease = table.term_domain_lease();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let mut list = builder.nil()?;
+                for index in (0..1024).rev() {
+                    let value = builder.small(index)?;
+                    list = builder.cons(value, list)?;
+                }
+                let head = builder.small(73)?;
+                let payload = builder.tuple(&[head, list])?;
+                builder.select_result(payload)
+            })
+            .unwrap();
+            let payload = install_plan(&mut heap, lease, plan);
+            publish_message(
+                &mut process,
+                payload,
+                None,
+                InboxMessageTokenPurpose::Reset,
+                false,
+            );
+            process.prepare_native_process_dictionary().unwrap();
+            let proof = dreamvm_term::execution_word_proof();
+            process.restore_native_process_dictionary(
+                (0..128)
+                    .map(|key| (proof.small(key).unwrap(), payload))
+                    .collect(),
+            );
+            let parent = table.identity_domain().mint_pid(72, 0).unwrap();
+            process.parent = Some(parent.clone());
+            let before = process.inbox.native_receive_snapshot_for_test();
+            let step = |process: &mut Process, heap: &mut ProcessHeap| {
+                heap.with_term_scope(|mut scope| {
+                    let context = ProcessTermContext::new(&mut scope);
+                    take_native_mailbox_message_owned_from(
+                        process,
+                        &context,
+                        lease,
+                        NativeMailboxTakeMode::Metadata,
+                    )
+                })
+            };
+            assert!(matches!(
+                step(&mut process, &mut heap),
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. })
+            ));
+            collect_process_roots(&mut process, &mut heap, lease);
+            assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+            assert_eq!(process.native_process_dictionary().len(), 128);
+            if cancel {
+                let request = process.resident_native_mailbox_detach_request().unwrap();
+                assert!(process.cancel_resident_native_mailbox_detach(request));
+                assert!(process.resident_native_mailbox_detach_request().is_none());
+                assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+            }
+            let metadata = loop {
+                match step(&mut process, &mut heap) {
+                    Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                    Ok(Some(NativeMailboxTaken::Metadata(metadata))) => break metadata,
+                    _ => panic!("the original dictionary cohort must finish"),
+                }
+            };
+            assert_eq!(metadata.parent, Some(parent));
+            assert_eq!(metadata.dictionary_roles.len(), 256);
+            for (index, pair) in metadata.dictionary_roles.chunks_exact(2).enumerate() {
+                assert_eq!(pair[0].as_portable_small(), Some(index as i64));
+                let role = dreamvm_term::OwnedTermRolePath::root()
+                    .tuple_field(0)
+                    .unwrap();
+                let child = pair[1]
+                    .clone()
+                    .select_same_backing_roles(vec![role].into_boxed_slice())
+                    .unwrap()
+                    .into_roles()
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                assert_eq!(child.as_portable_small(), Some(73));
+            }
+            assert!(process.resident_native_mailbox_detach_request().is_none());
+            assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+            assert_eq!(process.native_process_dictionary().len(), 128);
+            let dictionary = process.take_native_process_dictionary();
+            match step(&mut process, &mut heap).unwrap() {
+                Some(NativeMailboxTaken::Metadata(empty)) => {
+                    assert!(empty.dictionary_roles.is_empty());
+                    assert_eq!(empty.parent, process.parent);
+                }
+                _ => panic!("an empty dictionary needs no detach cohort"),
+            }
+            assert!(process.resident_native_mailbox_detach_request().is_none());
+            assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+            process.restore_native_process_dictionary(dictionary);
+            assert!(take(&mut process, &mut heap, &table).unwrap().is_some());
+            assert!(!process.inbox.has_unscanned_message());
+        }
     }
 
     #[test]
