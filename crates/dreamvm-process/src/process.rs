@@ -7626,6 +7626,24 @@ impl Process {
         })
     }
 
+    /// Project the exact scanning holder only for immutable classification.
+    /// The caller ends these loans before advancing or claiming a candidate.
+    #[cfg(feature = "mailbox-await-borrowed-watch")]
+    pub(crate) fn selected_mailbox_await_scan_view(
+        &self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<([&DreamRef; 2], bool)> {
+        let SelectedMailboxAwaitState::Scanning { common, .. } =
+            self.rare_opt()?.selected_mailbox_await.as_ref()?
+        else {
+            return None;
+        };
+        (common.generation == generation).then_some((
+            [&common.reply_alias, &common.monitor],
+            common.timed_out,
+        ))
+    }
+
     /// Clone rootless cleanup identities for exact terminal preflight.
     ///
     /// The snapshot cannot remove an alias, monitor, timer, or mailbox entry.
