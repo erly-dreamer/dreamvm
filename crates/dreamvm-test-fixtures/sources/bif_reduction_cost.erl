@@ -223,9 +223,9 @@ binary_join_catch(Binaries, Separator) ->
         error:badarg -> caught
     end.
 
-%% DREAM's native suffix implementation reverses both owned list spines in
-%% bounded chunks and compares the reversed suffix as a prefix. These probes
-%% cover installed continuation resumption and the late improper-list error.
+%% The real OTP suffix wrapper validates lengths and selects the tail.
+%% These probes cover bounded primitive and BEAM recursion progress while a
+%% sibling runs, plus the late improper-list error.
 suffix_interleave(Suffix, List) ->
     Parent = self(),
     Sib = spawn(fun() -> sib_loop(Parent) end),

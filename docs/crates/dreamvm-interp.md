@@ -733,7 +733,9 @@ same-session tail collapse. This adds no event route or replacement frame.
 `lists:reverse/1` follows the admitted OTP wrapper through ordinary bytecode
 dispatch; only its genuine `reverse/2` leaf is a native BIF. The same wrapper
 owns short-list clauses and observable nested call/return tracing in every
-mode, without a trace-only dispatch alternative.
+mode, without a trace-only dispatch alternative. `lists:suffix/2` likewise
+executes its admitted OTP wrapper, with real `nthtail/2` entry and length
+validation through the existing bounded native primitive.
 
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or

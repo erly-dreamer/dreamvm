@@ -389,8 +389,8 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
     assert_eq!(atom.as_str(), "caught");
 }
 
-/// The native suffix override reverses owned list spines in bounded chunks,
-/// preserving element ownership without temporary host vectors.
+/// The real OTP suffix wrapper uses bounded length and ordinary nthtail
+/// recursion while retaining the original argument lists.
 #[test]
 fn yielding_suffix_interleaves_and_reports_late_badarg() {
     let vm = build_vm();
@@ -407,7 +407,7 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
     assert!(bool_atom(&values[0]));
     assert!(
         int(&values[1]) > 0,
-        "the installed suffix continuation must permit sibling progress"
+        "the OTP suffix wrapper must permit sibling progress"
     );
 
     let result = run_terms(

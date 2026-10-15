@@ -6,8 +6,8 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-bif-lists` owns selected lexical list BIF admissions and bounded
 CPU continuations. Its rows cover `lists:member/2`, `keyfind/3`,
-`keysearch/3`, `keymember/3`, `reverse/2`, `seq/2,3`,
-`suffix/2`, and `subtract/2`. Other list functions execute from
+`keysearch/3`, `keymember/3`, `reverse/2`, `seq/2,3`, and
+`subtract/2`. Other list functions execute from
 loaded OTP `lists.beam` or another native owner.
 
 The crate is sans-I/O and has no scheduler, process heap, loader, or
@@ -37,8 +37,8 @@ The continuation holds its cursor across a scheduler yield and
 charges only work committed in the current slice. `member/2`
 uses OTP's 16 cells per reduction, the key-search family uses its
 bounded scan, `reverse/2` uses 40 cells per reduction, and `seq/2,3`
-uses bounded stdlib loop calls. `suffix/2` and `subtract/2` retain
-their explicit stages across turns. These bounds prevent a long list
+uses bounded stdlib loop calls. `subtract/2` retains its explicit stages
+across turns. These bounds prevent a long list
 from monopolizing a scheduler slot.
 
 ## Semantics
@@ -63,8 +63,12 @@ preserves its supplied tail
 and raises `badarg` when the copied spine becomes improper.
 `seq/2,3` accepts bignum endpoints and increments; its length is
 bounded by the number of generated elements rather than endpoint
-magnitude. `suffix/2` compares exact elements after validating
-both spines. `subtract/2` removes the right-hand multiset from the
+magnitude. `suffix/2` executes OTP's real wrapper: it validates the list
+length before the suffix length, selects the original tail through
+`nthtail/2`, then compares it exactly. The bounded native `length/1` and
+ordinary BEAM recursion preserve scheduler progress. As with `reverse/1`,
+minimal runtimes must admit `lists.beam` or provide an OTP code path.
+`subtract/2` removes the right-hand multiset from the
 left in original order.
 
 Check pinned OTP source for guard order, exception class, and

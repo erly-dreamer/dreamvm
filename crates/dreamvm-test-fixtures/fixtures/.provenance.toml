@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T17:06:32Z"
-git_commit       = "ce4cff0997470eae01356c6d8bd755b1a15cb29f"
+generated_at     = "2026-10-15T17:08:48Z"
+git_commit       = "cbf01e65db3f065b79dd8e444bf009f237b907ac"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -18,7 +18,7 @@ apply_intercept_dispatch_test = "7ed08d3ba80eddfa1d736322ce556fe82ae46b5a6446c47
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 async_bif_trap = "947201e9eb35ff071ff94331fd02c4a42a9082f615c764bbdda604db1777d7b8"
 base64_differential = "30a511ea2e14126b0df6176fc5010f473955d541d53fe50db2f557cb0387d2f8"
-bif_reduction_cost = "eb08d277b6c53fda7f5d4d534ee2b9778b93ae6b4a5dccfefd2b1862af8c4373"
+bif_reduction_cost = "509f7df3e7628be9f3c8099ebd62e0c72df8e17c39c3dd61f9d8ca9b82c5984d"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
 bignum_literal = "5e4d2fb02a69298e3a305396c8d056a2552710ec5900e7eb55ad1959abb8f039"

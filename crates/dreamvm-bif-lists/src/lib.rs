@@ -1,7 +1,7 @@
 //! Resident `lists:*` BIF admissions and bounded list continuations.
 //!
 //! Selected lexical BIF rows admit `member/2`, the key-search family,
-//! `reverse/2`, `seq/2,3`, `suffix/2`, and `subtract/2`. Their
+//! `reverse/2`, `seq/2,3`, and `subtract/2`. Their
 //! continuations retain opaque root IDs and ask the interpreter to inspect,
 //! compare, or build terms through `YieldingResumeContext`. Other `lists`
 //! functions run from the loaded OTP module or other native owners.
@@ -114,7 +114,6 @@ mod selected_registration_tests {
             ("lists", "seq", 2),
             ("lists", "seq", 3),
             ("lists", "subtract", 2),
-            ("lists", "suffix", 2),
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -123,12 +122,7 @@ mod selected_registration_tests {
 
     #[test]
     fn selected_root_only_entries_start_without_term_projection() {
-        for (function, arity) in [
-            ("member", 2),
-            ("reverse", 2),
-            ("subtract", 2),
-            ("suffix", 2),
-        ] {
+        for (function, arity) in [("member", 2), ("reverse", 2), ("subtract", 2)] {
             let registration = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
                 .find(|entry| {
                     entry.native_impl == "dreamvm-bif-lists"
