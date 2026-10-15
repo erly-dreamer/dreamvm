@@ -2,7 +2,8 @@
 
 Documentation effect: private implementation and maintainer qualification.
 The default-off `ets-binding-root-scope` candidate is not selected or measured.
-It is independent of `literal-projection-direct`; qualify each separately.
+The earlier literal-projection peer is preserved only in source history; it is
+not selected, measured or rejected, and is absent from this source.
 
 ExtractMatchBinding currently constructs RootCountPlan::running and a complete
 running inventory, then invokes source.publish_owned while ignoring that
@@ -45,8 +46,7 @@ fragmented/live message holders so the removed census is exercised, alongside
 empty/small scalar and unrelated complete-entry controls.
 
 Freeze the same committed source, ordinary release profile and inputs, toggling
-only this direct-crate feature. Keep the independent literal-projection feature
-off. Run A/A followed by seven pinned interleaved A/B pairs, reporting
+only this direct-crate feature. Run A/A followed by seven pinned interleaved A/B pairs, reporting
 instructions:u, cycles:u, wait4 user+system CPU, RSS and exact result digests.
 Use one/four real sibling or explicitly independent VM controls; state that
 topology accurately. Source ownership removal does not establish application

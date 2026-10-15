@@ -51,7 +51,6 @@ os-signal-bench = ["beam"]
 relationship-trace-bench = ["beam"]
 child-request-bench = ["beam"]
 child-request-lazy-sender = ["beam"]
-literal-projection-direct = ["beam"]
 ets-binding-root-scope = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
