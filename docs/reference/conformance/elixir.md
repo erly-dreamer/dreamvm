@@ -852,43 +852,50 @@ which is a layout question rather than an all-or-nothing one.
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`**: ADDRESS. The actual task completes with invalid accounting.
+- **`test expands callers`** — ADDRESS. The actual `--callers` invocation completes with invalid accounting.
+`MapSet.new/1` CNT is 5, matching OTP, but negative-counter diagnostics and
+negative accounting values cause the original output assertion to fail.
+The event producer responsible for the remaining chronology failure has
+not been isolated.
 
-The original `--callers` invocation reports `MapSet.new/1` CNT 5, matching OTP,
-but emits negative-counter diagnostics and negative accounting values. Its
-original output assertion therefore still fails. Correct per-MFA entry counts
-do not establish valid event chronology or complete callgraph parity.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
+- **`test profiles evaluated expression`** — ADDRESS. This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-- **`test profiles evaluated expression`**: ADDRESS. The original Mix case needs current qualification.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
+- **`test profiles the script`** — ADDRESS. This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-`fprof` reconstructs its callgraph from ordered `call` and `return_to`
-messages. Locally traced BEAM functions and synchronous native BIFs report
-their original caller, whether or not that caller is itself traced.
-For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
-count 5 and return-to count 10 on both runtimes. Whole eval trace totals
-still differ, with no isolated cause. Per-MFA agreement does not establish
-complete callgraph parity or requalify this profiling case.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
+- **`test sort options`** — ADDRESS. This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-- **`test profiles the script`**: ADDRESS. The original Mix case needs current qualification.
-
-`fprof` reconstructs its callgraph from ordered `call` and `return_to`
-messages. Locally traced BEAM functions and synchronous native BIFs report
-their original caller, whether or not that caller is itself traced.
-For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
-count 5 and return-to count 10 on both runtimes. Whole eval trace totals
-still differ, with no isolated cause. Per-MFA agreement does not establish
-complete callgraph parity or requalify this profiling case.
-
-- **`test sort options`**: ADDRESS. The original Mix case needs current qualification.
-
-`fprof` reconstructs its callgraph from ordered `call` and `return_to`
-messages. Locally traced BEAM functions and synchronous native BIFs report
-their original caller, whether or not that caller is itself traced.
-For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
-count 5 and return-to count 10 on both runtimes. Whole eval trace totals
-still differ, with no isolated cause. Per-MFA agreement does not establish
-complete callgraph parity or requalify this profiling case.
-
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
 - **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
 to a file is always empty.
 

@@ -65,46 +65,17 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
+The actual `--callers` invocation completes with invalid accounting.
+`MapSet.new/1` CNT is 5, matching OTP, but negative-counter diagnostics and
+negative accounting values cause the original output assertion to fail.
+The event producer responsible for the remaining chronology failure has
+not been isolated.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row -- it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` -- rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
 """
 
 [[suite.divergence]]
@@ -113,46 +84,17 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
+This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row -- it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` -- rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
 """
 
 [[suite.divergence]]
@@ -161,46 +103,17 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
+This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row -- it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` -- rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
 """
 
 [[suite.divergence]]
@@ -209,46 +122,17 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
+This original Mix profiling case needs current qualification. The related
+actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
+negative accounting values; its output assertion still fails. No current
+result for this case or cause for the remaining chronology mismatch is
+inferred from that related invocation.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row -- it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` -- rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
+Local BEAM functions and synchronous native BIFs report returns to their
+original caller, whether or not that caller is traced. For
+`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
+5 and return-to count 10 on both runtimes. Per-MFA agreement does not
+establish complete event chronology or callgraph parity.
 """
 
 [[suite.divergence]]
