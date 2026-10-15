@@ -22,4 +22,4 @@ open({PeerPort, MarkerBytes}) ->
         error(port_readiness_timeout)
     end,
     put(native_shutdown_resources, {Listener, Socket, Datagram, Port}),
-    {self(), ListenerPort, DatagramPort}.
+    {ready, self(), ListenerPort, DatagramPort}.
