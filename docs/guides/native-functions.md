@@ -8,8 +8,9 @@ and assembly entry. The
 lexical `NativeCall` arguments, destination-owned results, costs, exceptions,
 and supported Rustler normal/dirty callbacks.
 
-Use a Rust process for Rust-owned state, asynchronous work, or blocking
-operations; see [Process homes](process-homes.md). Synchronous native functions run on a
+Use a Rust process when Rust should own the receive loop and service state,
+or when its body needs asynchronous or blocking work; see
+[Process homes](process-homes.md). Synchronous native functions run on a
 scheduler thread and must remain bounded. A process-aware declaration can
 select an owned BEAM call and finish through a one-shot Rust continuation.
 The runtime preserves the caller pid, mailbox, dictionary, and original BEAM

@@ -36,7 +36,8 @@ The scoped lexical call boundary handles synchronous lexical work.
 ## Choose a function or process
 
 Use a function for a short operation with a direct return value. Use a Rust
-process for Rust-owned state, asynchronous work, or blocking operations.
+process when Rust should own the receive loop and service state, or when its
+body needs asynchronous or blocking work.
 An OTP behaviour can instead retain its state as BEAM terms and call Rust
 functions; see the
 [event handler example](native-functions.md#supply-callbacks-to-an-otp-behaviour).
