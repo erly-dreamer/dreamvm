@@ -2214,6 +2214,19 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         Ok(())
     }
 
+    /// Read the original paid source for focused runtime receipt checks.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn paid_source_for_runtime_observation(&mut self) -> Option<(InstructionSource, u32)> {
+        self.loan
+            .with_process(|process, _request, _published| {
+                let state = process.native_local_call.active.as_ref()?;
+                Some((state.source, state.paid?))
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Transfer original control and panic together after generated execution stops.
     #[must_use]
     pub fn take_output(&mut self) -> Option<NativeTermControlInvocationEscape> {
@@ -2227,11 +2240,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             self.escape.output,
             Some(NativeTermControlResult::BudgetBeforeInstruction)
         ) {
-            // This is a before-instruction stop. Direct source traversal may
-            // retain a zero debit, but no effect at this source has executed.
+            // Direct metadata traversal may retain a zero debit. A charged
+            // opcode instead keeps its receipt until ordinary dispatch consumes
+            // that original source in the next slot, without charging it again.
             let _ = self.loan.with_process(|process, _request, _published| {
-                if let Some(state) = process.native_local_call.active.as_mut() {
-                    debug_assert!(state.paid.is_none_or(|debit| debit == 0));
+                if let Some(state) = process.native_local_call.active.as_mut()
+                    && state.paid == Some(0)
+                {
                     state.paid = None;
                 }
             });

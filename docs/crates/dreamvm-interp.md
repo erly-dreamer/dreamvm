@@ -3482,6 +3482,12 @@ collection and replay. It is not an intentional before-instruction escape.
 Both single operations and fused tuple reads use that same pending receipt;
 the generated status must agree with the retained heap-check result.
 
+A native before-effect budget cut may already have charged its original
+opcode. That paid receipt survives until the next slot's ordinary dispatcher
+consumes the source; only metadata's zero receipt clears before reoffering an
+unpaid source. No committed effect is repeated and no opcode is charged again
+merely because the native quantum ended.
+
 Fresh native term nomination observes only an exact ready sealed body for
 the original callable generation, entry and arity. A cold observation can
 submit that original source but cannot enter the optional term product until
