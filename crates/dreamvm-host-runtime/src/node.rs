@@ -3642,7 +3642,10 @@ impl Node {
     /// its pending child and body continuation. A terminal already selected by
     /// that process keeps its original cause. Synchronous body code cooperates
     /// by returning or yielding to its executor.
-    pub fn with_process<R, F>(&self, body: F) -> impl std::future::Future<Output = Result<R, crate::ProcessScopeError>>
+    pub fn with_process<R, F>(
+        &self,
+        body: F,
+    ) -> impl std::future::Future<Output = Result<R, crate::ProcessScopeError>>
     where
         F: AsyncFnOnce(&mut crate::AsyncCtx) -> R,
     {

@@ -906,7 +906,10 @@ fn impossible_fiber_stack_size_preserves_the_allocation_error() {
 #[cfg(not(feature = "beam"))]
 #[test]
 fn external_scope_native_only_retires_each_unavailable_call_source() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     struct Source<'a> {
         borrowed: &'a str,
         local: std::rc::Rc<()>,
@@ -917,38 +920,72 @@ fn external_scope_native_only_retires_each_unavailable_call_source() {
         fn encode_selected<'build>(
             &self,
             _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
-        ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+        {
             panic!("native-only unavailable calls never encode");
         }
     }
-    impl Request for Source<'_> { type Reply = (); }
+    impl Request for Source<'_> {
+        type Reply = ();
+    }
     impl Drop for Source<'_> {
         fn drop(&mut self) {
             assert_eq!(self.borrowed, "borrowed request");
             assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
             self.drops.fetch_add(1, Ordering::Relaxed);
-            if self.panic_drop { panic!("native-only call source retirement"); }
+            if self.panic_drop {
+                panic!("native-only call source retirement");
+            }
         }
     }
     let vm = booted_vm();
-    let executor = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let borrowed = String::from("borrowed request");
     for panic_drop in [false, true] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let source = || Source { borrowed: &borrowed, local: std::rc::Rc::new(()), drops: Arc::clone(&drops), panic_drop };
+        let source = || Source {
+            borrowed: &borrowed,
+            local: std::rc::Rc::new(()),
+            drops: Arc::clone(&drops),
+            panic_drop,
+        };
         let outcome = executor.block_on(vm.node().with_process(async |context| {
-            let result = context.call(source(), source(), Duration::from_secs(2)).await;
+            let result = context
+                .call(source(), source(), Duration::from_secs(2))
+                .await;
             if panic_drop {
-                assert!(matches!(result, Err(dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed))));
+                assert!(matches!(
+                    result,
+                    Err(dreamvm_host_runtime::CallError::Apply(
+                        dreamvm_messaging::ProcessApplyError::Closed
+                    ))
+                ));
             } else {
-                assert!(matches!(result, Err(dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Unavailable))));
+                assert!(matches!(
+                    result,
+                    Err(dreamvm_host_runtime::CallError::Apply(
+                        dreamvm_messaging::ProcessApplyError::Unavailable
+                    ))
+                ));
                 let pid = context.self_pid();
                 context.send(pid, 42_i64).unwrap();
-                assert!(matches!(context.recv::<i64>().await, Some(Delivery::Info(42))));
+                assert!(matches!(
+                    context.recv::<i64>().await,
+                    Some(Delivery::Info(42))
+                ));
             }
         }));
-        if panic_drop { assert!(matches!(outcome, Err(dreamvm_host_runtime::ProcessScopeError::Closed))); }
-        else { outcome.unwrap(); }
+        if panic_drop {
+            assert!(matches!(
+                outcome,
+                Err(dreamvm_host_runtime::ProcessScopeError::Closed)
+            ));
+        } else {
+            outcome.unwrap();
+        }
         assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 }

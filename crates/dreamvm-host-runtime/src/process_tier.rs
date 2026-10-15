@@ -736,22 +736,27 @@ impl NativeMailbox {
             };
             retire_native_home_value(retired);
             poll
-        }).await;
+        })
+        .await;
     }
 
     pub(crate) fn close(&self) {
         let (receive, scope) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
-            let receive = state.request.as_mut().and_then(|request| request.waker.take());
+            let receive = state
+                .request
+                .as_mut()
+                .and_then(|request| request.waker.take());
             (receive, state.scope_waker.take())
         };
         for waker in [receive, scope].into_iter().flatten() {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake()));
-            if let Err(incident) = outcome { retire_native_home_value(incident); }
+            if let Err(incident) = outcome {
+                retire_native_home_value(incident);
+            }
         }
     }
-
 }
 
 /// One resident receive owner shared by native Rust execution homes.
@@ -1929,7 +1934,9 @@ impl<F, R> ExternalScopeCompletion<F, R> {
     fn finish(&mut self, outcome: Option<Result<(), SelectedNativeExitSource>>) {
         if let Some(sender) = self.sender.take()
             && let Err(outcome) = sender.send(outcome)
-        { retire_native_home_value(outcome); }
+        {
+            retire_native_home_value(outcome);
+        }
     }
 }
 
@@ -1940,7 +1947,12 @@ impl<F, R> Drop for ExternalScopeCompletion<F, R> {
         retire_native_home_value(self.outcome.take());
         if let Some(mailbox) = self.mailbox.as_ref() {
             let retired = {
-                mailbox.state.lock().expect("native receive endpoint poisoned").scope_waker.take()
+                mailbox
+                    .state
+                    .lock()
+                    .expect("native receive endpoint poisoned")
+                    .scope_waker
+                    .take()
             };
             retire_native_home_value(retired);
             let live = mailbox.ensure_live().is_ok();
@@ -1968,68 +1980,78 @@ where
         outcome: None,
     };
     async move {
-    use futures_util::FutureExt as _;
-    let (context_sender, context_receiver) = tokio::sync::oneshot::channel();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let _process = node
-        .spawn_process(ProcessSpec::async_task(move |mut context| async move {
-            context.ready();
-            if let Err(context) = context_sender.send(context) {
-                retire_native_home_value(context);
-                return Err(SelectedNativeExitSource::kill());
-            }
-            match receiver.await {
-                Ok(Some(outcome)) => outcome,
-                Ok(None) => raise_process_home_self_exit(),
-                Err(_) => Err(SelectedNativeExitSource::kill()),
-            }
-        }))
-        .await?;
-    let mut context = context_receiver
-        .await
-        .map_err(|_| ProcessScopeError::Closed)?;
-    let mailbox = Arc::clone(&context.mailbox);
-    let accounting = context
-        .ack
-        .runtime
-        .get()
-        .and_then(|runtime| runtime.allocation_context())
-        .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Processes));
-    let body = admission.source.take().expect("one scope retains its body before admission");
-    drop(admission);
-    let future = AssertUnwindSafe(async { body(&mut context).await }).catch_unwind();
-    let mut completion = ExternalScopeCompletion {
-        mailbox: Some(Arc::clone(&mailbox)),
-        source: None,
-        sender: Some(sender),
-        future: Some(crate::supervise::AccountedFuture::new(future, accounting)),
-        outcome: None,
-    };
-    completion.outcome = Some(tokio::select! {
-        biased;
-        () = mailbox.scope_closed() => Err(ProcessScopeError::Closed),
-        outcome = completion.future.as_mut().expect("one scope owns its original body") => outcome.map_err(|payload| ProcessScopeError::Panicked(payload_string(payload))),
-    });
-    retire_native_home_value(completion.future.take());
-    if mailbox.ensure_live().is_err() {
-        retire_native_home_value(completion.outcome.take());
-        completion.outcome = Some(Err(ProcessScopeError::Closed));
-    }
-    let terminal = if mailbox.ensure_live().is_err() {
-        None
-    } else {
-        Some(match completion.outcome.as_ref().expect("body has one terminal") {
-            Ok(_) => Ok(()),
-            Err(ProcessScopeError::Panicked(message)) => Err(SelectedNativeExitSource::rust_panic(message)),
-            Err(_) => Err(SelectedNativeExitSource::kill()),
-        })
-    };
-    completion.finish(terminal);
-    mailbox.scope_closed().await;
-    let outcome = completion.outcome.take().expect("one body outcome reaches its caller");
-    drop(completion);
-    retire_native_home_value(context);
-    outcome
+        use futures_util::FutureExt as _;
+        let (context_sender, context_receiver) = tokio::sync::oneshot::channel();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _process = node
+            .spawn_process(ProcessSpec::async_task(move |mut context| async move {
+                context.ready();
+                if let Err(context) = context_sender.send(context) {
+                    retire_native_home_value(context);
+                    return Err(SelectedNativeExitSource::kill());
+                }
+                match receiver.await {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => raise_process_home_self_exit(),
+                    Err(_) => Err(SelectedNativeExitSource::kill()),
+                }
+            }))
+            .await?;
+        let mut context = context_receiver
+            .await
+            .map_err(|_| ProcessScopeError::Closed)?;
+        let mailbox = Arc::clone(&context.mailbox);
+        let accounting = context
+            .ack
+            .runtime
+            .get()
+            .and_then(|runtime| runtime.allocation_context())
+            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Processes));
+        let body = admission
+            .source
+            .take()
+            .expect("one scope retains its body before admission");
+        drop(admission);
+        let future = AssertUnwindSafe(async { body(&mut context).await }).catch_unwind();
+        let mut completion = ExternalScopeCompletion {
+            mailbox: Some(Arc::clone(&mailbox)),
+            source: None,
+            sender: Some(sender),
+            future: Some(crate::supervise::AccountedFuture::new(future, accounting)),
+            outcome: None,
+        };
+        completion.outcome = Some(tokio::select! {
+            biased;
+            () = mailbox.scope_closed() => Err(ProcessScopeError::Closed),
+            outcome = completion.future.as_mut().expect("one scope owns its original body") => outcome.map_err(|payload| ProcessScopeError::Panicked(payload_string(payload))),
+        });
+        retire_native_home_value(completion.future.take());
+        if mailbox.ensure_live().is_err() {
+            retire_native_home_value(completion.outcome.take());
+            completion.outcome = Some(Err(ProcessScopeError::Closed));
+        }
+        let terminal = if mailbox.ensure_live().is_err() {
+            None
+        } else {
+            Some(
+                match completion.outcome.as_ref().expect("body has one terminal") {
+                    Ok(_) => Ok(()),
+                    Err(ProcessScopeError::Panicked(message)) => {
+                        Err(SelectedNativeExitSource::rust_panic(message))
+                    }
+                    Err(_) => Err(SelectedNativeExitSource::kill()),
+                },
+            )
+        };
+        completion.finish(terminal);
+        mailbox.scope_closed().await;
+        let outcome = completion
+            .outcome
+            .take()
+            .expect("one body outcome reaches its caller");
+        drop(completion);
+        retire_native_home_value(context);
+        outcome
     }
 }
 
@@ -2236,57 +2258,62 @@ impl AsyncCtx {
             request: Some(request),
         };
         async move {
-        self.ensure_live()
-            .map_err(|_| crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed))?;
-        self.ack.fire(InitAck::Ready);
-        if !self.ack.wait_startup_ready().await {
-            return Err(crate::CallError::Apply(
-                dreamvm_messaging::ProcessApplyError::Closed,
-            ));
-        }
-        let destination = sources.destination.take().expect("one original call destination");
-        let request = sources.request.take().expect("one original call request");
-        #[cfg(not(feature = "beam"))]
-        {
-            let _ = timeout;
-            let mut incident = None;
-            for retirement in [
-                std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
-                std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
-            ] {
-                if let Err(later) = retirement {
-                    if incident.is_none() {
-                        incident = Some(later);
-                    } else {
-                        retire_native_home_value(later);
-                    }
-                }
-            }
-            if let Some(incident) = incident {
-                self.mailbox.close();
-                if let Err(source) = self.host_op_tx.send_selected_native_exit_source(
-                    self.pid.clone(),
-                    SelectedNativeExitSource::system_limit(),
-                ) {
-                    crate::retire_selected_native_exit_source(source);
-                }
-                retire_native_home_value(incident);
+            self.ensure_live().map_err(|_| {
+                crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed)
+            })?;
+            self.ack.fire(InitAck::Ready);
+            if !self.ack.wait_startup_ready().await {
                 return Err(crate::CallError::Apply(
                     dreamvm_messaging::ProcessApplyError::Closed,
                 ));
             }
-            Err(crate::CallError::Apply(
-                dreamvm_messaging::ProcessApplyError::Unavailable,
-            ))
-        }
-        #[cfg(feature = "beam")]
-        {
-            let arguments = self.prepare_borrowed_call_arguments(destination, request, timeout)?;
-            self.apply_arguments(process_call_target(), arguments, true)
-                .await
-                .map_err(crate::CallError::Apply)
-                .and_then(crate::node::decode_process_call_reply)
-        }
+            let destination = sources
+                .destination
+                .take()
+                .expect("one original call destination");
+            let request = sources.request.take().expect("one original call request");
+            #[cfg(not(feature = "beam"))]
+            {
+                let _ = timeout;
+                let mut incident = None;
+                for retirement in [
+                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
+                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
+                ] {
+                    if let Err(later) = retirement {
+                        if incident.is_none() {
+                            incident = Some(later);
+                        } else {
+                            retire_native_home_value(later);
+                        }
+                    }
+                }
+                if let Some(incident) = incident {
+                    self.mailbox.close();
+                    if let Err(source) = self.host_op_tx.send_selected_native_exit_source(
+                        self.pid.clone(),
+                        SelectedNativeExitSource::system_limit(),
+                    ) {
+                        crate::retire_selected_native_exit_source(source);
+                    }
+                    retire_native_home_value(incident);
+                    return Err(crate::CallError::Apply(
+                        dreamvm_messaging::ProcessApplyError::Closed,
+                    ));
+                }
+                Err(crate::CallError::Apply(
+                    dreamvm_messaging::ProcessApplyError::Unavailable,
+                ))
+            }
+            #[cfg(feature = "beam")]
+            {
+                let arguments =
+                    self.prepare_borrowed_call_arguments(destination, request, timeout)?;
+                self.apply_arguments(process_call_target(), arguments, true)
+                    .await
+                    .map_err(crate::CallError::Apply)
+                    .and_then(crate::node::decode_process_call_reply)
+            }
         }
     }
 
@@ -2326,7 +2353,11 @@ impl AsyncCtx {
             }
             Err(incident) => (None, None, None, Some(incident)),
         };
-        let ProcessCallArguments { destination, request, timeout_millis: _ } = source;
+        let ProcessCallArguments {
+            destination,
+            request,
+            timeout_millis: _,
+        } = source;
         for retirement in [
             std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
             std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
