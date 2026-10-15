@@ -16519,24 +16519,24 @@ impl Inbox {
 
     /// Iterate signals in original arrival order. Read-only; does not consume.
     pub fn signal_iter(&self) -> impl Iterator<Item = &Signal> {
-        self.entries.iter().filter_map(|e| match e {
-            InboxEntry::Signal(s) => Some(&**s),
-            InboxEntry::Message { .. } => None,
-        })
+        let entries = self.entries.iter();
+        entries
+            .skip(if self.signal_count == 0 {
+                self.entries.len()
+            } else {
+                self.signal_floor
+            })
+            .filter_map(|e| match e {
+                InboxEntry::Signal(s) => Some(&**s),
+                InboxEntry::Message { .. } => None,
+            })
     }
 
-    // These three exit predicates run on the receive/await readiness hot path
-    // and each only ever answers `true` upon encountering an `Exit`/`PortExit`
-    // in `signal_iter()`. But `signal_iter()` walks the whole arrival-ordered
-    // `entries` deque -- which is message-dominated (ADR-0022 co-residency) --
-    // to filter out the signals. On a process with a large mailbox and no
-    // queued signals (the common case: a busy `receive` loop) that turns each
-    // readiness check into an O(mailbox) scan, and the per-receive check makes
-    // the whole loop O(n^2). The `signal_count == 0` gate short-circuits that
-    // to O(1): no signals means no exit signal, so the answer is always
-    // `false`. (Residual: a mailbox that is large *and* holds a few non-exit
-    // signals still pays O(entries) here; a signal-only secondary index would
-    // close that, tracked in the backlog.)
+    // These readiness predicates reject an empty signal set before examining
+    // exit semantics. The shared iterator also skips that empty set and the
+    // established signal-free prefix for root census and other signal readers.
+    // With signals present it filters the remaining arrival-ordered suffix;
+    // messages interleaved among those signals remain part of that walk.
 
     /// Whether a queued exit signal would terminate the owner at its next
     /// drain, given `trap_exit`. See
@@ -18492,6 +18492,31 @@ mod migration_tests {
             );
             assert_eq!(inbox.signal_is_empty(), inbox.signal_count == 0);
             assert_eq!(inbox.signal_len(), inbox.scan_signal_len());
+            let expected: Vec<_> = inbox
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    InboxEntry::Signal(signal) => Some(signal.as_ref()),
+                    InboxEntry::Message { .. } => None,
+                })
+                .collect();
+            let observed: Vec<_> = inbox.signal_iter().collect();
+            assert_eq!(observed.len(), expected.len());
+            assert!(
+                observed
+                    .iter()
+                    .zip(&expected)
+                    .all(|(left, right)| std::ptr::eq(*left, *right))
+            );
+            let mut expected_roles = Vec::new();
+            for signal in expected {
+                signal.execution_root_count(|role| {
+                    expected_roles.push(inbox_signal_root_kind(role));
+                });
+            }
+            let mut observed_roles = Vec::new();
+            inbox.resident_signal_root_counts(|role| observed_roles.push(role));
+            assert_eq!(observed_roles, expected_roles);
         };
         let mut inbox = Inbox::new();
         publish_reserved_message(&mut inbox, 10, false);
@@ -18544,6 +18569,108 @@ mod migration_tests {
             3,
             "signal mutation preserves both message lanes"
         );
+    }
+
+    #[test]
+    fn signal_iterator_keeps_root_census_and_kill_order_after_a_cold_prefix() {
+        for prefix in [0, 1, 1024] {
+            let mut inbox = Inbox::new();
+            for value in 0..prefix {
+                publish_reserved_message(&mut inbox, value, false);
+            }
+            assert_eq!(inbox.signal_iter().count(), 0);
+            assert!(!inbox.has_high_priority_signal());
+            assert!(!inbox.has_pending_direct_kill());
+            assert!(!inbox.has_system_task_signal());
+            let mut roles = Vec::new();
+            inbox.resident_signal_root_counts(|role| roles.push(role));
+            assert!(roles.is_empty());
+
+            let domain = dreamvm_term::VmIdentityDomain::new();
+            let requester = domain.mint_pid(43, 0).expect("requester fixture pid");
+            let request_id = dreamvm_term::execution_word_proof().small(71).unwrap();
+            inbox.push_signal(Signal::SystemTask {
+                request_id: crate::signal_queue::ResidentSignalRoot::unpublished(request_id),
+                requester: requester.clone(),
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: crate::GcRequest::Major,
+                },
+            });
+            // The sole rooted signal may be withdrawn while only ordinary
+            // messages remain. Its root returns with the same restored source.
+            let (index, signal) = inbox.take_next_queued_signal().unwrap();
+            assert_eq!(inbox.signal_len(), 0);
+            assert_eq!(inbox.signal_iter().count(), 0);
+            inbox.resident_signal_root_counts(|role| roles.push(role));
+            assert!(roles.is_empty());
+            let mut signal_roots = 0;
+            inbox
+                .visit_roots_mut(|role, _| {
+                    signal_roots += usize::from(role != InboxRootKind::Message);
+                })
+                .retain();
+            assert_eq!(signal_roots, 0);
+            inbox.restore_signal_in_place(index, signal);
+            inbox.resident_signal_root_counts(|role| roles.push(role));
+            assert_eq!(roles, [InboxRootKind::SignalSystemTaskRequestId]);
+            roles.clear();
+
+            publish_reserved_message(&mut inbox, 2000, false);
+            inbox.push_signal(Signal::Exit {
+                from: requester,
+                origin: ResidentSignalExitOrigin::LocalSource,
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+            assert!(
+                !inbox.has_high_priority_signal(),
+                "kill cannot pass the earlier request"
+            );
+            assert!(inbox.has_pending_direct_kill());
+            assert!(inbox.has_system_task_signal());
+            inbox.resident_signal_root_counts(|role| roles.push(role));
+            assert_eq!(roles, [InboxRootKind::SignalSystemTaskRequestId]);
+            let mut visited = Vec::new();
+            inbox
+                .visit_roots_mut(|role, word| {
+                    if role == InboxRootKind::SignalSystemTaskRequestId {
+                        visited.push(*word);
+                    }
+                })
+                .retain();
+            assert_eq!(visited, [request_id]);
+
+            let (index, signal) = inbox.take_next_queued_signal().unwrap();
+            assert_eq!(index, prefix as usize);
+            assert!(inbox.signal_floor > 0 || prefix == 0);
+            assert!(!inbox.has_system_task_signal());
+            assert!(inbox.has_high_priority_signal());
+            inbox.restore_signal_in_place(index, signal);
+            assert!(!inbox.has_high_priority_signal());
+            assert!(inbox.has_system_task_signal());
+            if prefix != 0 {
+                assert!(matches!(inbox.remove_entry(0), InboxEntry::Message { .. }));
+            }
+            let (index, signal) = inbox.take_next_queued_signal().unwrap();
+            assert!(matches!(signal, Signal::SystemTask { .. }));
+            inbox.discard_signal_slot(index);
+            assert!(inbox.has_high_priority_signal());
+            assert!(matches!(
+                inbox.next_signal(),
+                Some(Signal::Exit {
+                    reason: ExitReason::Kill,
+                    ..
+                })
+            ));
+            assert_eq!(inbox.signal_iter().count(), 0);
+            assert!(!inbox.has_pending_direct_kill());
+            let mut roles = Vec::new();
+            inbox.resident_signal_root_counts(|role| roles.push(role));
+            assert!(roles.is_empty());
+        }
     }
 
     #[test]
