@@ -525,6 +525,16 @@ fn module_digest_query_matches_otp_structural_validation() {
         true,
         true,
     ));
+    for (name, label) in [
+        ("zero_lambda_label", 0_u32),
+        ("wide_lambda_label", u32::MAX),
+    ] {
+        let mut payload = 1_u32.to_be_bytes().to_vec();
+        for value in [0_u32, 0, label, 0, 0, 0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        inputs.push((name, replace(*b"FunT", payload), false, false));
+    }
     // beamfile_read validates structural tables, but Code instructions and raw
     // metadata ETF are checked only by later executable-loading phases.
     inputs.push((
@@ -590,6 +600,24 @@ fn module_digest_query_matches_otp_structural_validation() {
         ("short_debug_version", vec![0; 3], false),
         ("short_debug_data", 1_u32.to_be_bytes().to_vec(), false),
         ("invalid_debug_opcode", invalid_opcode, false),
+        (
+            "unknown_debug_record",
+            [1_u32, 1, 2]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .chain([4, 0, 0, 4, 0x30, 0x17, 0x20, 0x02, 0x10])
+                .collect(),
+            true,
+        ),
+        (
+            "wide_debug_typed_register",
+            [1_u32, 1, 2]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .chain([4, 0, 0, 4, 0x10, 0x17, 0x20, 0x11, 0x57, 0x8b, 0, 0])
+                .collect(),
+            true,
+        ),
         (
             "empty_debug_data",
             [1_u32, 0, 0]
