@@ -3166,6 +3166,77 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         Ok(cached)
     }
 
+    /// Resolve one exact atom assertion through the original activated source.
+    ///
+    /// Atom identity is read from the current source image, never embedded as
+    /// a VM-local registry rank in native text. The scratch bank remains
+    /// unchanged. Like the interpreter's immediate exact guard, this has no
+    /// reduction debit; the caller retains its ordinary budget and epoch fence.
+    ///
+    /// # Errors
+    /// Rejects a foreign source or a value outside this original heap loan.
+    #[doc(hidden)]
+    pub fn try_exact_atom_guard(
+        &self,
+        source: InstructionSource,
+        bank: &[NativeIntegerSlot; INTEGER_RUNNING_X_WORDS],
+    ) -> Result<Option<usize>, NativeLocalCallEntryRefusal> {
+        let module = self.request.owner.module();
+        if source.function.module != module.semantic_identity() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let Some(Instruction::IsEqExact { fail, a, b }) =
+            module.instructions.get(source.offset.index())
+        else {
+            return Ok(None);
+        };
+        let (register, atom) = match (a, b) {
+            (Operand::Register(Register::X(register)), Operand::Literal(atom))
+            | (Operand::Literal(atom), Operand::Register(Register::X(register))) => {
+                let dreamvm_ir::ModuleValue::Atom(atom) = atom.as_ref() else {
+                    return Ok(None);
+                };
+                (*register, *atom)
+            }
+            _ => return Ok(None),
+        };
+        let Some(slot) = bank.get(usize::from(register)).copied() else {
+            return Ok(None);
+        };
+        let atom = module
+            .atom(atom)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let equal = match slot {
+            NativeIntegerSlot::NonValue => return Ok(None),
+            NativeIntegerSlot::Small(_) | NativeIntegerSlot::Nil => false,
+            NativeIntegerSlot::Resident(word) => self
+                .terms
+                .with_term_ref(word, |term| term.as_atom())
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+                .as_ref()
+                .is_some_and(|value| value == atom),
+        };
+        if equal {
+            source
+                .offset
+                .index()
+                .checked_add(1)
+                .map(Some)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)
+        } else if *fail == Label::NO_FAIL {
+            // Preserve the ordinary guard-failure error and its original value.
+            Ok(None)
+        } else {
+            module
+                .label_offsets
+                .get(fail)
+                .copied()
+                .map(Some)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)
+        }
+    }
+
     /// Evaluate the original scalar bit-syntax operation without a build holder.
     /// Creating a context, non-scalar outputs and unsupported commands decline
     /// before any cursor or register update.

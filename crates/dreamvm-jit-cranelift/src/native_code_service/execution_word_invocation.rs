@@ -428,6 +428,9 @@ struct ScalarCall {
     cost: i32,
 }
 enum ProjectedCallOperation {
+    ExactAtomGuard {
+        source: dreamvm_ir::InstructionSource,
+    },
     Binary {
         source: dreamvm_ir::InstructionSource,
     },
@@ -532,6 +535,21 @@ fn prepare_scalar_calls(
                     operation: ProjectedCallOperation::Binary {
                         source: site.source(),
                     },
+                    cost: 0,
+                });
+                continue;
+            }
+            if matches!(module.instructions.get(ip), Some(Instruction::IsEqExact { a, b, .. })
+                if matches!((a, b),
+                    (dreamvm_ir::Operand::Register(Register::X(_)), dreamvm_ir::Operand::Literal(value))
+                    | (dreamvm_ir::Operand::Literal(value), dreamvm_ir::Operand::Register(Register::X(_)))
+                    if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_))))
+            {
+                calls.try_reserve(1).ok()?;
+                calls.push(ScalarCall {
+                    source: ip,
+                    successor: ip.checked_add(1)?,
+                    operation: ProjectedCallOperation::ExactAtomGuard { source: site.source() },
                     cost: 0,
                 });
                 continue;
@@ -945,6 +963,23 @@ fn execute(
                     .iter()
                     .find(|call| call.source as u64 + 1 == source_selector)
             {
+                if let ProjectedCallOperation::ExactAtomGuard { source } = &call.operation
+                    && reductions > 0
+                {
+                    let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+                    for (slot, word) in bank.iter_mut().zip(*x) {
+                        *slot = decode(word)?;
+                    }
+                    if let Some(successor) = reader
+                        .try_exact_atom_guard(*source, &bank)
+                        .map_err(|_| ())?
+                    {
+                        #[cfg(test)]
+                        observation::record_exact_atom_guard(module.metadata.source_identity);
+                        metadata[2] = successor as u64 + 1;
+                        continue;
+                    }
+                }
                 if let ProjectedCallOperation::Binary { source } = &call.operation {
                     let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
                     for (slot, word) in bank.iter_mut().zip(*x) {
@@ -1326,6 +1361,7 @@ pub(super) mod observation {
     #[derive(Clone, Copy, Debug)]
     pub(in crate::native_code_service) struct Counts {
         pub calls: u64,
+        pub exact_atom_guard_projections: u64,
         pub term_calls: u64,
         pub term_pending: u64,
         pub term_returns: u64,
@@ -1350,7 +1386,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,exact_atom_guard_projections:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -1361,6 +1397,7 @@ pub(super) mod observation {
             prepared_head: None,
             counts: Counts {
                 calls: 0,
+                exact_atom_guard_projections: 0,
                 term_calls: 0,
                 term_pending: 0,
                 term_returns: 0,
@@ -1490,6 +1527,13 @@ pub(super) mod observation {
             watch.counts.term_calls += 1;
             watch.counts.term_pending += u64::from(status == 1);
             watch.counts.term_returns += u64::from(status == 0);
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_exact_atom_guard(source: BeamSourceIdentity) {
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source) {
+            watch.counts.exact_atom_guard_projections += 1;
             WATCH.set(watch);
         }
     }
