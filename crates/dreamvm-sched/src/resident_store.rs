@@ -7326,9 +7326,9 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let Some(lane) = [QueueLane::Max, QueueLane::High, QueueLane::Normal]
+        let Some((lane, head)) = [QueueLane::Max, QueueLane::High, QueueLane::Normal]
             .into_iter()
-            .find(|lane| self.first_queued_in_lane(*lane).is_some())
+            .find_map(|lane| self.first_queued_in_lane(lane).map(|head| (lane, head)))
         else {
             return Ok(None);
         };
@@ -7336,7 +7336,7 @@ impl ResidentStore {
             .0
             .checked_add(1)
             .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-        let plan = self.prevalidate_dequeue(lane)?;
+        let plan = self.prevalidate_dequeue(lane, head)?;
         self.apply_rotations(plan.rotations);
         debug_assert_eq!(self.first_queued_in_lane(lane), Some(plan.address.slot));
         Ok(Some(self.lease_prevalidated(plan.address)))
@@ -7651,10 +7651,11 @@ impl ResidentStore {
     }
 
     #[cfg(any(test, feature = "beam"))]
-    fn prevalidate_dequeue(&self, lane: QueueLane) -> Result<DequeuePlan, ResidentSeatError> {
-        let head = self
-            .first_queued_in_lane(lane)
-            .ok_or(ResidentSeatError::StaleDirectory)?;
+    fn prevalidate_dequeue(
+        &self,
+        lane: QueueLane,
+        head: SlotId,
+    ) -> Result<DequeuePlan, ResidentSeatError> {
         let Membership::Queued(head_gap) = self.arena[head.index()].membership else {
             return Err(ResidentSeatError::StaleDirectory);
         };
