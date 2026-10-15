@@ -71,16 +71,17 @@ pub struct TraceLifecycleProcessOperation {
 
 impl TraceLifecycleProcessOperation {
     /// Retire the original immutable input outside all owner loans.
-    /// Temporary shares release no user source while the issuer retains it.
+    /// Every issued share retires through this method. Exactly one concurrent
+    /// final retirement receives and contains the original user sources.
     ///
     /// # Errors
     /// Returns the first cleanup incident after attempting independent roles.
     pub fn retire(self: Arc<Self>) -> std::thread::Result<()> {
-        let Ok(Self {
+        let Some(Self {
             request,
             session,
             admission,
-        }) = Arc::try_unwrap(self)
+        }) = Arc::into_inner(self)
         else {
             return Ok(());
         };

@@ -90812,6 +90812,35 @@ impl ProcessKernel {
         count: usize,
         live_ports: usize,
     ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        let operation = self
+            .with_beam_task(pid, |task| {
+                task.interp.resident_trace_process_domain_operation()
+            })
+            .flatten();
+        let result =
+            self.publish_exclusive_trace_process_domain(pid, count, live_ports, operation.as_ref());
+        let retirement = operation.map_or(Ok(()), |operation| operation.retire());
+        match result {
+            Ok(Err(incident)) => {
+                let mut first = Some(incident);
+                retain_first_panic(retirement, &mut first);
+                Ok(Err(first.expect("original default-publication incident")))
+            }
+            result => match retirement {
+                Ok(()) => result,
+                Err(incident) => Ok(Err(incident)),
+            },
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn publish_exclusive_trace_process_domain(
+        &mut self,
+        pid: &DreamPid,
+        count: usize,
+        live_ports: usize,
+        operation: Option<&Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleProcessOperation>>,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
         use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
         use dreamvm_trace::registry::{
             SelectedTraceePublication, SelectedTraceePublicationRejection as Rejection,
@@ -90835,11 +90864,6 @@ impl ProcessKernel {
         } else {
             count
         };
-        let operation = self
-            .with_beam_task(pid, |task| {
-                task.interp.resident_trace_process_domain_operation()
-            })
-            .flatten();
         let publish_default = operation.as_ref().is_none_or(|operation| {
             matches!(
                 operation.request.target,
@@ -91107,83 +91131,8 @@ impl ProcessKernel {
                     );
                     return Ok(Ok(false));
                 };
-                if operation.request.flags & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS == 0 {
-                    if owner
-                        .commit_process_visit(request, visit.next, 0, || ())
-                        .map_err(|_| Outcome::Retired)?
-                        .is_none()
-                    {
-                        return Ok(Ok(false));
-                    }
-                    continue;
-                }
-                let matching = self.exclusive_trace_probe.as_ref().is_some_and(|probe| {
-                    probe.request.same_operation(request)
-                        && probe.seat == visit.next
-                        && probe.pid == pid
-                });
-                if !matching {
-                    if let Some(probe) = self.exclusive_trace_probe.take() {
-                        if let Err(incident) = probe.probe.retire() {
-                            return Ok(Err(incident));
-                        }
-                    }
-                    let Some(probe) =
-                        self.prepare_selected_trace_change_probe(&pid, &operation.request)?
-                    else {
-                        return Ok(Ok(false));
-                    };
-                    self.exclusive_trace_probe = Some(ExclusiveTraceProcessProbe {
-                        request: request.clone(),
-                        seat: visit.next,
-                        pid: pid.clone(),
-                        probe,
-                    });
-                }
-                let mut retained = self
-                    .exclusive_trace_probe
-                    .take()
-                    .expect("the current physical seat retains its original probe");
-                let step = self.advance_selected_trace_change_probe(
-                    &pid,
-                    &operation.request,
-                    &operation.admission,
-                    &mut retained.probe,
-                );
-                let settlement = match step {
-                    Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
-                        self.exclusive_trace_probe = Some(retained);
-                        continue;
-                    }
-                    Ok(Ok(SelectedTraceProbeStep::Retry)) => {
-                        self.exclusive_trace_probe = Some(retained);
-                        return Ok(Ok(false));
-                    }
-                    Ok(Ok(SelectedTraceProbeStep::Ready)) => self
-                        .settle_selected_owner_trace_change(
-                            &pid,
-                            &operation.request,
-                            None,
-                            Some(&operation.admission),
-                            Some(&retained.probe),
-                            Some((owner, request, visit.next)),
-                        ),
-                    Ok(Err(outcome)) => Some((outcome, None)),
-                    Err(incident) => Some((Outcome::Retired, Some(incident))),
-                };
-                let Some((outcome, mut incident)) = settlement else {
-                    self.exclusive_trace_probe = Some(retained);
-                    return Ok(Ok(false));
-                };
-                retain_first_panic(retained.probe.retire(), &mut incident);
-                if let Some(incident) = incident {
-                    return Ok(Err(incident));
-                }
-                match outcome {
-                    Outcome::Applied { .. } => {}
-                    // OTP start_trace skips an existing active unequal tracer.
-                    // It is neither an error nor an affected process.
-                    Outcome::Badarg => {
+                let progress = (|| {
+                    if operation.request.flags & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS == 0 {
                         if owner
                             .commit_process_visit(request, visit.next, 0, || ())
                             .map_err(|_| Outcome::Retired)?
@@ -91191,10 +91140,96 @@ impl ProcessKernel {
                         {
                             return Ok(Ok(false));
                         }
+                        return Ok(Ok(true));
                     }
-                    other => return Err(other),
+                    let matching = self.exclusive_trace_probe.as_ref().is_some_and(|probe| {
+                        probe.request.same_operation(request)
+                            && probe.seat == visit.next
+                            && probe.pid == pid
+                    });
+                    if !matching {
+                        if let Some(probe) = self.exclusive_trace_probe.take() {
+                            if let Err(incident) = probe.probe.retire() {
+                                return Ok(Err(incident));
+                            }
+                        }
+                        let Some(probe) =
+                            self.prepare_selected_trace_change_probe(&pid, &operation.request)?
+                        else {
+                            return Ok(Ok(false));
+                        };
+                        self.exclusive_trace_probe = Some(ExclusiveTraceProcessProbe {
+                            request: request.clone(),
+                            seat: visit.next,
+                            pid: pid.clone(),
+                            probe,
+                        });
+                    }
+                    let mut retained = self
+                        .exclusive_trace_probe
+                        .take()
+                        .expect("the current physical seat retains its original probe");
+                    let step = self.advance_selected_trace_change_probe(
+                        &pid,
+                        &operation.request,
+                        &operation.admission,
+                        &mut retained.probe,
+                    );
+                    let settlement = match step {
+                        Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
+                            self.exclusive_trace_probe = Some(retained);
+                            return Ok(Ok(true));
+                        }
+                        Ok(Ok(SelectedTraceProbeStep::Retry)) => {
+                            self.exclusive_trace_probe = Some(retained);
+                            return Ok(Ok(false));
+                        }
+                        Ok(Ok(SelectedTraceProbeStep::Ready)) => self
+                            .settle_selected_owner_trace_change(
+                                &pid,
+                                &operation.request,
+                                None,
+                                Some(&operation.admission),
+                                Some(&retained.probe),
+                                Some((owner, request, visit.next)),
+                            ),
+                        Ok(Err(outcome)) => Some((outcome, None)),
+                        Err(incident) => Some((Outcome::Retired, Some(incident))),
+                    };
+                    let Some((outcome, mut incident)) = settlement else {
+                        self.exclusive_trace_probe = Some(retained);
+                        return Ok(Ok(false));
+                    };
+                    retain_first_panic(retained.probe.retire(), &mut incident);
+                    if let Some(incident) = incident {
+                        return Ok(Err(incident));
+                    }
+                    match outcome {
+                        Outcome::Applied { .. } => {}
+                        // OTP start_trace skips an existing active unequal tracer.
+                        // It is neither an error nor an affected process.
+                        Outcome::Badarg => {
+                            if owner
+                                .commit_process_visit(request, visit.next, 0, || ())
+                                .map_err(|_| Outcome::Retired)?
+                                .is_none()
+                            {
+                                return Ok(Ok(false));
+                            }
+                        }
+                        other => return Err(other),
+                    }
+                    Ok(Ok(true))
+                })();
+                let mut incident = None;
+                retain_first_panic(operation.retire(), &mut incident);
+                if let Some(incident) = incident {
+                    return Ok(Err(incident));
                 }
-                continue;
+                match progress? {
+                    Ok(true) => continue,
+                    other => return Ok(other),
+                }
             }
             let mut prepared;
             let reservation;
