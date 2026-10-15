@@ -115,16 +115,14 @@ pub struct PreparedBufferAppend {
     pub direct: bool,
 }
 
-/// One experimental write chunk, frozen only when direct publication needs it.
+/// One owned write chunk, frozen only when direct publication needs it.
 /// A refused terminal keeps the same chunk and any already-frozen backing.
-#[cfg(feature = "prim-buffer-owned-chunks")]
 #[doc(hidden)]
 pub enum OwnedBufferAppendChunk {
     Bytes(Vec<u8>),
     Shared(Arc<[u8]>),
 }
 
-#[cfg(feature = "prim-buffer-owned-chunks")]
 impl OwnedBufferAppendChunk {
     /// Shed collected spare capacity when this input guarantees direct append.
     ///
@@ -204,75 +202,14 @@ impl SelectedBufferState {
         }
     }
 
-    pub fn prepare_append(
-        &mut self,
-        chunk: &[Arc<[u8]>],
-        chunk_len: usize,
-    ) -> Result<Option<PreparedBufferAppend>, YieldingResumeFailure> {
-        if chunk_len == 0 {
-            return Ok(None);
-        }
-        let next_len = self
-            .len
-            .checked_add(chunk_len)
-            .ok_or(YieldingResumeFailure::Build)?;
-        let next_generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(YieldingResumeFailure::Build)?;
-        let flush = self.accumulator.len() + chunk_len >= APPEND_FLUSH_BYTES;
-        let direct = flush && chunk_len >= 1024;
-        let queue_growth = usize::from(flush && !self.accumulator.is_empty())
-            + if direct {
-                chunk.iter().filter(|item| !item.is_empty()).count()
-            } else {
-                0
-            };
-        self.queue
-            .try_reserve(queue_growth)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        // A flushing small write clears the accumulator before appending.
-        // Its chunk is smaller than the old contents, so capacity already fits.
-        if !flush {
-            self.accumulator
-                .try_reserve(chunk_len)
-                .map_err(|_| YieldingResumeFailure::Allocation)?;
-        }
-        let flush_backing = if flush { self.prepare_flush()? } else { None };
-        Ok(Some(PreparedBufferAppend {
-            next_len,
-            next_generation,
-            flush_backing,
-            direct,
-        }))
-    }
-
-    pub fn commit_append(&mut self, chunk: &[Arc<[u8]>], prepared: PreparedBufferAppend) {
-        self.commit_flush(prepared.flush_backing);
-        if prepared.direct {
-            for item in chunk.iter().filter(|item| !item.is_empty()) {
-                self.queue.push_back(SelectedBufferSegment {
-                    backing: Arc::clone(item),
-                    offset: 0,
-                });
-            }
-        } else {
-            for item in chunk {
-                self.accumulator.extend_from_slice(item);
-            }
-        }
-        self.len = prepared.next_len;
-        self.generation = prepared.next_generation;
-    }
-
-    /// Admit the experimental owned producer's same append geometry.
+    /// Admit an owned chunk against the current append geometry.
     /// Freezing changes only unpublished chunk ownership and survives retry.
+    /// The caller retains the chunks until terminal admission accepts the append.
     ///
     /// # Errors
     /// Refuses length/generation overflow or storage admission before publication.
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[doc(hidden)]
-    pub fn prepare_owned_append(
+    pub fn prepare_append(
         &mut self,
         chunk: &mut [OwnedBufferAppendChunk],
         chunk_len: usize,
@@ -322,9 +259,8 @@ impl SelectedBufferState {
     ///
     /// # Panics
     /// Panics if direct preparation's frozen chunks were replaced before commit.
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[doc(hidden)]
-    pub fn commit_owned_append(
+    pub fn commit_append(
         &mut self,
         chunk: &[OwnedBufferAppendChunk],
         prepared: PreparedBufferAppend,
@@ -396,7 +332,6 @@ impl Drop for PrimBufferContiguous<'_> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     fn collected(state: &SelectedBufferState) -> Vec<u8> {
         (0..=state.queue.len())
             .filter_map(|index| state.segment(index))
@@ -405,13 +340,12 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[test]
     fn owned_direct_preparation_keeps_one_backing_across_unpublished_retries() {
         let mut state = SelectedBufferState::default();
         let mut chunk = [OwnedBufferAppendChunk::Bytes(vec![7; 2048])];
         let prepared = state
-            .prepare_owned_append(&mut chunk, 2048)
+            .prepare_append(&mut chunk, 2048)
             .unwrap()
             .unwrap();
         assert!(prepared.direct);
@@ -422,7 +356,7 @@ mod tests {
         drop(prepared);
         for _ in 0..3 {
             let prepared = state
-                .prepare_owned_append(&mut chunk, 2048)
+                .prepare_append(&mut chunk, 2048)
                 .unwrap()
                 .unwrap();
             let OwnedBufferAppendChunk::Shared(backing) = &chunk[0] else {
@@ -435,36 +369,35 @@ mod tests {
             drop(prepared);
         }
         let prepared = state
-            .prepare_owned_append(&mut chunk, 2048)
+            .prepare_append(&mut chunk, 2048)
             .unwrap()
             .unwrap();
-        state.commit_owned_append(&chunk, prepared);
+        state.commit_append(&chunk, prepared);
         assert!(Arc::ptr_eq(&witness, &state.queue[0].backing));
         assert_eq!(collected(&state), vec![7; 2048]);
         assert_eq!((state.len, state.generation), (2048, 1));
     }
 
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[test]
     fn owned_retry_requalifies_direct_and_accumulator_geometry() {
         let mut state = SelectedBufferState::default();
         let mut chunk = [OwnedBufferAppendChunk::Bytes(vec![2; 1024])];
         let prepared = state
-            .prepare_owned_append(&mut chunk, 1024)
+            .prepare_append(&mut chunk, 1024)
             .unwrap()
             .unwrap();
         assert!(!prepared.direct);
         assert!(matches!(&chunk[0], OwnedBufferAppendChunk::Bytes(_)));
         drop(prepared);
         // Another accepted append makes this previously small write direct.
-        let other: Arc<[u8]> = vec![1; 1024].into();
+        let mut other = [OwnedBufferAppendChunk::Shared(vec![1; 1024].into())];
         let prepared = state
-            .prepare_append(&[Arc::clone(&other)], 1024)
+            .prepare_append(&mut other, 1024)
             .unwrap()
             .unwrap();
-        state.commit_append(&[other], prepared);
+        state.commit_append(&other, prepared);
         let prepared = state
-            .prepare_owned_append(&mut chunk, 1024)
+            .prepare_append(&mut chunk, 1024)
             .unwrap()
             .unwrap();
         assert!(prepared.direct);
@@ -476,7 +409,7 @@ mod tests {
         // A reader removes that earlier append before the refused write retries.
         state.discard_prefix(1024);
         let prepared = state
-            .prepare_owned_append(&mut chunk, 1024)
+            .prepare_append(&mut chunk, 1024)
             .unwrap()
             .unwrap();
         assert!(!prepared.direct);
@@ -484,18 +417,17 @@ mod tests {
             panic!("retained backing")
         };
         assert!(Arc::ptr_eq(&witness, backing));
-        state.commit_owned_append(&chunk, prepared);
+        state.commit_append(&chunk, prepared);
         assert_eq!(collected(&state), vec![2; 1024]);
         assert!(state.queue.is_empty());
         assert_eq!((state.len, state.generation), (1024, 2));
     }
 
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[test]
     fn owned_small_flush_and_empty_chunks_preserve_original_thresholds() {
         let mut state = SelectedBufferState::default();
         let mut empty = [OwnedBufferAppendChunk::Bytes(Vec::new())];
-        assert!(state.prepare_owned_append(&mut empty, 0).unwrap().is_none());
+        assert!(state.prepare_append(&mut empty, 0).unwrap().is_none());
         assert_eq!((state.len, state.generation), (0, 0));
         for byte in [1, 2, 3] {
             let mut chunk = [
@@ -503,7 +435,7 @@ mod tests {
                 OwnedBufferAppendChunk::Bytes(vec![byte; 700]),
             ];
             let prepared = state
-                .prepare_owned_append(&mut chunk, 700)
+                .prepare_append(&mut chunk, 700)
                 .unwrap()
                 .unwrap();
             assert!(!prepared.direct);
@@ -512,7 +444,7 @@ mod tests {
                     .iter()
                     .all(|item| matches!(item, OwnedBufferAppendChunk::Bytes(_)))
             );
-            state.commit_owned_append(&chunk, prepared);
+            state.commit_append(&chunk, prepared);
         }
         assert_eq!(
             collected(&state),
@@ -528,17 +460,16 @@ mod tests {
                 OwnedBufferAppendChunk::Bytes(vec![4; len]),
             ];
             let prepared = state
-                .prepare_owned_append(&mut chunk, len)
+                .prepare_append(&mut chunk, len)
                 .unwrap()
                 .unwrap();
             assert_eq!(prepared.direct, direct);
-            state.commit_owned_append(&chunk, prepared);
+            state.commit_append(&chunk, prepared);
             assert_eq!(collected(&state), vec![4; len]);
             assert_eq!(state.queue.len(), usize::from(direct));
         }
     }
 
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     #[test]
     fn owned_append_arithmetic_refusal_does_not_freeze_or_publish() {
         for (len, generation) in [(usize::MAX, 0), (0, u64::MAX)] {
@@ -550,7 +481,7 @@ mod tests {
             let mut chunk = [OwnedBufferAppendChunk::Bytes(vec![9])];
             let before = chunk[0].bytes().as_ptr();
             assert!(matches!(
-                state.prepare_owned_append(&mut chunk, 1),
+                state.prepare_append(&mut chunk, 1),
                 Err(YieldingResumeFailure::Build)
             ));
             assert!(matches!(&chunk[0], OwnedBufferAppendChunk::Bytes(_)));
@@ -566,17 +497,17 @@ mod tests {
     fn small_flush_reuses_accumulator_capacity_and_preserves_bytes() {
         let mut state = SelectedBufferState::default();
         for byte in [1, 2] {
-            let chunk: Arc<[u8]> = vec![byte; 700].into();
+            let mut chunk = [OwnedBufferAppendChunk::from_collected_bytes(vec![byte; 700])];
             let prepared = state
-                .prepare_append(&[Arc::clone(&chunk)], 700)
+                .prepare_append(&mut chunk, 700)
                 .unwrap()
                 .unwrap();
-            state.commit_append(&[chunk], prepared);
+            state.commit_append(&chunk, prepared);
         }
         let capacity = state.accumulator.capacity();
-        let chunk: Arc<[u8]> = vec![3; 700].into();
+        let mut chunk = [OwnedBufferAppendChunk::from_collected_bytes(vec![3; 700])];
         let prepared = state
-            .prepare_append(&[Arc::clone(&chunk)], 700)
+            .prepare_append(&mut chunk, 700)
             .unwrap()
             .unwrap();
         assert!(!prepared.direct);
@@ -584,7 +515,7 @@ mod tests {
         assert!(state.queue.is_empty());
         assert_eq!(state.len, 1400);
         assert_eq!(state.accumulator.capacity(), capacity);
-        state.commit_append(&[chunk], prepared);
+        state.commit_append(&chunk, prepared);
         assert_eq!(state.accumulator.capacity(), capacity);
         assert_eq!(state.len, 2100);
         assert_eq!(state.generation, 3);

@@ -12,8 +12,6 @@ description = "Native resource lifecycles and VM-owned coordination for DREAM"
 # handle as part of its public resource API.
 [features]
 default = []
-# Private peer for retaining unfrozen prim_buffer write chunks until geometry admission.
-prim-buffer-owned-chunks = []
 # Test-only race-window fault injection. Off by default so the module and its
 # call sites are absent from production builds. Used by the real-thread
 # scheduler stress tests.

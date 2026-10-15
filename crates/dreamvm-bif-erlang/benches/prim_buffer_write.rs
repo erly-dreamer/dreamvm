@@ -385,8 +385,7 @@ mod linux {
         let bytes: usize = results.iter().map(|result| result.2).sum();
         assert_eq!((calls, bytes), (expected_calls, expected_bytes));
         println!(
-            "topology=shared vm_count=1 home_count=4 home_ids={home_ids} same_vm=true shared_environment=true case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
-            cfg!(feature = "prim-buffer-owned-chunks"),
+            "topology=shared vm_count=1 home_count=4 home_ids={home_ids} same_vm=true shared_environment=true case={case:?} rounds={rounds} owned_chunks=true worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
             dreamvm_sched::BEAM_INTERP_STACK_SIZE
         );
     }
@@ -497,9 +496,8 @@ mod linux {
             .collect::<Vec<_>>()
             .join(":");
         println!(
-            "topology=independent independent_vms={} case={case:?} rounds={rounds} repeat={repeat} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprints}",
+            "topology=independent independent_vms={} case={case:?} rounds={rounds} repeat={repeat} owned_chunks=true worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprints}",
             cpus.len(),
-            cfg!(feature = "prim-buffer-owned-chunks"),
             dreamvm_sched::BEAM_INTERP_STACK_SIZE
         );
     }

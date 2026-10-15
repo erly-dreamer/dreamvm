@@ -14,12 +14,12 @@ cargo build --release -p dreamvm-bif-erlang --bench prim_buffer_write \
   --features prim-buffer-write-bench --message-format=json-render-diagnostics
 ```
 
-The experimental peer additionally enables `prim-buffer-owned-chunks`. Both
-peers use the same benchmark-only scheduler helper, which returns an owned
-argument through the existing VM lease and resolver. Test or observer scheduler
-libraries are refused. Frozen build metadata must independently confirm normal
+The workload uses the benchmark-only scheduler helper, which returns an owned
+argument through the existing VM lease and resolver. Collected binaries use the
+canonical owned-chunk producer and resource append protocol. Test or observer
+scheduler libraries are refused. Frozen build metadata must independently confirm normal
 `dreamvm-bif-erlang` and `dreamvm-sched` libraries, identical release profiles,
-and the intended feature difference; the benchmark target's Cargo test
+and the intended source comparison; the benchmark target's Cargo test
 classification does not establish either library's configuration.
 
 Run the frozen executable with these variables:
@@ -51,7 +51,7 @@ four-worker results do not establish shared-VM or application throughput.
 The supplemental large-cohort rows use eight aggregate batches: 32 MiB of
 checked target bytes for either one or four independent owners. Each process
 holds only its one 4 MiB output until verification/discard. This control covers
-spare capacity retained by all 64 collected source Vecs before the candidate's
+spare capacity retained by all 64 collected source Vecs before the resource's
 direct-freeze decision; the one-binary `large` case does not cover that peak.
 Its matched supplementary source and numerical results remain distinct from
 the original sixteen-row campaign.
@@ -89,8 +89,11 @@ all writers have stopped. They do not fabricate per-worker buffer projections.
 Counters include VM setup, process/input/result publication, actual continuation
 execution, byte verification, resource cleanup and destruction. The benchmark
 does not isolate freezing or establish an allocation, memory or application
-speed claim. Source binaries are copied through the original active buffer;
-an already-frozen retry chunk is not a normal zero-copy source path.
+speed claim. Source binaries are copied through the original active buffer. Inputs of at
+least 2048 bytes freeze immediately, shedding spare Vec capacity before another
+binary is collected. Smaller inputs remain owned until current resource geometry
+selects direct publication or accumulator copying. An already-frozen retry chunk
+is not a normal zero-copy source path.
 
 Compare matched frozen binaries with seven A/A and seven interleaved A/B pairs,
 reporting instructions, cycles, total child CPU and peak RSS. Retain populated

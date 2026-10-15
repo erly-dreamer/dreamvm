@@ -12,9 +12,6 @@ default = []
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
 
-# Private complete prim_buffer write producer/consumer peer.
-prim-buffer-owned-chunks = ["dreamvm-resources/prim-buffer-owned-chunks"]
-
 # Private normal-library workload; the scheduler support is a dev dependency.
 prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
 

@@ -483,9 +483,6 @@ struct PrimBufferWriteContinuation {
     cursor: Option<YieldingRootId>,
     head: Option<YieldingRootId>,
     binary: Option<(usize, usize)>,
-    #[cfg(not(feature = "prim-buffer-owned-chunks"))]
-    chunk: Vec<Arc<[u8]>>,
-    #[cfg(feature = "prim-buffer-owned-chunks")]
     chunk: Vec<dreamvm_resources::prim_buffer::OwnedBufferAppendChunk>,
     active: Vec<u8>,
     chunk_len: usize,
@@ -536,10 +533,7 @@ impl PrimBufferWriteContinuation {
             .selected
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        #[cfg(not(feature = "prim-buffer-owned-chunks"))]
-        let prepared = bytes.prepare_append(&self.chunk, self.chunk_len);
-        #[cfg(feature = "prim-buffer-owned-chunks")]
-        let prepared = bytes.prepare_owned_append(&mut self.chunk, self.chunk_len);
+        let prepared = bytes.prepare_append(&mut self.chunk, self.chunk_len);
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(YieldingResumeFailure::Build) => {
@@ -558,10 +552,7 @@ impl PrimBufferWriteContinuation {
             context.return_prepared_term_plan(plan)?;
         }
         if let Some(prepared) = prepared {
-            #[cfg(not(feature = "prim-buffer-owned-chunks"))]
             bytes.commit_append(&self.chunk, prepared);
-            #[cfg(feature = "prim-buffer-owned-chunks")]
-            bytes.commit_owned_append(&self.chunk, prepared);
         }
         self.chunk.clear();
         self.chunk_len = 0;
@@ -642,9 +633,6 @@ impl PrimBufferWriteContinuation {
                     .try_reserve(1)
                     .map_err(|_| YieldingResumeFailure::Allocation)?;
                 context.release_root(head)?;
-                #[cfg(not(feature = "prim-buffer-owned-chunks"))]
-                self.chunk.push(Arc::from(std::mem::take(&mut self.active)));
-                #[cfg(feature = "prim-buffer-owned-chunks")]
                 self.chunk.push(
                     dreamvm_resources::prim_buffer::OwnedBufferAppendChunk::from_collected_bytes(
                         std::mem::take(&mut self.active),

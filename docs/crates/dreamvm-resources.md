@@ -98,6 +98,14 @@ provides a file-reader loan; preparation preserves all source segments on
 refusal. The guard retains the resource borrow and publishes its
 final byte count and mutation generation when the loan ends.
 
+Append preparation consumes no source or queue bytes before terminal admission.
+The caller retains its owned chunks and preparation receipt across refusal.
+A collected binary of at least 2048 bytes already guarantees direct append, so
+its spare capacity is shed immediately. Smaller collected buffers remain owned
+until the original flush/direct geometry chooses freezing or accumulator copying.
+A previously frozen chunk keeps the same shared backing across retries, including
+when concurrent reads or writes change the next preparation's geometry.
+
 ## Cross-scheduler coordination
 
 Normal-scheduler online completion may carry an opaque observation of its
