@@ -8,7 +8,7 @@ use dreamvm_error::{
     YieldingResumeFailure, YieldingResumeTerminal,
 };
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Probe {
     armed: bool,
     refuse_plan: bool,
@@ -179,7 +179,15 @@ fn actual_selected_getopts_query_retains_snapshot_across_direct_publication_refu
                 break dreamvm_etf::owned_to_etf(value).unwrap();
             }
             crate::RunResult::Exception(target, failure) if target == pid => {
-                panic!("selected Query failed: {failure:?}")
+                let probe = PROBE.with(|probe| format!("{:?}", probe.borrow()));
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &failure {
+                    panic!(
+                        "selected Query failed: reason={:?}, trace={:?}, probe={probe}",
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
+                panic!("selected Query failed: {failure:?}, probe={probe}")
             }
             _ => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
