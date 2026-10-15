@@ -94,7 +94,7 @@ use dreamvm_term::Pid;
 
 use dreamvm_term::{RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetTermRef};
 
-use crate::vm_registries::current_or_fallback;
+use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 
 // ---------------------------------------------------------------------------
 // Cookie store (task #39a -- per-VM)
@@ -560,8 +560,7 @@ pub fn bif_setnode_2_selected<'call>(
 /// flag lives on the slot-scoped `VmRegistries`; off-slot callers (and
 /// unit tests) read through the process-wide fallback.
 pub(crate) fn is_alive_override() -> bool {
-    let vm = current_or_fallback();
-    vm.is_alive.load(std::sync::atomic::Ordering::Relaxed)
+    with_current_or_fallback(|vm| vm.is_alive.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Signal that the VM has a live node name, making `is_alive/0` return `true`.
@@ -612,8 +611,7 @@ pub fn seed_live_node(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, n
 /// Returns an owned clone since the atom now lives behind a per-VM `RwLock`
 /// rather than a `'static OnceLock`.
 pub(crate) fn live_node_atom() -> Option<erly_symbols::Atom> {
-    let vm = current_or_fallback();
-    vm.live_node.read().ok().and_then(|g| g.clone())
+    with_current_or_fallback(|vm| vm.live_node.read().ok().and_then(|g| g.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -662,10 +660,10 @@ pub fn seed_node_name_domain(
 /// `net_kernel:longnames/0` answer `ignored`.
 #[must_use]
 pub fn node_name_domain() -> Option<bool> {
-    match current_or_fallback()
-        .node_name_domain
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    match with_current_or_fallback(|vm| {
+        vm.node_name_domain
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }) {
         NAME_DOMAIN_SHORT => Some(false),
         NAME_DOMAIN_LONG => Some(true),
         _ => None,
@@ -705,8 +703,7 @@ pub fn seed_node_creation(vm: &std::sync::Arc<crate::vm_registries::VmRegistries
 /// Also called from `dreamvm-interp` for the `erlang:system_info(creation)`
 /// arm and from `dreamvm-bif-erlang` for `erts_internal:get_creation/0`.
 pub fn node_creation_value() -> u32 {
-    let vm = current_or_fallback();
-    vm.node_creation.load(std::sync::atomic::Ordering::Relaxed)
+    with_current_or_fallback(|vm| vm.node_creation.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------

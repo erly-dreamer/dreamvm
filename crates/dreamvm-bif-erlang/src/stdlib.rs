@@ -8960,10 +8960,6 @@ pub fn bif_erlang_pre_loaded_0_selected<'call>(
 // os:env/0  (the NIF primitive; os:getenv/0 is a pure-Erlang wrapper over it)
 // ---------------------------------------------------------------------------
 
-fn current_environment() -> std::sync::Arc<dreamvm_resources::env_store::EnvStore> {
-    std::sync::Arc::clone(&crate::vm_registries::current_or_fallback().environment)
-}
-
 /// `os:env/0` -- return all VM environment variables as a proper list of
 /// `{KeyCharlist, ValueCharlist}` 2-tuples.
 ///
@@ -8996,7 +8992,7 @@ pub fn bif_os_env_0_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     // Release the environment lock before building the result. Each pair in
     // the snapshot remains stable if another process updates the store.
-    let pairs = current_environment().snapshot();
+    let pairs = crate::vm_registries::with_current_or_fallback(|vm| vm.environment.snapshot());
     match call.return_built(args, &[], move |builder| {
         let mut list = builder.nil()?;
         for (key, value) in pairs.into_iter().rev() {
@@ -9147,7 +9143,9 @@ pub fn bif_os_getenv_1_selected<'call>(
         Err(exception) => return selected_os_getenv_exception(call, exception),
     };
 
-    let Some(value) = current_environment().get(std::ffi::OsStr::new(&name)) else {
+    let Some(value) = crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.environment.get(std::ffi::OsStr::new(&name))
+    }) else {
         return match call.return_atom(args, erly_symbols::Atom::known("false")) {
             Ok(outcome) => outcome,
             Err(failure) => selected_os_getenv_install_failure(call, failure),
@@ -9239,7 +9237,7 @@ pub fn bif_os_putenv_2_selected<'call>(
     };
     match call.return_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => {
-            current_environment().put(key, value);
+            crate::vm_registries::with_current_or_fallback(|vm| vm.environment.put(key, value));
             outcome
         }
         Err(rejection) => selected_os_getenv_install_failure(call, rejection),
@@ -9266,7 +9264,9 @@ pub fn bif_os_unsetenv_1_selected<'call>(
     };
     match call.return_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => {
-            current_environment().unset(std::ffi::OsStr::new(&key));
+            crate::vm_registries::with_current_or_fallback(|vm| {
+                vm.environment.unset(std::ffi::OsStr::new(&key));
+            });
             outcome
         }
         Err(rejection) => selected_os_getenv_install_failure(call, rejection),
