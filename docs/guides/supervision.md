@@ -127,6 +127,19 @@ Nothing changes at the call site. This is the payoff of registering a name:
 because the node resolves the name per call, the caller never learns that the
 process it talked to a moment ago no longer exists.
 
+## Inspect native child startup
+
+A native child inherits its parent's group leader before its initializer runs.
+Its process dictionary contains `$ancestors`, headed by the parent's registered
+name or PID, followed by the parent's own ancestry. Interpreted calls from the
+initializer or service callbacks observe that same dictionary and PID.
+
+For a Rust service, `$initial_call` and `process_info(Pid, initial_call)` identify
+`{dreamvm_native, gen_server, 0}`. This tuple describes the native process for
+diagnostics; it does not name a callable BEAM export. Initialization completes
+when the factory returns its service state. Starting the tree waits for that
+acknowledgement, including any BEAM calls awaited by an asynchronous factory.
+
 ## Manage children at runtime
 
 Children can be stopped and removed by their identifier:
