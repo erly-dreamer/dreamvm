@@ -194,6 +194,7 @@ pub(super) fn resume_observing_roots(
 fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
     use erly_etf::Term;
     fn atom(name: &str) -> Term { Term::Atom(erly_symbols::Atom::known(name)) }
+    fn float(value: f64) -> Term { Term::Float(erly_etf::EtfFloat::try_from(value).unwrap()) }
     fn list(elements: Vec<Term>) -> Term { Term::List { elements, tail: Box::new(Term::Nil) } }
     std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn(|| {
         let _reset = Reset;
@@ -215,11 +216,11 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
         let entry = scheduler.prepare_selected_direct_entry(scheduler.atom_table().intern("await_one").unwrap(), &[]).unwrap();
         let observer = scheduler.spawn_activated_module(observer_module.unwrap(), entry, SpawnOpts::default());
         let matched = Term::Tuple(vec![atom("matched"), list(vec![Term::SmallInteger(3), Term::SmallInteger(4)]), Term::Binary(vec![5, 6])]);
-        let unmatched = Term::Tuple(vec![atom("unmatched"), list(vec![Term::SmallInteger(7), Term::Float(2.5)]), Term::Binary(vec![8, 9])]);
+        let unmatched = Term::Tuple(vec![atom("unmatched"), list(vec![Term::SmallInteger(7), float(2.5)]), Term::Binary(vec![8, 9])]);
         let mut lhs = vec![Term::SmallInteger(1); ONES + 1];
-        lhs.extend([Term::Float(1.0), Term::Float(1.0), matched.clone(), unmatched.clone()]);
+        lhs.extend([float(1.0), float(1.0), matched.clone(), unmatched.clone()]);
         let mut rhs = vec![Term::SmallInteger(1); ONES];
-        rhs.extend([Term::Float(1.0), matched]);
+        rhs.extend([float(1.0), matched]);
         assert_eq!(rhs.len(), RHS);
         let args = [list(lhs), list(rhs)];
         let entry = scheduler.prepare_selected_direct_entry(scheduler.atom_table().intern("subtract_tail").unwrap(), &args).unwrap();
@@ -280,7 +281,7 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
                 }).unwrap();
             }
         }
-        assert_eq!(result.unwrap(), list(vec![Term::SmallInteger(1), Term::Float(1.0), unmatched]));
+        assert_eq!(result.unwrap(), list(vec![Term::SmallInteger(1), float(1.0), unmatched]));
         assert!(caller_yields >= 2, "actual provider, not a constructed continuation, yields repeatedly");
         assert!(gc_before.is_some() && gc_reply && gc_while_live);
         PROBE.with(|probe| {
