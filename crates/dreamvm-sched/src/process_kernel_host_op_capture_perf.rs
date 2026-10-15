@@ -175,7 +175,10 @@ pub(crate) fn run_from_env() {
         .enable_all()
         .build()
         .unwrap();
-    println!("runtime=current-thread driver_cpu={} driver_threads=1", cpus[0]);
+    println!(
+        "runtime=current-thread driver_cpu={} driver_threads=1",
+        cpus[0]
+    );
     let results = std::thread::scope(|scope| {
         // This sender drops on unwind too, before the scope joins its driver.
         let (stop_runtime, runtime_stop) = tokio::sync::oneshot::channel::<()>();
