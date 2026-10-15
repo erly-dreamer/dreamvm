@@ -15,6 +15,9 @@ unicode-borrowed-window = []
 # Private complete prim_buffer write producer/consumer peer.
 prim-buffer-owned-chunks = ["dreamvm-resources/prim-buffer-owned-chunks"]
 
+# Private normal-library workload; the scheduler support is a dev dependency.
+prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [
@@ -120,6 +123,11 @@ toml = { workspace = true }
 [[bench]]
 name = "bif_dispatch"
 harness = false
+
+[[bench]]
+name = "prim_buffer_write"
+harness = false
+required-features = ["prim-buffer-write-bench"]
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
 # necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc

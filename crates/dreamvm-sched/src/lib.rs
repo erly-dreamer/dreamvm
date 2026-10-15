@@ -296,6 +296,30 @@ pub fn child_request_drain_benchmark() {
     run_loop::drain::child_request_perf::run_from_env();
 }
 
+/// Build an owned argument for the private buffer-write workload.
+///
+/// The result owns its source backing. No scheduler lease, resolver or
+/// execution-bank loan escapes this call.
+///
+/// # Panics
+/// Panics if the workload's prepared plan cannot be admitted or retired cleanly.
+#[cfg(feature = "prim-buffer-write-bench")]
+#[doc(hidden)]
+pub fn prim_buffer_write_benchmark_argument(
+    scheduler: &Scheduler,
+    plan: dreamvm_term::PreparedTermBuildPlan,
+) -> dreamvm_term::OwnedTerm {
+    let environment = scheduler.arc_environment();
+    let lease = environment.acquire_scheduler_term_lease().unwrap();
+    let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        &lease,
+        plan,
+        |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
+    ).unwrap();
+    assert!(!incident);
+    value
+}
+
 /// Run the private current-home sender capture comparison.
 ///
 /// # Panics

@@ -50,6 +50,9 @@ os-signal-bench = ["beam"]
 # Private owning-crate qualification; no facade forwarding.
 relationship-trace-bench = ["beam"]
 child-request-bench = ["beam"]
+
+# Same-VM owned arguments for the BIF crate's private buffer workload.
+prim-buffer-write-bench = ["beam"]
 ets-binding-bench = ["beam"]
 
 # Owning-crate sender capture qualification; no facade forwarding.
