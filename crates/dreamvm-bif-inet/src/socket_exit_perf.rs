@@ -509,6 +509,11 @@ pub(crate) fn run_from_env() {
 pub struct ParallelSocketExitFixture(SocketSet);
 
 impl ParallelSocketExitFixture {
+    /// Populate an empty real scheduler registry under its admitted controller.
+    ///
+    /// # Panics
+    /// Panics for a foreign/dead controller, unbound liveness, nonempty registry,
+    /// or failed descriptor/association admission.
     pub fn new(registry: Arc<PrimSocketRegistry>, controller: Pid, sockets: usize) -> Self {
         assert!(controller.local_parts(&registry.identity_domain).is_some());
         assert!((registry
@@ -530,6 +535,10 @@ impl ParallelSocketExitFixture {
         fixture
     }
 
+    /// Check that completed unrelated exits preserved every original socket.
+    ///
+    /// # Panics
+    /// Panics if the controller, exact slots, descriptor state or ownership changed.
     pub fn completed(&self) {
         let fixture = &self.0;
         assert!((fixture.registry.process_liveness.get().unwrap())(
@@ -547,6 +556,11 @@ impl ParallelSocketExitFixture {
         fixture.footprint("completed");
     }
 
+    /// Check actual controller retirement and emit the verified work receipt.
+    ///
+    /// # Panics
+    /// Panics if the controller remains live, a descriptor/closed record is
+    /// missing, associations remain, or the caller does not name four workers.
     pub fn retired(self, total: usize, cpus: &[usize]) {
         let fixture = &self.0;
         assert!(!(fixture.registry.process_liveness.get().unwrap())(
