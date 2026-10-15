@@ -92,7 +92,11 @@ impl SelectedIngressGate {
     ///
     /// Returns `None` once shutdown seals this gate.
     pub fn with_open<R>(&self, enqueue: impl FnOnce() -> R) -> Option<R> {
-        let open = self.0.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let open = self
+            .0
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*open {
             return None;
         }
@@ -102,7 +106,11 @@ impl SelectedIngressGate {
     /// Seal all current and future clones before scheduler-owned receivers are
     /// drained.
     pub fn close(&self) {
-        *self.0.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        *self
+            .0
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         // Publication is already excluded; never wake a waiter under the gate.
         self.0.closed.notify_waiters();
     }
@@ -355,7 +363,10 @@ impl SelectedBoundedHostOpSender {
     #[cfg(feature = "blocking-ingress-parking")]
     fn blocking_send_parked(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
         let permit = match self.sender.try_reserve() {
-            Ok(permit) => SelectedBoundedHostOpPermit { permit: Some(permit), gate: &self.gate },
+            Ok(permit) => SelectedBoundedHostOpPermit {
+                permit: Some(permit),
+                gate: &self.gate,
+            },
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
                 match self.blocking_reserve_parked() {
                     Ok(permit) => permit,
@@ -370,15 +381,21 @@ impl SelectedBoundedHostOpSender {
     }
 
     #[cfg(feature = "blocking-ingress-parking")]
-    fn blocking_reserve_parked(&self) -> Result<SelectedBoundedHostOpPermit<'_>, tokio::sync::mpsc::error::SendError<()>> {
+    fn blocking_reserve_parked(
+        &self,
+    ) -> Result<SelectedBoundedHostOpPermit<'_>, tokio::sync::mpsc::error::SendError<()>> {
         use std::future::Future;
         use std::sync::Arc;
         use std::task::{Context, Poll, Wake, Waker};
 
         struct ThreadWake(std::thread::Thread);
         impl Wake for ThreadWake {
-            fn wake(self: Arc<Self>) { self.0.unpark(); }
-            fn wake_by_ref(self: &Arc<Self>) { self.0.unpark(); }
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
         }
 
         // Both futures remain pinned across every spurious wake: reservation
@@ -404,7 +421,6 @@ impl SelectedBoundedHostOpSender {
             std::thread::park();
         }
     }
-
 }
 
 /// One reserved bounded slot whose final publication remains shutdown-fenced.
