@@ -2271,6 +2271,23 @@ struct CachedPolicyWitness {
     captures_dropped: std::sync::atomic::AtomicUsize,
     resources_dropped: std::sync::atomic::AtomicUsize,
     wrong_thread: std::sync::atomic::AtomicBool,
+    callback_thread: std::sync::Mutex<Option<std::thread::ThreadId>>,
+    dropped_in_callback: std::sync::atomic::AtomicBool,
+}
+std::thread_local! {
+    static IN_CACHED_POLICY_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct CachedPolicyCallback;
+impl CachedPolicyCallback {
+    fn enter() -> Self {
+        IN_CACHED_POLICY_CALLBACK.with(|active| assert!(!active.replace(true)));
+        Self
+    }
+}
+impl Drop for CachedPolicyCallback {
+    fn drop(&mut self) {
+        IN_CACHED_POLICY_CALLBACK.with(|active| active.set(false));
+    }
 }
 struct CachedPolicy {
     fun: std::sync::Mutex<Option<dreamvm_term::OwnedTerm>>,
@@ -2313,6 +2330,14 @@ impl CachedPolicyFrame {
         let witness = resource
             .with_value(|state| Arc::clone(&state.witness))
             .unwrap();
+        let thread = std::thread::current().id();
+        {
+            let mut original = witness.callback_thread.lock().unwrap();
+            if original.is_some_and(|original| original != thread) {
+                witness.wrong_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            original.get_or_insert(thread);
+        }
         witness
             .entered
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2336,6 +2361,9 @@ impl CachedPolicyFrame {
 }
 impl Drop for CachedPolicyFrame {
     fn drop(&mut self) {
+        if IN_CACHED_POLICY_CALLBACK.with(std::cell::Cell::get) {
+            self.witness.dropped_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.thread != std::thread::current().id() {
             self.witness
                 .wrong_thread
@@ -2359,6 +2387,7 @@ fn nested_fun_bridge<'call>(
     args: dreamvm_bif_traits::BifArgs<'call>,
     process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let _callback = CachedPolicyCallback::enter();
     let frame = CachedPolicyFrame::from_arguments(args);
     let fun = frame
         .resource
@@ -2385,6 +2414,7 @@ fn nested_fun_second_bridge<'call>(
     args: dreamvm_bif_traits::BifArgs<'call>,
     process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let _callback = CachedPolicyCallback::enter();
     let frame = CachedPolicyFrame::from_arguments(args);
     process
         .apply(
@@ -2583,6 +2613,7 @@ fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish, distinct_generatio
         }
     );
     assert!(!witness.wrong_thread.load(Ordering::Relaxed));
+    assert!(!witness.dropped_in_callback.load(Ordering::Relaxed));
     assert_eq!(
         resource.track_owner(&owner),
         Err(if matches!(finish, CachedPolicyFinish::VmClose) {
@@ -2783,6 +2814,7 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
     assert_eq!(witness.captures_dropped.load(Ordering::Relaxed), captures);
     assert_eq!(witness.resumed.load(Ordering::Relaxed), 0);
     assert!(!witness.wrong_thread.load(Ordering::Relaxed));
+    assert!(!witness.dropped_in_callback.load(Ordering::Relaxed));
     assert_eq!(
         resource.track_owner(&owner),
         Err(dreamvm_resources::ResourceOwnerError::OwnerExited)
@@ -2793,7 +2825,7 @@ fn assert_cached_policy_refusal(refusal: CachedPolicyRefusal) {
     executor
         .block_on(node.with_process(async |context| {
             let pid = context
-                .apply(atom("convergence_apply_identity"), atom("who"), vec![])
+                .apply(atom("convergence_apply_identity"), atom("target_self"), vec![])
                 .await
                 .unwrap();
             assert_eq!(

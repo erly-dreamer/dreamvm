@@ -1681,8 +1681,9 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Invoke an owned BEAM fun under this callback's original pid.
     ///
-    /// Local funs retain their defining generation and captured values;
-    /// external funs use ordinary current-export resolution. The runtime
+    /// Local funs use their defining code under ordinary BEAM purge rules and
+    /// retain captured values; external funs use current-export resolution.
+    /// The runtime
     /// qualifies the target through ordinary fun dispatch and keeps its roots
     /// while BEAM executes, including further process-aware Rust callbacks.
     /// After restoring the original caller, the one-shot continuation receives

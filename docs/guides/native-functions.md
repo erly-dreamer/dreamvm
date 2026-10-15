@@ -37,8 +37,8 @@ Neither the lexical arguments nor either scoped context can escape into it.
 Use `ProcessBifContext::apply_fun` when Rust already owns the BEAM function
 value, for example a policy closure cached in a Rust resource. Pass the owned
 fun, owned argument vector and the same kind of one-shot completion. Local
-funs execute their defining generation and keep captured values alive; external
-funs resolve the current export. The selected fun may call another linked
+funs use their defining code under ordinary BEAM purge rules and keep captured
+values alive; external funs resolve the current export. The selected fun may call another linked
 process-aware Rust function before returning. Every parked caller retains its
 roots, and the original pid, dictionary and unread mail remain shared.
 
