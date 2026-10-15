@@ -1173,3 +1173,12 @@ fn local_callee_marks_native_and_beam_returns_to_the_original_caller() {
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("return_to"), expected);
 }
+
+#[test]
+fn remote_beam_entry_and_native_tail_share_one_return_to() {
+    let expected = "selected_tail_return_to_once";
+    let otp = run_pinned_otp("return_to_tail")
+        .expect("pinned OTP is required for the tail return-to oracle");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("return_to_tail"), expected);
+}

@@ -8,6 +8,9 @@
 -export([
     run/0,
     return_to/0,
+    return_to_tail/0,
+    return_to_tail_worker/1,
+    return_to_external/0,
     return_to_worker/1,
     return_to_untraced/0,
     return_to_traced/0,
@@ -552,3 +555,34 @@ return_to_traced() ->
 return_to_leaf(Value) -> Value.
 
 return_to_unmarked_leaf() -> untraced_leaf.
+
+%% An explicit remote call uses the ordinary export continuation even though
+%% the target belongs to this module. Its traced native tail shares that CP.
+return_to_tail() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, return_to_tail_worker, [Parent]),
+    1 = erlang:trace_pattern({?MODULE, return_to_external, 0}, true, [local]),
+    1 = erlang:trace_pattern({lists, reverse, 1}, true, [local]),
+    1 = erlang:trace(Worker, true, [call, arity, return_to, {tracer, Tracer}]),
+    Worker ! go,
+    receive {Worker, done} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    [
+        {trace, Worker, call, {?MODULE, return_to_external, 0}},
+        {trace, Worker, call, {lists, reverse, 1}},
+        {trace, Worker, return_to, {?MODULE, return_to_tail_worker, 1}}
+    ] = Messages,
+    Worker ! stop,
+    Tracer ! stop,
+    selected_tail_return_to_once.
+
+return_to_tail_worker(Parent) ->
+    receive go -> ok end,
+    [a, b] = ?MODULE:return_to_external(),
+    Parent ! {self(), done},
+    receive stop -> ok end.
+
+return_to_external() -> lists:reverse([b, a]).
