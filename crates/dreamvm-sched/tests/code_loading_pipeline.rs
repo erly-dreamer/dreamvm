@@ -2765,3 +2765,77 @@ fn scheduler_code_service_ensure_many_ghost_only_does_not_flip_etf_entries() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An on_load hook is ordinary BEAM execution, not exclusive lane occupancy.
+/// Its distinct dependency must publish before the outer candidate does.
+#[test]
+fn on_load_can_load_a_distinct_module_before_outer_publication() {
+    let erlc = erlc_path().expect("pinned OTP compiler");
+    let dir = unique_tmpdir("nested-on-load-progress");
+    compile(
+        &erlc,
+        &dir,
+        "nested_on_load_dependency",
+        "-module(nested_on_load_dependency).\n\
+         -export([value/0]).\n\
+         value() -> dependency_ready.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "nested_on_load_outer",
+        "-module(nested_on_load_outer).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() ->\n\
+             {Controller, File, Binary} = persistent_term:get(nested_on_load_input),\n\
+             Owner = self(),\n\
+             put(hook_owner, Owner),\n\
+             Controller ! {hook_started, Owner},\n\
+             {module, nested_on_load_dependency} =\n\
+                 code:load_binary(nested_on_load_dependency, File, Binary),\n\
+             dependency_ready = nested_on_load_dependency:value(),\n\
+             true = erts_internal:garbage_collect(major),\n\
+             Owner = get(hook_owner),\n\
+             Controller ! {nested_loaded, Owner},\n\
+             receive release_hook -> ok end.\n\
+         value() -> outer_ready.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "nested_on_load_caller",
+        "-module(nested_on_load_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Parent = self(),\n\
+             {nested_on_load_dependency, Binary, File} =\n\
+                 code:get_object_code(nested_on_load_dependency),\n\
+             persistent_term:put(nested_on_load_input, {Parent, File, Binary}),\n\
+             spawn(fun() -> Parent ! {outer_loaded, code:load_file(nested_on_load_outer)} end),\n\
+             Hook = receive {hook_started, HookPid} -> HookPid end,\n\
+             try\n\
+                 receive\n\
+                     {nested_loaded, Hook} ->\n\
+                         false = erlang:module_loaded(nested_on_load_outer),\n\
+                         true = erlang:module_loaded(nested_on_load_dependency),\n\
+                         Hook ! release_hook,\n\
+                         receive {outer_loaded, {module, nested_on_load_outer}} ->\n\
+                             outer_ready = nested_on_load_outer:value(),\n\
+                             true\n\
+                         after 2000 -> outer_publication_stalled end\n\
+                 after 2000 -> nested_load_stalled end\n\
+             after\n\
+                 Hook ! release_hook,\n\
+                 persistent_term:erase(nested_on_load_input)\n\
+             end.\n",
+    );
+    let expected = pinned_caller_result(&dir, "nested_on_load_caller");
+    assert!(matches!(&expected, Term::Atom(atom) if atom.as_str() == "true"));
+    let actual = drive_caller(&dir, "nested_on_load_caller");
+    assert_eq!(
+        actual, expected,
+        "nested load must advance before outer publication"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
