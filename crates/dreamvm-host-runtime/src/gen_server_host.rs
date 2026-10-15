@@ -128,13 +128,34 @@ impl GenServerInbound {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<GenServerInboundEvent, RecvTimeout> {
+        self.receive_selected(effects, timeout, probe, false).await
+    }
+
+    async fn receive_system(
+        &self,
+        effects: &crate::RuntimeHostEffects,
+    ) -> Result<GenServerInboundEvent, RecvTimeout> {
+        self.receive_selected(effects, None, false, true).await
+    }
+
+    async fn receive_selected(
+        &self,
+        effects: &crate::RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+        system_only: bool,
+    ) -> Result<GenServerInboundEvent, RecvTimeout> {
         if let Some(reason) = self.take_exit() {
             return Ok(GenServerInboundEvent::Exit(reason));
         }
         // Subscribe before observing closure: a source incident closes effects
         // before the scheduler delivers its original orderly terminal.
         let mut lifecycle = self.cancel_rx.clone();
-        let message = self.mailbox.receive(effects, timeout, probe).await;
+        let message = if system_only {
+            self.mailbox.receive_system(effects).await
+        } else {
+            self.mailbox.receive(effects, timeout, probe).await
+        };
         loop {
             if let Some(reason) = self.take_exit() {
                 crate::process_tier::retire_native_home_value(message);
@@ -697,6 +718,7 @@ pub(crate) trait HostedDriver: Send + 'static {
         pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
+        suspended: &mut bool,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
     ) -> impl Future<Output = Served<Self::State>> + Send;
 
@@ -864,9 +886,10 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
+        suspended: &mut bool,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
     ) -> Served<Self::State> {
-        serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery).await
+        serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, suspended, delivery).await
     }
 
     async fn stop_continue(
@@ -1875,7 +1898,14 @@ async fn drive_inner<D: HostedDriver>(
         return;
     }
 
-    while let Ok(event) = inbound.receive(&receive_effects, None, false).await {
+    let mut suspended = false;
+    loop {
+        let event = if suspended {
+            inbound.receive_system(&receive_effects).await
+        } else {
+            inbound.receive(&receive_effects, None, false).await
+        };
+        let Ok(event) = event else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
                 let Some(delivery) = classify_owned_gen_server_message(dream_term).await else {
@@ -1884,8 +1914,16 @@ async fn drive_inner<D: HostedDriver>(
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
-                match D::serve_one_owned(&mut tx, &mut timer, &pid, &atom_table, state, delivery)
-                    .await
+                match D::serve_one_owned(
+                    &mut tx,
+                    &mut timer,
+                    &pid,
+                    &atom_table,
+                    state,
+                    &mut suspended,
+                    delivery,
+                )
+                .await
                 {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::SubstrateClosed(state) => {
@@ -1985,11 +2023,14 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
     }
 
     let idle = hibernate_after.deadline();
+    let mut suspended = false;
     loop {
         // A callback-requested hibernate first checks for queued work, matching
         // OTP's zero-time receive before `erlang:hibernate/0`. If a message is
         // already waiting, process it without shedding and rebuilding state.
-        let next = if hibernate_now {
+        let next = if suspended {
+            inbound.receive_system(&receive_effects).await.ok()
+        } else if hibernate_now {
             hibernate_now = false;
             match inbound.receive(&receive_effects, None, true).await {
                 Ok(event) => Some(event),
@@ -2052,8 +2093,16 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
-                match D::serve_one_owned(&mut tx, &mut timer, &pid, &atom_table, state, delivery)
-                    .await
+                match D::serve_one_owned(
+                    &mut tx,
+                    &mut timer,
+                    &pid,
+                    &atom_table,
+                    state,
+                    &mut suspended,
+                    delivery,
+                )
+                .await
                 {
                     Served::Continue(nxt) => state = nxt,
                     Served::Hibernate(nxt) => {
@@ -2101,6 +2150,7 @@ async fn serve_one_facade_owned<G: RawGenServer>(
     pid: &DreamPid,
     atom_table: &AtomTable,
     state: FacadeState<G>,
+    suspended: &mut bool,
     delivery: dreamvm_messaging::OpenGenServerDelivery,
 ) -> Served<FacadeState<G>> {
     use dreamvm_messaging::OpenGenServerDelivery;
@@ -2171,8 +2221,13 @@ async fn serve_one_facade_owned<G: RawGenServer>(
             drop(source);
             let reply = {
                 let mut context = raw::Context::new(&state.reply_router);
-                G::handle_sys(state.inner, message, &mut context)
+                G::handle_sys(state.inner, message.clone(), &mut context)
             };
+            match &message {
+                raw::SystemMessage::Suspend => *suspended = true,
+                raw::SystemMessage::Resume => *suspended = false,
+                _ => {}
+            }
             match reply {
                 raw::SysReply::Reply {
                     reply_term,
@@ -2196,7 +2251,14 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                     })
                 }
                 raw::SysReply::Ignore { state: inner } => {
-                    drop(from);
+                    if matches!(
+                        message,
+                        raw::SystemMessage::Suspend | raw::SystemMessage::Resume
+                    ) {
+                        let _ = tx.reply_term(from, Atom::known("ok"));
+                    } else {
+                        drop(from);
+                    }
                     Served::Continue(FacadeState {
                         inner,
                         reply_router: state.reply_router,

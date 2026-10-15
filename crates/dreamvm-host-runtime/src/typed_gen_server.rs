@@ -1892,9 +1892,10 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         pid: &DreamPid,
         _atom_table: &AtomTable,
         state: Self::State,
+        suspended: &mut bool,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
     ) -> Served<Self::State> {
-        serve_typed_owned::<T>(tx, timer, pid, state, delivery).await
+        serve_typed_owned::<T>(tx, timer, pid, state, suspended, delivery).await
     }
 
     async fn stop_continue(
@@ -2356,6 +2357,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
     state: TypedState<T>,
+    suspended: &mut bool,
     delivery: dreamvm_messaging::OpenGenServerDelivery,
 ) -> Served<TypedState<T>> {
     use dreamvm_messaging::OpenGenServerDelivery;
@@ -2430,6 +2432,15 @@ async fn serve_typed_owned<T: TypedGenServer>(
                 .map(erly_node_substrate::classify_system_message);
             drop(source);
             match request_shape {
+                Ok(message @ (SystemMessage::Suspend | SystemMessage::Resume)) => {
+                    *suspended = matches!(message, SystemMessage::Suspend);
+                    let _ = tx.reply_term(from, Atom::known("ok"));
+                    drop(request);
+                    Served::Continue(TypedState {
+                        service,
+                        reply_router,
+                    })
+                }
                 Ok(SystemMessage::GetState) => {
                     let rendered = service
                         .inspect_state()
@@ -2442,7 +2453,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     })
                 }
                 Ok(SystemMessage::Terminate { .. }) => {
-                    drop(from);
+                    let _ = tx.reply_term(from, Atom::known("ok"));
                     let reason = selected_tuple_field(request, 1).unwrap_or_else(|source| source);
                     apply_action(
                         tx,
