@@ -112078,3 +112078,7 @@ pub(crate) mod classic_accept_poll_perf;
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/port_exit_progress_tests.rs"]
 mod port_exit_progress_tests;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/map_snapshot_source_tests.rs"]
+mod map_snapshot_source_tests;

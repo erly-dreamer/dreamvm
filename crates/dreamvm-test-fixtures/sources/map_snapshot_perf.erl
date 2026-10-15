@@ -50,16 +50,21 @@ consume(Iterator, Acc) ->
 %% No map is exported to Rust and imported back into the measured traversal.
 proof(Builder, Kind, Size) ->
     Map = source(Builder, Kind, Size),
+    Expected = lists:sort(pairs(1, Size, Kind)),
+    Expected = lists:sort(traversal(Map, to_list)),
     put(snapshot_source, Map),
-    proof_wait(Map).
-proof_wait(Map) ->
+    put(snapshot_stage, 0),
+    proof_wait(Map, Expected).
+proof_wait(Map, Expected) ->
     receive
         collect ->
-            true = erlang:garbage_collect(),
-            proof_wait(Map);
+            true = erts_internal:garbage_collect(major),
+            Expected = lists:sort(traversal(Map, to_list)),
+            put(snapshot_stage, 1),
+            proof_wait(Map, Expected);
         traverse ->
-            Pairs = traversal(Map, to_list),
-            true = length(Pairs) =:= map_size(Map),
-            proof_wait(Map);
-        stop -> erase(snapshot_source), ok
+            Expected = lists:sort(traversal(Map, to_list)),
+            put(snapshot_stage, 2),
+            proof_wait(Map, Expected);
+        stop -> erase(snapshot_source), erase(snapshot_stage), ok
     end.
