@@ -31,6 +31,9 @@ static TIME_OFFSET_MONITOR_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/time_offset_monitor_oracle.beam");
 
 static BIF0_DISPATCH_PERF_BEAM: &[u8] = include_bytes!("../fixtures/bif0_dispatch_perf.beam");
+static BOUNDED_DOCUMENT_PERF_BEAM: &[u8] = include_bytes!("../fixtures/bounded_document_perf.beam");
+static BOUNDED_DOCUMENT_PERF_NATIVE_BEAM: &[u8] =
+    include_bytes!("../fixtures/bounded_document_perf_native.beam");
 static CRYPTO_CHACHA_DECRYPT_PERF_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_chacha_decrypt_perf.beam");
 static ETS_FIXATION_EXIT_PERF_BEAM: &[u8] =
@@ -2260,6 +2263,8 @@ static CONVERGENCE_PRIORITY_MESSAGES_BEAM: &[u8] =
 pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
         "bif0_dispatch_perf" => BIF0_DISPATCH_PERF_BEAM,
+        "bounded_document_perf" => BOUNDED_DOCUMENT_PERF_BEAM,
+        "bounded_document_perf_native" => BOUNDED_DOCUMENT_PERF_NATIVE_BEAM,
         "crypto_chacha_decrypt_perf" => CRYPTO_CHACHA_DECRYPT_PERF_BEAM,
         "ets_fixation_exit_perf" => ETS_FIXATION_EXIT_PERF_BEAM,
         "ets_slot_rank_perf" => ETS_SLOT_RANK_PERF_BEAM,
@@ -3026,6 +3031,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bitstring_badarg",
         "bitstring_predicates",
         "boot_action_native_fiber",
+        "bounded_document_perf",
+        "bounded_document_perf_native",
         "bounded_io_parity",
         "bs_float_match",
         "bs_match_fail_restore",
