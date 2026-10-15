@@ -1465,7 +1465,10 @@ through the `undefined_lambda/3` contract described above, never through
 `undefined_function/3`.
 
 A dormant fun term owns no lease. A wire-decoded local fun is normalized
-against the receiver's current logical fun table before admission.
+against the receiver's exact callable generation after logical identity
+admission selects it. An unpurged old generation can own that identity when
+current does not; purging the defining generation retains ordinary `badfun`
+semantics. External funs use current-export resolution instead.
 
 This is deliberately not a universal module-execution lease. Ordinary MFA
 routes stay Direct, and spawn(Fun), `HostOp::ApplyFunNative`, native binding,

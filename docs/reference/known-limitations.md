@@ -22,11 +22,12 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **General same-pid Rust callback reentry remains unfinished.** Linked
-   lexical `#[bif]` functions and supported Rustler normal/dirty callbacks can
-   be called from BEAM. They cannot retain a process heap borrow or suspend it
-   across a BEAM child call. See
-   [Call Rust from BEAM code](../guides/calling-rust-from-beam.md).
+3. **Callback suspension requires owned inputs.** Process-aware `#[bif]`
+   functions can invoke an MFA or owned local/external fun and resume through
+   a one-shot continuation under the original pid. Lexical arguments and
+   process heap borrows cannot cross that suspension. Supported Rustler
+   normal/dirty callbacks retain their run-to-completion contract. See
+   [owned callback calls](../guides/native-functions.md#call-beam-from-a-process-aware-function).
 4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
    default features to get a Rust-only runtime also removes ETS, ports,
    distribution, code loading, and bytecode execution. Budget for that before
@@ -127,8 +128,10 @@ surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 Linked lexical `#[bif]` functions and supported Rustler normal/dirty callbacks
 execute through the selected runtime. The external consumer loads a real
 wrapper through the public VM builder and checks return, exceptions, resource
-identity, reload rejection, and independent VM activation. General process-aware
-Rust callback reentry remains unfinished. The
+identity, reload rejection, and independent VM activation. Process-aware
+`#[bif]` functions also support owned same-pid MFA and local/external fun calls;
+their one-shot completion runs after the original caller is restored. Borrowed
+lexical values remain confined to the callback. The
 [ported-NIF directory](../../examples/ported-nif/) retains a broader stock OTP
 Rustler oracle; see [Native functions](rust-sdk/native-functions.md) for the
 supported callback boundary.
