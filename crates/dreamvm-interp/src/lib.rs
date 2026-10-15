@@ -88123,6 +88123,74 @@ mod tests {
         test_process(test_pid())
     }
 
+    // Admission-only constructed law: the helper captures original words and
+    // coordinates; this does not execute binary matching, collection or OOM.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn binary_match_admission_preserves_spilled_alias_roots_and_refusal_precedence() {
+        let destinations = [Register::X(0), Register::X(1), Register::X(2), Register::X(1), Register::X(0)];
+        let module = minimal_module(vec![Instruction::BsMatch {
+            fail: Label::NO_FAIL,
+            ctx: Operand::Register(Register::X(0)),
+            commands: destinations[1..].iter().map(|dst| BsMatchCommand::GetTail {
+                live: 3, unit: 1, dst: *dst,
+            }).collect(),
+        }]);
+        let owner = ExecutionModuleOwner::activated(module);
+        let operation = || ResidentBinaryMatchOperation::Match { instruction_ip: 0, opcode_debit: Some(3) };
+        let proof = dreamvm_term::execution_word_proof();
+        let words = [proof.small(10).unwrap(), proof.small(11).unwrap(), proof.small(12).unwrap()];
+        let mut process = make_process();
+        process.x_regs = words.to_vec();
+        let original_ip = process.ip;
+        let original_debit = process.fcalls;
+        let mut spilled = smallvec::SmallVec::<[Register; 4]>::new();
+        spilled.try_reserve_exact(destinations.len()).unwrap();
+        spilled.extend(destinations);
+        assert!(spilled.spilled());
+        assert_eq!(spilled.capacity(), spilled.len());
+        assert!(matches!(process.prepare_resident_binary_match(
+            &[Operand::Register(Register::X(0))], spilled, Label::NO_FAIL,
+            owner.dispatch_borrow(), operation(),
+        ), Err(InterpError::StatelessBifDispatchRequested { .. })));
+        let holder = process.resident_stateless_bif.as_ref().unwrap();
+        let answer = holder.binary_match.as_ref().unwrap();
+        assert_eq!(answer.input_count, 1);
+        assert_eq!(answer.destinations.as_slice(), destinations.as_slice());
+        assert_eq!(holder.arguments.as_ref(), &[words[0], words[0], words[1], words[2], words[1], words[0]]);
+        assert!(matches!(answer.operation, ResidentBinaryMatchOperation::Match { instruction_ip: 0, opcode_debit: Some(3) }));
+        assert_eq!(process.x_regs.as_slice(), words.as_slice());
+        assert_eq!((process.ip, process.fcalls), (original_ip, original_debit));
+
+        for nonexact_spill in [false, true] {
+            let mut process = make_process();
+            let original = (process.ip, process.fcalls, process.next_resident_stateless_bif_generation, process.x_regs.clone());
+            let destinations = if nonexact_spill {
+                let mut backing = Vec::with_capacity(8);
+                backing.extend([Register::Y(0); 5]);
+                let spilled = smallvec::SmallVec::<[Register; 4]>::from_vec(backing);
+                assert!(spilled.spilled() && spilled.capacity() != spilled.len());
+                spilled
+            } else {
+                smallvec::smallvec![Register::X(0), Register::Y(0)]
+            };
+            let result = process.prepare_resident_binary_match(
+                // Y1 is absent too. Destination refusal must win before any
+                // input snapshot; nonexact spill must win before either.
+                &[Operand::Register(Register::Y(1))], destinations, Label::NO_FAIL,
+                owner.dispatch_borrow(), operation(),
+            );
+            if nonexact_spill {
+                assert!(matches!(result, Err(InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::HolderAllocation))));
+            } else {
+                assert!(matches!(result, Err(InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::DestinationReservation))));
+            }
+            assert!(process.resident_stateless_bif.is_none());
+            assert_eq!((process.ip, process.fcalls, process.next_resident_stateless_bif_generation, process.x_regs.clone()), original);
+            assert_eq!(process.y_top, 0);
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor() {
