@@ -4229,19 +4229,26 @@ mod tests {
                 NativeCallInstallRejection::BackendInvariant,
             ),
         ] {
-            let brand = NativeCallBrand::new();
-            let empty = EmptyArgs;
-            let empty_args = BifArgs::from_scope(TermScope::from_backend(&brand, &empty));
-            let mut rejected = RecordingCall {
-                build_failure: Some(backend),
-                ..RecordingCall::default()
-            };
-            let mut call = NativeCall::from_backend(&brand, &mut rejected);
-            assert_eq!(call.return_atom(empty_args, Atom::known("ok")).unwrap_err(), expected);
-            assert!(matches!(
-                call.raise(ExceptionSpec::RustPanic),
-                Ok(NativeOutcome::Except(_))
-            ));
+            for atom_fallback in [false, true] {
+                let brand = NativeCallBrand::new();
+                let empty = EmptyArgs;
+                let empty_args = BifArgs::from_scope(TermScope::from_backend(&brand, &empty));
+                let mut rejected = RecordingCall {
+                    build_failure: Some(backend),
+                    ..RecordingCall::default()
+                };
+                let mut call = NativeCall::from_backend(&brand, &mut rejected);
+                let rejection = if atom_fallback {
+                    call.return_atom(empty_args, Atom::known("ok"))
+                } else {
+                    call.return_nil(empty_args)
+                };
+                assert_eq!(rejection.unwrap_err(), expected);
+                assert!(matches!(
+                    call.raise(ExceptionSpec::RustPanic),
+                    Ok(NativeOutcome::Except(_))
+                ));
+            }
         }
 
         let runtime =
