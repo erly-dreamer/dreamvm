@@ -10,11 +10,6 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-#[cfg(all(
-    any(test, feature = "pending-fifo-bench"),
-    feature = "pending-fifo-experiment"
-))]
-use std::collections::VecDeque as PendingOrder;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
@@ -22,11 +17,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
-#[cfg(not(all(
-    any(test, feature = "pending-fifo-bench"),
-    feature = "pending-fifo-experiment"
-)))]
-use std::vec::Vec as PendingOrder;
 
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
 #[cfg(feature = "beam")]
@@ -2944,14 +2934,14 @@ pub(crate) enum PreparedResidentReconcile {
 
 #[derive(Default)]
 struct PendingResidentIndex {
-    order: PendingOrder<ResidentAddress>,
+    order: Vec<ResidentAddress>,
     members: HashSet<SlotId>,
 }
 
 impl PendingResidentIndex {
     fn assert_gc_field_contract(&self) {
         let Self { order, members } = self;
-        let _: &PendingOrder<ResidentAddress> = order;
+        let _: &Vec<ResidentAddress> = order;
         let _: &HashSet<SlotId> = members;
     }
 
@@ -2983,16 +2973,7 @@ impl PendingResidentIndex {
 
     fn insert_prepared(&mut self, address: ResidentAddress) {
         if self.members.insert(address.slot) {
-            #[cfg(not(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            )))]
             self.order.push(address);
-            #[cfg(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            ))]
-            self.order.push_back(address);
         }
     }
 
@@ -3007,52 +2988,24 @@ impl PendingResidentIndex {
             inserted,
             "a withdrawn pending front is absent from membership"
         );
-        #[cfg(not(all(
-            any(test, feature = "pending-fifo-bench"),
-            feature = "pending-fifo-experiment"
-        )))]
-        {
-            self.order.push(address);
-            self.order.rotate_right(1);
-        }
-        #[cfg(all(
-            any(test, feature = "pending-fifo-bench"),
-            feature = "pending-fifo-experiment"
-        ))]
-        self.order.push_front(address);
+        self.order.push(address);
+        self.order.rotate_right(1);
     }
 
     fn remove(&mut self, slot: SlotId) {
         if self.members.remove(&slot) {
-            #[cfg(not(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            )))]
             self.order.retain(|address| address.slot != slot);
-            #[cfg(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            ))]
-            if self
-                .order
-                .front()
-                .is_some_and(|address| address.slot == slot)
-            {
-                let _ = self.order.pop_front();
-            } else {
-                self.order.retain(|address| address.slot != slot);
-            }
         }
     }
 
-    fn take(&mut self) -> PendingOrder<ResidentAddress> {
+    fn take(&mut self) -> Vec<ResidentAddress> {
         self.members.clear();
         std::mem::take(&mut self.order)
     }
 
     /// Return original drain storage, retaining only canonical migration seats.
     /// Their pending memberships remain discoverable for source rollback.
-    fn restore_drained_storage(&mut self, drained: PendingOrder<ResidentAddress>) {
+    fn restore_drained_storage(&mut self, drained: Vec<ResidentAddress>) {
         assert!(
             self.order.is_empty() && self.members.is_empty(),
             "a pending drain restores its allocation before another publication"
@@ -3634,30 +3587,11 @@ impl ResidentStore {
     }
 
     fn first_local_pending(&self, pending: &PendingResidentIndex) -> Option<ResidentAddress> {
-        #[cfg(not(all(
-            any(test, feature = "pending-fifo-bench"),
-            feature = "pending-fifo-experiment"
-        )))]
-        {
-            pending
-                .order
-                .iter()
-                .copied()
-                .find(|address| !self.is_migration_address(*address))
-        }
-        #[cfg(all(
-            any(test, feature = "pending-fifo-bench"),
-            feature = "pending-fifo-experiment"
-        ))]
-        {
-            for index in 0..pending.order.len() {
-                let address = pending.order[index];
-                if !self.is_migration_address(address) {
-                    return Some(address);
-                }
-            }
-            None
-        }
+        pending
+            .order
+            .iter()
+            .copied()
+            .find(|address| !self.is_migration_address(*address))
     }
 
     fn rotate_local_pending(&mut self, kind: PendingResidentKind) {
@@ -3674,45 +3608,12 @@ impl ResidentStore {
         };
         if let Some(address) = address {
             let pending = self.pending_index_mut(kind);
-            #[cfg(not(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            )))]
-            let index = pending.order.iter().position(|item| *item == address);
-            #[cfg(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            ))]
-            let index = {
-                let mut found = None;
-                for index in 0..pending.order.len() {
-                    if pending.order[index] == address {
-                        found = Some(index);
-                        break;
-                    }
-                }
-                found
-            };
-            let index = index.expect("the selected local pending owner remains indexed");
-            #[cfg(not(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            )))]
+            let index = pending
+                .order
+                .iter()
+                .position(|item| *item == address)
+                .expect("the selected local pending owner remains indexed");
             pending.order[index..].rotate_left(1);
-            #[cfg(all(
-                any(test, feature = "pending-fifo-bench"),
-                feature = "pending-fifo-experiment"
-            ))]
-            {
-                // The original one-element suffix rotation is an identity.
-                if index + 1 < pending.order.len() {
-                    let address = pending
-                        .order
-                        .remove(index)
-                        .expect("the selected local pending owner remains indexed");
-                    pending.order.push_back(address);
-                }
-            }
         }
     }
 
@@ -6743,10 +6644,7 @@ impl ResidentStore {
         Ok(true)
     }
 
-    pub(crate) fn take_pending(
-        &mut self,
-        kind: PendingResidentKind,
-    ) -> PendingOrder<ResidentAddress> {
+    pub(crate) fn take_pending(&mut self, kind: PendingResidentKind) -> Vec<ResidentAddress> {
         self.pending_index_mut(kind).take()
     }
 
@@ -12744,15 +12642,6 @@ impl ResidentBodyOwnerTransfer {
         Ok(replacements)
     }
 }
-
-#[cfg(all(
-    any(test, feature = "pending-fifo-bench"),
-    feature = "beam",
-    target_os = "linux",
-    not(loom)
-))]
-#[path = "resident_store_pending_perf.rs"]
-pub(crate) mod pending_fifo_perf;
 
 #[cfg(test)]
 mod tests {

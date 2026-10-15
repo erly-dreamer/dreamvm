@@ -132,22 +132,6 @@ mod process_kernel;
 // runnable-lane authority.
 mod resident_store;
 
-/// Run the fixed-work pending FIFO benchmark.
-///
-/// # Panics
-/// Panics on invalid workload inputs or a failed workload contract.
-#[cfg(all(feature = "pending-fifo-bench", target_os = "linux", not(loom)))]
-#[doc(hidden)]
-pub fn pending_fifo_benchmark() {
-    #[cfg(any(test, feature = "test-observability"))]
-    panic!("pending FIFO timing requires the normal library without optional observers");
-    #[cfg(not(any(test, feature = "test-observability")))]
-    {
-        println!("library_test_cfg=false test_observability=false");
-        resident_store::pending_fifo_perf::run_from_env();
-    }
-}
-
 #[cfg(feature = "beam")]
 mod compiled_native_child;
 #[cfg(feature = "beam")]

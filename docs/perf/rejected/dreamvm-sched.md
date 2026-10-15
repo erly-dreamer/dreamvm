@@ -371,3 +371,90 @@ searches and their original validation when testing it.
 The guard-baseline binary SHA-256 is `297df7fb39bb925a1a81316b15fef76d768dbfe005d7153546bc3c96cfecdad1`.
 
 The guard-candidate binary SHA-256 is `0475943246dfa1f7b7da6eb8f2346d1a427288a869ab2a8057e1bb175df1659d`.
+
+## VecDeque pending FIFO with indexed discovery
+
+**Verdict:** Decline the proposed replacement of all six pending FIFO indices
+with this deque shape. Explicit indexing fixes the prior discovery-codegen
+regression and materially improves deferred Service. Small restore, cancel,
+rotation, storage custody and the actual pending_pids drain still regress.
+The original quadratic Vec work is genuine; this result rejects the measured
+replacement rather than disproving every FIFO design or narrower change.
+
+**Change:** Use the deque storage, ordered front/removal operations and
+owned storage custody of the unconditional shape above. Preserve singleton
+suffix identity with the guard above. Replace only its two discovery loops
+with logical indexing, retaining both searches and every original predicate:
+
+```rust
+// First discovery, in the existing immutable borrow scope:
+for index in 0..pending.order.len() {
+    let address = pending.order[index];
+    if !self.is_migration_address(address) { return Some(address); }
+}
+// Second discovery, without intervening mutation:
+for index in 0..pending.order.len() {
+    if pending.order[index] == address { found = Some(index); break; }
+}
+// Original expect, then guarded remove(index)/push_back.
+```
+
+**Evidence:** Freshly matched normal-library release peers, default features
+plus `pending-fifo-bench`, candidate additionally `pending-fifo-experiment`.
+No cfg(test) or optional observers. Thirty identical workloads each run
+seven pinned A/A pairs then seven interleaved A/B pairs. One/four workers
+each own an independent kernel; CPU includes construction, assertions,
+thread protocol and destruction. No shared-VM or application speedup is
+claimed. All smoke digests and exact final order/membership agree.
+
+Selected A/B changes, one/four owners respectively:
+
+| Work | Population | Instructions % | Cycles % | CPU % |
+| --- | ---: | ---: | ---: | ---: |
+| deferred | 1 | +1.777 / +2.034 | -0.180 / -1.272 | -0.599 / -1.280 |
+| deferred | 64 | -17.678 / -20.816 | -11.694 / -15.286 | -16.236 / -16.338 |
+| deferred prefix3 | 64 | -6.690 / -7.745 | -3.905 / -5.318 | -5.333 / -5.389 |
+| due | 1 | +0.272 / +0.309 | -1.603 / -1.511 | -1.295 / -1.060 |
+| rotate | 1 | +15.644 / +17.481 | +12.860 / +19.757 | +21.466 / +21.549 |
+| restore | 1 | +3.807 / +4.061 | +5.605 / +6.788 | +7.458 / +7.692 |
+| cancel | 1 | +5.700 / +6.083 | +6.434 / +7.405 | +6.948 / +7.962 |
+| custody | 1 | +23.217 / +25.584 | +9.550 / +13.394 | +13.572 / +14.700 |
+| pids | 1 | +5.500 / +7.406 | +4.114 / +5.866 | +6.075 / +7.037 |
+| pids | 64 | +2.786 / +3.593 | +1.747 / +1.113 | +1.001 / +2.091 |
+| deferred | 10000 | -82.825 / -84.933 | -80.665 / -83.079 | -81.923 / -81.562 |
+| due | 10000 | -82.485 / -83.897 | -71.760 / -73.926 | -73.050 / -72.556 |
+
+The [thirty-row report](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.md),
+[index](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.json) and
+[raw packet](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.json.zst)
+preserve every median/range, AA delta, source/build/feature/input identity,
+smoke, process RSS sample and host snapshot. Requested capacities remain
+stable; the index header is 80 versus 72 bytes, adding 48 across six indices.
+This does not establish allocator usable-byte or RSS savings.
+
+Disassembly confirms both deque iterator helper calls disappear from
+rotation; its function grows to 1938 bytes versus Vec's 1385. Service-due's
+outer function remains 335 bytes. Helper elimination alone does not qualify
+the remaining operations. Host prechecks retain intermittent activity,
+including a 9.037%-busy five-second CPU4 interval. No build process was
+present and the reviewer was idle. The largest absolute AA CPU delta was
+2.082% (empty due/four owners); sub-percent changes are uncertain and no
+perfect-idleness claim is made. Substantial remaining regressions also
+appeared in the separately matched guard-only campaign.
+
+**Replay:** Recover the packet's full source snapshots, compile the owning
+`pending_fifo` bench with the feature sets above using `cargo bench
+-p dreamvm-sched --bench pending_fifo --no-run --message-format=json`,
+and use frozen `guard_rows` plus the environment mapping. Run each executable
+without test arguments using `scripts/perf-fixed-compare.py --task-cpu
+wait4-total --peak-rss` and the saved controller. No source or optional
+observer change may differ between matched peers.
+
+**Reopen when:** A concrete revised shape qualifies the remaining small
+rotation/restore/cancel/custody and full-drain costs alongside these Service
+controls. A narrower change is untested, not rejected. Keep the duplicate
+discovery removal separate so its independently avoidable work can be fixed.
+
+The indexed-baseline executable SHA-256 is `7d1c34dca5a714031f1714e6ab2689ce80f7e81e4b4163b41e5290160d96e05c`.
+
+The indexed-candidate executable SHA-256 is `110ca22c812be23833fefb66f5257e8af8de6a8b4eb5b2022020e5edc5d42cb9`.

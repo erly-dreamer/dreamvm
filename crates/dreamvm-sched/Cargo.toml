@@ -42,10 +42,6 @@ beam = [
 ]
 # Private scoped-term entry joining under the existing dispatcher loan.
 scoped-term-control-jit = ["beam", "dreamvm-interp/scoped-term-control-jit"]
-# Private pending-order comparison in unit tests and the owning fixed-work bench.
-pending-fifo-experiment = []
-# Direct-crate benchmark entry; no facade forwarding or runtime consumer.
-pending-fifo-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
@@ -237,11 +233,6 @@ required-features = ["test-observability"]
 [[bench]]
 name = "drive_pass"
 required-features = ["test-observability"]
-harness = false
-
-[[bench]]
-name = "pending_fifo"
-required-features = ["pending-fifo-bench"]
 harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
