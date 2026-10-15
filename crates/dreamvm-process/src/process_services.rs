@@ -263,8 +263,8 @@ pub(crate) fn registered_names(name_registry: &SharedNameRegistry) -> Vec<AtomIn
 }
 
 pub(crate) fn registered_atoms(name_registry: &SharedNameRegistry) -> Vec<erly_symbols::Atom> {
-    registered_names(name_registry)
-        .iter()
-        .map(|name| name.atom().clone())
-        .collect()
+    name_registry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .atoms()
 }
