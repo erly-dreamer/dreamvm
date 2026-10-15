@@ -66,6 +66,7 @@ fn main() {
                     rustix::thread::sched_setaffinity(None, &affinity).unwrap();
                     assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), affinity);
                     let mut harness = dreamvm_test_harness::Harness::new();
+                    harness.load_fixture("otp/ets").unwrap();
                     harness.load_fixture("ets_binding_scope_probe").unwrap();
                     report.send(Phase::Ready).unwrap();
                     command.recv_timeout(Duration::from_secs(30)).unwrap();
