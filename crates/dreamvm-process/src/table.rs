@@ -2322,11 +2322,11 @@ impl LocalPidMap {
             .map(|process| stored_process(process).pid.clone())
     }
 
-    /// Iterate `(Pid, &Process)`; the packed map key carries no domain.
-    fn iter(&self) -> impl Iterator<Item = (Pid, &Process)> + '_ {
+    /// Lend `(&Pid, &Process)`; the packed map key carries no domain.
+    fn iter(&self) -> impl Iterator<Item = (&Pid, &Process)> + '_ {
         self.inner.values().map(|process| {
             let process = stored_process(process);
-            (process.pid.clone(), process)
+            (&process.pid, process)
         })
     }
 
@@ -12992,11 +12992,7 @@ impl Drop for ProcessTable {
         // closes only records still resident in this table; an in-flight record
         // remains owned by the VM directory until its transfer settles or the
         // whole directory is dropped.
-        let resident: Vec<_> = self
-            .processes
-            .iter()
-            .map(|(_, process)| process.pid.clone())
-            .collect();
+        let resident: Vec<_> = self.processes.pids().collect();
         let mut first_panic = None;
         for pid in resident {
             if let Some(key) = self.packed_local_pid_key(&pid)
