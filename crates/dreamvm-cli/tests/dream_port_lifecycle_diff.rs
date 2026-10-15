@@ -1221,7 +1221,7 @@ traces() ->
     true = stage(link, fun() -> link(P) end),
     true = stage(link, fun() -> link(P) end),
     noproc = failed_link(Dead),
-    1 = stage(port_off, fun() -> erlang:trace(P, false, [ports]) end),
+    1 = stage(port_off, fun() -> erlang:trace(P, false, [all]) end),
     1 = stage(caller_off, fun() -> erlang:trace(self(), false, [all]) end),
     Barrier = erlang:trace_delivered(all),
     receive {trace_delivered, all, Barrier} -> ok after 2000 -> error(trace_barrier_timeout) end,
