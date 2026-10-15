@@ -10,7 +10,8 @@ qualification, normal release graph checks and measurements are pending.
 Build the harness with `cargo bench -p dreamvm-sched --bench lists_seq_admission
 --features lists-seq-admission-bench --no-run`. Add the direct dependency feature
 `dreamvm-bif-lists/small-seq-admission` for the candidate; there is no facade
-forwarding. Use normal libraries without `test-observability`. Actual Cargo
+forwarding. Same-VM identity, environment, PID directory and LiveSet Arc
+identities are read back before any worker is published. Use normal libraries without `test-observability`. Actual Cargo
 artifacts must establish matching library profiles and this sole decision delta
 before measurement. The bench driver is a harness-free Cargo bench target.
 
@@ -32,8 +33,10 @@ Store and global LiveSet membership are absent. Only `Drained` calls the
 canonical park adapter with a fixed1ms cap; busy results continue service.
 Reported service/poll/park counts are variable and are not equal-work claims.
 
-Preparation has one shared absolute600s bound; work has180s, followed by an
-absolute600s cleanup allowance from that shared work deadline. The external
+Preparation has one shared absolute600s bound. Every original normal return
+and complete final graph must reach the controller within the shared180s work
+bound. Only then does one controller BeginTeardown command start a shared600s
+cleanup bound for all homes; physical Done cannot precede that command. The external
 controller must bound each entire invocation with TERM1500s/KILL5s. Channel
 disconnection propagates worker failure; no unbounded barrier is used. Whole
 command CPU/RSS includes activation, expected-graph construction, dispatch,

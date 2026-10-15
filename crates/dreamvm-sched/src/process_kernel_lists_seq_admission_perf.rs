@@ -7,8 +7,8 @@ const PREP: Duration = Duration::from_secs(600);
 const WORK: Duration = Duration::from_secs(180);
 const TEARDOWN: Duration = Duration::from_secs(600);
 
-enum Command { Go(Instant, Arc<Vec<DreamPid>>), Release }
-enum Event { Born(usize, DreamPid), Done(usize), Failed(usize) }
+enum Command { Go(Instant, Arc<Vec<DreamPid>>), BeginTeardown(Instant), Release }
+enum Event { Born(usize, DreamPid), WorkComplete(usize), Done(usize), Failed(usize) }
 
 fn integer(value: i64) -> Term {
     if let Ok(value) = u8::try_from(value) { return Term::SmallInteger(value) }
@@ -77,6 +77,7 @@ fn worker(mut scheduler: crate::Scheduler, module: Arc<dreamvm_code_server::Acti
     assert!(originals.iter().all(|original| original.local_parts(scheduler.vm_identity_domain()).is_some()));
     let expected = expected(case);
     let mut completed = false;
+    let mut finishing = false;
     let mut announced_done = false;
     let mut steps = 0usize;
     let mut other = 0usize;
@@ -89,6 +90,11 @@ fn worker(mut scheduler: crate::Scheduler, module: Arc<dreamvm_code_server::Acti
                 assert!(originals.iter().all(|original| !live.contains(original) && !scheduler.kernel.contains_resident(original)));
                 assert!(physically_absent(&scheduler, &originals));
                 return format!("home={} calls={count} service_steps={steps} other_run_results={other} drained_parks={parks} results_verified=true all_originals_retired=true", scheduler.id.0);
+            },
+            Ok(Command::BeginTeardown(teardown_deadline)) => {
+                assert!(completed && !finishing);
+                finishing = true;
+                deadline = teardown_deadline;
             },
             Ok(Command::Go(..)) => panic!("one shared Go per owner"),
             Err(TryRecvError::Disconnected) => panic!("controller stopped"),
@@ -110,21 +116,20 @@ fn worker(mut scheduler: crate::Scheduler, module: Arc<dreamvm_code_server::Acti
                 assert_eq!(fields[4], expected, "complete final list; every repeated list was checked by BEAM");
                 std::hint::black_box(result);
                 completed = true;
+                report.send(Event::WorkComplete(home)).unwrap();
             },
             crate::RunResult::Drained => { parks += 1; scheduler.park_for_io_public(1); },
             crate::RunResult::Exception(..) | crate::RunResult::Exited(..)
                 | crate::RunResult::HaltRequested(_) | crate::RunResult::NodeTerminated(_) => panic!("sequence owner did not complete normally"),
             _ => other += 1,
         }
-        if completed && !announced_done && !scheduler.kernel.contains_resident(&pid)
+        if finishing && completed && !announced_done && !scheduler.kernel.contains_resident(&pid)
             && physically_absent(&scheduler, std::slice::from_ref(&pid))
             && !scheduler.kernel.state().live_set_handle().contains(&pid) && !scheduler.kernel.has_beam_tasks() {
             announced_done = true;
             report.send(Event::Done(home)).unwrap();
-            // Continue servicing this real home until all sibling cleanup is
-            // proved. Extending from the shared work deadline is a common
-            // absolute bound, not a per-step or per-owner reset.
-            deadline += TEARDOWN;
+            // Every actual home continues service until global cleanup proof.
+
         }
     }
 }
@@ -154,7 +159,18 @@ pub(crate) fn run_from_env() {
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam").as_slice(),
     ] { activate(&mut primary, bytes); }
     let module = activate(&mut primary, include_bytes!("../../dreamvm-test-fixtures/fixtures/lists_seq_admission_perf.beam"));
+    let domain = primary.vm_identity_domain().clone();
+    let environment = Arc::clone(&primary.env);
+    let directory = primary.kernel.state().pid_directory_handle();
+    let live = primary.kernel.state().live_set_handle();
     let schedulers = crate::SchedulerSet::build(primary, owners).into_schedulers();
+    // Read back the real shared authorities before publishing any worker.
+    for scheduler in &schedulers {
+        assert!(scheduler.vm_identity_domain().same_vm(&domain));
+        assert!(Arc::ptr_eq(&scheduler.env, &environment));
+        assert!(Arc::ptr_eq(&scheduler.kernel.state().pid_directory_handle(), &directory));
+        assert!(Arc::ptr_eq(&scheduler.kernel.state().live_set_handle(), &live));
+    }
     let (report, events) = mpsc::channel();
     let receipts = std::thread::scope(|scope| {
         let mut controls = Vec::new(); let mut workers = Vec::new();
@@ -175,9 +191,16 @@ pub(crate) fn run_from_env() {
         for (index, pid) in originals.iter().enumerate() { assert!(!originals[..index].contains(pid)); }
         let work_deadline = Instant::now() + WORK;
         for control in &controls { control.send(Command::Go(work_deadline, Arc::clone(&originals))).unwrap(); }
+        let mut complete = vec![false; owners];
+        for _ in 0..owners {
+            let Event::WorkComplete(home) = receive(&events, work_deadline) else { panic!("all full result graphs within work phase") };
+            assert!(!complete[home]); complete[home] = true;
+        }
+        let teardown_deadline = Instant::now() + TEARDOWN;
+        for control in &controls { control.send(Command::BeginTeardown(teardown_deadline)).unwrap(); }
         let mut done = vec![false; owners];
         for _ in 0..owners {
-            let Event::Done(home) = receive(&events, work_deadline + TEARDOWN) else { panic!("physical normal cleanup") };
+            let Event::Done(home) = receive(&events, teardown_deadline) else { panic!("physical normal cleanup") };
             assert!(!done[home]); done[home] = true;
         }
         for control in &controls { control.send(Command::Release).unwrap(); }
