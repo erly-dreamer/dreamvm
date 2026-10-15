@@ -304,3 +304,70 @@ pending.order.push_back(address);
 qualifies the small real-Service costs, the full pending_pids consumer and
 large-backlog controls against a freshly matched Vec baseline. Do not infer
 that a singleton guard alone resolves the 64-entry or custody regressions.
+
+## VecDeque pending FIFO with singleton identity-rotation guard
+
+**Verdict:** Reject this guard-only shape. The original suffix identity is
+preserved, but small real Service operations and pending_pids still cost more
+than the matched Vec implementation. Large-backlog gains remain real for the
+measured operation; they do not establish application throughput.
+
+**Change:** Keep the unconditional deque storage, front insertion/removal,
+ordered arbitrary removal and owned storage custody described above. Change
+only rotation after the original two discovery searches:
+
+```rust
+if index + 1 < pending.order.len() {
+    let address = pending.order.remove(index).expect("selected owner remains indexed");
+    pending.order.push_back(address);
+}
+```
+
+**Evidence:** Both peers were rebuilt from the same revised workload source,
+with the normal library at release optimization, default features plus
+`pending-fifo-bench`; only the candidate adds `pending-fifo-experiment`.
+No test configuration or optional observers are present. Seven pinned
+interleaved A/A pairs precede seven A/B pairs for each of thirty rows.
+One/four owners construct, claim and destroy independent kernels on their
+final OS threads. Work digests, exact FIFO membership and requested capacities
+agree. The full pending_pids workload drains the actual Action index and
+re-admits the same cohort; primitive custody alone does not qualify it.
+
+The following AB deltas are one/four owners respectively, CPU then cycles:
+
+| Work | Population | CPU % | Cycles % |
+| --- | ---: | ---: | ---: |
+| Deferred Service | 1 | +31.502 / +32.328 | +26.106 / +30.742 |
+| Deferred Service | 64 | +14.993 / +15.019 | +10.553 / +13.566 |
+| Deferred Service, prefix 3 | 64 | +18.622 / +18.246 | +12.893 / +16.714 |
+| Due Service | 1 | +3.983 / +4.256 | +3.461 / +4.014 |
+| Rotation | 1 | +109.957 / +112.308 | +67.804 / +99.024 |
+| Full pending_pids | 1 | +6.365 / +6.624 | +3.633 / +6.120 |
+| Full pending_pids | 64 | +2.197 / +1.621 | +1.242 / +1.261 |
+| Deferred Service | 10000 | -81.830 / -81.243 | -80.415 / -82.700 |
+| Due Service | 10000 | -72.487 / -72.256 | -71.252 / -73.729 |
+
+The [thirty-row report](../runs/sched-pending-fifo-identity-guard-2026-10-15.md),
+[index](../runs/sched-pending-fifo-identity-guard-2026-10-15.json) and
+[raw packet](../runs/sched-pending-fifo-identity-guard-2026-10-15.json.zst)
+preserve all medians, ranges, AA noise, instructions, CPU, cycles, RSS, exact
+input rounds, source snapshots, features and build identities. Across all
+rows the largest absolute AA CPU delta is 1.485%; do not extrapolate that
+into a universal confidence bound. The header still costs eight extra bytes
+per index (48 across six); capacities are requested extents, not RSS.
+
+**Replay:** Use the same normal-library build commands shown above and the
+packet's `guard_rows`, environment mapping and frozen controllers. Run the
+resulting executable without test arguments through the maintained comparison
+runner with `--task-cpu wait4-total --peak-rss`. Rebuild both peers together;
+do not compare this candidate against an earlier source revision.
+
+**Reopen when:** A named revision qualifies these small Service and full
+drain costs alongside large controls. Post-measurement disassembly finds
+out-of-line deque iterator discovery helpers where Vec searches inline;
+indexed discovery is a concrete untested candidate. Preserve both discovery
+searches and their original validation when testing it.
+
+The guard-baseline binary SHA-256 is `297df7fb39bb925a1a81316b15fef76d768dbfe005d7153546bc3c96cfecdad1`.
+
+The guard-candidate binary SHA-256 is `0475943246dfa1f7b7da6eb8f2346d1a427288a869ab2a8057e1bb175df1659d`.
