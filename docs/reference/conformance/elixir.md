@@ -883,8 +883,10 @@ that continuation, so missing caller marks are not a valid diagnosis.
 Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
 expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
 count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates a duplicate continuation, but it does not requalify this full workload
-or the original profiling case.
+isolates that duplicate continuation. After the correction, the original
+expression has `MapSet.new/1` call count 5 and return-to count 10 on both
+runtimes. Whole eval stream totals still differ; this does not establish full
+callgraph parity or requalify the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -924,8 +926,10 @@ that continuation, so missing caller marks are not a valid diagnosis.
 Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
 expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
 count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates a duplicate continuation, but it does not requalify this full workload
-or the original profiling case.
+isolates that duplicate continuation. After the correction, the original
+expression has `MapSet.new/1` call count 5 and return-to count 10 on both
+runtimes. Whole eval stream totals still differ; this does not establish full
+callgraph parity or requalify the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -965,8 +969,10 @@ that continuation, so missing caller marks are not a valid diagnosis.
 Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
 expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
 count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates a duplicate continuation, but it does not requalify this full workload
-or the original profiling case.
+isolates that duplicate continuation. After the correction, the original
+expression has `MapSet.new/1` call count 5 and return-to count 10 on both
+runtimes. Whole eval stream totals still differ; this does not establish full
+callgraph parity or requalify the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -1006,8 +1012,10 @@ that continuation, so missing caller marks are not a valid diagnosis.
 Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
 expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
 count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates a duplicate continuation, but it does not requalify this full workload
-or the original profiling case.
+isolates that duplicate continuation. After the correction, the original
+expression has `MapSet.new/1` call count 5 and return-to count 10 on both
+runtimes. Whole eval stream totals still differ; this does not establish full
+callgraph parity or requalify the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
