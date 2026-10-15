@@ -45,7 +45,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (207 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (212 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -135,19 +135,24 @@ The named modules below remain the complete facade.
 | `Sig` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::bif` (tier `experimental`, 15 items)
+### `dreamvm_native::bif` (tier `experimental`, 20 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BifArgs` | `dreamvm-bif-traits` |
 | `CancelToken` | `dreamvm-resources` |
 | `ExceptionSpec` | `dreamvm-bif-traits` |
+| `MapLookupRejection` | `dreamvm-bif-traits` |
+| `MapValueRef` | `dreamvm-bif-traits` |
+| `NativeBuild` | `dreamvm-bif-traits` |
+| `NativeBuilt` | `dreamvm-bif-traits` |
 | `NativeCall` | `dreamvm-bif-traits` |
 | `NativeOutcome` | `dreamvm-bif-traits` |
 | `ProcessApplyResult` | `dreamvm-messaging` |
 | `ProcessBifContext` | `dreamvm-process` |
 | `ResumeRecipe` | `dreamvm-error` |
 | `TermIntegerSignMagnitude` | `dreamvm-bif-traits` |
+| `TermRef` | `dreamvm-bif-traits` |
 | `TermRefListItem` | `dreamvm-bif-traits` |
 | `TermRefListVisit` | `dreamvm-bif-traits` |
 | `bif` | `dreamvm-bif-macro` |
