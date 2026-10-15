@@ -18747,6 +18747,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
+            migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -18941,6 +18942,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement,
             port_birth_trace_head: _,
+            migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -56684,6 +56686,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
+            migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -73957,6 +73960,12 @@ impl ProcessKernel {
             .as_ref()
             .map(|vm| vm.online_schedulers.load(Ordering::Acquire))
             .unwrap_or(1);
+        if halt.is_pending() {
+            // Halt cancels unstarted handoffs. These nominations own only PID
+            // transport; the original bodies remain under ordinary shutdown.
+            // A temporary trace pause retains requests instead.
+            home.binding_nominations.clear();
+        }
         if allow_new_withdrawal
             && home.source.is_none()
             && let Some(pid) = home.binding_nominations.pop_front()

@@ -355,21 +355,26 @@ fn reported_offline_resident_can_admit_an_online_child_on_stack() {
     }
 }
 
-fn assert_binding_fixture(entry: &str) {
+fn assert_binding_fixture(entry: &str, callers: usize) {
     let mut schedulers = build_schedulers(2);
-    let pid = spawn_fixture(&mut schedulers[0], "scheduler_binding_probe", entry, vec![]);
+    let mut pending: Vec<_> = (0..callers)
+        .map(|_| spawn_fixture(&mut schedulers[0], "scheduler_binding_probe", entry, vec![]))
+        .collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         for scheduler in &mut schedulers {
             if let RunResult::Exited(exited, reason, value) = scheduler.run_one()
-                && exited == pid
+                && let Some(index) = pending.iter().position(|pid| *pid == exited)
             {
                 assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
                 assert_eq!(
                     value.as_portable_atom().map(|atom| atom.as_str()),
                     Some("true")
                 );
-                return;
+                pending.remove(index);
+                if pending.is_empty() {
+                    return;
+                }
             }
         }
         assert!(
@@ -382,14 +387,14 @@ fn assert_binding_fixture(entry: &str) {
 #[test]
 fn selected_binding_moves_original_roots_and_continuation() {
     on_beam_stack("selected-binding-roundtrip", || {
-        assert_binding_fixture("roundtrip")
+        assert_binding_fixture("roundtrip", 2)
     });
 }
 
 #[test]
 fn selected_binding_rejects_invalid_values_without_mutation() {
     on_beam_stack("selected-binding-invalid", || {
-        assert_binding_fixture("invalid")
+        assert_binding_fixture("invalid", 1)
     });
 }
 
@@ -515,6 +520,122 @@ fn selected_binding_refuses_cross_home_with_parked_fiber_ancestor() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "original fiber did not retire"
+            );
+        }
+    });
+}
+
+#[test]
+fn closing_binding_nomination_releases_the_next_original_caller() {
+    on_beam_stack("selected-binding-closing-nomination", || {
+        let mut schedulers = build_schedulers(2);
+        let departing = spawn_fixture(
+            &mut schedulers[0],
+            "scheduler_binding_probe",
+            "offline",
+            vec![],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Drive only the source. Observe the committed binding while its
+        // original body is still seated, before the movement consumer runs.
+        loop {
+            assert!(
+                !matches!(schedulers[0].run_one(), RunResult::Exited(ref pid, _, _) if pid == &departing)
+            );
+            if schedulers[0].test_with_resident(&departing, |process| process.scheduler_binding())
+                == Some(Some(2))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original binding was not nominated"
+            );
+        }
+        schedulers[0].terminate_process(&departing, dreamvm_process::ExitReason::Kill);
+        let following = spawn_fixture(
+            &mut schedulers[0],
+            "scheduler_binding_probe",
+            "roundtrip",
+            vec![],
+        );
+        let mut returned = false;
+        loop {
+            for scheduler in &mut schedulers {
+                if let RunResult::Exited(pid, reason, value) = scheduler.run_one() {
+                    if pid == departing {
+                        assert!(matches!(
+                            reason,
+                            dreamvm_sched::SchedulerExitReason::Abnormal(_)
+                        ));
+                    } else if pid == following {
+                        assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
+                        assert_eq!(
+                            value.as_portable_atom().map(|atom| atom.as_str()),
+                            Some("true")
+                        );
+                        returned = true;
+                    }
+                }
+            }
+            if returned
+                && schedulers
+                    .iter()
+                    .all(|owner| !owner.test_contains_resident(&departing))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal nomination blocked the next original caller"
+            );
+        }
+    });
+}
+
+#[test]
+fn drain_halt_retires_binding_nominations_before_handoff() {
+    on_beam_stack("selected-binding-halt-nomination", || {
+        let mut schedulers = build_schedulers(2);
+        let pid = spawn_fixture(
+            &mut schedulers[0],
+            "scheduler_binding_probe",
+            "offline",
+            vec![],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ = schedulers[0].run_one();
+            if schedulers[0].test_with_resident(&pid, |process| process.scheduler_binding())
+                == Some(Some(2))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original binding was not nominated"
+            );
+        }
+        assert!(schedulers[0].request_global_halt(17, dreamvm_sched::HaltKind::Drain));
+        loop {
+            for (home, scheduler) in schedulers.iter_mut().enumerate() {
+                match scheduler.run_one() {
+                    RunResult::HaltRequested(code) if home == 0 => {
+                        assert_eq!(code, 17);
+                        return;
+                    }
+                    RunResult::Exited(exited, reason, _) if exited == pid => {
+                        assert!(!matches!(
+                            reason,
+                            dreamvm_sched::SchedulerExitReason::Normal
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued binding blocked original drain halt"
             );
         }
     });

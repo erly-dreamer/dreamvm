@@ -428,7 +428,7 @@ pub(crate) struct MigrationHome {
     pub(crate) routes: Arc<[MigrationRoute]>,
     pub(crate) source: Option<SourceMigration>,
     // Original PID transport only; Process.scheduler_binding stays authoritative.
-    pub(crate) binding_nominations: VecDeque<dreamvm_process::Pid>,
+    pub(crate) binding_nominations: VecDeque<dreamvm_term::Pid>,
     pub(crate) target: Option<TargetMigration>,
 }
 

@@ -6134,7 +6134,11 @@ transaction reserves a PID nomination in the movement owner's cold FIFO before
 changing the binding. Online service checks that FIFO instead of searching the
 Store. Each nomination resolves the original PID and reads its actual binding;
 pre-withdrawal refusal restores the same FIFO head, while started movement owns
-its existing source inverse. No second binding or reply owner exists. A parked Rust, Fiber, or callback ancestor
+its existing source inverse. A retained prepared close retires its nomination
+through the original closing authority without waiting for Store index removal.
+Halt retires unstarted nominations while ordinary shutdown retains their bodies;
+a temporary trace pause keeps requests queued. No second binding or reply owner
+exists. A parked Rust, Fiber, or callback ancestor
 retains its original executor affinity, so a cross-home request fails with
 `system_limit` before changing its binding; same-home and unbind requests are local.
 

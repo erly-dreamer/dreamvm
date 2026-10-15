@@ -3704,7 +3704,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let Some(address) = self.observe(pid)? else {
+        let Some(address) = self.live_observation_address(pid)? else {
             return Ok(None);
         };
         let slot = &self.arena[address.slot.index()];
