@@ -405,12 +405,16 @@ mod linux {
             _ => panic!("invalid case"),
         };
         let rounds: usize = read("DREAM_BUFFER_ROUNDS").parse().unwrap();
-        let repeat: usize = std::env::var("DREAM_BUFFER_REPEAT")
-            .map_or(REPEAT, |value| value.parse().unwrap());
+        let repeat: usize =
+            std::env::var("DREAM_BUFFER_REPEAT").map_or(REPEAT, |value| value.parse().unwrap());
         assert!(matches!(repeat, 1 | REPEAT));
         assert_eq!(
             repeat,
-            if matches!(case, Case::LargeCohort) { 1 } else { REPEAT }
+            if matches!(case, Case::LargeCohort) {
+                1
+            } else {
+                REPEAT
+            }
         );
         let cpus: Vec<usize> = read("DREAM_BUFFER_CPUS")
             .split(',')
