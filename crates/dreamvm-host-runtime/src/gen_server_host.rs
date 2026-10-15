@@ -84,6 +84,7 @@ enum ServiceTerminal {
 enum GenServerInboundEvent {
     Message(dreamvm_term::OwnedTerm),
     Exit(dreamvm_term::OwnedTerm),
+    ParentExit(dreamvm_term::OwnedTerm),
 }
 
 impl GenServerInbound {
@@ -165,7 +166,23 @@ impl GenServerInbound {
                 || *lifecycle.borrow()
                 || lifecycle.changed().await.is_err()
             {
-                return message.map(GenServerInboundEvent::Message);
+                return message.map(|source| {
+                    if system_only {
+                        let tag = crate::typed_gen_server::selected_tuple_field(source.clone(), 0)
+                            .ok()
+                            .and_then(|tag| {
+                                crate::typed_gen_server::decode_selected_owned::<Atom>(tag).ok()
+                            });
+                        if tag.is_some_and(|(_, tag)| tag.as_str() == "EXIT") {
+                            let reason = crate::typed_gen_server::selected_tuple_field(source, 2)
+                                .expect(
+                                    "the original parent exit selector retains its tuple reason",
+                                );
+                            return GenServerInboundEvent::ParentExit(reason);
+                        }
+                    }
+                    GenServerInboundEvent::Message(source)
+                });
             }
         }
     }
@@ -674,6 +691,88 @@ impl GenServerWiring {
             retained,
         )
     }
+}
+
+/// The standard sys tuple describes this native driver, not an Erlang
+/// callback module. Dictionary pairs and parent are the original owner read.
+struct NativeSysStatus {
+    pid: DreamPid,
+    suspended: bool,
+    metadata: dreamvm_process::ResidentNativeSysMetadata,
+    state: dreamvm_term::OwnedTerm,
+}
+
+impl dreamvm_nif::Encode for NativeSysStatus {
+    fn selected_owned_role_count(&self) -> usize {
+        self.metadata
+            .dictionary_roles
+            .iter()
+            .fold(self.state.selected_owned_role_count(), |count, role| {
+                count.saturating_add(role.selected_owned_role_count())
+            })
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let mut dictionary = context.nil()?;
+        for pair in self.metadata.dictionary_roles.chunks_exact(2).rev() {
+            let key = pair[0].encode_selected(context)?;
+            let value = pair[1].encode_selected(context)?;
+            let pair = context.tuple(&[key, value])?;
+            dictionary = context.cons(pair, dictionary)?;
+        }
+        let sys_state = Atom::known(if self.suspended {
+            "suspended"
+        } else {
+            "running"
+        })
+        .encode_selected(context)?;
+        let parent = match &self.metadata.parent {
+            Some(parent) => parent.encode_selected(context)?,
+            None => Atom::known("undefined").encode_selected(context)?,
+        };
+        let debug = context.nil()?;
+        let state = self.state.encode_selected(context)?;
+        let nil = context.nil()?;
+        let body = context.cons(state, nil)?;
+        let body = context.cons(debug, body)?;
+        let body = context.cons(parent, body)?;
+        let body = context.cons(sys_state, body)?;
+        let body = context.cons(dictionary, body)?;
+        let status = Atom::known("status").encode_selected(context)?;
+        let pid = self.pid.encode_selected(context)?;
+        let module = Atom::known("module").encode_selected(context)?;
+        let descriptor = Atom::known("dreamvm_native_service").encode_selected(context)?;
+        let module = context.tuple(&[module, descriptor])?;
+        context.tuple(&[status, pid, module, body])
+    }
+}
+
+pub(crate) async fn reply_system_status(
+    tx: &mut DreamSubstrateTx,
+    pid: &DreamPid,
+    from: dreamvm_messaging::ReplyTo,
+    mailbox: &Arc<NativeMailbox>,
+    effects: &crate::RuntimeHostEffects,
+    suspended: bool,
+    state: dreamvm_term::OwnedTerm,
+) -> bool {
+    let Ok(metadata) = mailbox.sys_metadata(effects).await else {
+        crate::process_tier::retire_native_home_value(state);
+        return false;
+    };
+    tx.reply_term(
+        from,
+        NativeSysStatus {
+            pid: pid.clone(),
+            suspended,
+            metadata,
+            state,
+        },
+    )
+    .is_ok()
 }
 
 /// Callback-specific work run inside the shared hosted-service lifecycle.
@@ -1933,6 +2032,22 @@ async fn drive_inner<D: HostedDriver>(
                     Served::Stopped => return,
                 }
             }
+            GenServerInboundEvent::ParentExit(reason) => {
+                if begin_selected_hosted_exit(
+                    &mut tx,
+                    &pid,
+                    SelectedHostedExitReason::Owned(reason.clone()),
+                )
+                .await
+                {
+                    D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
+                    complete_hosted_exit_owned(&mut tx, &pid);
+                } else {
+                    crate::process_tier::retire_native_home_value(reason);
+                    crate::process_tier::retire_native_home_value(state);
+                }
+                return;
+            }
             GenServerInboundEvent::Exit(reason) => {
                 {
                     let termination =
@@ -2116,6 +2231,22 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                     Served::Stopped => return,
                 }
             }
+            GenServerInboundEvent::ParentExit(reason) => {
+                if begin_selected_hosted_exit(
+                    &mut tx,
+                    &pid,
+                    SelectedHostedExitReason::Owned(reason.clone()),
+                )
+                .await
+                {
+                    D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
+                    complete_hosted_exit_owned(&mut tx, &pid);
+                } else {
+                    crate::process_tier::retire_native_home_value(reason);
+                    crate::process_tier::retire_native_home_value(state);
+                }
+                return;
+            }
             GenServerInboundEvent::Exit(reason) => {
                 {
                     let termination =
@@ -2251,6 +2382,30 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                     })
                 }
                 raw::SysReply::Ignore { state: inner } => {
+                    if matches!(message, raw::SystemMessage::GetStatus) {
+                        let state = FacadeState {
+                            inner,
+                            reply_router: state.reply_router,
+                        };
+                        let Some(mailbox) = state.reply_router.native_mailbox() else {
+                            return Served::SubstrateClosed(state);
+                        };
+                        let replied = reply_system_status(
+                            tx,
+                            pid,
+                            from,
+                            mailbox,
+                            state.reply_router.effects(),
+                            *suspended,
+                            dreamvm_term::OwnedTerm::portable_atom(Atom::known("$opaque")),
+                        )
+                        .await;
+                        return if replied {
+                            Served::Continue(state)
+                        } else {
+                            Served::SubstrateClosed(state)
+                        };
+                    }
                     if matches!(
                         message,
                         raw::SystemMessage::Suspend | raw::SystemMessage::Resume

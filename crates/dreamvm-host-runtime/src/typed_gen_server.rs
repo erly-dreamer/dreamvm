@@ -2306,7 +2306,9 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
     }
 }
 
-fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
+pub(crate) fn decode_selected_owned<T: Decode>(
+    source: OwnedTerm,
+) -> Result<(OwnedTerm, T), OwnedTerm> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
         match session.resume(64) {
@@ -2337,7 +2339,10 @@ fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T),
     }
 }
 
-fn selected_tuple_field(source: OwnedTerm, field: usize) -> Result<OwnedTerm, OwnedTerm> {
+pub(crate) fn selected_tuple_field(
+    source: OwnedTerm,
+    field: usize,
+) -> Result<OwnedTerm, OwnedTerm> {
     let path = match dreamvm_term::OwnedTermRolePath::root().tuple_field(field) {
         Ok(path) => path,
         Err(_) => return Err(source),
@@ -2440,6 +2445,37 @@ async fn serve_typed_owned<T: TypedGenServer>(
                         service,
                         reply_router,
                     })
+                }
+                Ok(SystemMessage::GetStatus) => {
+                    let rendered = service
+                        .inspect_state()
+                        .unwrap_or_else(|| OwnedTerm::portable_atom(Atom::known("$opaque")));
+                    drop(request);
+                    let Some(mailbox) = reply_router.native_mailbox.as_ref() else {
+                        return Served::SubstrateClosed(TypedState {
+                            service,
+                            reply_router,
+                        });
+                    };
+                    let replied = crate::gen_server_host::reply_system_status(
+                        tx,
+                        pid,
+                        from,
+                        mailbox,
+                        &reply_router.host_op_tx,
+                        *suspended,
+                        rendered,
+                    )
+                    .await;
+                    let state = TypedState {
+                        service,
+                        reply_router,
+                    };
+                    if replied {
+                        Served::Continue(state)
+                    } else {
+                        Served::SubstrateClosed(state)
+                    }
                 }
                 Ok(SystemMessage::GetState) => {
                     let rendered = service

@@ -1706,6 +1706,14 @@ impl ReplyRouter {
         self.native_mailbox = Some(mailbox);
     }
 
+    pub(crate) fn native_mailbox(&self) -> Option<&Arc<crate::process_tier::NativeMailbox>> {
+        self.native_mailbox.as_ref()
+    }
+
+    pub(crate) fn effects(&self) -> &RuntimeHostEffects {
+        &self.host_op_tx
+    }
+
     pub(crate) fn native_home_is_live(&self) -> bool {
         self.native_mailbox
             .as_ref()

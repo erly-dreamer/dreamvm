@@ -394,7 +394,9 @@ pub use resident_ops::{
 pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
 
 #[doc(hidden)]
-pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
+pub use resident_ops::{
+    ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope, ResidentNativeSysMetadata,
+};
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};

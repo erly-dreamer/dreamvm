@@ -13467,6 +13467,7 @@ impl ReservedProcess {
         parent: Option<(Pid, Option<erly_symbols::Atom>, OwnedTerm)>,
         native_type: &'static str,
     ) -> Result<(), ()> {
+        let native_parent = parent.as_ref().map(|(pid, _, _)| pid.clone());
         let process = stored_process_mut(&mut self.process);
         process.prepare_native_process_dictionary()?;
         let mut dictionary = Vec::new();
@@ -13531,7 +13532,9 @@ impl ReservedProcess {
         })?;
         dictionary.push((fields[0], fields[1]));
         dictionary.push((fields[2], fields[3]));
-        stored_process_mut(&mut self.process).restore_native_process_dictionary(dictionary);
+        let process = stored_process_mut(&mut self.process);
+        process.restore_native_process_dictionary(dictionary);
+        process.parent = native_parent;
         Ok(())
     }
 

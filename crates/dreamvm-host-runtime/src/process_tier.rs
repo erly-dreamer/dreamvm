@@ -658,13 +658,33 @@ struct NativeOwnerPrompt {
     receive: tokio::sync::oneshot::Receiver<Result<ProcessEffectOutcome, ProcessEffectError>>,
 }
 
+#[derive(Clone, Copy)]
+enum NativeReceivePurpose {
+    Message,
+    System,
+    SysMetadata,
+}
+
+enum NativeReceiveReply {
+    Message(OwnedTerm),
+    SysMetadata(dreamvm_process::ResidentNativeSysMetadata),
+}
+impl NativeReceiveReply {
+    fn into_message(self) -> OwnedTerm {
+        match self {
+            Self::Message(message) => message,
+            Self::SysMetadata(_) => unreachable!("message receive retains its original purpose"),
+        }
+    }
+}
+
 struct NativeReceiveRequest {
     generation: u64,
-    system_only: bool,
+    purpose: NativeReceivePurpose,
     deadline: Option<std::time::Instant>,
     probe: bool,
     claimed: bool,
-    result: Option<Result<OwnedTerm, RecvTimeout>>,
+    result: Option<Result<NativeReceiveReply, RecvTimeout>>,
     waker: Option<std::task::Waker>,
 }
 
@@ -741,14 +761,33 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        self.receive_selected(effects, timeout, probe, false).await
+        self.receive_selected(effects, timeout, probe, NativeReceivePurpose::Message)
+            .await
+            .map(NativeReceiveReply::into_message)
     }
 
     pub(crate) async fn receive_system(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        self.receive_selected(effects, None, false, true).await
+        self.receive_selected(effects, None, false, NativeReceivePurpose::System)
+            .await
+            .map(NativeReceiveReply::into_message)
+    }
+
+    pub(crate) async fn sys_metadata(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+    ) -> Result<dreamvm_process::ResidentNativeSysMetadata, RecvTimeout> {
+        match self
+            .receive_selected(effects, None, false, NativeReceivePurpose::SysMetadata)
+            .await?
+        {
+            NativeReceiveReply::SysMetadata(metadata) => Ok(metadata),
+            NativeReceiveReply::Message(_) => {
+                unreachable!("metadata retains its original endpoint purpose")
+            }
+        }
     }
 
     async fn receive_selected(
@@ -756,9 +795,9 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
         timeout: Option<Duration>,
         probe: bool,
-        system_only: bool,
-    ) -> Result<OwnedTerm, RecvTimeout> {
-        let (_guard, deadline) = self.begin_receive(effects, timeout, probe, system_only)?;
+        purpose: NativeReceivePurpose,
+    ) -> Result<NativeReceiveReply, RecvTimeout> {
+        let (_guard, deadline) = self.begin_receive(effects, timeout, probe, purpose)?;
         self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
@@ -840,7 +879,7 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
         timeout: Option<Duration>,
         probe: bool,
-        system_only: bool,
+        purpose: NativeReceivePurpose,
     ) -> Result<(NativeReceiveGuard, Option<std::time::Instant>), RecvTimeout> {
         let (generation, deadline) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
@@ -860,7 +899,7 @@ impl NativeMailbox {
                 timeout.and_then(|duration| std::time::Instant::now().checked_add(duration));
             state.request = Some(NativeReceiveRequest {
                 generation,
-                system_only,
+                purpose,
                 deadline,
                 probe,
                 claimed: false,
@@ -883,7 +922,8 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        let (_guard, mut deadline) = self.begin_receive(effects, timeout, probe, false)?;
+        let (_guard, mut deadline) =
+            self.begin_receive(effects, timeout, probe, NativeReceivePurpose::Message)?;
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         self.prompt_owner(effects);
@@ -896,7 +936,7 @@ impl NativeMailbox {
                     .as_mut()
                     .expect("an active receive retains its intent");
                 if let Some(result) = request.result.take() {
-                    return result;
+                    return result.map(NativeReceiveReply::into_message);
                 }
                 if closed {
                     return Err(RecvTimeout::Closed);
@@ -1070,10 +1110,27 @@ impl RustProcess for TaskBridge {
         if request.result.is_some() || selected.is_some() {
             return Ok(None);
         }
-        let taken = if request.system_only {
-            residents.take_native_system_message_owned(pid)
-        } else {
-            dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+        let taken = match request.purpose {
+            NativeReceivePurpose::System => residents.take_native_system_message_owned(pid),
+            NativeReceivePurpose::Message => {
+                dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+            }
+            NativeReceivePurpose::SysMetadata => {
+                match residents.take_native_sys_metadata_owned(pid) {
+                    Ok(Some(metadata)) => {
+                        *preparing = None;
+                        request.result = Some(Ok(NativeReceiveReply::SysMetadata(metadata)));
+                        let waker = request.waker.take();
+                        drop(state);
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        return Ok(None);
+                    }
+                    Ok(None) => Ok(None),
+                    Err(failure) => Err(failure),
+                }
+            }
         };
         match &taken {
             Ok(Some(_)) => {
@@ -1118,7 +1175,7 @@ impl RustProcess for TaskBridge {
                 .filter(|request| Some(request.generation) == selected)
             {
                 Some(request) => {
-                    request.result = Some(Ok(source));
+                    request.result = Some(Ok(NativeReceiveReply::Message(source)));
                     (None, request.waker.take())
                 }
                 None => (Some(source), None),
