@@ -709,8 +709,10 @@ pub(crate) fn run_from_env() {
                         }
                         report.send((index, done)).unwrap();
                         assert!(!receive.recv_timeout(DEADLINE).unwrap());
+                        let stop_started = Instant::now();
                         send_atom(&mut scheduler, &controller, &controller, "stop");
                         let result = result(&mut scheduler, &controller);
+                        let stop_to_normal_exit_ns = stop_started.elapsed().as_nanos();
                         assert_eq!(result, Term::Atom(erly_symbols::Atom::known("ok")));
                         assert!(!live.contains(&controller));
                         assert!(scheduler.kernel.resident_pid(&controller).is_none());
@@ -728,6 +730,7 @@ pub(crate) fn run_from_env() {
                         // Canonical scheduler teardown occurs on its final claimed home
                         // while its original admitting runtime is still alive.
                         drop(scheduler);
+                        (index, stop_to_normal_exit_ns)
                     })
                     .unwrap(),
             );
@@ -755,8 +758,10 @@ pub(crate) fn run_from_env() {
         for command in commands {
             command.send(false).unwrap();
         }
-        for worker in workers {
-            worker.join().unwrap();
+        for (expected, worker) in workers.into_iter().enumerate() {
+            let (owner, elapsed_ns) = worker.join().unwrap();
+            assert_eq!(owner, expected);
+            println!("controller_stop_to_normal_exit_ns owner={owner} elapsed_ns={elapsed_ns}");
         }
         assert_eq!(ids.selected_port_count(), 0);
         sum
