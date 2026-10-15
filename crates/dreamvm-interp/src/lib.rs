@@ -45529,7 +45529,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     (
-                        ResidentBuildArgumentSelection::Explicit(Box::new([0, 1, 2])),
+                        ResidentBuildArgumentSelection::Prefix(3),
                         plan,
                     )
                 }
@@ -45542,15 +45542,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let plan = answer
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    let mut arguments = Vec::new();
-                    arguments
-                        .try_reserve_exact(root_count)
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                    if arguments.capacity() != root_count {
-                        return Err(ResidentStatelessBifFailure::HolderAllocation);
-                    }
-                    arguments.extend(0..root_count);
-                    (arguments.into_boxed_slice().into(), plan)
+                    (ResidentBuildArgumentSelection::Prefix(root_count), plan)
                 }
                 ResidentBifTarget::DataConstruction => {
                     let answer = holder
@@ -45582,16 +45574,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .as_mut()
                                 .expect("validated binary-match answer remains installed")
                                 .cursor_update = cursor_update;
-                            let mut arguments = Vec::new();
-                            arguments
-                                .try_reserve_exact(1)
-                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                            if arguments.capacity() != 1 {
-                                return Err(ResidentStatelessBifFailure::HolderAllocation);
-                            }
-                            arguments.push(0);
                             (
-                                arguments.into_boxed_slice().into(),
+                                ResidentBuildArgumentSelection::Prefix(1),
                                 plan.into_transaction_plan(),
                             )
                         }
@@ -45643,15 +45627,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         builder.select_result(list)
                     })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    let mut arguments = Vec::new();
-                    arguments
-                        .try_reserve_exact(root_count)
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                    if arguments.capacity() != root_count {
-                        return Err(ResidentStatelessBifFailure::HolderAllocation);
-                    }
-                    arguments.extend(0..root_count);
-                    (arguments.into_boxed_slice().into(), plan)
+                    (ResidentBuildArgumentSelection::Prefix(root_count), plan)
                 }
                 ResidentBifTarget::Stateless(_)
                 | ResidentBifTarget::InitConfigFd { .. }
