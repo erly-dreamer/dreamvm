@@ -1089,8 +1089,6 @@ pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    use erly_beam_format::ParsedBeam;
-
     let bytes = match args.with_term_ref(0, |term| term.as_binary_bytes()) {
         Ok(Ok(Some(bytes))) => bytes,
         Ok(Ok(None)) => {
@@ -1110,7 +1108,7 @@ pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
         }
     };
 
-    let Some(md5) = ParsedBeam::parse(&bytes).ok().map(|beam| beam.module_md5()) else {
+    let Some(md5) = dreamvm_loader::beamfile_module_md5(&bytes).ok() else {
         return call
             .return_atom(args, Atom::known("undefined"))
             .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));

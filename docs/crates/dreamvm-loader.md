@@ -266,3 +266,17 @@ arbitrary bytes. Any panic is a bug; malformed input should return an error.
 - `thiserror`: typed error reporting.
 
 The crate has no dependency on another DREAM runtime crate.
+
+### Raw module-digest queries
+
+`beamfile_module_md5(&[u8])` validates the selected executable structural
+chunks and returns their module digest without constructing `ModuleRepr` or
+walking Code instructions. It shares executable chunk selection and the
+format/disassembly structural readers with loading. Literal, Line, native
+record and versioned debug records are validated; raw Attr and CInf metadata
+are not decoded as ETF at this earlier admission phase.
+
+This entry accepts raw IFF bytes. The real `code:module_md5/1` wrapper owns
+whole-file decompression; `erts_internal:beamfile_module_md5/1` returns
+`undefined` for compressed bytes. Raw chunk extraction retains its separate
+IFF-only contract and does not acquire executable structural requirements.

@@ -527,7 +527,7 @@ fn module_digest_query_matches_otp_structural_validation() {
     ));
     for (name, label) in [
         ("zero_lambda_label", 0_u32),
-        ("wide_lambda_label", u32::MAX),
+        ("wide_lambda_label", 1_000_000),
     ] {
         let mut payload = 1_u32.to_be_bytes().to_vec();
         for value in [0_u32, 0, label, 0, 0, 0] {
@@ -653,7 +653,18 @@ fn module_digest_query_matches_otp_structural_validation() {
             {{ok,B}}=file:read_file(Name++".beam"),
             R={{code:module_md5(B),erts_internal:beamfile_module_md5(B)}},
             io:format("MD5|~s|~s~n",[Name,binary:encode_hex(term_to_binary(R))])
-        end,[{}]),halt().
+        end,[{}]),
+        {{ok,Debug}}=file:read_file("compiler_debug.beam"),
+        {{module,debug_line_target}}=code:load_binary(debug_line_target,"compiler_debug.beam",Debug),
+        {{even,4}}=debug_line_target:classify(4),
+        DebugMd5=debug_line_target:module_info(md5),
+        lists:foreach(fun(Name) ->
+            {{ok,Bad}}=file:read_file(Name++".beam"),
+            {{error,badfile}}=code:load_binary(debug_line_target,Name++".beam",Bad),
+            {{even,4}}=debug_line_target:classify(4),
+            DebugMd5=debug_line_target:module_info(md5)
+        end,["short_debug_version","short_debug_data","invalid_debug_opcode"]),
+        io:format("DEBUG|executed_and_rejected_preserves_module~n"),halt().
     "#,
         names.join(",")
     );
@@ -676,6 +687,14 @@ fn module_digest_query_matches_otp_structural_validation() {
         &paths,
         &eval,
     );
+    for output in [&expected, &actual] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line == "DEBUG|executed_and_rejected_preserves_module"),
+            "{output}"
+        );
+    }
     for (name, _, wrapper, raw) in &inputs {
         let result = etf_line(&expected, &format!("MD5|{name}|"));
         let erly_etf::Term::Tuple(fields) = &result else {

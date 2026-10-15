@@ -423,6 +423,32 @@ pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     build_module_repr(&beam, bytes)
 }
 
+/// Return an executable module digest after structural admission only.
+///
+/// Accepts raw IFF bytes, as `erts_internal:beamfile_module_md5/1` does. The
+/// public `code:module_md5/1` wrapper owns gzip decoding. This validates the
+/// selected structural tables without decoding Code instructions, compile
+/// metadata ETF or constructing a [`ModuleRepr`].
+///
+/// # Errors
+///
+/// Returns [`LoaderError`] for malformed executable framing or structural
+/// tables, including debug records and obsolete-only atom tables.
+pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], LoaderError> {
+    let beam = ParsedBeam::parse_executable(bytes)?;
+    if beam.atom_encoding() == AtomEncoding::Latin1Obsolete {
+        return Err(LoaderError::ObsoleteAtomTable);
+    }
+    let literals = beam.literals().transpose()?.unwrap_or_default();
+    beam.lines().transpose()?;
+    erly_beam_disasm::validate_executable_structure(&beam, &literals)?;
+    if let Some(chunk) = beam.chunk(b"Recs") {
+        records::decode_recs_chunk(chunk.data, beam.atoms(), &literals)
+            .map_err(LoaderError::RecordChunk)?;
+    }
+    Ok(beam.module_md5())
+}
+
 // OTP prepare_loading/2 gunzips before iff_init selects the declared FORM.
 // Validate later members too, without retaining their decoded trailing bytes.
 fn decode_gzip_form(bytes: &[u8]) -> Result<Vec<u8>, LoaderError> {
@@ -496,6 +522,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         Some(result) => result?,
         None => Vec::new(),
     };
+    erly_beam_disasm::validate_executable_structure(beam, &literals)?;
     let line_table = match beam.lines() {
         Some(result) => Some(result?),
         None => None,
