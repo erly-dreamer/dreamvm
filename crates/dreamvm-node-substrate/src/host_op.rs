@@ -326,7 +326,9 @@ impl SelectedBoundedHostOpSender {
     /// bounded ingress closes or shutdown seals admission.
     pub fn blocking_send(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
         #[cfg(feature = "blocking-ingress-parking")]
-        return self.blocking_send_parked(op);
+        {
+            self.blocking_send_parked(op)
+        }
         #[cfg(not(feature = "blocking-ingress-parking"))]
         loop {
             match self.sender.try_reserve() {
@@ -397,6 +399,8 @@ impl SelectedBoundedHostOpSender {
             if let Poll::Ready(permit) = reservation.as_mut().poll(&mut context) {
                 return permit;
             }
+            #[cfg(test)]
+            blocking_ingress_parking_tests::before_park();
             std::thread::park();
         }
     }
@@ -4272,3 +4276,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "blocking-ingress-parking"))]
+#[path = "blocking_ingress_parking_tests.rs"]
+mod blocking_ingress_parking_tests;
