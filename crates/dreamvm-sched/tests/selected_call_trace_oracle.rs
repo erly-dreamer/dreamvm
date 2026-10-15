@@ -1200,3 +1200,12 @@ fn trace_timestamps_follow_actual_entry_return_and_running_event_order() {
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("chronology"), expected);
 }
+
+#[test]
+fn long_reverse_preserves_the_otp_wrapper_nested_call_trace() {
+    let expected = "selected_reverse_wrapper_trace";
+    let otp = run_pinned_otp("reverse_wrapper")
+        .expect("pinned OTP is required for the reverse wrapper trace oracle");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("reverse_wrapper"), expected);
+}

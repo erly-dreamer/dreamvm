@@ -7,6 +7,8 @@
 -compile({no_inline, [return_to_unmarked_leaf/0]}).
 -export([
     run/0,
+    reverse_wrapper/0,
+    reverse_wrapper_worker/1,
     return_to/0,
     chronology/0,
     chronology_worker/1,
@@ -712,3 +714,35 @@ chronology_worker(Parent) ->
 chronology_target() ->
     undefined = erlang:put(chronology_body, once),
     ok.
+
+%% The Erlang reverse/1 wrapper calls the native reverse/2 for a long list.
+%% Its nested call remains visible even when both entries use local tracing.
+reverse_wrapper() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, reverse_wrapper_worker, [Parent]),
+    1 = erlang:trace_pattern({lists, reverse, 1}, true, [local]),
+    1 = erlang:trace_pattern({lists, reverse, 2}, true, [local]),
+    1 = erlang:trace(Worker, true, [call, arity, return_to, {tracer, Tracer}]),
+    Worker ! go,
+    receive {Worker, reversed_once} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    [
+        {trace, Worker, call, {lists, reverse, 1}},
+        {trace, Worker, call, {lists, reverse, 2}},
+        {trace, Worker, return_to, {lists, reverse, 1}},
+        {trace, Worker, return_to, {?MODULE, reverse_wrapper_worker, 1}}
+    ] = Messages,
+    Worker ! stop,
+    Tracer ! stop,
+    selected_reverse_wrapper_trace.
+
+reverse_wrapper_worker(Parent) ->
+    receive go -> ok end,
+    undefined = put(reverse_wrapper_body, once),
+    [d, c, b, a] = lists:reverse([a, b, c, d]),
+    once = get(reverse_wrapper_body),
+    Parent ! {self(), reversed_once},
+    receive stop -> ok end.
