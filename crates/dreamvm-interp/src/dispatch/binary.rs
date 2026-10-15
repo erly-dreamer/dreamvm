@@ -565,9 +565,13 @@ fn selected_writable_utf16_word(
         }
         Ok(match term.otp_utf_sizing_role()? {
             OtpUtfSizingRole::Small(value) => Ok(sizing.selected_small_word(value)),
-            OtpUtfSizingRole::Atom(_) => Err(crate::WritableConstructionSettlementFailure::HeapInstall),
+            OtpUtfSizingRole::Atom(_) => {
+                Err(crate::WritableConstructionSettlementFailure::HeapInstall)
+            }
             OtpUtfSizingRole::Nil => Ok(0x3b),
-            OtpUtfSizingRole::InternalPid { id, serial } => Ok(sizing.selected_pid_data_word(id, serial)),
+            OtpUtfSizingRole::InternalPid { id, serial } => {
+                Ok(sizing.selected_pid_data_word(id, serial))
+            }
             OtpUtfSizingRole::InternalPort { id } => Ok(sizing.selected_port_data_word(id)),
             OtpUtfSizingRole::High => Ok(u64::MAX),
         })

@@ -173,8 +173,10 @@ pub fn bif_hash_nif_2_selected<'call>(
     let Some(mut state) = new_hash_state(algorithm.as_str()) else {
         return nif_error(CryptoHashNifErrorKind::OneShotBadDigestType);
     };
-    match args.with_term_ref(1, |value| value.with_binary_bytes(|data| state.update(data))) {
-        Ok(Ok(Some(()))) => {},
+    match args.with_term_ref(1, |value| {
+        value.with_binary_bytes(|data| state.update(data))
+    }) {
+        Ok(Ok(Some(()))) => {}
         Ok(Ok(None)) => return nif_error(CryptoHashNifErrorKind::OneShotNotIolist),
         Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
         Err(rejection) => return raise(call, access_exception(rejection)),
@@ -230,8 +232,10 @@ pub fn bif_hash_update_nif_2_selected<'call>(
         Err(ExceptionSpec::Badarg) => return nif_error(CryptoHashNifErrorKind::UpdateBadState),
         Err(exception) => return raise(call, exception),
     };
-    match args.with_term_ref(1, |value| value.with_binary_bytes(|data| state.update(data))) {
-        Ok(Ok(Some(()))) => {},
+    match args.with_term_ref(1, |value| {
+        value.with_binary_bytes(|data| state.update(data))
+    }) {
+        Ok(Ok(Some(()))) => {}
         Ok(Ok(None)) => return raise(call, ExceptionSpec::Badarg),
         Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
         Err(rejection) => return raise(call, access_exception(rejection)),

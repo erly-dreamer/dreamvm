@@ -3275,7 +3275,10 @@ mod tests {
             }
             self.built = (arguments == [0] && self.build_pin_ordinals.is_empty())
                 || (arguments.is_empty()
-                    && self.build_pin_ordinals.iter().all(|ordinal| *ordinal < self.retained_pins.len()));
+                    && self
+                        .build_pin_ordinals
+                        .iter()
+                        .all(|ordinal| *ordinal < self.retained_pins.len()));
             self.built
                 .then_some(())
                 .ok_or(NativeCallBackendRejection::Invariant)
@@ -4352,21 +4355,26 @@ mod tests {
             };
             {
                 let mut call = NativeCall::from_backend(&brand, &mut recording);
-                let first = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
-                let second = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
-                let third = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
-                let result = call.return_built_with_pins(
-                    args,
-                    &[],
-                    &[third, first, second],
-                    |builder| {
+                let first = args
+                    .with_term_ref(0, |value| call.pin(value))
+                    .unwrap()
+                    .unwrap();
+                let second = args
+                    .with_term_ref(0, |value| call.pin(value))
+                    .unwrap()
+                    .unwrap();
+                let third = args
+                    .with_term_ref(0, |value| call.pin(value))
+                    .unwrap()
+                    .unwrap();
+                let result =
+                    call.return_built_with_pins(args, &[], &[third, first, second], |builder| {
                         let third = builder.pinned(0)?;
                         let first = builder.pinned(1)?;
                         let second = builder.pinned(2)?;
                         let aliases = builder.tuple(&[third, first, third, second])?;
                         builder.select(aliases)
-                    },
-                );
+                    });
                 match failure {
                     None => {
                         assert!(matches!(result, Ok(NativeOutcome::Return(_))));
@@ -4391,12 +4399,17 @@ mod tests {
             assert_eq!(recording.built, failure.is_none());
             assert_eq!(recording.retained_pins.len(), 3);
             let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
-            assert!(resident.owner.combine_complete_roots_and_pins(
-                &identity,
-                0,
-                core::iter::empty(),
-                recording.retained_pins,
-            ).is_ok());
+            assert!(
+                resident
+                    .owner
+                    .combine_complete_roots_and_pins(
+                        &identity,
+                        0,
+                        core::iter::empty(),
+                        recording.retained_pins,
+                    )
+                    .is_ok()
+            );
         }
     }
 

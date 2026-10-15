@@ -1,9 +1,11 @@
 //! Original subtract slab custody through real provider slices and collection.
 //! The one refusal is directly retried by this component law, not the runtime.
 use super::*;
-use dreamvm_error::{YieldingBifContinuation, YieldingBifStep, YieldingBuildTarget,
-    YieldingEquality, YieldingListCell, YieldingResumeContext, YieldingResumeDestination,
-    YieldingResumeFailure, YieldingResumeTerminal, YieldingRootId};
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifStep, YieldingBuildTarget, YieldingEquality,
+    YieldingListCell, YieldingResumeContext, YieldingResumeDestination, YieldingResumeFailure,
+    YieldingResumeTerminal, YieldingRootId,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -46,40 +48,73 @@ impl Drop for Reset {
 
 pub(super) fn targets_subtract(destination: &RunningYieldingResumeDestination<'_, '_>) -> bool {
     PROBE.with(|probe| probe.borrow().pid.as_ref() == Some(&destination.task.interp.pid))
-        && destination.task.interp.resident_yielding_bif_origin().and_then(|(bif, _)|
-            destination.task.interp.bif_table.as_deref()?.entry_view(bif)
-        ).is_some_and(|entry| entry.module == "lists" && entry.function == "subtract"
-            && entry.arity == 2 && entry.native_impl == "dreamvm-bif-lists")
+        && destination
+            .task
+            .interp
+            .resident_yielding_bif_origin()
+            .and_then(|(bif, _)| {
+                destination
+                    .task
+                    .interp
+                    .bif_table
+                    .as_deref()?
+                    .entry_view(bif)
+            })
+            .is_some_and(|entry| {
+                entry.module == "lists"
+                    && entry.function == "subtract"
+                    && entry.arity == 2
+                    && entry.native_impl == "dreamvm-bif-lists"
+            })
 }
 
 fn counts(destination: &RunningYieldingResumeDestination<'_, '_>) -> (usize, usize) {
     let (x_extent, y_extent) = destination.task.interp.suspended_execution_root_extents();
     let counts = destination.task.interp.execution_root_counts(
-        dreamvm_interp::InterpreterExecutionRootLifecycle::Running { x_extent, y_extent }, false,
+        dreamvm_interp::InterpreterExecutionRootLifecycle::Running { x_extent, y_extent },
+        false,
     );
-    (counts.get(dreamvm_interp::InterpreterExecutionRootRole::YieldingBif),
-        destination.task.interp.optional_resident_yielding_root_storage_extent())
+    (
+        counts.get(dreamvm_interp::InterpreterExecutionRootRole::YieldingBif),
+        destination
+            .task
+            .interp
+            .optional_resident_yielding_root_storage_extent(),
+    )
 }
 
 fn stale(destination: &RunningYieldingResumeDestination<'_, '_>, id: YieldingRootId) {
-    assert!(matches!(destination.task.interp.resident_yielding_root_category_ordinals(&[id]),
-        Err(YieldingResumeFailure::InvalidRoot)), "released generation never revalidates");
+    assert!(
+        matches!(
+            destination
+                .task
+                .interp
+                .resident_yielding_root_category_ordinals(&[id]),
+            Err(YieldingResumeFailure::InvalidRoot)
+        ),
+        "released generation never revalidates"
+    );
 }
 
 pub(super) fn observe_pop(
-    destination: &RunningYieldingResumeDestination<'_, '_>, source: YieldingRootId,
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+    source: YieldingRootId,
     result: &Result<YieldingListCell, YieldingResumeFailure>,
 ) {
-    if !targets_subtract(destination) { return; }
+    if !targets_subtract(destination) {
+        return;
+    }
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         let lhs = *probe.lhs_cursor.get_or_insert(source);
         if source != lhs {
             assert_eq!(*probe.rhs_cursor.get_or_insert(source), source);
             match result {
-                Ok(YieldingListCell::Cons { head }) => { assert!(probe.rhs_heads.insert(*head)); },
+                Ok(YieldingListCell::Cons { head }) => {
+                    assert!(probe.rhs_heads.insert(*head));
+                }
                 Ok(YieldingListCell::Nil) => probe.rhs_nil = true,
-                _ => {},
+                _ => {}
             }
         }
         if let Ok(YieldingListCell::Cons { head }) = result {
@@ -87,59 +122,99 @@ pub(super) fn observe_pop(
             if let Some(old) = probe.vacancies.remove(&index) {
                 let (_, old_index, old_generation) = old.resident_parts();
                 assert_eq!(index, old_index);
-                assert!(generation > old_generation, "real slab reuse advances generation");
+                assert!(
+                    generation > old_generation,
+                    "real slab reuse advances generation"
+                );
                 assert_ne!(*head, old);
                 stale(destination, old);
-                assert!(destination.task.interp.resident_yielding_root_category_ordinals(&[*head]).is_ok());
+                assert!(
+                    destination
+                        .task
+                        .interp
+                        .resident_yielding_root_category_ordinals(&[*head])
+                        .is_ok()
+                );
                 probe.reused += 1;
             }
         }
     });
 }
 
-pub(super) fn before_release(destination: &RunningYieldingResumeDestination<'_, '_>, root: YieldingRootId) -> Option<(usize, usize)> {
-    if !targets_subtract(destination) { return None; }
-    PROBE.with(|probe| probe.borrow().rhs_heads.contains(&root)).then(|| counts(destination))
+pub(super) fn before_release(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+    root: YieldingRootId,
+) -> Option<(usize, usize)> {
+    if !targets_subtract(destination) {
+        return None;
+    }
+    PROBE
+        .with(|probe| probe.borrow().rhs_heads.contains(&root))
+        .then(|| counts(destination))
 }
 
 pub(super) fn observe_release(
-    destination: &RunningYieldingResumeDestination<'_, '_>, root: YieldingRootId,
-    before: Option<(usize, usize)>, result: &Result<(), YieldingResumeFailure>,
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+    root: YieldingRootId,
+    before: Option<(usize, usize)>,
+    result: &Result<(), YieldingResumeFailure>,
 ) {
-    let Some((occupied, extent)) = before else { return };
+    let Some((occupied, extent)) = before else {
+        return;
+    };
     assert!(result.is_ok());
-    assert_eq!(counts(destination), (occupied - 1, extent), "release changes occupancy, not allocated extent");
+    assert_eq!(
+        counts(destination),
+        (occupied - 1, extent),
+        "release changes occupancy, not allocated extent"
+    );
     stale(destination, root);
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         assert!(probe.released.insert(root));
         probe.vacancies.insert(root.resident_parts().1, root);
-        if probe.before_plan.is_none() { probe.duplicate_releases += 1; }
-        else { probe.representative_releases += 1; }
+        if probe.before_plan.is_none() {
+            probe.duplicate_releases += 1;
+        } else {
+            probe.representative_releases += 1;
+        }
     });
 }
 
 pub(super) fn before_plan(
-    destination: &mut RunningYieldingResumeDestination<'_, '_>, roots: &[YieldingRootId],
+    destination: &mut RunningYieldingResumeDestination<'_, '_>,
+    roots: &[YieldingRootId],
     target: YieldingBuildTarget,
 ) {
-    if !targets_subtract(destination) || PROBE.with(|probe| probe.borrow().before_plan.is_some()) { return; }
+    if !targets_subtract(destination) || PROBE.with(|probe| probe.borrow().before_plan.is_some()) {
+        return;
+    }
     let (lhs_cursor, lhs_original) = PROBE.with(|probe| {
         let probe = probe.borrow();
         assert_eq!(probe.rhs_heads.len(), RHS);
         assert!(probe.rhs_nil);
-        assert!(probe.duplicate_releases == 0 || probe.duplicate_releases == ONES - 1,
-            "the real direct policy is either original retention or complete duplicate retirement");
+        assert!(
+            probe.duplicate_releases == 0 || probe.duplicate_releases == ONES - 1,
+            "the real direct policy is either original retention or complete duplicate retirement"
+        );
         (probe.lhs_cursor.unwrap(), probe.origin[0])
     });
     assert!(matches!(target, YieldingBuildTarget::Retained(id) if id == lhs_cursor));
     assert_eq!(roots.len(), 1);
-    assert!(destination.roots_equal(roots[0], lhs_original, YieldingEquality::Exact).unwrap(),
-        "first real plan restores original LHS before the sweep");
+    assert!(
+        destination
+            .roots_equal(roots[0], lhs_original, YieldingEquality::Exact)
+            .unwrap(),
+        "first real plan restores original LHS before the sweep"
+    );
     let current = counts(destination);
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
-        let retained_rhs = if probe.duplicate_releases == 0 { RHS } else { 3 };
+        let retained_rhs = if probe.duplicate_releases == 0 {
+            RHS
+        } else {
+            3
+        };
         assert_eq!(current.0, probe.initial_occupied + retained_rhs);
         assert!(current.1 >= current.0);
         probe.before_plan = Some(current);
@@ -151,17 +226,30 @@ pub(super) fn before_plan(
 pub(super) fn resume_observing_roots(
     continuation: &mut dyn YieldingBifContinuation,
     destination: &mut RunningYieldingResumeDestination<'_, '_>,
-) -> (Result<YieldingBifStep, YieldingResumeFailure>, YieldingResumeTerminal) {
-    let original = destination.task.interp.resident_yielding_bif_origin().unwrap().1.to_vec();
+) -> (
+    Result<YieldingBifStep, YieldingResumeFailure>,
+    YieldingResumeTerminal,
+) {
+    let original = destination
+        .task
+        .interp
+        .resident_yielding_bif_origin()
+        .unwrap()
+        .1
+        .to_vec();
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         if probe.origin.is_empty() {
             assert_eq!(original.len(), 2);
             probe.origin = original.clone();
             probe.initial_occupied = counts(destination).0;
-        } else { assert_eq!(probe.origin, original); }
+        } else {
+            assert_eq!(probe.origin, original);
+        }
         probe.slices += 1;
-        for &released in &probe.released { stale(destination, released); }
+        for &released in &probe.released {
+            stale(destination, released);
+        }
     });
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
@@ -171,13 +259,23 @@ pub(super) fn resume_observing_roots(
     {
         assert!(matches!(terminal, YieldingResumeTerminal::Active));
         assert_eq!(yielding_plan_refusal::snapshot(), (false, 1));
-        assert_eq!(destination.task.interp.resident_yielding_bif_origin().unwrap().1, original);
+        assert_eq!(
+            destination
+                .task
+                .interp
+                .resident_yielding_bif_origin()
+                .unwrap()
+                .1,
+            original
+        );
         PROBE.with(|probe| {
             let mut probe = probe.borrow_mut();
             assert_eq!(counts(destination), probe.before_plan.unwrap());
             probe.awaiting_refusal = false;
             probe.retries += 1;
-            for &released in &probe.released { stale(destination, released); }
+            for &released in &probe.released {
+                stale(destination, released);
+            }
         });
         // Same actual continuation and destination, not automatic runtime retry.
         let mut context = YieldingResumeContext::new(destination);
@@ -193,9 +291,18 @@ pub(super) fn resume_observing_roots(
 #[test]
 fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
     use erly_etf::Term;
-    fn atom(name: &str) -> Term { Term::Atom(erly_symbols::Atom::known(name)) }
-    fn float(value: f64) -> Term { Term::Float(erly_etf::EtfFloat::try_from(value).unwrap()) }
-    fn list(elements: Vec<Term>) -> Term { Term::List { elements, tail: Box::new(Term::Nil) } }
+    fn atom(name: &str) -> Term {
+        Term::Atom(erly_symbols::Atom::known(name))
+    }
+    fn float(value: f64) -> Term {
+        Term::Float(erly_etf::EtfFloat::try_from(value).unwrap())
+    }
+    fn list(elements: Vec<Term>) -> Term {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
     std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn(|| {
         let _reset = Reset;
         yielding_plan_refusal::reset();

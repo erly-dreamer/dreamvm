@@ -628,20 +628,39 @@ mod tests {
     #[test]
     fn counter_prepare_retains_refused_fields_and_transfers_successful_recipe_once() {
         let wide = BigInt::from(1u8) << 130usize;
-        let original = vec![None, Some(BigInt::from(10)), Some(wide.clone()), Some(BigInt::from(7))];
+        let original = vec![
+            None,
+            Some(BigInt::from(10)),
+            Some(wide.clone()),
+            Some(BigInt::from(7)),
+        ];
         let update = |position, increment| CounterUpdate {
-            position, increment: BigInt::from(increment), threshold: None,
+            position,
+            increment: BigInt::from(increment),
+            threshold: None,
         };
         let invalid = CounterInput::Many(vec![update(2, 2), update(1, 1)]);
         let mut refused = original.clone();
         let refused_storage = refused.as_ptr();
-        assert_eq!(CounterRecipe::prepare(&invalid, &mut refused, 1).err().expect("key-position update must refuse"), CounterFailure::Badarg);
-        assert_eq!(refused, original, "a later invalid operation retains the entire original payload");
+        assert_eq!(
+            CounterRecipe::prepare(&invalid, &mut refused, 1)
+                .err()
+                .expect("key-position update must refuse"),
+            CounterFailure::Badarg
+        );
+        assert_eq!(
+            refused, original,
+            "a later invalid operation retains the entire original payload"
+        );
         assert_eq!(refused.as_ptr(), refused_storage);
 
         let input = CounterInput::Many(vec![
             update(2, 2),
-            CounterUpdate { position: 2, increment: BigInt::from(3), threshold: Some((BigInt::from(14), BigInt::from(5))) },
+            CounterUpdate {
+                position: 2,
+                increment: BigInt::from(3),
+                threshold: Some((BigInt::from(14), BigInt::from(5))),
+            },
             update(3, 1),
         ]);
         let mut receipts = Vec::new();
@@ -650,23 +669,47 @@ mod tests {
             let storage = fields.as_ptr();
             let mut recipe = CounterRecipe::prepare(&input, &mut fields, 1).unwrap();
             assert!(fields.is_empty());
-            assert_eq!(recipe.fields.as_ptr(), storage, "success transfers the already admitted backing");
+            assert_eq!(
+                recipe.fields.as_ptr(),
+                storage,
+                "success transfers the already admitted backing"
+            );
             assert_eq!(recipe.fields, original);
             let mut charged = 0;
             for _ in 0..1024 {
                 let (ready, work) = recipe.resume(budget);
                 assert!(work <= budget);
                 charged += work;
-                if ready { break }
+                if ready {
+                    break;
+                }
             }
             assert_eq!(recipe.next, 3, "all original ordered operations finish");
-            assert_eq!(recipe.results, [BigInt::from(12), BigInt::from(5), &wide + 1]);
-            assert_eq!(recipe.fields, [None, Some(BigInt::from(5)), Some(&wide + 1), Some(BigInt::from(7))]);
+            assert_eq!(
+                recipe.results,
+                [BigInt::from(12), BigInt::from(5), &wide + 1]
+            );
+            assert_eq!(
+                recipe.fields,
+                [
+                    None,
+                    Some(BigInt::from(5)),
+                    Some(&wide + 1),
+                    Some(BigInt::from(7))
+                ]
+            );
             assert_eq!(recipe.updated_fields, [false, true, true, false]);
-            assert_eq!(recipe.resume(budget), (true, 0), "completed arithmetic cannot repeat after result-plan refusal");
+            assert_eq!(
+                recipe.resume(budget),
+                (true, 0),
+                "completed arithmetic cannot repeat after result-plan refusal"
+            );
             assert!(charged > 0);
             receipts.push(charged);
         }
-        assert_eq!(receipts[0], receipts[1], "slicing preserves the original limb-work receipts");
+        assert_eq!(
+            receipts[0], receipts[1],
+            "slicing preserves the original limb-work receipts"
+        );
     }
 }

@@ -33,7 +33,8 @@ static TIME_OFFSET_MONITOR_ORACLE_BEAM: &[u8] =
 static BIF0_DISPATCH_PERF_BEAM: &[u8] = include_bytes!("../fixtures/bif0_dispatch_perf.beam");
 static CRYPTO_CHACHA_DECRYPT_PERF_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_chacha_decrypt_perf.beam");
-static ETS_FIXATION_EXIT_PERF_BEAM: &[u8] = include_bytes!("../fixtures/ets_fixation_exit_perf.beam");
+static ETS_FIXATION_EXIT_PERF_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_fixation_exit_perf.beam");
 static ETS_SLOT_RANK_PERF_BEAM: &[u8] = include_bytes!("../fixtures/ets_slot_rank_perf.beam");
 static LISTS_SEQ_ADMISSION_PERF_BEAM: &[u8] =
     include_bytes!("../fixtures/lists_seq_admission_perf.beam");

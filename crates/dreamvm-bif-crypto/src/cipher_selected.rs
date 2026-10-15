@@ -1741,11 +1741,13 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
             }
             LexicalTermClass::Binary { .. } => {
                 match value.with_binary_bytes(|chunk| {
-                    bytes.try_reserve(chunk.len()).map_err(|_| CipherFailure::Allocation)?;
+                    bytes
+                        .try_reserve(chunk.len())
+                        .map_err(|_| CipherFailure::Allocation)?;
                     bytes.extend_from_slice(chunk);
                     Ok(())
                 }) {
-                    Ok(Some(Ok(()))) => {},
+                    Ok(Some(Ok(()))) => {}
                     Ok(Some(Err(error))) => failure = Some(error),
                     Ok(None) => failure = Some(CipherFailure::Badarg),
                     Err(error) => failure = Some(projection_failure(error)),
@@ -1786,19 +1788,24 @@ enum CipherData {
 #[cfg(feature = "borrow-direct-binary-data")]
 impl CipherData {
     fn len(&self) -> usize {
-        match self { Self::DirectBinary { len } => *len, Self::Owned(bytes) => bytes.len() }
+        match self {
+            Self::DirectBinary { len } => *len,
+            Self::Owned(bytes) => bytes.len(),
+        }
     }
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, CipherFailure> {
-    let binary_len = args.with_term_ref(index, |value| {
-        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
-            return Ok(None);
-        }
-        value.with_binary_bytes(<[u8]>::len)
-    })
-        .map_err(access_failure)?.map_err(projection_failure)?;
+    let binary_len = args
+        .with_term_ref(index, |value| {
+            if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+                return Ok(None);
+            }
+            value.with_binary_bytes(<[u8]>::len)
+        })
+        .map_err(access_failure)?
+        .map_err(projection_failure)?;
     match binary_len {
         Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherData::DirectBinary { len }),
         _ => read_iodata(args, index).map(CipherData::Owned),
@@ -1807,7 +1814,9 @@ fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherData, Ciphe
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn with_cipher_data(
-    args: BifArgs<'_>, index: usize, data: &CipherData,
+    args: BifArgs<'_>,
+    index: usize,
+    data: &CipherData,
     read: impl FnOnce(&[u8]) -> Result<Vec<u8>, CipherFailure>,
     bad_data: impl FnOnce() -> CipherFailure,
 ) -> Result<Vec<u8>, CipherFailure> {
@@ -1815,8 +1824,11 @@ fn with_cipher_data(
         CipherData::Owned(bytes) => read(bytes),
         // Original branded arguments remain immutable through projection and
         // owned state preparation. Re-lend only after those validations.
-        CipherData::DirectBinary { .. } => args.with_term_ref(index, |value| value.with_binary_bytes(read))
-            .map_err(access_failure)?.map_err(projection_failure)?.ok_or_else(bad_data)?,
+        CipherData::DirectBinary { .. } => args
+            .with_term_ref(index, |value| value.with_binary_bytes(read))
+            .map_err(access_failure)?
+            .map_err(projection_failure)?
+            .ok_or_else(bad_data)?,
     }
 }
 
@@ -1824,8 +1836,14 @@ fn with_cipher_data(
 #[test]
 fn direct_cipher_data_retains_original_match_context_refusal() {
     crate::direct_data_test_source::with_match_context(|args| {
-        assert!(matches!(read_iodata(args, 0), Err(CipherFailure::Invariant)));
-        assert!(matches!(read_cipher_data(args, 0), Err(CipherFailure::Invariant)));
+        assert!(matches!(
+            read_iodata(args, 0),
+            Err(CipherFailure::Invariant)
+        ));
+        assert!(matches!(
+            read_cipher_data(args, 0),
+            Err(CipherFailure::Invariant)
+        ));
     });
 }
 
@@ -2274,8 +2292,13 @@ pub fn bif_ng_crypto_update_nif_2_selected<'call>(
         Err(failure) => return raise(call, failure),
     };
     #[cfg(feature = "borrow-direct-binary-data")]
-    let output = match with_cipher_data(args, 1, &data, |bytes| next.update(bytes),
-        || api_badarg(745, 1, "expected binary")) {
+    let output = match with_cipher_data(
+        args,
+        1,
+        &data,
+        |bytes| next.update(bytes),
+        || api_badarg(745, 1, "expected binary"),
+    ) {
         Ok(output) => output,
         Err(failure) => return raise(call, failure),
     };
@@ -2489,7 +2512,9 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
     let state = StreamState::new(inner, options);
     if data.len() > DIRECT_CIPHER_BYTES_MAX {
         #[cfg(feature = "borrow-direct-binary-data")]
-        let CipherData::Owned(data) = data else { unreachable!("direct binary is bounded by the direct threshold") };
+        let CipherData::Owned(data) = data else {
+            unreachable!("direct binary is bounded by the direct threshold")
+        };
         let work = move |cancel: dreamvm_resources::CancelToken| {
             if cancel.is_cancelled() {
                 return Err(CipherFailure::Invariant);
@@ -2522,8 +2547,13 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
         Err(failure) => return raise(call, failure),
     };
     #[cfg(feature = "borrow-direct-binary-data")]
-    let output = match with_cipher_data(args, 3, &data, |bytes| run_one_time_cipher(state, bytes),
-        || api_badarg(851, 3, "expected binary as data")) {
+    let output = match with_cipher_data(
+        args,
+        3,
+        &data,
+        |bytes| run_one_time_cipher(state, bytes),
+        || api_badarg(851, 3, "expected binary as data"),
+    ) {
         Ok(output) => output,
         Err(failure) => return raise(call, failure),
     };
@@ -2682,7 +2712,9 @@ fn chacha_full_tag_message_domain(data_len: usize) -> bool {
     // seeking to block 1. Exclude that last partial-block tail too. Its other
     // fallible length conversions are usize -> u64; supported targets fit them.
     // Keep legacy behavior outside this complete non-authentication domain.
-    const { assert!(usize::BITS <= u64::BITS); }
+    const {
+        assert!(usize::BITS <= u64::BITS);
+    }
     data_len.div_ceil(64) < u32::MAX as usize
 }
 
@@ -2727,7 +2759,10 @@ fn chacha20_poly1305_op(
                 use chacha20poly1305::aead::AeadInPlace;
                 let mut plaintext = data.to_vec();
                 return match cipher.decrypt_in_place_detached(
-                    nonce, aad, &mut plaintext, chacha20poly1305::Tag::from_slice(tag),
+                    nonce,
+                    aad,
+                    &mut plaintext,
+                    chacha20poly1305::Tag::from_slice(tag),
                 ) {
                     Ok(()) => Ok(AeadOutput::Plain(plaintext)),
                     // Exact key, nonce, tag and counter/length qualification
@@ -3342,9 +3377,11 @@ mod chacha_decrypt_tests {
     use super::*;
 
     fn hex(value: &str) -> Vec<u8> {
-        value.as_bytes().chunks_exact(2).map(|pair|
-            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
-        ).collect()
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 
     fn plain(output: AeadOutput, expected: &[u8]) {
@@ -3370,52 +3407,98 @@ mod chacha_decrypt_tests {
         let tag = hex("1ae10b594f09e26a7e902ecbd0600691");
         let expected = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
         for length in 1..=16 {
-            plain(chacha20_poly1305_op(&key, &iv, &ciphertext, &aad,
-                &AeadTag::Bytes(tag[..length].to_vec())).unwrap(), expected);
+            plain(
+                chacha20_poly1305_op(
+                    &key,
+                    &iv,
+                    &ciphertext,
+                    &aad,
+                    &AeadTag::Bytes(tag[..length].to_vec()),
+                )
+                .unwrap(),
+                expected,
+            );
             let mut bad_tag = tag[..length].to_vec();
             bad_tag[length - 1] ^= 1;
-            assert!(matches!(chacha20_poly1305_op(&key, &iv, &ciphertext, &aad,
-                &AeadTag::Bytes(bad_tag)).unwrap(), AeadOutput::AuthenticationFailed));
+            assert!(matches!(
+                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(bad_tag))
+                    .unwrap(),
+                AeadOutput::AuthenticationFailed
+            ));
         }
         // Every full-tag coordinate participates in authentication.
         for index in 0..16 {
             let mut bad_tag = tag.clone();
             bad_tag[index] ^= 1;
-            assert!(matches!(chacha20_poly1305_op(&key, &iv, &ciphertext, &aad,
-                &AeadTag::Bytes(bad_tag)).unwrap(), AeadOutput::AuthenticationFailed));
+            assert!(matches!(
+                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(bad_tag))
+                    .unwrap(),
+                AeadOutput::AuthenticationFailed
+            ));
         }
         let mut bad_ciphertext = ciphertext.clone();
         bad_ciphertext[0] ^= 1;
-        assert!(matches!(chacha20_poly1305_op(&key, &iv, &bad_ciphertext, &aad,
-            &AeadTag::Bytes(tag.clone())).unwrap(), AeadOutput::AuthenticationFailed));
+        assert!(matches!(
+            chacha20_poly1305_op(
+                &key,
+                &iv,
+                &bad_ciphertext,
+                &aad,
+                &AeadTag::Bytes(tag.clone())
+            )
+            .unwrap(),
+            AeadOutput::AuthenticationFailed
+        ));
         let mut bad_aad = aad.clone();
         bad_aad[0] ^= 1;
-        assert!(matches!(chacha20_poly1305_op(&key, &iv, &ciphertext, &bad_aad,
-            &AeadTag::Bytes(tag)).unwrap(), AeadOutput::AuthenticationFailed));
+        assert!(matches!(
+            chacha20_poly1305_op(&key, &iv, &ciphertext, &bad_aad, &AeadTag::Bytes(tag)).unwrap(),
+            AeadOutput::AuthenticationFailed
+        ));
     }
 
     #[test]
     fn chacha_empty_payload_and_original_validation_precedence() {
         let key = [0; 32];
         let iv = [0; 12];
-        let AeadOutput::Encrypted { ciphertext, tag } = chacha20_poly1305_op(
-            &key, &iv, &[], &[], &AeadTag::Length(16)).unwrap()
-        else { panic!("encryption returns ciphertext and tag") };
+        let AeadOutput::Encrypted { ciphertext, tag } =
+            chacha20_poly1305_op(&key, &iv, &[], &[], &AeadTag::Length(16)).unwrap()
+        else {
+            panic!("encryption returns ciphertext and tag")
+        };
         assert!(ciphertext.is_empty());
-        plain(chacha20_poly1305_op(&key, &iv, &ciphertext, &[],
-            &AeadTag::Bytes(tag)).unwrap(), &[]);
+        plain(
+            chacha20_poly1305_op(&key, &iv, &ciphertext, &[], &AeadTag::Bytes(tag)).unwrap(),
+            &[],
+        );
         for length in [0, 17] {
             let tag = AeadTag::Bytes(vec![0; length]);
-            assert!(matches!(chacha20_poly1305_op(&key, &iv, &[], &[], &tag).unwrap(),
-                AeadOutput::AuthenticationFailed));
-            assert!(matches!(chacha20_poly1305_op(&key[..31], &iv[..11], &[], &[], &tag),
-                Err(CipherFailure::Api { line: 218, argument: 0, .. })));
-            assert!(matches!(chacha20_poly1305_op(&key, &iv[..11], &[], &[], &tag),
-                Err(CipherFailure::Api { line: 281, argument: 2, .. })));
+            assert!(matches!(
+                chacha20_poly1305_op(&key, &iv, &[], &[], &tag).unwrap(),
+                AeadOutput::AuthenticationFailed
+            ));
+            assert!(matches!(
+                chacha20_poly1305_op(&key[..31], &iv[..11], &[], &[], &tag),
+                Err(CipherFailure::Api {
+                    line: 218,
+                    argument: 0,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                chacha20_poly1305_op(&key, &iv[..11], &[], &[], &tag),
+                Err(CipherFailure::Api {
+                    line: 281,
+                    argument: 2,
+                    ..
+                })
+            ));
         }
         for length in [0, 17] {
-            assert!(matches!(chacha20_poly1305_op(&key, &iv, &[], &[], &AeadTag::Length(length)),
-                Err(CipherFailure::Api { line: 332, .. })));
+            assert!(matches!(
+                chacha20_poly1305_op(&key, &iv, &[], &[], &AeadTag::Length(length)),
+                Err(CipherFailure::Api { line: 332, .. })
+            ));
         }
     }
 

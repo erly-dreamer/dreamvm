@@ -294,7 +294,10 @@ impl NameRegistry {
 
     /// Snapshot all registered canonical atoms in unspecified order.
     pub(crate) fn atoms(&self) -> Vec<erly_symbols::Atom> {
-        self.name_to_id.keys().map(|name| name.atom().clone()).collect()
+        self.name_to_id
+            .keys()
+            .map(|name| name.atom().clone())
+            .collect()
     }
 
     /// Snapshot the process-only reverse index under one registry read lock.

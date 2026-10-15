@@ -5,11 +5,11 @@ use std::hint::black_box;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use dreamvm_atom_table::AtomTable;
 use crate::alias_registry::{
     CompletionSender, SharedAliasRegistry, reserve_selected_process_alias_options,
 };
 use crate::{ProcessState, ProcessTable, SpawnOpts};
+use dreamvm_atom_table::AtomTable;
 use dreamvm_term::{OwnedTerm, Pid, Ref, SchedulerTermLease, VmIdentityDomain};
 
 const PHASE: Duration = Duration::from_secs(60);
@@ -35,19 +35,27 @@ fn number(name: &str, default: usize) -> usize {
 }
 
 fn input() -> Input {
-    let work = match std::env::var("DREAM_ALIAS_OWNER_WORK").as_deref().unwrap_or("halt") {
+    let work = match std::env::var("DREAM_ALIAS_OWNER_WORK")
+        .as_deref()
+        .unwrap_or("halt")
+    {
         "halt" => Work::Halt,
         "reply" => Work::Reply,
         _ => panic!("work must be halt or reply"),
     };
     let cpus: Vec<usize> = std::env::var("DREAM_ALIAS_OWNER_CPUS")
         .expect("explicit pinned CPU list")
-        .split(',').map(|value| value.parse().expect("CPU number")).collect();
+        .split(',')
+        .map(|value| value.parse().expect("CPU number"))
+        .collect();
     let allowed = core_affinity::get_core_ids().expect("affinity is available");
     assert!(matches!(cpus.len(), 1 | 4));
     for (index, cpu) in cpus.iter().enumerate() {
         assert!(!cpus[..index].contains(cpu), "distinct CPUs");
-        assert!(allowed.iter().any(|core| core.id == *cpu), "CPU must be allowed");
+        assert!(
+            allowed.iter().any(|core| core.id == *cpu),
+            "CPU must be allowed"
+        );
     }
     let retained = number("DREAM_ALIAS_OWNER_RETAINED", 0);
     let prefill = number("DREAM_ALIAS_OWNER_PREFILL", retained);
@@ -59,18 +67,33 @@ fn input() -> Input {
     assert!(matches!(target_aliases, 0 | 1 | 64));
     assert!((1..=65536).contains(&total) && total.is_multiple_of(cpus.len()));
     assert!(work != Work::Reply || target_aliases == 1);
-    Input { work, retained, prefill, retained_owners, target_aliases, total, cpus }
+    Input {
+        work,
+        retained,
+        prefill,
+        retained_owners,
+        target_aliases,
+        total,
+        cpus,
+    }
 }
 
 fn alias(domain: &VmIdentityDomain, worker: usize, sequence: usize) -> Ref {
     // Word two stays zero: ordinary references reserve marker bits there.
-    domain.mint_ref([u32::try_from(worker).unwrap(), 0, u32::try_from(sequence).unwrap()])
+    domain
+        .mint_ref([
+            u32::try_from(worker).unwrap(),
+            0,
+            u32::try_from(sequence).unwrap(),
+        ])
         .expect("bounded ordinary reference")
 }
 
 fn publish(table: &mut ProcessTable) -> Pid {
-    let pid = table.reserve_direct_process(SpawnOpts::default())
-        .expect("one bare standalone process admits").publish(table);
+    let pid = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("one bare standalone process admits")
+        .publish(table);
     assert!(table.contains(&pid));
     assert!(table.live_set_handle().contains(&pid));
     pid
@@ -93,10 +116,12 @@ fn sibling_table(
     // Benchmark-only composition of the original canonical owner. The anchor
     // alone retains runtime/term ownership; this state borrows its exact lease.
     let state = ProcessState::with_pid_directory_and_defaults_in_domain(
-        directory, atoms,
+        directory,
+        atoms,
         Arc::new(crate::SpawnDefaultsStore::new()),
         Arc::new(crate::PendingWorkDefaultsStore::new()),
-        domain, lease,
+        domain,
+        lease,
     );
     ProcessTable {
         processes: super::LocalPidMap::new(),
@@ -121,9 +146,17 @@ fn target_aliases(
 ) {
     for offset in 0..count {
         let reference = alias(domain, worker, start + offset);
-        assert!(reserve_selected_process_alias_options(
-            registry, reference, pid.clone(), offset.is_multiple_of(2), true,
-        ).expect("fresh target alias reserves").commit());
+        assert!(
+            reserve_selected_process_alias_options(
+                registry,
+                reference,
+                pid.clone(),
+                offset.is_multiple_of(2),
+                true,
+            )
+            .expect("fresh target alias reserves")
+            .commit()
+        );
     }
 }
 
@@ -136,16 +169,26 @@ enum Phase {
 
 pub(crate) fn run() {
     let input = input();
-    println!("alias_owner work={:?} owners={} retained={} prefill={} retained_owners={} target_aliases={} total={} candidate={} topology=one-vm-shared-directory-and-alias-registry library_profiles=verify-from-cargo-artifacts",
-        input.work, input.cpus.len(), input.retained, input.prefill, input.retained_owners,
-        input.target_aliases, input.total, cfg!(feature = "process-owner-alias-index"));
+    println!(
+        "alias_owner work={:?} owners={} retained={} prefill={} retained_owners={} target_aliases={} total={} candidate={} topology=one-vm-shared-directory-and-alias-registry library_profiles=verify-from-cargo-artifacts",
+        input.work,
+        input.cpus.len(),
+        input.retained,
+        input.prefill,
+        input.retained_owners,
+        input.target_aliases,
+        input.total,
+        cfg!(feature = "process-owner-alias-index")
+    );
     let atoms = Arc::new(AtomTable::default());
     let mut anchor = ProcessTable::new(atoms.clone());
     let domain = anchor.identity_domain().clone();
     let directory = anchor.pid_directory_handle();
     let lease = anchor.term_domain_lease().clone();
     let registry = anchor.alias_registry_handle();
-    let background: Vec<_> = (0..input.retained_owners).map(|_| publish(&mut anchor)).collect();
+    let background: Vec<_> = (0..input.retained_owners)
+        .map(|_| publish(&mut anchor))
+        .collect();
     let mut retained = Vec::with_capacity(input.prefill);
     {
         let mut aliases = registry.write().unwrap();
@@ -159,19 +202,28 @@ pub(crate) fn run() {
             assert_eq!(aliases.remove(&reference), Some(owner));
         }
     }
-    let channels = [alias(&domain, 0, input.prefill), alias(&domain, 0, input.prefill + 1)];
+    let channels = [
+        alias(&domain, 0, input.prefill),
+        alias(&domain, 0, input.prefill + 1),
+    ];
     let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
         let mut aliases = registry.write().unwrap();
         let completed = completions.clone();
-        aliases.insert_channel(channels[0].clone(), CompletionSender::new_owned(move |_| {
-            completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }));
-        let completed = completions.clone();
-        aliases.insert_monitored_channel(channels[1].clone(), background[0].clone(),
+        aliases.insert_channel(
+            channels[0].clone(),
             CompletionSender::new_owned(move |_| {
                 completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }));
+            }),
+        );
+        let completed = completions.clone();
+        aliases.insert_monitored_channel(
+            channels[1].clone(),
+            background[0].clone(),
+            CompletionSender::new_owned(move |_| {
+                completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
     }
     let (phase_send, phases) = mpsc::channel();
     let mut receipts = vec![None; input.cpus.len()];
@@ -187,15 +239,20 @@ pub(crate) fn run() {
             let lease = lease.clone();
             let registry = registry.clone();
             let input = &input;
-            std::thread::Builder::new().name(format!("alias-owner-{index}"))
+            std::thread::Builder::new()
+                .name(format!("alias-owner-{index}"))
                 .stack_size(16 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        assert!(core_affinity::set_for_current(core_affinity::CoreId { id: cpu }));
-                        let actual = core_affinity::get_core_ids().expect("pinned affinity readback");
+                        assert!(core_affinity::set_for_current(core_affinity::CoreId {
+                            id: cpu
+                        }));
+                        let actual =
+                            core_affinity::get_core_ids().expect("pinned affinity readback");
                         assert_eq!(actual.len(), 1);
                         assert_eq!(actual[0].id, cpu);
-                        let mut table = sibling_table(directory.clone(), atoms, domain.clone(), lease);
+                        let mut table =
+                            sibling_table(directory.clone(), atoms, domain.clone(), lease);
                         table.set_alias_registry(registry.clone());
                         assert!(table.identity_domain().same_vm(&domain));
                         assert!(table.term_domain_lease().belongs_to_vm(&domain));
@@ -211,15 +268,33 @@ pub(crate) fn run() {
                             let start = operation * input.target_aliases.max(1);
                             if let Some(owner) = &persistent {
                                 let reference = alias(&domain, index + 1, start);
-                                assert!(reserve_selected_process_alias_options(
-                                    &registry, reference.clone(), owner.clone(), true, true,
-                                ).expect("reply alias reserves").commit());
-                                assert_eq!(registry.read().unwrap().get(&reference), Some(owner.clone()));
+                                assert!(
+                                    reserve_selected_process_alias_options(
+                                        &registry,
+                                        reference.clone(),
+                                        owner.clone(),
+                                        true,
+                                        true,
+                                    )
+                                    .expect("reply alias reserves")
+                                    .commit()
+                                );
+                                assert_eq!(
+                                    registry.read().unwrap().get(&reference),
+                                    Some(owner.clone())
+                                );
                                 registry.write().unwrap().consume_reply(&reference, owner);
                                 assert_eq!(registry.read().unwrap().get(&reference), None);
                             } else {
                                 let owner = publish(&mut table);
-                                target_aliases(&registry, &domain, &owner, index + 1, start, input.target_aliases);
+                                target_aliases(
+                                    &registry,
+                                    &domain,
+                                    &owner,
+                                    index + 1,
+                                    start,
+                                    input.target_aliases,
+                                );
                                 close(&mut table, &owner);
                                 let aliases = registry.read().unwrap();
                                 for offset in 0..input.target_aliases {
@@ -231,13 +306,18 @@ pub(crate) fn run() {
                             digest = digest.wrapping_add((operation + 1) as u64);
                             black_box(&mut table);
                         }
-                        if let Some(owner) = persistent { close(&mut table, &owner); }
+                        if let Some(owner) = persistent {
+                            close(&mut table, &owner);
+                        }
                         assert_eq!(table.len(), 0);
                         drop(table);
                         phase_send.send(Phase::Done(index, count, digest)).unwrap();
                     }));
-                    if result.is_err() { let _ = phase_send.send(Phase::Failed(index)); }
-                }).expect("worker starts");
+                    if result.is_err() {
+                        let _ = phase_send.send(Phase::Failed(index));
+                    }
+                })
+                .expect("worker starts");
         }
         drop(phase_send);
         let ready_deadline = Instant::now() + PHASE;
@@ -249,7 +329,9 @@ pub(crate) fn run() {
             }
         }
         let deadline = Instant::now() + PHASE;
-        for command in &commands { command.send(deadline).unwrap(); }
+        for command in &commands {
+            command.send(deadline).unwrap();
+        }
         for _ in &input.cpus {
             match phases.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Phase::Done(index, count, digest)) if receipts[index].is_none() => {
@@ -262,19 +344,46 @@ pub(crate) fn run() {
     });
     let count = input.total / input.cpus.len();
     let expected = (count as u64) * ((count + 1) as u64) / 2;
-    assert!(receipts.iter().all(|receipt| *receipt == Some((count, expected))));
+    assert!(
+        receipts
+            .iter()
+            .all(|receipt| *receipt == Some((count, expected)))
+    );
     let senders = {
         let mut aliases = registry.write().unwrap();
         assert_eq!(aliases.len(), input.retained + channels.len());
-        for (reference, owner) in &retained { assert_eq!(aliases.get(reference), Some(owner.clone())); }
-        channels.iter().map(|reference| aliases.take_channel(reference).expect("target halt preserves channels"))
+        for (reference, owner) in &retained {
+            assert_eq!(aliases.get(reference), Some(owner.clone()));
+        }
+        channels
+            .iter()
+            .map(|reference| {
+                aliases
+                    .take_channel(reference)
+                    .expect("target halt preserves channels")
+            })
             .collect::<Vec<_>>()
     };
-    for sender in senders { sender.send_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"))); }
+    for sender in senders {
+        sender.send_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("ok")));
+    }
     assert_eq!(completions.load(std::sync::atomic::Ordering::Relaxed), 2);
-    assert!(registry.write().unwrap().take_channel_monitors(&background[0]).is_empty());
-    for owner in background { close(&mut anchor, &owner); }
+    assert!(
+        registry
+            .write()
+            .unwrap()
+            .take_channel_monitors(&background[0])
+            .is_empty()
+    );
+    for owner in background {
+        close(&mut anchor, &owner);
+    }
     assert!(registry.read().unwrap().is_empty());
-    println!("work_digest={}:{}:{} retained_verified={} channels_completed=2 original_retired=true",
-        input.total, input.cpus.len(), expected, input.retained);
+    println!(
+        "work_digest={}:{}:{} retained_verified={} channels_completed=2 original_retired=true",
+        input.total,
+        input.cpus.len(),
+        expected,
+        input.retained
+    );
 }

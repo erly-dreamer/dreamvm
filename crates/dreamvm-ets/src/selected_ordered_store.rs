@@ -724,13 +724,20 @@ impl ResidentEtsOrderedSlotCursor {
         }
         for index in 0..budget {
             let work = index + 1;
-            let node = self.traversal.nodes.last()
+            let node = self
+                .traversal
+                .nodes
+                .last()
                 .ok_or((ResidentEtsOrderedRejection::Invariant, work))?;
             let left = key_count(&node.left);
             if self.rank == left {
                 // Every admitted node has at least one object. Equal total
                 // object/key counts therefore prove one object in every node.
-                assert_eq!(node.objects.len(), 1, "rank traversal qualified singleton nodes");
+                assert_eq!(
+                    node.objects.len(),
+                    1,
+                    "rank traversal qualified singleton nodes"
+                );
                 let object = node.objects[0].clone();
                 self.emitted = true;
                 return Ok(Step::Object { object, work });
@@ -740,10 +747,14 @@ impl ResidentEtsOrderedSlotCursor {
             } else {
                 (&node.right, self.rank - left - 1)
             };
-            let next = Arc::clone(next.as_ref()
-                .ok_or((ResidentEtsOrderedRejection::Invariant, work))?);
-            assert!(self.traversal.nodes.len() < self.traversal.nodes.capacity(),
-                "qualified rank path fits reserved AVL height");
+            let next = Arc::clone(
+                next.as_ref()
+                    .ok_or((ResidentEtsOrderedRejection::Invariant, work))?,
+            );
+            assert!(
+                self.traversal.nodes.len() < self.traversal.nodes.capacity(),
+                "qualified rank path fits reserved AVL height"
+            );
             self.traversal.nodes.push(next);
             self.rank = rank;
         }
@@ -1051,7 +1062,8 @@ impl ResidentEtsOrderedTableSnapshot {
         let required = usize::from(height(&self.version.root));
         if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
             let nodes = {
-                let mut current = publication.write()
+                let mut current = publication
+                    .write()
                     .expect("selected ETS traversal publication poisoned");
                 if current.generation == self.generation
                     && match (&current.version.root, &self.version.root) {
@@ -1063,17 +1075,25 @@ impl ResidentEtsOrderedTableSnapshot {
                         if nodes.capacity() >= required)
                 {
                     let ResidentEtsOrderedTraversalSeat::Available(nodes) = std::mem::replace(
-                        &mut current.traversal, ResidentEtsOrderedTraversalSeat::Borrowed,
-                    ) else { unreachable!("qualified available traversal seat") };
+                        &mut current.traversal,
+                        ResidentEtsOrderedTraversalSeat::Borrowed,
+                    ) else {
+                        unreachable!("qualified available traversal seat")
+                    };
                     Some(nodes)
-                } else { None }
+                } else {
+                    None
+                }
             };
             if let Some(mut nodes) = nodes {
                 // Nothing fallible remains after taking the original buffer.
                 // Release cached node owners only after the publication loan.
-                if !reuse { nodes.clear(); }
+                if !reuse {
+                    nodes.clear();
+                }
                 return Ok(ResidentEtsOrderedTraversal {
-                    root: self.version.root.clone(), nodes,
+                    root: self.version.root.clone(),
+                    nodes,
                     seat: Some((Arc::downgrade(&publication), self.generation)),
                 });
             }
@@ -1087,7 +1107,8 @@ impl ResidentEtsOrderedTableSnapshot {
         })?;
         let mut displaced = None;
         if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
-            let mut current = publication.write()
+            let mut current = publication
+                .write()
                 .expect("selected ETS traversal publication poisoned");
             if current.generation == self.generation
                 && match (&current.version.root, &self.version.root) {
@@ -1095,11 +1116,17 @@ impl ResidentEtsOrderedTableSnapshot {
                     (None, None) => true,
                     _ => false,
                 }
-                && matches!(&current.traversal, ResidentEtsOrderedTraversalSeat::Available(_))
+                && matches!(
+                    &current.traversal,
+                    ResidentEtsOrderedTraversalSeat::Available(_)
+                )
             {
                 let ResidentEtsOrderedTraversalSeat::Available(mut nodes) = std::mem::replace(
-                    &mut current.traversal, ResidentEtsOrderedTraversalSeat::Borrowed,
-                ) else { unreachable!("qualified available traversal seat") };
+                    &mut current.traversal,
+                    ResidentEtsOrderedTraversalSeat::Borrowed,
+                ) else {
+                    unreachable!("qualified available traversal seat")
+                };
                 if nodes.capacity() >= traversal.nodes.capacity() {
                     std::mem::swap(&mut nodes, &mut traversal.nodes);
                 }
@@ -1110,7 +1137,9 @@ impl ResidentEtsOrderedTableSnapshot {
         // In particular, an undersized old path can retain Arc node sources.
         // Neither those owners nor the discarded allocation retire under a loan.
         drop(displaced);
-        if !reuse { traversal.nodes.clear(); }
+        if !reuse {
+            traversal.nodes.clear();
+        }
         Ok(traversal)
     }
 
@@ -1163,7 +1192,11 @@ impl ResidentEtsOrderedTableSnapshot {
         // itself happens one edge at a time in the charged advance operation.
         let mut traversal = self.traversal(false)?;
         traversal.reset_root();
-        Ok(ResidentEtsOrderedSlotCursor { traversal, rank, emitted: false })
+        Ok(ResidentEtsOrderedSlotCursor {
+            traversal,
+            rank,
+            emitted: false,
+        })
     }
 
     fn invalidate_traversal(&self) {
@@ -1939,12 +1972,15 @@ fn rebuild_path(mut path: Vec<ResidentEtsOrderedFrame>, mut child: Link) -> Link
 
 // Select the existing rotation before allocating its parent. The owned parent
 // parts move into their final node; every retained node still uses new's checks.
-fn balance(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+fn balance(
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+) -> Arc<ResidentEtsOrderedNode> {
     let skew = i32::from(height(&left)) - i32::from(height(&right));
     if skew > 1 {
-        let child = left
-            .as_ref()
-            .expect("left-heavy AVL node has a left child");
+        let child = left.as_ref().expect("left-heavy AVL node has a left child");
         if height(&child.left) < height(&child.right) {
             return rotate_left_right(key, objects, left, right);
         }
@@ -1962,14 +1998,14 @@ fn balance(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -
     ResidentEtsOrderedNode::new(key, objects, left, right)
 }
 
-fn rotate_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+fn rotate_right(
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+) -> Arc<ResidentEtsOrderedNode> {
     let left = left.as_ref().expect("right rotation has a left child");
-    let right = ResidentEtsOrderedNode::new(
-        key,
-        objects,
-        left.right.clone(),
-        right,
-    );
+    let right = ResidentEtsOrderedNode::new(key, objects, left.right.clone(), right);
     ResidentEtsOrderedNode::new(
         left.key.clone(),
         Arc::clone(&left.objects),
@@ -1978,16 +2014,14 @@ fn rotate_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Li
     )
 }
 
-fn rotate_left(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
-    let right = right
-        .as_ref()
-        .expect("left rotation has a right child");
-    let left = ResidentEtsOrderedNode::new(
-        key,
-        objects,
-        left,
-        right.left.clone(),
-    );
+fn rotate_left(
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+) -> Arc<ResidentEtsOrderedNode> {
+    let right = right.as_ref().expect("left rotation has a right child");
+    let left = ResidentEtsOrderedNode::new(key, objects, left, right.left.clone());
     ResidentEtsOrderedNode::new(
         right.key.clone(),
         Arc::clone(&right.objects),
@@ -1996,10 +2030,13 @@ fn rotate_left(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Lin
     )
 }
 
-fn rotate_left_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
-    let left = left
-        .as_ref()
-        .expect("double rotation has a left child");
+fn rotate_left_right(
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+) -> Arc<ResidentEtsOrderedNode> {
+    let left = left.as_ref().expect("double rotation has a left child");
     let pivot = left
         .right
         .as_ref()
@@ -2010,12 +2047,7 @@ fn rotate_left_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, righ
         left.left.clone(),
         pivot.left.clone(),
     );
-    let new_right = ResidentEtsOrderedNode::new(
-        key,
-        objects,
-        pivot.right.clone(),
-        right,
-    );
+    let new_right = ResidentEtsOrderedNode::new(key, objects, pivot.right.clone(), right);
     ResidentEtsOrderedNode::new(
         pivot.key.clone(),
         Arc::clone(&pivot.objects),
@@ -2024,20 +2056,18 @@ fn rotate_left_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, righ
     )
 }
 
-fn rotate_right_left(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
-    let right = right
-        .as_ref()
-        .expect("double rotation has a right child");
+fn rotate_right_left(
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+) -> Arc<ResidentEtsOrderedNode> {
+    let right = right.as_ref().expect("double rotation has a right child");
     let pivot = right
         .left
         .as_ref()
         .expect("right-left rotation has a pivot");
-    let new_left = ResidentEtsOrderedNode::new(
-        key,
-        objects,
-        left,
-        pivot.left.clone(),
-    );
+    let new_left = ResidentEtsOrderedNode::new(key, objects, left, pivot.left.clone());
     let new_right = ResidentEtsOrderedNode::new(
         right.key.clone(),
         Arc::clone(&right.objects),
@@ -2111,12 +2141,25 @@ mod tests {
     fn small_shape(root: &Link) -> Vec<(i64, Option<i64>, Option<i64>, u16, usize)> {
         fn visit(root: &Link, out: &mut Vec<(i64, Option<i64>, Option<i64>, u16, usize)>) {
             if let Some(node) = root {
-                let key = |child: &Link| child.as_ref().map(|node| node.key.as_portable_small().unwrap());
-                out.push((node.key.as_portable_small().unwrap(), key(&node.left), key(&node.right), node.height, node.key_count));
-                visit(&node.left, out); visit(&node.right, out);
+                let key = |child: &Link| {
+                    child
+                        .as_ref()
+                        .map(|node| node.key.as_portable_small().unwrap())
+                };
+                out.push((
+                    node.key.as_portable_small().unwrap(),
+                    key(&node.left),
+                    key(&node.right),
+                    node.height,
+                    node.key_count,
+                ));
+                visit(&node.left, out);
+                visit(&node.right, out);
             }
         }
-        let mut result = Vec::new(); visit(root, &mut result); result
+        let mut result = Vec::new();
+        visit(root, &mut result);
+        result
     }
 
     fn checked_small_tree(root: &Link) -> Vec<i64> {
@@ -2124,7 +2167,9 @@ mod tests {
             let Some(node) = root else { return (0, 0) };
             let (left_height, left_count) = visit(&node.left, keys);
             let key = node.key.as_portable_small().unwrap();
-            if let Some(previous) = keys.last() { assert!(*previous < key); }
+            if let Some(previous) = keys.last() {
+                assert!(*previous < key);
+            }
             keys.push(key);
             assert_eq!(node.objects.len(), 1);
             assert_eq!(node.objects[0].as_portable_small(), Some(key * 10));
@@ -2134,32 +2179,51 @@ mod tests {
             assert_eq!(node.key_count, left_count + right_count + 1);
             (node.height, node.key_count)
         }
-        let mut keys = Vec::new(); visit(root, &mut keys); keys
+        let mut keys = Vec::new();
+        visit(root, &mut keys);
+        keys
     }
 
-    fn small_put(version: &ResidentEtsOrderedStoreVersion, key: i64) -> ResidentEtsOrderedStoreVersion {
+    fn small_put(
+        version: &ResidentEtsOrderedStoreVersion,
+        key: i64,
+    ) -> ResidentEtsOrderedStoreVersion {
         let mut step = version.query();
         loop {
             step = match step {
                 ResidentEtsOrderedQueryStep::Next(route) => {
                     let current = route.candidate().unwrap().key.as_portable_small().unwrap();
-                    route.advance(key.cmp(&current)).unwrap_or_else(|_| panic!("small unit route advances"))
-                },
-                ResidentEtsOrderedQueryStep::Missing(route) => return route.prepare_insert(small(key), vec![small(key * 10)]).unwrap_or_else(|_| panic!("small insertion prepares")).version,
+                    route
+                        .advance(key.cmp(&current))
+                        .unwrap_or_else(|_| panic!("small unit route advances"))
+                }
+                ResidentEtsOrderedQueryStep::Missing(route) => {
+                    return route
+                        .prepare_insert(small(key), vec![small(key * 10)])
+                        .unwrap_or_else(|_| panic!("small insertion prepares"))
+                        .version;
+                }
                 ResidentEtsOrderedQueryStep::Selected(_) => panic!("test keys are distinct"),
             };
         }
     }
 
-    fn small_remove(version: &ResidentEtsOrderedStoreVersion, key: i64) -> ResidentEtsOrderedStoreVersion {
+    fn small_remove(
+        version: &ResidentEtsOrderedStoreVersion,
+        key: i64,
+    ) -> ResidentEtsOrderedStoreVersion {
         let mut step = version.query();
         loop {
             step = match step {
                 ResidentEtsOrderedQueryStep::Next(route) => {
                     let current = route.candidate().unwrap().key.as_portable_small().unwrap();
-                    route.advance(key.cmp(&current)).unwrap_or_else(|_| panic!("small removal route advances"))
-                },
-                ResidentEtsOrderedQueryStep::Selected(route) => return route.prepare_remove().version,
+                    route
+                        .advance(key.cmp(&current))
+                        .unwrap_or_else(|_| panic!("small removal route advances"))
+                }
+                ResidentEtsOrderedQueryStep::Selected(route) => {
+                    return route.prepare_remove().version;
+                }
                 ResidentEtsOrderedQueryStep::Missing(_) => panic!("test key exists"),
             };
         }
@@ -2184,8 +2248,18 @@ mod tests {
                 version = small_put(&version, key);
                 assert_eq!(checked_small_tree(&version.root).len(), version.key_count());
             }
-            assert_eq!(small_shape(&version.root), vec![(2, Some(1), Some(3), 2, 3), (1, None, None, 1, 1), (3, None, None, 1, 1)]);
-            for (old, shape) in retained { assert_eq!(small_shape(&old.root), shape); checked_small_tree(&old.root); }
+            assert_eq!(
+                small_shape(&version.root),
+                vec![
+                    (2, Some(1), Some(3), 2, 3),
+                    (1, None, None, 1, 1),
+                    (3, None, None, 1, 1)
+                ]
+            );
+            for (old, shape) in retained {
+                assert_eq!(small_shape(&old.root), shape);
+                checked_small_tree(&old.root);
+            }
         }
     }
 
@@ -2196,14 +2270,29 @@ mod tests {
             ([2, 1, 4, 3, 5], 1, 4, [3, 5]),
         ] {
             let mut version = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
-            for key in keys { version = small_put(&version, key); }
+            for key in keys {
+                version = small_put(&version, key);
+            }
             let shape = small_shape(&version.root);
             let removed = small_remove(&version, deleted);
-            assert_eq!(removed.root.as_ref().unwrap().key.as_portable_small(), Some(expected_root));
-            let expected = keys.into_iter().filter(|key| *key != deleted).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            assert_eq!(
+                removed.root.as_ref().unwrap().key.as_portable_small(),
+                Some(expected_root)
+            );
+            let expected = keys
+                .into_iter()
+                .filter(|key| *key != deleted)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
             assert_eq!(checked_small_tree(&removed.root), expected);
             assert_eq!(removed.object_count(), 4);
-            for key in shared { assert!(Arc::ptr_eq(small_find(&version.root, key), small_find(&removed.root, key))); }
+            for key in shared {
+                assert!(Arc::ptr_eq(
+                    small_find(&version.root, key),
+                    small_find(&removed.root, key)
+                ));
+            }
             assert_eq!(small_shape(&version.root), shape);
             assert_eq!(checked_small_tree(&version.root).len(), 5);
         }
@@ -2213,28 +2302,87 @@ mod tests {
     fn deep_predecessor_removal_balances_path_without_changing_old_topology() {
         for double in [false, true] {
             let leaf = |key| Some(small_node(key, None, None));
-            let left_untouched = small_node(4, Some(small_node(2, leaf(1), leaf(3))), Some(small_node(6, leaf(5), leaf(7))));
-            let right_untouched = small_node(20, Some(small_node(18, leaf(17), leaf(19))), Some(small_node(22, leaf(21), leaf(23))));
+            let left_untouched = small_node(
+                4,
+                Some(small_node(2, leaf(1), leaf(3))),
+                Some(small_node(6, leaf(5), leaf(7))),
+            );
+            let right_untouched = small_node(
+                20,
+                Some(small_node(18, leaf(17), leaf(19))),
+                Some(small_node(22, leaf(21), leaf(23))),
+            );
             // Removing maximum14 makes node12 left-heavy. Its child is either
             // tied (single rotation) or right-heavy (left-right rotation).
-            let inner = if double { small_node(9, None, leaf(10)) } else { small_node(10, leaf(9), leaf(11)) };
-            let left = small_node(8, Some(Arc::clone(&left_untouched)), Some(small_node(12, Some(inner), leaf(14))));
-            let root = small_node(16, Some(Arc::clone(&left)), Some(Arc::clone(&right_untouched)));
+            let inner = if double {
+                small_node(9, None, leaf(10))
+            } else {
+                small_node(10, leaf(9), leaf(11))
+            };
+            let left = small_node(
+                8,
+                Some(Arc::clone(&left_untouched)),
+                Some(small_node(12, Some(inner), leaf(14))),
+            );
+            let root = small_node(
+                16,
+                Some(Arc::clone(&left)),
+                Some(Arc::clone(&right_untouched)),
+            );
             let count = root.key_count;
-            let version = ResidentEtsOrderedStoreVersion { vm: VmIdentityDomain::new(), root: Some(root), key_count: count, object_count: count };
+            let version = ResidentEtsOrderedStoreVersion {
+                vm: VmIdentityDomain::new(),
+                root: Some(root),
+                key_count: count,
+                object_count: count,
+            };
             let before = small_shape(&version.root);
             let old_keys = checked_small_tree(&version.root);
             let (without_max, maximum) = remove_max(Arc::clone(&left));
-            assert!(Arc::ptr_eq(&maximum, small_find(&Some(Arc::clone(&left)), 14)));
-            assert_eq!(small_find(&without_max, 8).right.as_ref().unwrap().key.as_portable_small(), Some(10));
-            assert_eq!(checked_small_tree(&without_max), old_keys.iter().copied().filter(|key| *key < 16 && *key != 14).collect::<Vec<_>>());
+            assert!(Arc::ptr_eq(
+                &maximum,
+                small_find(&Some(Arc::clone(&left)), 14)
+            ));
+            assert_eq!(
+                small_find(&without_max, 8)
+                    .right
+                    .as_ref()
+                    .unwrap()
+                    .key
+                    .as_portable_small(),
+                Some(10)
+            );
+            assert_eq!(
+                checked_small_tree(&without_max),
+                old_keys
+                    .iter()
+                    .copied()
+                    .filter(|key| *key < 16 && *key != 14)
+                    .collect::<Vec<_>>()
+            );
             let removed = small_remove(&version, 16);
-            assert_eq!(removed.root.as_ref().unwrap().key.as_portable_small(), Some(14), "left maximum remains physical replacement");
-            assert_eq!(checked_small_tree(&removed.root), old_keys.into_iter().filter(|key| *key != 16).collect::<Vec<_>>());
+            assert_eq!(
+                removed.root.as_ref().unwrap().key.as_portable_small(),
+                Some(14),
+                "left maximum remains physical replacement"
+            );
+            assert_eq!(
+                checked_small_tree(&removed.root),
+                old_keys
+                    .into_iter()
+                    .filter(|key| *key != 16)
+                    .collect::<Vec<_>>()
+            );
             assert!(Arc::ptr_eq(small_find(&removed.root, 4), &left_untouched));
             assert!(Arc::ptr_eq(small_find(&removed.root, 20), &right_untouched));
-            assert!(Arc::ptr_eq(&removed.root.as_ref().unwrap().objects, &maximum.objects));
-            assert_eq!((removed.key_count(), removed.object_count()), (count - 1, count - 1));
+            assert!(Arc::ptr_eq(
+                &removed.root.as_ref().unwrap().objects,
+                &maximum.objects
+            ));
+            assert_eq!(
+                (removed.key_count(), removed.object_count()),
+                (count - 1, count - 1)
+            );
             assert_eq!(small_shape(&version.root), before);
             checked_small_tree(&version.root);
         }
@@ -2320,7 +2468,9 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let table = ResidentEtsOrderedTable::new(TableId(73), domain.clone());
         let mut version = ResidentEtsOrderedStoreVersion::new(domain);
-        for key in 1..=7 { version = small_put(&version, key); }
+        for key in 1..=7 {
+            version = small_put(&version, key);
+        }
         table.publication.write().unwrap().version = version;
         table
     }
@@ -2335,21 +2485,44 @@ mod tests {
         drop(first);
         let (pointer, keys) = {
             let current = table.publication.read().unwrap();
-            let ResidentEtsOrderedTraversalSeat::Available(nodes) = &current.traversal else { panic!("original path returned") };
+            let ResidentEtsOrderedTraversalSeat::Available(nodes) = &current.traversal else {
+                panic!("original path returned")
+            };
             assert!(nodes.capacity() >= usize::from(height(&snapshot.version.root)));
-            (nodes.as_ptr(), nodes.iter().map(|node| node.key.as_portable_small().unwrap()).collect::<Vec<_>>())
+            (
+                nodes.as_ptr(),
+                nodes
+                    .iter()
+                    .map(|node| node.key.as_portable_small().unwrap())
+                    .collect::<Vec<_>>(),
+            )
         };
         let warm = snapshot.traversal(true).unwrap();
         assert!(warm.seat.is_some());
         assert_eq!(warm.nodes.as_ptr(), pointer);
-        assert_eq!(warm.nodes.iter().map(|node| node.key.as_portable_small().unwrap()).collect::<Vec<_>>(), keys);
-        assert!(Arc::ptr_eq(warm.root.as_ref().unwrap(), snapshot.version.root.as_ref().unwrap()));
+        assert_eq!(
+            warm.nodes
+                .iter()
+                .map(|node| node.key.as_portable_small().unwrap())
+                .collect::<Vec<_>>(),
+            keys
+        );
+        assert!(Arc::ptr_eq(
+            warm.root.as_ref().unwrap(),
+            snapshot.version.root.as_ref().unwrap()
+        ));
         let independent = snapshot.traversal(true).unwrap();
         assert!(independent.seat.is_none());
         assert_ne!(independent.nodes.as_ptr(), pointer);
-        assert!(Arc::ptr_eq(independent.root.as_ref().unwrap(), warm.root.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            independent.root.as_ref().unwrap(),
+            warm.root.as_ref().unwrap()
+        ));
         drop(independent);
-        assert!(matches!(table.publication.read().unwrap().traversal, ResidentEtsOrderedTraversalSeat::Borrowed));
+        assert!(matches!(
+            table.publication.read().unwrap().traversal,
+            ResidentEtsOrderedTraversalSeat::Borrowed
+        ));
         drop(warm);
         let cleared = snapshot.traversal(false).unwrap();
         assert!(cleared.nodes.is_empty());
@@ -2366,7 +2539,8 @@ mod tests {
         small.push(Arc::clone(snapshot.version.root.as_ref().unwrap()));
         let pointer = small.as_ptr();
         assert!(small.capacity() < usize::from(height(&snapshot.version.root)));
-        table.publication.write().unwrap().traversal = ResidentEtsOrderedTraversalSeat::Available(small);
+        table.publication.write().unwrap().traversal =
+            ResidentEtsOrderedTraversalSeat::Available(small);
         let traversal = snapshot.traversal(false).unwrap();
         assert!(traversal.seat.is_some());
         assert!(traversal.nodes.is_empty());
@@ -2427,20 +2601,35 @@ mod tests {
     #[test]
     fn ordered_routes_refuse_empty_object_arrays_without_changing_source() {
         let source = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
-        let ResidentEtsOrderedQueryStep::Missing(route) = source.query() else { panic!("empty source") };
-        let Err(failure) = route.prepare_insert(small(1), Vec::new()) else { panic!("empty insertion refuses") };
+        let ResidentEtsOrderedQueryStep::Missing(route) = source.query() else {
+            panic!("empty source")
+        };
+        let Err(failure) = route.prepare_insert(small(1), Vec::new()) else {
+            panic!("empty insertion refuses")
+        };
         assert_eq!(failure.rejection, ResidentEtsOrderedRejection::Invariant);
         assert!(failure.objects.is_empty());
         assert_eq!(source.key_count(), 0);
         let one = insert(&source, &[], 1, 10);
-        let ResidentEtsOrderedQueryStep::Next(route) = one.query() else { panic!("one live node") };
-        let selected = route.advance(Ordering::Equal).unwrap_or_else(|_| panic!("one selected node"));
-        let ResidentEtsOrderedQueryStep::Selected(route) = selected else { panic!("exact row") };
-        let Err(failure) = route.prepare_replace(small(1), Vec::new()) else { panic!("empty replacement refuses") };
+        let ResidentEtsOrderedQueryStep::Next(route) = one.query() else {
+            panic!("one live node")
+        };
+        let selected = route
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("one selected node"));
+        let ResidentEtsOrderedQueryStep::Selected(route) = selected else {
+            panic!("exact row")
+        };
+        let Err(failure) = route.prepare_replace(small(1), Vec::new()) else {
+            panic!("empty replacement refuses")
+        };
         assert_eq!(failure.rejection, ResidentEtsOrderedRejection::Invariant);
         assert!(failure.objects.is_empty());
         assert_eq!((one.key_count(), one.object_count()), (1, 1));
-        assert_eq!(one.root.as_ref().unwrap().objects[0].as_portable_small(), Some(10));
+        assert_eq!(
+            one.root.as_ref().unwrap().objects[0].as_portable_small(),
+            Some(10)
+        );
     }
 
     #[cfg(feature = "ordered-slot-rank")]
@@ -2449,7 +2638,10 @@ mod tests {
         assert!(budget > 0);
         let mut charged = 0;
         for _ in 0..16 {
-            match cursor.advance(budget).unwrap_or_else(|_| panic!("valid rank advances")) {
+            match cursor
+                .advance(budget)
+                .unwrap_or_else(|_| panic!("valid rank advances"))
+            {
                 Step::Pending { work } => {
                     assert_eq!(work, budget);
                     charged += work;
@@ -2473,15 +2665,25 @@ mod tests {
             let source = table.snapshot();
             for rank in 0..7 {
                 let mut cursor = source.begin_slot_rank(rank).unwrap();
-                assert!(Arc::ptr_eq(cursor.traversal.root.as_ref().unwrap(), source.version.root.as_ref().unwrap()));
+                assert!(Arc::ptr_eq(
+                    cursor.traversal.root.as_ref().unwrap(),
+                    source.version.root.as_ref().unwrap()
+                ));
                 assert!(matches!(cursor.advance(0), Ok(Step::Pending { work: 0 })));
                 assert_eq!(cursor.traversal.nodes.len(), 1);
                 let independent = source.traversal(true).unwrap();
-                assert!(independent.seat.is_none(), "concurrent borrower gets no static seat");
+                assert!(
+                    independent.seat.is_none(),
+                    "concurrent borrower gets no static seat"
+                );
                 drop(independent);
                 let (object, work) = finish_rank(&mut cursor, budget);
                 assert_eq!(object.as_portable_small(), Some((rank as i64 + 1) * 10));
-                assert_eq!(work, cursor.traversal.nodes.len(), "one charge for each inspected physical node");
+                assert_eq!(
+                    work,
+                    cursor.traversal.nodes.len(),
+                    "one charge for each inspected physical node"
+                );
                 assert!(matches!(cursor.advance(0), Ok(Step::End { work: 0 })));
                 assert!(matches!(cursor.advance(64), Ok(Step::End { work: 0 })));
             }
@@ -2494,18 +2696,44 @@ mod tests {
         let table = rank_fixture();
         let source = table.snapshot();
         let mut cursor = source.begin_slot_rank(0).unwrap();
-        assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
-        assert_eq!(cursor.traversal.nodes.last().unwrap().key.as_portable_small(), Some(2));
+        assert!(matches!(
+            cursor.advance(1),
+            Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })
+        ));
+        assert_eq!(
+            cursor
+                .traversal
+                .nodes
+                .last()
+                .unwrap()
+                .key
+                .as_portable_small(),
+            Some(2)
+        );
         drop(cursor);
         let query = source.read_query().unwrap();
-        let ResidentEtsOrderedTableQueryStep::Next { route, .. } = &query else { panic!("cached read candidate") };
+        let ResidentEtsOrderedTableQueryStep::Next { route, .. } = &query else {
+            panic!("cached read candidate")
+        };
         assert_eq!(route.candidate().unwrap().key.as_portable_small(), Some(2));
-        let selected = query.advance(Ordering::Equal).unwrap_or_else(|_| panic!("exact cached row"));
-        assert_eq!(selected.objects().unwrap().next().unwrap().as_portable_small(), Some(20));
+        let selected = query
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("exact cached row"));
+        assert_eq!(
+            selected
+                .objects()
+                .unwrap()
+                .next()
+                .unwrap()
+                .as_portable_small(),
+            Some(20)
+        );
         drop(selected);
         let mut neighbor = source.neighbor(false).unwrap();
         for _ in 0..16 {
-            if neighbor.ready() { break; }
+            if neighbor.ready() {
+                break;
+            }
             let candidate = neighbor.candidate().unwrap().as_portable_small().unwrap();
             neighbor.advance(2i64.cmp(&candidate));
         }
@@ -2521,22 +2749,42 @@ mod tests {
             let source = table.snapshot();
             let mut cursor = source.begin_slot_rank(1).unwrap();
             if initial_steps != 0 {
-                assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
+                assert!(matches!(
+                    cursor.advance(1),
+                    Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })
+                ));
             }
-            let step = table.snapshot().query().advance(Ordering::Less)
+            let step = table
+                .snapshot()
+                .query()
+                .advance(Ordering::Less)
                 .unwrap_or_else(|_| panic!("left row query"));
-            let step = step.advance(Ordering::Equal).unwrap_or_else(|_| panic!("left row selected"));
-            let mut mutation = step.prepare_put(small(2), vec![small(21)])
+            let step = step
+                .advance(Ordering::Equal)
+                .unwrap_or_else(|_| panic!("left row selected"));
+            let mut mutation = step
+                .prepare_put(small(2), vec![small(21)])
                 .unwrap_or_else(|_| panic!("same-sized update prepares"));
             mutation.qualify_update_without_resize();
-            let (_, retired) = table.commit_retaining_version(mutation)
+            let (_, retired) = table
+                .commit_retaining_version(mutation)
                 .unwrap_or_else(|_| panic!("preserving update publishes"));
             let (object, _) = finish_rank(&mut cursor, 1);
-            assert_eq!(object.as_portable_small(), Some(20), "accepted cursor keeps original row");
+            assert_eq!(
+                object.as_portable_small(),
+                Some(20),
+                "accepted cursor keeps original row"
+            );
             drop(cursor);
             let current = table.snapshot().traversal(true).unwrap();
-            assert_eq!(current.nodes.last().unwrap().objects[0].as_portable_small(), Some(21));
-            assert!(Arc::ptr_eq(current.nodes.first().unwrap(), current.root.as_ref().unwrap()));
+            assert_eq!(
+                current.nodes.last().unwrap().objects[0].as_portable_small(),
+                Some(21)
+            );
+            assert!(Arc::ptr_eq(
+                current.nodes.first().unwrap(),
+                current.root.as_ref().unwrap()
+            ));
             drop(current);
             drop(retired);
         }
@@ -2549,19 +2797,28 @@ mod tests {
             let table = rank_fixture();
             let source = table.snapshot();
             let mut cursor = source.begin_slot_rank(6).unwrap();
-            assert!(matches!(cursor.advance(1), Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })));
+            assert!(matches!(
+                cursor.advance(1),
+                Ok(dreamvm_term::ResidentEtsHashSlotStep::Pending { work: 1 })
+            ));
             if clear {
-                let mut empty = Some(ResidentEtsOrderedStoreVersion::new(source.version.vm.clone()));
+                let mut empty = Some(ResidentEtsOrderedStoreVersion::new(
+                    source.version.vm.clone(),
+                ));
                 let retired = table.commit_clear(&source, &mut empty).unwrap();
                 let (object, _) = finish_rank(&mut cursor, 1);
                 assert_eq!(object.as_portable_small(), Some(70));
                 drop(cursor);
                 drop(retired);
             } else {
-                let selected = table.snapshot().mutation_query().advance(Ordering::Equal)
+                let selected = table
+                    .snapshot()
+                    .mutation_query()
+                    .advance(Ordering::Equal)
                     .unwrap_or_else(|_| panic!("old root selected"));
                 let mutation = selected.prepare_remove().unwrap();
-                let (_, retired) = table.commit_retaining_version(mutation)
+                let (_, retired) = table
+                    .commit_retaining_version(mutation)
                     .unwrap_or_else(|_| panic!("root deletion publishes"));
                 let (object, _) = finish_rank(&mut cursor, 1);
                 assert_eq!(object.as_portable_small(), Some(70));
@@ -2569,7 +2826,10 @@ mod tests {
                 drop(retired);
             }
             let current = table.snapshot().traversal(true).unwrap();
-            assert!(current.nodes.is_empty(), "invalidated borrower cannot republish old coordinates");
+            assert!(
+                current.nodes.is_empty(),
+                "invalidated borrower cannot republish old coordinates"
+            );
             drop(current);
             let mut stale = source.begin_slot_rank(0).unwrap();
             assert!(stale.traversal.seat.is_none());

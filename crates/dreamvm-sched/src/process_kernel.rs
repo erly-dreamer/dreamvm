@@ -5038,14 +5038,16 @@ fn selected_process_info_fields(
 ) -> dreamvm_process::SelectedProcessInfoFields {
     let mut fields = dreamvm_process::SelectedProcessInfoFields::default();
     for key in &parsed.keys {
-        let dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) = key else { continue };
+        let dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) = key else {
+            continue;
+        };
         match name.as_str() {
             "links" => fields.links = true,
             "monitors" => fields.monitors = true,
             "monitored_by" => fields.monitored_by = true,
             "suspending" => fields.suspending = true,
             "last_calls" => fields.last_calls = true,
-            _ => {},
+            _ => {}
         }
     }
     fields
@@ -18260,10 +18262,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut destination,
                 )
             } else if subtract_root_tests::targets_subtract(&destination) {
-                subtract_root_tests::resume_observing_roots(
-                    continuation.as_mut(),
-                    &mut destination,
-                )
+                subtract_root_tests::resume_observing_roots(continuation.as_mut(), &mut destination)
             } else {
                 let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
                 let step = continuation.resume(&mut context);
@@ -36615,7 +36614,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     let before = task.interp.fcalls;
                     let result = task.interp.advance_ets_lookup(&request);
-                    ets_slot_rank_tests::observe(&task.interp.pid, before, task.interp.fcalls, &result);
+                    ets_slot_rank_tests::observe(
+                        &task.interp.pid,
+                        before,
+                        task.interp.fcalls,
+                        &result,
+                    );
                     result
                 }
                 #[cfg(not(all(test, feature = "beam")))]
@@ -38274,7 +38278,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .selected_process_info_snapshot_at(heap_scope.observation(), &observed_status);
         #[cfg(feature = "process-info-selected-fields")]
         let mut process_snapshot = self.process().selected_process_info_snapshot_fields_at(
-            heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+            heap_scope.observation(),
+            &observed_status,
+            selected_process_info_fields(&parsed),
         );
         // OTP adds the running slice to the stored tally for process_info.
         // The scheduler still folds that same receipt once at slot completion.
@@ -59298,7 +59304,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         source: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
-        let result = self.task
+        let result = self
+            .task
             .interp
             .pop_resident_yielding_list_root(self.heap_scope, source);
         #[cfg(all(test, feature = "beam"))]
@@ -112157,8 +112164,12 @@ pub(crate) mod classic_accept_poll_perf;
 #[path = "process_kernel_inbound_name_perf.rs"]
 pub(crate) mod inbound_name_perf;
 
-#[cfg(all(feature = "ets-fixation-exit-bench", target_os = "linux", not(loom),
-    not(any(test, feature = "test-observability"))))]
+#[cfg(all(
+    feature = "ets-fixation-exit-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
 #[path = "process_kernel_ets_fixation_exit_perf.rs"]
 pub(crate) mod ets_fixation_exit_perf;
 

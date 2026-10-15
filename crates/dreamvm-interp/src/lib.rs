@@ -18024,7 +18024,11 @@ impl ErlDebuggerBreakpointVerdict {
                     builder.tuple(&[badkey, module])?
                 }
                 Self::LineRejected { unsupported, line } => {
-                    let reason = if *unsupported { "unsupported" } else { "badkey" };
+                    let reason = if *unsupported {
+                        "unsupported"
+                    } else {
+                        "badkey"
+                    };
                     let reason = builder.atom(
                         erly_symbols::Atom::from_utf8(reason.as_bytes())
                             .expect("the debugger rejection is a valid atom"),
@@ -24443,7 +24447,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let mut objects = Vec::new();
                     if objects.try_reserve_exact(1).is_err() {
                         *route_slot = Some(ResidentEtsInsertRoute::HashSelected {
-                            table, selected, objects: None,
+                            table,
+                            selected,
+                            objects: None,
                         });
                         return Err(ResidentEtsFailure::Allocation);
                     }
@@ -24474,7 +24480,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let mut objects = Vec::new();
                 if objects.try_reserve_exact(1).is_err() {
                     *route_slot = Some(ResidentEtsInsertRoute::HashMissing {
-                        table, route: hash_route, collision_insertion,
+                        table,
+                        route: hash_route,
+                        collision_insertion,
                     });
                     return Err(ResidentEtsFailure::Allocation);
                 }
@@ -24494,7 +24502,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         });
                     }
                 }
-            },
+            }
             ResidentEtsInsertRoute::Ordered { table, step } => {
                 let mut objects = Vec::new();
                 if objects.try_reserve_exact(1).is_err() {
@@ -30975,7 +30983,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut push_coordinate = |operand: &Operand| {
             let coordinate = match operand {
                 Operand::Register(register) => {
-                    let index = registers.iter().position(|candidate| candidate == register)
+                    let index = registers
+                        .iter()
+                        .position(|candidate| candidate == register)
                         .unwrap_or_else(|| {
                             let index = registers.len();
                             registers.push(*register);
@@ -30984,8 +30994,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Coordinate::Register(index)
                 }
                 Operand::Literal(value) => {
-                    let index = activated.iter()
-                        .position(|candidate: &ResidentActivatedOperandCoordinate| candidate.value == **value)
+                    let index = activated
+                        .iter()
+                        .position(|candidate: &ResidentActivatedOperandCoordinate| {
+                            candidate.value == **value
+                        })
                         .unwrap_or_else(|| {
                             let index = activated.len();
                             activated.push(ResidentActivatedOperandCoordinate {
@@ -45546,10 +45559,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    (
-                        ResidentBuildArgumentSelection::Prefix(3),
-                        plan,
-                    )
+                    (ResidentBuildArgumentSelection::Prefix(3), plan)
                 }
                 ResidentBifTarget::MakeFun3 => {
                     let answer = holder
@@ -80098,8 +80108,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| process_hint.map(|index| index as usize)
-                .or_else(|| ctx.process_bif_table.lookup(module_name, function_name, 0)))
+            .and_then(|ctx| {
+                process_hint
+                    .map(|index| index as usize)
+                    .or_else(|| ctx.process_bif_table.lookup(module_name, function_name, 0))
+            })
             .and_then(|idx| {
                 self.proc_ctx
                     .as_deref()
@@ -88174,18 +88187,36 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn binary_match_admission_preserves_spilled_alias_roots_and_refusal_precedence() {
-        let destinations = [Register::X(0), Register::X(1), Register::X(2), Register::X(1), Register::X(0)];
+        let destinations = [
+            Register::X(0),
+            Register::X(1),
+            Register::X(2),
+            Register::X(1),
+            Register::X(0),
+        ];
         let module = minimal_module(vec![Instruction::BsMatch {
             fail: Label::NO_FAIL,
             ctx: Operand::Register(Register::X(0)),
-            commands: destinations[1..].iter().map(|dst| BsMatchCommand::GetTail {
-                live: 3, unit: 1, dst: *dst,
-            }).collect(),
+            commands: destinations[1..]
+                .iter()
+                .map(|dst| BsMatchCommand::GetTail {
+                    live: 3,
+                    unit: 1,
+                    dst: *dst,
+                })
+                .collect(),
         }]);
         let owner = ExecutionModuleOwner::activated(module);
-        let operation = || ResidentBinaryMatchOperation::Match { instruction_ip: 0, opcode_debit: Some(3) };
+        let operation = || ResidentBinaryMatchOperation::Match {
+            instruction_ip: 0,
+            opcode_debit: Some(3),
+        };
         let proof = dreamvm_term::execution_word_proof();
-        let words = [proof.small(10).unwrap(), proof.small(11).unwrap(), proof.small(12).unwrap()];
+        let words = [
+            proof.small(10).unwrap(),
+            proof.small(11).unwrap(),
+            proof.small(12).unwrap(),
+        ];
         let mut process = make_process();
         process.x_regs = words.to_vec();
         let original_ip = process.ip;
@@ -88195,22 +88226,42 @@ mod tests {
         spilled.extend(destinations);
         assert!(spilled.spilled());
         assert_eq!(spilled.capacity(), spilled.len());
-        assert!(matches!(process.prepare_resident_binary_match(
-            &[Operand::Register(Register::X(0))], spilled, Label::NO_FAIL,
-            owner.dispatch_borrow(), operation(),
-        ), Err(InterpError::StatelessBifDispatchRequested { .. })));
+        assert!(matches!(
+            process.prepare_resident_binary_match(
+                &[Operand::Register(Register::X(0))],
+                spilled,
+                Label::NO_FAIL,
+                owner.dispatch_borrow(),
+                operation(),
+            ),
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ));
         let holder = process.resident_stateless_bif.as_ref().unwrap();
         let answer = holder.binary_match.as_ref().unwrap();
         assert_eq!(answer.input_count, 1);
         assert_eq!(answer.destinations.as_slice(), destinations.as_slice());
-        assert_eq!(holder.arguments.as_ref(), &[words[0], words[0], words[1], words[2], words[1], words[0]]);
-        assert!(matches!(answer.operation, ResidentBinaryMatchOperation::Match { instruction_ip: 0, opcode_debit: Some(3) }));
+        assert_eq!(
+            holder.arguments.as_ref(),
+            &[words[0], words[0], words[1], words[2], words[1], words[0]]
+        );
+        assert!(matches!(
+            answer.operation,
+            ResidentBinaryMatchOperation::Match {
+                instruction_ip: 0,
+                opcode_debit: Some(3)
+            }
+        ));
         assert_eq!(process.x_regs.as_slice(), words.as_slice());
         assert_eq!((process.ip, process.fcalls), (original_ip, original_debit));
 
         for nonexact_spill in [false, true] {
             let mut process = make_process();
-            let original = (process.ip, process.fcalls, process.next_resident_stateless_bif_generation, process.x_regs.clone());
+            let original = (
+                process.ip,
+                process.fcalls,
+                process.next_resident_stateless_bif_generation,
+                process.x_regs.clone(),
+            );
             let destinations = if nonexact_spill {
                 let mut backing = Vec::with_capacity(8);
                 backing.extend([Register::Y(0); 5]);
@@ -88223,16 +88274,37 @@ mod tests {
             let result = process.prepare_resident_binary_match(
                 // Y1 is absent too. Destination refusal must win before any
                 // input snapshot; nonexact spill must win before either.
-                &[Operand::Register(Register::Y(1))], destinations, Label::NO_FAIL,
-                owner.dispatch_borrow(), operation(),
+                &[Operand::Register(Register::Y(1))],
+                destinations,
+                Label::NO_FAIL,
+                owner.dispatch_borrow(),
+                operation(),
             );
             if nonexact_spill {
-                assert!(matches!(result, Err(InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::HolderAllocation))));
+                assert!(matches!(
+                    result,
+                    Err(InterpError::StatelessBifDispatchFailed(
+                        ResidentStatelessBifFailure::HolderAllocation
+                    ))
+                ));
             } else {
-                assert!(matches!(result, Err(InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::DestinationReservation))));
+                assert!(matches!(
+                    result,
+                    Err(InterpError::StatelessBifDispatchFailed(
+                        ResidentStatelessBifFailure::DestinationReservation
+                    ))
+                ));
             }
             assert!(process.resident_stateless_bif.is_none());
-            assert_eq!((process.ip, process.fcalls, process.next_resident_stateless_bif_generation, process.x_regs.clone()), original);
+            assert_eq!(
+                (
+                    process.ip,
+                    process.fcalls,
+                    process.next_resident_stateless_bif_generation,
+                    process.x_regs.clone()
+                ),
+                original
+            );
             assert_eq!(process.y_top, 0);
         }
     }
@@ -89790,12 +89862,26 @@ mod tests {
         let bifs = BifTable::new();
         let bif = bifs.lookup("erlang", "get", 0).unwrap();
         let module = activated_portable_test_module(
-            [erly_symbols::Atom::known("bif0_hint_test"),
-                erly_symbols::Atom::known("erlang"), erly_symbols::Atom::known("get")],
-            0, &[], |_| vec![Instruction::Return], dreamvm_ir::LabelOffsets::new(),
+            [
+                erly_symbols::Atom::known("bif0_hint_test"),
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("get"),
+            ],
+            0,
+            &[],
+            |_| vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
         );
-        let erlang = module.module().atom_image.locus_of(&erly_symbols::Atom::known("erlang")).unwrap();
-        let get = module.module().atom_image.locus_of(&erly_symbols::Atom::known("get")).unwrap();
+        let erlang = module
+            .module()
+            .atom_image
+            .locus_of(&erly_symbols::Atom::known("erlang"))
+            .unwrap();
+        let get = module
+            .module()
+            .atom_image
+            .locus_of(&erly_symbols::Atom::known("get"))
+            .unwrap();
         for hinted in [false, true] {
             for destination in [Register::X(7), Register::Y(0)] {
                 let mut process = make_process();
@@ -89803,19 +89889,38 @@ mod tests {
                 process.y_top = 1;
                 process.stack_words = 2;
                 let mut target = dreamvm_ir::ExtFunc::new(erlang, get, 0);
-                if hinted { target.set_bif_ref(bif); }
+                if hinted {
+                    target.set_bif_ref(bif);
+                }
                 let request = {
-                    let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
-                    resident_pdict_request(dispatcher.op_bif0(&target, &destination, &test_dispatch_borrow(&module))
-                        .expect_err("fresh static dictionary body requests original settlement"))
+                    let mut dispatcher =
+                        test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+                    resident_pdict_request(
+                        dispatcher
+                            .op_bif0(&target, &destination, &test_dispatch_borrow(&module))
+                            .expect_err(
+                                "fresh static dictionary body requests original settlement",
+                            ),
+                    )
                 };
-                assert_eq!(request.target, ResidentBifTarget::ProcessDictionary {
-                    bif, operation: ProcessDictionaryOperation::GetAll,
-                });
+                assert_eq!(
+                    request.target,
+                    ResidentBifTarget::ProcessDictionary {
+                        bif,
+                        operation: ProcessDictionaryOperation::GetAll,
+                    }
+                );
                 assert_eq!(request.destination, destination);
                 assert_eq!(request.site, ResidentStatelessBifSite::Bif);
                 assert!(!request.tail);
-                assert!(process.resident_stateless_bif.as_ref().unwrap().arguments.is_empty());
+                assert!(
+                    process
+                        .resident_stateless_bif
+                        .as_ref()
+                        .unwrap()
+                        .arguments
+                        .is_empty()
+                );
             }
         }
     }
@@ -89834,34 +89939,69 @@ mod tests {
         assert!(providers.selected_index(1_000_000).is_none());
         let atoms = Arc::new(make_atom_table());
         let module = activated_portable_test_module(
-            [erly_symbols::Atom::known("bif0_process_hint_test"),
-                erly_symbols::Atom::known("erlang"), erly_symbols::Atom::known("self")],
-            0, &[], |_| vec![Instruction::Return], dreamvm_ir::LabelOffsets::new(),
+            [
+                erly_symbols::Atom::known("bif0_process_hint_test"),
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("self"),
+            ],
+            0,
+            &[],
+            |_| vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
         );
-        let erlang = module.module().atom_image.locus_of(&erly_symbols::Atom::known("erlang")).unwrap();
-        let self_name = module.module().atom_image.locus_of(&erly_symbols::Atom::known("self")).unwrap();
+        let erlang = module
+            .module()
+            .atom_image
+            .locus_of(&erly_symbols::Atom::known("erlang"))
+            .unwrap();
+        let self_name = module
+            .module()
+            .atom_image
+            .locus_of(&erly_symbols::Atom::known("self"))
+            .unwrap();
         for mode in 0..3 {
-            if mode == 2 && !cfg!(feature = "bif0-dispatch-hints") { continue; }
+            if mode == 2 && !cfg!(feature = "bif0-dispatch-hints") {
+                continue;
+            }
             let mut process = make_process();
             let original = (process.ip, process.fcalls, process.x_regs.clone());
             let mut table = ProcessTable::new(Arc::clone(&atoms));
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             let mut target = dreamvm_ir::ExtFunc::new(erlang, self_name, 0);
-            if mode == 1 { target.set_process_bif(u32::try_from(self_slot).unwrap()); }
-            if mode == 2 { target.set_process_bif(1_000_000); }
+            if mode == 1 {
+                target.set_process_bif(u32::try_from(self_slot).unwrap());
+            }
+            if mode == 2 {
+                target.set_process_bif(1_000_000);
+            }
             let failure = {
-                let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
-                dispatcher.op_bif0(&target, &Register::Y(0), &test_dispatch_borrow(&module))
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                );
+                dispatcher
+                    .op_bif0(&target, &Register::Y(0), &test_dispatch_borrow(&module))
                     .expect_err("Y0 is unavailable and no provider may execute")
             };
             if mode == 2 {
-                assert!(matches!(failure, InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::Dispatch)));
+                assert!(matches!(
+                    failure,
+                    InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::Dispatch)
+                ));
             } else {
-                assert!(matches!(failure, InterpError::ProcessBifPrepublicationFailed {
-                    failure: ResidentStatelessBifFailure::DestinationReservation,
-                }));
+                assert!(matches!(
+                    failure,
+                    InterpError::ProcessBifPrepublicationFailed {
+                        failure: ResidentStatelessBifFailure::DestinationReservation,
+                    }
+                ));
             }
-            assert_eq!((process.ip, process.fcalls, process.x_regs.clone()), original);
+            assert_eq!(
+                (process.ip, process.fcalls, process.x_regs.clone()),
+                original
+            );
             assert!(process.resident_stateless_bif.is_none());
             assert!(process.y_stack.is_empty());
         }

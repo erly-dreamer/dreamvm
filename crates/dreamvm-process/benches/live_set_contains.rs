@@ -14,8 +14,8 @@
 //! lookup latency. Readers share one actual LiveSet; they are not schedulers.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,10 @@ struct Fixture {
 }
 
 fn publish(table: &mut ProcessTable) -> Pid {
-    let pid = table.reserve_direct_process(SpawnOpts::default())
-        .expect("the standalone process reserves").publish(table);
+    let pid = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("the standalone process reserves")
+        .publish(table);
     assert!(table.contains(&pid));
     assert!(table.live_set_handle().contains(&pid));
     pid
@@ -47,28 +49,48 @@ impl Fixture {
     fn new(population: usize) -> Self {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let live_set = table.live_set_handle();
-        let live: Vec<Query> = (0..population).map(|_| (publish(&mut table), true)).collect();
-        let dead = (0..population).map(|_| {
-            let pid = publish(&mut table);
-            table.remove_process_halted(&pid);
-            assert!(!table.contains(&pid));
-            assert!(!live_set.contains(&pid));
-            (pid, false)
-        }).collect();
+        let live: Vec<Query> = (0..population)
+            .map(|_| (publish(&mut table), true))
+            .collect();
+        let dead = (0..population)
+            .map(|_| {
+                let pid = publish(&mut table);
+                table.remove_process_halted(&pid);
+                assert!(!table.contains(&pid));
+                assert!(!live_set.contains(&pid));
+                (pid, false)
+            })
+            .collect();
         // Independent VM ownership is intentional: no sibling constructor
         // attempts another term-domain claim in the original VM.
         let mut foreign_table = ProcessTable::new(Arc::new(AtomTable::default()));
-        assert!(!table.identity_domain().same_vm(foreign_table.identity_domain()));
-        let foreign: Vec<Query> = (0..population).map(|_| {
-            let pid = publish(&mut foreign_table);
-            assert!(!live_set.contains(&pid));
-            (pid, false)
-        }).collect();
+        assert!(
+            !table
+                .identity_domain()
+                .same_vm(foreign_table.identity_domain())
+        );
+        let foreign: Vec<Query> = (0..population)
+            .map(|_| {
+                let pid = publish(&mut foreign_table);
+                assert!(!live_set.contains(&pid));
+                (pid, false)
+            })
+            .collect();
         for ((local, _), (other, _)) in live.iter().zip(&foreign) {
-            assert_eq!((local.id(), local.serial()), (other.id(), other.serial()),
-                "foreign controls deliberately collide with live numeric PID shells");
+            assert_eq!(
+                (local.id(), local.serial()),
+                (other.id(), other.serial()),
+                "foreign controls deliberately collide with live numeric PID shells"
+            );
         }
-        Self { table, foreign_table, live_set, live, dead, foreign }
+        Self {
+            table,
+            foreign_table,
+            live_set,
+            live,
+            dead,
+            foreign,
+        }
     }
 
     fn validate(&self) {
@@ -102,7 +124,8 @@ fn run_contention(
                 std::hint::spin_loop();
             }
             let mut state = (reader as u64)
-                .wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
+                .wrapping_mul(0x9E3779B97F4A7C15)
+                .wrapping_add(1);
             let mut observed_hits = 0u64;
             let mut expected_hits = 0u64;
             for _ in 0..count {
@@ -148,7 +171,12 @@ fn live_set_contains(c: &mut Criterion) {
         // Include Criterion's small calibration counts in the denominator
         // law; readers with zero assigned work must perform zero lookups.
         for total in [0, 1, 3, 7, 16, 17, 33] {
-            assert_eq!((0..readers).map(|reader| probe_count(total, readers, reader)).sum::<u64>(), total);
+            assert_eq!(
+                (0..readers)
+                    .map(|reader| probe_count(total, readers, reader))
+                    .sum::<u64>(),
+                total
+            );
         }
         for (name, queries) in &queries {
             group.bench_function(format!("production_{name}_readers_{readers}"), |b| {

@@ -407,18 +407,23 @@ impl AliasRegistry {
     #[cfg(feature = "process-owner-alias-index")]
     fn remove_process_owner_edge(&mut self, alias: &AliasRefKey, replacement: Option<AliasPidKey>) {
         let owner = match self.alias_to_target.get(alias) {
-            Some((_, AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. })) => {
-                self.pid_key(owner).expect("stored process alias belongs to this VM")
-            }
+            Some((_, AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. })) => self
+                .pid_key(owner)
+                .expect("stored process alias belongs to this VM"),
             _ => return,
         };
         // Keep the already reserved bucket when overwriting within one owner.
         if Some(owner) == replacement {
             return;
         }
-        let aliases = self.process_aliases_by_owner.get_mut(&owner)
+        let aliases = self
+            .process_aliases_by_owner
+            .get_mut(&owner)
             .expect("every process alias retains its reverse owner edge");
-        assert!(aliases.remove(alias), "the reverse owner contains this exact alias");
+        assert!(
+            aliases.remove(alias),
+            "the reverse owner contains this exact alias"
+        );
         if aliases.is_empty() {
             self.process_aliases_by_owner.remove(&owner);
         }
@@ -434,7 +439,8 @@ impl AliasRegistry {
         if let Some(aliases) = prepared {
             self.process_aliases_by_owner.insert(owner, aliases);
         }
-        self.process_aliases_by_owner.get_mut(&owner)
+        self.process_aliases_by_owner
+            .get_mut(&owner)
             .expect("process alias admission reserved its owner bucket")
             .insert(alias);
     }
@@ -456,7 +462,8 @@ impl AliasRegistry {
         let key = self
             .alias_key(&alias)
             .expect("an alias registry only accepts its VM's local refs");
-        let owner_key = self.pid_key(&owner)
+        let owner_key = self
+            .pid_key(&owner)
             .expect("a process alias owner must belong to the registry VM");
         #[cfg(not(feature = "process-owner-alias-index"))]
         let _ = owner_key;
@@ -488,7 +495,8 @@ impl AliasRegistry {
         let key = self
             .alias_key(&alias)
             .expect("an alias registry only accepts its VM's local refs");
-        let owner_key = self.pid_key(&owner)
+        let owner_key = self
+            .pid_key(&owner)
             .expect("a process alias owner must belong to the registry VM");
         #[cfg(not(feature = "process-owner-alias-index"))]
         let _ = owner_key;
@@ -640,8 +648,10 @@ impl AliasRegistry {
     /// Whether `alias` is a live priority alias (created with `[priority]`).
     pub fn is_priority(&self, alias: &Ref) -> bool {
         self.alias_key(alias).is_some_and(|key| {
-            matches!(self.alias_to_target.get(&key), Some((_, AliasTarget::Pid(_))))
-                && self.priority_aliases.contains(&key)
+            matches!(
+                self.alias_to_target.get(&key),
+                Some((_, AliasTarget::Pid(_)))
+            ) && self.priority_aliases.contains(&key)
         })
     }
 
@@ -805,7 +815,8 @@ impl AliasRegistry {
         let key = self
             .alias_key(&alias)
             .ok_or(SelectedProcessAliasReservationRejection::Domain)?;
-        let owner_key = self.pid_key(&owner)
+        let owner_key = self
+            .pid_key(&owner)
             .ok_or(SelectedProcessAliasReservationRejection::Domain)?;
         #[cfg(not(feature = "process-owner-alias-index"))]
         let _ = owner_key;
@@ -832,7 +843,8 @@ impl AliasRegistry {
                 .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
         }
         #[cfg(feature = "process-owner-alias-index")]
-        let prepared_owner = self.try_prepare_process_owner(owner_key)
+        let prepared_owner = self
+            .try_prepare_process_owner(owner_key)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
         if priority {
             self.priority_aliases.insert(key.clone());
@@ -888,7 +900,9 @@ impl AliasRegistry {
     pub fn remove_owned_by(&mut self, owner: &Pid) {
         #[cfg(feature = "process-owner-alias-index")]
         {
-            let Some(owner_key) = self.pid_key(owner) else { return };
+            let Some(owner_key) = self.pid_key(owner) else {
+                return;
+            };
             if let Some(aliases) = self.process_aliases_by_owner.remove(&owner_key) {
                 for alias in aliases {
                     self.priority_aliases.remove(&alias);
@@ -899,34 +913,34 @@ impl AliasRegistry {
         }
         #[cfg(not(feature = "process-owner-alias-index"))]
         {
-        if self.pid_key(owner).is_none() {
-            return;
-        }
-        self.priority_aliases
-            .retain(|alias| match self.alias_to_target.get(alias) {
-                Some((_, AliasTarget::Pid(pid))) => pid != owner,
+            if self.pid_key(owner).is_none() {
+                return;
+            }
+            self.priority_aliases
+                .retain(|alias| match self.alias_to_target.get(alias) {
+                    Some((_, AliasTarget::Pid(pid))) => pid != owner,
 
-                Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
-                _ => false,
-            });
-        self.reply_aliases
-            .retain(|alias| match self.alias_to_target.get(alias) {
-                Some((_, AliasTarget::Pid(pid))) => pid != owner,
+                    Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
+                    _ => false,
+                });
+            self.reply_aliases
+                .retain(|alias| match self.alias_to_target.get(alias) {
+                    Some((_, AliasTarget::Pid(pid))) => pid != owner,
 
-                Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
-                _ => false,
-            });
-        self.alias_to_target
-            .retain(|_alias, (_, target)| match target {
-                AliasTarget::Pid(o) => o != owner,
+                    Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
+                    _ => false,
+                });
+            self.alias_to_target
+                .retain(|_alias, (_, target)| match target {
+                    AliasTarget::Pid(o) => o != owner,
 
-                AliasTarget::PidReserved {
-                    owner: reserved, ..
-                } => reserved != owner,
-                AliasTarget::Channel(_) => true,
+                    AliasTarget::PidReserved {
+                        owner: reserved, ..
+                    } => reserved != owner,
+                    AliasTarget::Channel(_) => true,
 
-                AliasTarget::ChannelReserved { .. } => true,
-            });
+                    AliasTarget::ChannelReserved { .. } => true,
+                });
         }
     }
 
@@ -1324,14 +1338,22 @@ mod tests {
         let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::new();
         for (alias, (_, target)) in &registry.alias_to_target {
             if let AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. } = target {
-                expected.entry(registry.pid_key(owner).unwrap())
-                    .or_default().insert(alias.clone());
+                expected
+                    .entry(registry.pid_key(owner).unwrap())
+                    .or_default()
+                    .insert(alias.clone());
             }
         }
         assert_eq!(registry.process_aliases_by_owner, expected);
-        for alias in registry.priority_aliases.iter().chain(&registry.reply_aliases) {
-            assert!(matches!(registry.alias_to_target.get(alias),
-                Some((_, AliasTarget::Pid(_) | AliasTarget::PidReserved { .. }))));
+        for alias in registry
+            .priority_aliases
+            .iter()
+            .chain(&registry.reply_aliases)
+        {
+            assert!(matches!(
+                registry.alias_to_target.get(alias),
+                Some((_, AliasTarget::Pid(_) | AliasTarget::PidReserved { .. }))
+            ));
         }
     }
 
@@ -1352,7 +1374,11 @@ mod tests {
             assert_process_owner_index(&aliases);
             aliases.insert(alias.clone(), second.clone());
             aliases.insert(unrelated.clone(), first.clone());
-            aliases.insert_monitored_channel(channel.clone(), second.clone(), CompletionSender::new_owned(drop));
+            aliases.insert_monitored_channel(
+                channel.clone(),
+                second.clone(),
+                CompletionSender::new_owned(drop),
+            );
             assert_process_owner_index(&aliases);
             aliases.remove_owned_by(&first);
             assert_eq!(aliases.get(&unrelated), None);
@@ -1368,19 +1394,32 @@ mod tests {
             assert_process_owner_index(&aliases);
         }
         let stale = reserve_selected_process_alias_options(
-            &registry, alias.clone(), first.clone(), true, true,
-        ).unwrap();
+            &registry,
+            alias.clone(),
+            first.clone(),
+            true,
+            true,
+        )
+        .unwrap();
         {
             let mut aliases = registry.write().unwrap();
             assert_process_owner_index(&aliases);
             aliases.remove_owned_by(&first);
         }
         let replacement = reserve_selected_process_alias_options(
-            &registry, alias.clone(), second.clone(), true, true,
-        ).unwrap();
+            &registry,
+            alias.clone(),
+            second.clone(),
+            true,
+            true,
+        )
+        .unwrap();
         drop(stale);
         assert_process_owner_index(&registry.read().unwrap());
-        assert!(replacement.commit(), "stale rollback cannot consume the new owner cohort");
+        assert!(
+            replacement.commit(),
+            "stale rollback cannot consume the new owner cohort"
+        );
         {
             let mut aliases = registry.write().unwrap();
             aliases.consume_reply(&alias, &first);
@@ -1388,13 +1427,20 @@ mod tests {
             aliases.consume_reply(&alias, &second);
             assert_eq!(aliases.get(&alias), None);
             assert_process_owner_index(&aliases);
-            assert_eq!(aliases.take_channel_monitors(&second).len(), 1,
-                "process cohorts never consume the separate channel-monitor cohort");
+            assert_eq!(
+                aliases.take_channel_monitors(&second).len(),
+                1,
+                "process cohorts never consume the separate channel-monitor cohort"
+            );
             assert!(aliases.is_empty());
         }
-        let reservation = reserve_selected_process_alias(&registry, alias.clone(), second.clone()).unwrap();
+        let reservation =
+            reserve_selected_process_alias(&registry, alias.clone(), second.clone()).unwrap();
         registry.write().unwrap().remove_owned_by(&second);
-        assert!(!reservation.commit(), "owner exit beats an unpublished alias commit");
+        assert!(
+            !reservation.commit(),
+            "owner exit beats an unpublished alias commit"
+        );
         assert_process_owner_index(&registry.read().unwrap());
     }
 
@@ -1406,22 +1452,35 @@ mod tests {
         let alias = alias_ref(&domain, 79);
         let owner = pid(&domain, 63);
         let reservation = reserve_selected_process_alias_options(
-            &registry, alias.clone(), owner.clone(), true, true,
-        ).unwrap();
-        assert!(matches!(reserve_selected_process_alias(&registry, alias.clone(), owner.clone()),
-            Err(SelectedProcessAliasReservationRejection::Occupied)));
+            &registry,
+            alias.clone(),
+            owner.clone(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            reserve_selected_process_alias(&registry, alias.clone(), owner.clone()),
+            Err(SelectedProcessAliasReservationRejection::Occupied)
+        ));
         let foreign = VmIdentityDomain::new();
-        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&foreign, 80), owner.clone()),
-            Err(SelectedProcessAliasReservationRejection::Domain)));
-        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&domain, 80), pid(&foreign, 63)),
-            Err(SelectedProcessAliasReservationRejection::Domain)));
+        assert!(matches!(
+            reserve_selected_process_alias(&registry, alias_ref(&foreign, 80), owner.clone()),
+            Err(SelectedProcessAliasReservationRejection::Domain)
+        ));
+        assert!(matches!(
+            reserve_selected_process_alias(&registry, alias_ref(&domain, 80), pid(&foreign, 63)),
+            Err(SelectedProcessAliasReservationRejection::Domain)
+        ));
         {
             let mut aliases = registry.write().unwrap();
             aliases.next_process_reservation = core::num::NonZeroU64::new(u64::MAX).unwrap();
             assert_process_owner_index(&aliases);
         }
-        assert!(matches!(reserve_selected_process_alias(&registry, alias_ref(&domain, 80), owner),
-            Err(SelectedProcessAliasReservationRejection::GenerationExhausted)));
+        assert!(matches!(
+            reserve_selected_process_alias(&registry, alias_ref(&domain, 80), owner),
+            Err(SelectedProcessAliasReservationRejection::GenerationExhausted)
+        ));
         assert_process_owner_index(&registry.read().unwrap());
         drop(reservation);
         let aliases = registry.read().unwrap();
@@ -1497,7 +1556,11 @@ mod tests {
                 let target = pid(&domain, 56);
                 assert!(
                     reserve_selected_process_alias_options(
-                        &registry, alias.clone(), owner.clone(), true, true,
+                        &registry,
+                        alias.clone(),
+                        owner.clone(),
+                        true,
+                        true,
                     )
                     .unwrap()
                     .commit()
@@ -1506,7 +1569,9 @@ mod tests {
                     let mut aliases = registry.write().unwrap();
                     if monitored {
                         aliases.insert_monitored_channel(
-                            alias.clone(), target.clone(), CompletionSender::new_owned(drop),
+                            alias.clone(),
+                            target.clone(),
+                            CompletionSender::new_owned(drop),
                         );
                     } else {
                         aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
@@ -1522,9 +1587,16 @@ mod tests {
                 }
                 let mut aliases = registry.write().unwrap();
                 aliases.insert(alias.clone(), owner.clone());
-                assert!(!aliases.is_priority(&alias), "channel overwrite clears priority");
+                assert!(
+                    !aliases.is_priority(&alias),
+                    "channel overwrite clears priority"
+                );
                 aliases.consume_reply(&alias, &owner);
-                assert_eq!(aliases.get(&alias), Some(owner), "channel overwrite clears reply");
+                assert_eq!(
+                    aliases.get(&alias),
+                    Some(owner),
+                    "channel overwrite clears reply"
+                );
                 assert!(aliases.take_channel_monitors(&target).is_empty());
             }
         }
@@ -1540,21 +1612,30 @@ mod tests {
                 let owner = pid(&domain, 57);
                 let target = pid(&domain, 58);
                 let reservation = reserve_selected_process_alias_options(
-                    &registry, alias.clone(), owner.clone(), true, true,
+                    &registry,
+                    alias.clone(),
+                    owner.clone(),
+                    true,
+                    true,
                 )
                 .unwrap();
                 {
                     let mut aliases = registry.write().unwrap();
                     if monitored {
                         aliases.insert_monitored_channel(
-                            alias.clone(), target.clone(), CompletionSender::new_owned(drop),
+                            alias.clone(),
+                            target.clone(),
+                            CompletionSender::new_owned(drop),
                         );
                     } else {
                         aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
                     }
                 }
                 if commit_process {
-                    assert!(!reservation.commit(), "a stale process claim cannot replace a channel");
+                    assert!(
+                        !reservation.commit(),
+                        "a stale process claim cannot replace a channel"
+                    );
                 } else {
                     drop(reservation);
                 }
@@ -1577,17 +1658,25 @@ mod tests {
         let owner = pid(&domain, 59);
         let replacement = pid(&domain, 60);
         assert!(
-            reserve_selected_process_alias_options(
-                &registry, alias.clone(), owner, true, true,
-            )
-            .unwrap()
-            .commit()
+            reserve_selected_process_alias_options(&registry, alias.clone(), owner, true, true,)
+                .unwrap()
+                .commit()
         );
         let mut aliases = registry.write().unwrap();
-        assert!(aliases.try_insert_channel(alias.clone(), CompletionSender::new_owned(drop)).is_err());
-        assert!(aliases.try_insert_monitored_channel(
-            alias.clone(), replacement.clone(), CompletionSender::new_owned(drop),
-        ).is_err());
+        assert!(
+            aliases
+                .try_insert_channel(alias.clone(), CompletionSender::new_owned(drop))
+                .is_err()
+        );
+        assert!(
+            aliases
+                .try_insert_monitored_channel(
+                    alias.clone(),
+                    replacement.clone(),
+                    CompletionSender::new_owned(drop),
+                )
+                .is_err()
+        );
         aliases.insert(alias.clone(), replacement.clone());
         assert!(aliases.is_priority(&alias));
         aliases.consume_reply(&alias, &replacement);

@@ -62,16 +62,23 @@ pub fn bif_do_exor_2_selected<'call>(
 ) -> NativeOutcome<'call> {
     let result = match args.with_term_ref_pair(0, 1, |left, right| {
         left.with_binary_bytes(|first| {
-            right.with_binary_bytes(|second| {
-                if first.len() != second.len() {
-                    return Err(ExceptionSpec::Badarg);
-                }
-                let mut result = Vec::new();
-                result.try_reserve_exact(first.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
-                result.extend(first.iter().zip(second).map(|(a, b)| a ^ b));
-                Ok(result)
-            }).map_err(projection_exception)?.ok_or(ExceptionSpec::Badarg)?
-        }).map_err(projection_exception)?.ok_or(ExceptionSpec::Badarg)?
+            right
+                .with_binary_bytes(|second| {
+                    if first.len() != second.len() {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    let mut result = Vec::new();
+                    result
+                        .try_reserve_exact(first.len())
+                        .map_err(|_| ExceptionSpec::SystemLimit)?;
+                    result.extend(first.iter().zip(second).map(|(a, b)| a ^ b));
+                    Ok(result)
+                })
+                .map_err(projection_exception)?
+                .ok_or(ExceptionSpec::Badarg)?
+        })
+        .map_err(projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)?
     }) {
         Ok(Ok(result)) => result,
         Ok(Err(exception)) => return raise(call, exception),

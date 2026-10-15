@@ -5274,7 +5274,8 @@ impl Process {
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
-            links: rare.filter(|_| fields.links)
+            links: rare
+                .filter(|_| fields.links)
                 .map(|rare| {
                     rare.links
                         .sorted_values()
@@ -5283,13 +5284,16 @@ impl Process {
                         .collect()
                 })
                 .unwrap_or_default(),
-            monitors: rare.filter(|_| fields.monitors)
+            monitors: rare
+                .filter(|_| fields.monitors)
                 .map(|rare| rare.monitors_out.values().cloned().collect())
                 .unwrap_or_default(),
-            port_monitors: rare.filter(|_| fields.monitors)
+            port_monitors: rare
+                .filter(|_| fields.monitors)
                 .map(|rare| rare.port_monitors_out.values().cloned().collect())
                 .unwrap_or_default(),
-            suspending: rare.filter(|_| fields.suspending)
+            suspending: rare
+                .filter(|_| fields.suspending)
                 .map(|rare| {
                     rare.suspending
                         .iter()
@@ -5325,11 +5329,13 @@ impl Process {
             max_heap_size_include_shared_binaries: self.flags.max_heap_size_include_shared_binaries,
             error_handler: self.flags.error_handler.clone(),
             initial_call: self.initial_call.clone(),
-            monitored_by: rare.filter(|_| fields.monitored_by)
+            monitored_by: rare
+                .filter(|_| fields.monitored_by)
                 .map(|rare| rare.monitors_in.values().cloned().collect())
                 .unwrap_or_default(),
             save_calls_enabled: self.flags.save_calls_depth.is_some(),
-            last_calls: rare.filter(|_| fields.last_calls)
+            last_calls: rare
+                .filter(|_| fields.last_calls)
                 .map(|rare| rare.last_calls.iter().cloned().collect())
                 .unwrap_or_default(),
             group_leader: self.group_leader.clone(),
@@ -6049,8 +6055,7 @@ impl Process {
             return;
         }
 
-        self.rare_mut().seq_trace_counter_generation =
-            prepared.token.metadata.generation_stamp();
+        self.rare_mut().seq_trace_counter_generation = prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6923,8 +6928,7 @@ impl Process {
             return;
         }
 
-        self.rare_mut().seq_trace_counter_generation =
-            prepared.token.metadata.generation_stamp();
+        self.rare_mut().seq_trace_counter_generation = prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }

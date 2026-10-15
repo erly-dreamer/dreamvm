@@ -360,7 +360,11 @@ pub fn mailbox_await_benchmark() {
 ///
 /// # Panics
 /// Panics for invalid fixed inputs or violated source, result or cleanup laws.
-#[cfg(all(feature = "process-info-snapshot-bench", target_os = "linux", not(loom)))]
+#[cfg(all(
+    feature = "process-info-snapshot-bench",
+    target_os = "linux",
+    not(loom)
+))]
 #[doc(hidden)]
 pub fn process_info_snapshot_benchmark() {
     #[cfg(any(test, feature = "test-observability"))]

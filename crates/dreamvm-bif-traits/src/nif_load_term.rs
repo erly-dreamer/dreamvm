@@ -1085,16 +1085,30 @@ impl Iterator for NifCallMapPairs<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Constructed(pairs) => pairs.next().cloned().map(Some),
-            Self::Bounded { document, next, remaining } => {
-                if *remaining == 0 { return None; }
+            Self::Bounded {
+                document,
+                next,
+                remaining,
+            } => {
+                if *remaining == 0 {
+                    return None;
+                }
                 let key = *next;
                 let value = key.and_then(|key| document.next_sibling(key));
                 *next = value.and_then(|value| document.next_sibling(value));
                 *remaining -= 1;
-                Some(key.zip(value).map(|(key, value)| (
-                    Arc::new(NifCallTermDocument::Bounded { document: Arc::clone(document), node: key }),
-                    Arc::new(NifCallTermDocument::Bounded { document: Arc::clone(document), node: value }),
-                )))
+                Some(key.zip(value).map(|(key, value)| {
+                    (
+                        Arc::new(NifCallTermDocument::Bounded {
+                            document: Arc::clone(document),
+                            node: key,
+                        }),
+                        Arc::new(NifCallTermDocument::Bounded {
+                            document: Arc::clone(document),
+                            node: value,
+                        }),
+                    )
+                }))
             }
         }
     }
@@ -1329,23 +1343,33 @@ enum NifCallChildCursor<'a> {
 impl<'a> NifCallChildCursor<'a> {
     fn new(source: NifCallSemanticRef<'a>, count: usize) -> Self {
         match source {
-            NifCallSemanticRef::Call(NifCallTermDocument::Bounded { document, node }) => Self::Bounded {
-                document,
-                next: document.first_child(*node),
-                remaining: count,
-            },
+            NifCallSemanticRef::Call(NifCallTermDocument::Bounded { document, node }) => {
+                Self::Bounded {
+                    document,
+                    next: document.first_child(*node),
+                    remaining: count,
+                }
+            }
             NifCallSemanticRef::Bounded(document, node) => Self::Bounded {
                 document,
                 next: document.first_child(node),
                 remaining: count,
             },
-            _ => Self::Indexed { source, next: 0, count },
+            _ => Self::Indexed {
+                source,
+                next: 0,
+                count,
+            },
         }
     }
 
     fn next(&mut self) -> Option<NifCallSemanticRef<'a>> {
         match self {
-            Self::Bounded { document, next, remaining } => {
+            Self::Bounded {
+                document,
+                next,
+                remaining,
+            } => {
                 if *remaining == 0 {
                     return None;
                 }
@@ -1354,11 +1378,17 @@ impl<'a> NifCallChildCursor<'a> {
                 *remaining -= 1;
                 Some(NifCallSemanticRef::Bounded(document, node))
             }
-            Self::Indexed { source, next, count } => {
+            Self::Indexed {
+                source,
+                next,
+                count,
+            } => {
                 if *next == *count {
                     return None;
                 }
-                let child = source.child(*next).expect("validated compound has every child");
+                let child = source
+                    .child(*next)
+                    .expect("validated compound has every child");
                 *next += 1;
                 Some(child)
             }
@@ -1389,8 +1419,12 @@ fn canonical_map_pairs(
         let mut children = NifCallChildCursor::new(value, pair_count.saturating_mul(2));
         for _ in 0..pair_count {
             pairs.push((
-                children.next().expect("a validated map has every key child"),
-                children.next().expect("a validated map has every value child"),
+                children
+                    .next()
+                    .expect("a validated map has every key child"),
+                children
+                    .next()
+                    .expect("a validated map has every value child"),
             ));
         }
     }
@@ -1468,9 +1502,21 @@ impl<'a> NifCallCompareTask<'a> {
     #[inline]
     fn children(left: NifCallSemanticRef<'a>, right: NifCallSemanticRef<'a>, count: usize) -> Self {
         #[cfg(not(feature = "bounded-sibling-cursors"))]
-        { Self::Children { left, right, next: 0, count } }
+        {
+            Self::Children {
+                left,
+                right,
+                next: 0,
+                count,
+            }
+        }
         #[cfg(feature = "bounded-sibling-cursors")]
-        { Self::Children { left: NifCallChildCursor::new(left, count), right: NifCallChildCursor::new(right, count) } }
+        {
+            Self::Children {
+                left: NifCallChildCursor::new(left, count),
+                right: NifCallChildCursor::new(right, count),
+            }
+        }
     }
 }
 
@@ -1529,7 +1575,11 @@ fn compare_nif_call_semantics(
                         };
                         if ordering == Ordering::Equal && left_header.kind == NifLoadFunKind::Local
                         {
-                            pending.push(NifCallCompareTask::children(left, right, left_header.env_len));
+                            pending.push(NifCallCompareTask::children(
+                                left,
+                                right,
+                                left_header.env_len,
+                            ));
                         }
                         ordering
                     }
@@ -1570,7 +1620,11 @@ fn compare_nif_call_semantics(
                             .then_with(|| left_fields.len().cmp(&right_fields.len()))
                             .then_with(|| left_fields.cmp(right_fields));
                         if ordering == Ordering::Equal {
-                            pending.push(NifCallCompareTask::children(left, right, left_fields.len()));
+                            pending.push(NifCallCompareTask::children(
+                                left,
+                                right,
+                                left_fields.len(),
+                            ));
                         }
                         ordering
                     }
@@ -1636,9 +1690,14 @@ fn compare_nif_call_semantics(
                 }
             }
             #[cfg(feature = "bounded-sibling-cursors")]
-            NifCallCompareTask::Children { mut left, mut right } => {
+            NifCallCompareTask::Children {
+                mut left,
+                mut right,
+            } => {
                 if let Some(left_term) = left.next() {
-                    let right_term = right.next().expect("validated equal-arity compound has every child");
+                    let right_term = right
+                        .next()
+                        .expect("validated equal-arity compound has every child");
                     pending.push(NifCallCompareTask::Children { left, right });
                     pending.push(NifCallCompareTask::Terms(left_term, right_term));
                 }
@@ -1684,7 +1743,9 @@ enum NifCallHashTask<'a> {
         count: usize,
     },
     #[cfg(feature = "bounded-sibling-cursors")]
-    Children { source: NifCallChildCursor<'a> },
+    Children {
+        source: NifCallChildCursor<'a>,
+    },
     MapPairs {
         pairs: Vec<NifCallSemanticPair<'a>>,
         next: usize,
@@ -1695,9 +1756,19 @@ impl<'a> NifCallHashTask<'a> {
     #[inline]
     fn children(source: NifCallSemanticRef<'a>, count: usize) -> Self {
         #[cfg(not(feature = "bounded-sibling-cursors"))]
-        { Self::Children { source, next: 0, count } }
+        {
+            Self::Children {
+                source,
+                next: 0,
+                count,
+            }
+        }
         #[cfg(feature = "bounded-sibling-cursors")]
-        { Self::Children { source: NifCallChildCursor::new(source, count) } }
+        {
+            Self::Children {
+                source: NifCallChildCursor::new(source, count),
+            }
+        }
     }
 }
 
@@ -2365,7 +2436,9 @@ mod call_document_tests {
     fn bounded_tuple(values: &[i64]) -> NifCallTermDocument {
         let mut nodes = Vec::with_capacity(values.len() + 1);
         nodes.push(NifLoadTermNode {
-            kind: NifLoadTermNodeKind::Tuple { arity: values.len() },
+            kind: NifLoadTermNodeKind::Tuple {
+                arity: values.len(),
+            },
             parent: None,
             first_child: (!values.is_empty()).then_some(NifLoadTermNodeId(1)),
             last_child: (!values.is_empty()).then_some(NifLoadTermNodeId(values.len())),
@@ -2581,9 +2654,12 @@ mod call_document_tests {
         for count in [0, 1, 16, 1024] {
             let values = (0..count).map(|index| index as i64).collect::<Vec<_>>();
             let bounded = bounded_tuple(&values);
-            let constructed = NifCallTermDocument::Tuple(values.iter().map(|value| {
-                Arc::new(NifCallTermDocument::Integer(BigInt::from(*value)))
-            }).collect());
+            let constructed = NifCallTermDocument::Tuple(
+                values
+                    .iter()
+                    .map(|value| Arc::new(NifCallTermDocument::Integer(BigInt::from(*value))))
+                    .collect(),
+            );
             assert_eq!(bounded, constructed);
             assert_eq!(bounded.cmp(&constructed), Ordering::Equal);
             assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
@@ -2599,7 +2675,10 @@ mod call_document_tests {
             }
             // The public isolated ordinal projection retains the same values.
             for index in 0..count {
-                assert_eq!(bounded.tuple_field(index).unwrap().integer_value(), Some(BigInt::from(values[index])));
+                assert_eq!(
+                    bounded.tuple_field(index).unwrap().integer_value(),
+                    Some(BigInt::from(values[index]))
+                );
             }
             assert!(bounded.tuple_field(count).is_none());
         }
@@ -2608,28 +2687,48 @@ mod call_document_tests {
     #[test]
     fn wide_bounded_maps_keep_last_duplicate_and_compare_keys_before_values() {
         for count in [0, 1, 64, 1024] {
-            let entries = (0..count).map(|index| (["z", "a", "m"][index % 3], index as i64)).collect::<Vec<_>>();
+            let entries = (0..count)
+                .map(|index| (["z", "a", "m"][index % 3], index as i64))
+                .collect::<Vec<_>>();
             let bounded = bounded_map(&entries);
             let mut expected = std::collections::BTreeMap::new();
-            for &(key, value) in &entries { expected.insert(key, value); }
-            let constructed = NifCallTermDocument::map(expected.iter().map(|(&key, &value)| (
-                Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
-                Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
-            )).collect());
+            for &(key, value) in &entries {
+                expected.insert(key, value);
+            }
+            let constructed = NifCallTermDocument::map(
+                expected
+                    .iter()
+                    .map(|(&key, &value)| {
+                        (
+                            Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
+                            Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
+                        )
+                    })
+                    .collect(),
+            );
             assert_eq!(bounded, constructed);
             assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
             let pairs = canonical_map_pairs(NifCallSemanticRef::Call(&bounded), count);
             assert_eq!(pairs.len(), expected.len());
-            for ((key, value), (&expected_key, &expected_value)) in pairs.into_iter().zip(&expected) {
-                let NifCallSemanticKind::Atom(key) = key.kind() else { panic!("atom key") };
-                let NifCallSemanticKind::Integer(value) = value.kind() else { panic!("integer value") };
+            for ((key, value), (&expected_key, &expected_value)) in pairs.into_iter().zip(&expected)
+            {
+                let NifCallSemanticKind::Atom(key) = key.kind() else {
+                    panic!("atom key")
+                };
+                let NifCallSemanticKind::Integer(value) = value.kind() else {
+                    panic!("integer value")
+                };
                 assert_eq!(key.as_str(), expected_key);
                 assert_eq!(value.as_ref(), &BigInt::from(expected_value));
             }
         }
         let left = bounded_map(&[("a", 999), ("z", 999)]);
         let right = bounded_map(&[("b", -999), ("z", -999)]);
-        assert_eq!(left.cmp(&right), Ordering::Less, "all keys precede any value comparison");
+        assert_eq!(
+            left.cmp(&right),
+            Ordering::Less,
+            "all keys precede any value comparison"
+        );
     }
 
     #[test]
@@ -2640,10 +2739,17 @@ mod call_document_tests {
             vec![("a", 1)],
             vec![("z", 1), ("a", 2), ("z", 3), ("m", 4)],
         ] {
-            let constructed = NifCallTermDocument::Map(entries.iter().map(|&(key, value)| (
-                Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
-                Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
-            )).collect());
+            let constructed = NifCallTermDocument::Map(
+                entries
+                    .iter()
+                    .map(|&(key, value)| {
+                        (
+                            Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
+                            Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
+                        )
+                    })
+                    .collect(),
+            );
             let bounded = bounded_map(&entries);
             for map in [&constructed, &bounded] {
                 let mut pairs = map.map_pairs().unwrap();
@@ -2652,33 +2758,58 @@ mod call_document_tests {
                     let (actual_key, actual_value) = pairs.next().unwrap().unwrap();
                     assert_eq!(actual_key.atom().unwrap().as_str(), key);
                     assert_eq!(actual_value.integer_value(), Some(BigInt::from(value)));
-                    assert_eq!(pairs.size_hint(), (entries.len() - index - 1, Some(entries.len() - index - 1)));
+                    assert_eq!(
+                        pairs.size_hint(),
+                        (entries.len() - index - 1, Some(entries.len() - index - 1))
+                    );
                 }
                 assert!(pairs.next().is_none());
                 assert!(pairs.next().is_none());
                 for wanted in ["z", "a", "m", "absent"] {
-                    let expected = entries.iter().find(|(key, _)| *key == wanted).map(|(_, value)| BigInt::from(*value));
+                    let expected = entries
+                        .iter()
+                        .find(|(key, _)| *key == wanted)
+                        .map(|(_, value)| BigInt::from(*value));
                     let found = map.map_pairs().unwrap().find_map(|pair| {
                         let (key, value) = pair?;
-                        (key.atom().unwrap().as_str() == wanted).then(|| value.integer_value().unwrap())
+                        (key.atom().unwrap().as_str() == wanted)
+                            .then(|| value.integer_value().unwrap())
                     });
-                    assert_eq!(found, expected, "first matching wire pair remains authoritative");
+                    assert_eq!(
+                        found, expected,
+                        "first matching wire pair remains authoritative"
+                    );
                 }
             }
-            let NifCallTermDocument::Bounded { document, .. } = &bounded else { unreachable!() };
+            let NifCallTermDocument::Bounded { document, .. } = &bounded else {
+                unreachable!()
+            };
             let before = Arc::strong_count(document);
             let mut pairs = bounded.map_pairs().unwrap();
-            assert_eq!(Arc::strong_count(document), before, "iterator borrows the original document");
+            assert_eq!(
+                Arc::strong_count(document),
+                before,
+                "iterator borrows the original document"
+            );
             if let Some(Some((key, value))) = pairs.next() {
                 for child in [&key, &value] {
-                    let NifCallTermDocument::Bounded { document: source, .. } = child.as_ref() else { panic!("bounded child") };
+                    let NifCallTermDocument::Bounded {
+                        document: source, ..
+                    } = child.as_ref()
+                    else {
+                        panic!("bounded child")
+                    };
                     assert!(Arc::ptr_eq(source, document));
                 }
                 assert_eq!(Arc::strong_count(document), before + 2);
                 drop((key, value));
             }
             drop(pairs);
-            assert_eq!(Arc::strong_count(document), before, "early stop retains no unprojected child owners");
+            assert_eq!(
+                Arc::strong_count(document),
+                before,
+                "early stop retains no unprojected child owners"
+            );
         }
     }
 
@@ -2686,7 +2817,9 @@ mod call_document_tests {
     fn sequential_map_pair_attempts_preserve_truncated_projection_failures() {
         for cut in 0..=6 {
             let mut map = bounded_map(&[("z", 1), ("a", 2), ("m", 3)]);
-            let NifCallTermDocument::Bounded { document, .. } = &mut map else { unreachable!() };
+            let NifCallTermDocument::Bounded { document, .. } = &mut map else {
+                unreachable!()
+            };
             let document = Arc::get_mut(document).unwrap();
             if cut == 0 {
                 document.nodes[0].first_child = None;
@@ -2701,8 +2834,14 @@ mod call_document_tests {
             }
             assert_eq!(attempts.len(), 0);
             assert!(attempts.next().is_none());
-            assert_eq!(map.map_pairs().unwrap().collect::<Option<Vec<_>>>().is_some(), cut == 6,
-                "snapshot collection keeps original first failed projection refusal");
+            assert_eq!(
+                map.map_pairs()
+                    .unwrap()
+                    .collect::<Option<Vec<_>>>()
+                    .is_some(),
+                cut == 6,
+                "snapshot collection keeps original first failed projection refusal"
+            );
         }
     }
 
@@ -2712,8 +2851,11 @@ mod call_document_tests {
         let mut nodes = Vec::with_capacity(depth + 1);
         for index in 0..=depth {
             nodes.push(NifLoadTermNode {
-                kind: if index == depth { NifLoadTermNodeKind::Small(17) }
-                    else { NifLoadTermNodeKind::Tuple { arity: 1 } },
+                kind: if index == depth {
+                    NifLoadTermNodeKind::Small(17)
+                } else {
+                    NifLoadTermNodeKind::Tuple { arity: 1 }
+                },
                 parent: index.checked_sub(1).map(NifLoadTermNodeId),
                 first_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
                 last_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
@@ -2722,7 +2864,9 @@ mod call_document_tests {
         }
         let bounded = bounded_root(nodes, Vec::new());
         let mut constructed = NifCallTermDocument::Integer(BigInt::from(17));
-        for _ in 0..depth { constructed = NifCallTermDocument::Tuple(vec![Arc::new(constructed)]); }
+        for _ in 0..depth {
+            constructed = NifCallTermDocument::Tuple(vec![Arc::new(constructed)]);
+        }
         assert_eq!(bounded, constructed);
         assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
     }

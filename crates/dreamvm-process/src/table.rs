@@ -109,12 +109,14 @@ use erly_symbols::{Atom, NodeName};
 use crate::PortMonitorOut;
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 
-#[cfg(all(feature = "alias-owner-bench", not(test), not(feature = "test-observability")))]
+#[cfg(all(
+    feature = "alias-owner-bench",
+    not(test),
+    not(feature = "test-observability")
+))]
 pub(crate) mod alias_owner_perf;
 #[cfg(feature = "inbound-name-monitor-index")]
 mod inbound_name_monitors;
-#[cfg(feature = "inbound-name-monitor-index")]
-use inbound_name_monitors::InboundDistNameMonitors;
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::{DirectoryGeneration, PublicationPhase, RouteEpoch, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
@@ -132,6 +134,8 @@ use crate::process::{
     PidRegistrySet, PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore,
     SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
+#[cfg(feature = "inbound-name-monitor-index")]
+use inbound_name_monitors::InboundDistNameMonitors;
 
 #[cfg(feature = "test-observability")]
 thread_local! {
@@ -6073,8 +6077,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
 
             let mut roots = Vec::new();
             #[cfg(feature = "exact-owner-exit-root-reserve")]
-            let root_count = usize::from(abnormal_reason.is_some())
-                + usize::from(trace_parts.is_some());
+            let root_count =
+                usize::from(abnormal_reason.is_some()) + usize::from(trace_parts.is_some());
             #[cfg(not(feature = "exact-owner-exit-root-reserve"))]
             let root_count = 2;
             roots
@@ -17492,7 +17496,10 @@ fn release_suspend_of_without_wake(
 pub(crate) fn release_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
     let Some(targets) = owner.with_resident_mut(suspender, |proc| {
         proc.rare_opt_mut().map_or_else(Vec::new, |rare| {
-            rare.suspending.drain().map(|(pid, _)| pid).collect::<Vec<Pid>>()
+            rare.suspending
+                .drain()
+                .map(|(pid, _)| pid)
+                .collect::<Vec<Pid>>()
         })
     }) else {
         return;
@@ -18884,27 +18891,49 @@ mod selected_tests {
     #[test]
     fn name_monitor_binding_retains_original_transport_peer_and_registered_target() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let first = table.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut table);
-        let second = table.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut table);
+        let first = table
+            .reserve_direct_process(SpawnOpts::default())
+            .unwrap()
+            .publish(&mut table);
+        let second = table
+            .reserve_direct_process(SpawnOpts::default())
+            .unwrap()
+            .publish(&mut table);
         let name = AtomIndex::pack(Atom::known("inbound_original_target"), 0, 0);
         table.register_name(name.clone(), first.clone()).unwrap();
         let peer_a = NodeName::parse("peer_a@host").unwrap();
         let peer_b = NodeName::parse("peer_b@host").unwrap();
-        let reference = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[74]).unwrap());
-        let other_ref = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[75]).unwrap());
-        let prepared = table.prepare_inbound_dist_name_monitor_bind(
-            peer_a.clone(), reference.clone(), first.clone(),
-        ).unwrap();
-        assert!(Arc::ptr_eq(&prepared.registry, &table.inbound_dist_name_monitors));
+        let reference =
+            DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[74]).unwrap());
+        let other_ref =
+            DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[75]).unwrap());
+        let prepared = table
+            .prepare_inbound_dist_name_monitor_bind(
+                peer_a.clone(),
+                reference.clone(),
+                first.clone(),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &prepared.registry,
+            &table.inbound_dist_name_monitors
+        ));
         table.commit_inbound_dist_name_monitor_bind(prepared);
         table.bind_inbound_dist_name_monitor(peer_b.clone(), reference.clone(), second.clone());
         assert!(table.unregister_name(&name));
         table.register_name(name, second.clone()).unwrap();
-        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &reference), Some(first.clone()));
+        assert_eq!(
+            table.inbound_dist_name_monitor_target(&peer_a, &reference),
+            Some(first.clone())
+        );
         assert!(!table.commit_inbound_dist_name_demonitor(&peer_a, &reference, &second));
         assert!(table.commit_inbound_dist_name_demonitor(&peer_a, &reference, &first));
         let pending = table.take_pending_dist_name_monitor_binds();
-        assert_eq!(pending.len(), 1, "stale pending bind is filtered by its exact original key and target");
+        assert_eq!(
+            pending.len(),
+            1,
+            "stale pending bind is filtered by its exact original key and target"
+        );
         assert_eq!(pending[0].peer_node, peer_b);
         assert_eq!(pending[0].ref_, reference);
         assert_eq!(pending[0].target, second);
@@ -18913,21 +18942,47 @@ mod selected_tests {
         table.remember_inbound_dist_name_monitor(peer_a.clone(), other_ref.clone(), second.clone());
         let expected: Vec<_> = {
             let index = table.inbound_dist_name_monitors.read().unwrap();
-            index.keys().filter(|(peer, _)| peer == &peer_a)
-                .map(|key| (key.1.clone(), index.get(key).unwrap().clone())).collect()
+            index
+                .keys()
+                .filter(|(peer, _)| peer == &peer_a)
+                .map(|key| (key.1.clone(), index.get(key).unwrap().clone()))
+                .collect()
         };
-        assert_eq!(table.cancel_inbound_dist_name_monitors_for_peer(&peer_a), expected,
-            "peer cleanup preserves the original forward-key snapshot order");
-        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &reference), None);
-        assert_eq!(table.inbound_dist_name_monitor_target(&peer_a, &other_ref), None);
-        assert_eq!(table.inbound_dist_name_monitor_target(&peer_b, &reference), Some(second));
+        assert_eq!(
+            table.cancel_inbound_dist_name_monitors_for_peer(&peer_a),
+            expected,
+            "peer cleanup preserves the original forward-key snapshot order"
+        );
+        assert_eq!(
+            table.inbound_dist_name_monitor_target(&peer_a, &reference),
+            None
+        );
+        assert_eq!(
+            table.inbound_dist_name_monitor_target(&peer_a, &other_ref),
+            None
+        );
+        assert_eq!(
+            table.inbound_dist_name_monitor_target(&peer_b, &reference),
+            Some(second)
+        );
         assert!(table.take_pending_dist_name_monitor_binds().is_empty());
         #[cfg(feature = "inbound-name-monitor-index")]
-        table.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+        table
+            .inbound_dist_name_monitors
+            .read()
+            .unwrap()
+            .assert_consistent();
         table.clear_pending_distribution_incarnation();
-        assert_eq!(table.inbound_dist_name_monitor_target(&peer_b, &reference), None);
+        assert_eq!(
+            table.inbound_dist_name_monitor_target(&peer_b, &reference),
+            None
+        );
         #[cfg(feature = "inbound-name-monitor-index")]
-        table.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+        table
+            .inbound_dist_name_monitors
+            .read()
+            .unwrap()
+            .assert_consistent();
     }
 
     #[test]
@@ -18935,23 +18990,38 @@ mod selected_tests {
         for same_target in [false, true] {
             let mut state = process_state();
             let first = state.identity_domain().mint_pid(81, 0).unwrap();
-            let replacement = if same_target { first.clone() }
-                else { state.identity_domain().mint_pid(82, 0).unwrap() };
+            let replacement = if same_target {
+                first.clone()
+            } else {
+                state.identity_domain().mint_pid(82, 0).unwrap()
+            };
             let peer = NodeName::parse("transport@host").unwrap();
-            let reference = DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[76]).unwrap());
-            let prepared = state.prepare_inbound_dist_name_monitor_bind(
-                peer.clone(), reference.clone(), first,
-            ).unwrap();
+            let reference =
+                DreamRef::external(ErlRef::new(Atom::known("wire@other"), 1, &[76]).unwrap());
+            let prepared = state
+                .prepare_inbound_dist_name_monitor_bind(peer.clone(), reference.clone(), first)
+                .unwrap();
             state.clear_pending_distribution_incarnation();
-            state.bind_inbound_dist_name_monitor(peer.clone(), reference.clone(), replacement.clone());
+            state.bind_inbound_dist_name_monitor(
+                peer.clone(),
+                reference.clone(),
+                replacement.clone(),
+            );
             drop(prepared);
             let expected = (!same_target).then_some(replacement);
-            assert_eq!(state.inbound_dist_name_monitor_target(&peer, &reference), expected,
-                "rollback is key plus target equality, not a new generation contract");
+            assert_eq!(
+                state.inbound_dist_name_monitor_target(&peer, &reference),
+                expected,
+                "rollback is key plus target equality, not a new generation contract"
+            );
             let pending = state.take_pending_dist_name_monitor_binds();
             assert_eq!(pending.len(), usize::from(!same_target));
             #[cfg(feature = "inbound-name-monitor-index")]
-            state.inbound_dist_name_monitors.read().unwrap().assert_consistent();
+            state
+                .inbound_dist_name_monitors
+                .read()
+                .unwrap()
+                .assert_consistent();
         }
     }
 
