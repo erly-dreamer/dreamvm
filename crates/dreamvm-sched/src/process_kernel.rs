@@ -29754,22 +29754,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let observer = self.process().pid.clone();
         let established = match monitor {
-            PendingResidentFiberMonitorAdmission::Resident => {
-                let target = server.monitor_pid();
+            PendingResidentFiberMonitorAdmission::Resident => server.with_monitor_pid(|target| {
                 ResidentCallbackContext::monitor(
                     &mut self.context,
                     &observer,
-                    &target,
+                    target,
                     reply_ref.clone(),
                     None,
                 )
                 .is_some()
-            }
+            }),
             PendingResidentFiberMonitorAdmission::Routed {
                 monitor,
                 demonitor: _,
             } => {
-                let target = server.monitor_pid();
+                let target = server.with_monitor_pid(Clone::clone);
                 self.process_mut()
                     .commit_selected_process_monitor_origin(reply_ref.clone(), target);
                 let Some(delivery) = monitor.take() else {
@@ -29846,14 +29845,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let observer = self.process().pid.clone();
         match monitor {
             PendingResidentFiberMonitorAdmission::Resident => {
-                let target = server.monitor_pid();
-                let _ = ResidentCallbackContext::commit_selected_process_demonitor(
-                    &mut self.context,
-                    &observer,
-                    Some(&target),
-                    reply_ref,
-                    true,
-                );
+                server.with_monitor_pid(|target| {
+                    let _ = ResidentCallbackContext::commit_selected_process_demonitor(
+                        &mut self.context,
+                        &observer,
+                        Some(target),
+                        reply_ref,
+                        true,
+                    );
+                });
                 None
             }
             PendingResidentFiberMonitorAdmission::Routed { monitor, demonitor } => {
