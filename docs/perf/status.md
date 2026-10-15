@@ -38,13 +38,25 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [integrated population observation](runs/native-owner-service-integrated-population-2026-10-15.md)
+completes the original 10,000- and 100,000-process inputs in both Rust-only and
+mixed mode inside the unchanged bound. Every run reaches zero occupied heap
+words and empty receiving, then exact capture retirement, one remaining live
+process and drained shutdown. Receiving RSS is 96,436 and 654,500 KiB for Rust,
+and 155,776 and 1,203,568 KiB for mixed populations. RSS remains far above
+baseline after logical reclamation. Phase intervals include per-process
+introspection and do not establish raw admission or scheduler throughput.
+Physical shrink, other homes and population states remain unqualified.
+
 The [native owner-service population observation](runs/native-owner-service-population-2026-10-15.md)
 completes the original Rust-only 10,000-process receiving, capture retirement,
 live-VM reclamation and drained shutdown inside the unchanged bound. Admission
 still takes approximately 47 seconds, and RSS remains near its receiving level
 after logical reclamation. The 100,000-process attempt reaches only baseline
 before its bound and becomes load-contended after workers resume. Density,
-physical backing return, mixed population and scaling remain unqualified.
+physical backing return, mixed population and scaling are unqualified by that
+earlier record. The later observation adds population completion at both
+inputs; scheduler throughput remains unqualified.
 
 The [retained native gen_server comparison](runs/native-retained-gen-server-2026-10-15.md)
 rejects default activation of scoped term-control execution on its frozen
