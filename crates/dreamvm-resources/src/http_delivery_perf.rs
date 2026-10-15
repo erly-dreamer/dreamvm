@@ -13,6 +13,26 @@ fn parsed(case: &str) -> HttpParsed {
     let version = HttpVersion { major: 1, minor: 1 };
     match case {
         "zero" => HttpParsed::Eoh,
+        "get" => HttpParsed::Request {
+            method: Ok("GET"),
+            uri: HttpUri::AbsPath(b"/index".to_vec()),
+            version,
+        },
+        "star" => HttpParsed::Request {
+            method: Ok("OPTIONS"),
+            uri: HttpUri::Star,
+            version,
+        },
+        "bare" => HttpParsed::Request {
+            method: Ok("GET"),
+            uri: HttpUri::String(b"index".to_vec()),
+            version,
+        },
+        "empty" => HttpParsed::Response {
+            version,
+            status: 200,
+            phrase: Vec::new(),
+        },
         "one" => HttpParsed::Error(b"bad line".to_vec()),
         "two" => HttpParsed::Request {
             method: Ok("GET"),
@@ -277,7 +297,7 @@ fn all_http_shapes_prepare_with_live_roots() {
     for mode in ["binary", "charlist"] {
         for case in [
             "zero", "one", "two", "three", "long", "request", "response", "header", "slice256",
-            "slice257", "slice300", "slice512",
+            "slice257", "slice300", "slice512", "get", "star", "bare", "empty",
         ] {
             run_owner(mode, case, 1, &Barrier::new(1));
         }

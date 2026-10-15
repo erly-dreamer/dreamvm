@@ -234,8 +234,9 @@ fn selected_http_uri<'build>(
 fn selected_http_payload<'build>(
     builder: &mut TermBuilder<'build>,
     parsed: &HttpParsed,
-    mut strings: impl Iterator<Item = BuiltTerm<'build>>,
+    fields: &[BuiltTerm<'build>],
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut strings = fields.iter().copied();
     let payload = match parsed {
         HttpParsed::Request {
             method,
@@ -324,36 +325,18 @@ pub fn prepare_selected_http_bin_message_plan(
         if !roots.is_empty() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        #[cfg(not(test))]
-        let mut fields = {
-            let mut fields = Vec::new();
-            fields
-                .try_reserve_exact(3)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            fields
-        };
-        // At most an unknown method plus two URI fields, or an unknown
-        // header plus its original name and value.
-        #[cfg(test)]
-        let mut fields = [None; 3];
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(3)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let mut field = 0usize;
         while let Some(bytes) = string_field(parsed, field) {
-            let built = builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?;
-            #[cfg(not(test))]
-            fields.push(built);
-            #[cfg(test)]
-            {
-                fields[field] = Some(built);
-            }
+            fields.push(builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?);
             field = field
                 .checked_add(1)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
         }
-        #[cfg(not(test))]
-        let fields = fields.into_iter();
-        #[cfg(test)]
-        let fields = fields.iter().flatten().copied();
-        let payload = selected_http_payload(builder, parsed, fields)?;
+        let payload = selected_http_payload(builder, parsed, &fields)?;
         let tag = selected_http_atom(
             builder,
             if matches!(kind, SocketKind::Ssl) {
@@ -545,7 +528,7 @@ impl SelectedDeferredHttpMessageBuilder {
                 }
                 fields.push(tail);
             }
-            let payload = selected_http_payload(builder, parsed, fields.iter().copied())?;
+            let payload = selected_http_payload(builder, parsed, &fields)?;
             let data_tag = selected_http_atom(
                 builder,
                 if matches!(kind, SocketKind::Ssl) {

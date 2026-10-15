@@ -53,6 +53,7 @@ tracing = { workspace = true }
 loom = { workspace = true }
 
 [dev-dependencies]
+smallvec = { version = "1", features = ["union"] }
 # Safe affinity for the owning fixed-work concurrency drivers.
 rustix = { workspace = true }
 # Diagnostic resource-contention benchmark; not a pass/fail gate.

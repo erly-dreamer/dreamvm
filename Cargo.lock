@@ -2322,6 +2322,7 @@ dependencies = [
  "loom",
  "num-bigint",
  "rustix",
+ "smallvec",
  "tokio",
  "tracing",
 ]
