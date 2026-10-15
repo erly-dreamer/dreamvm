@@ -211,6 +211,7 @@ fn prove_initialization(
                 | Instruction::CallExt { .. }
                 | Instruction::CallExtOnly { .. }
                 | Instruction::Return
+                | Instruction::Badmatch { .. }
                 | Instruction::IsInteger { .. }
                 | Instruction::IsEqExact { .. }
                 | Instruction::IsNeExact { .. }
@@ -242,7 +243,6 @@ fn prove_initialization(
                     | Instruction::LoopRecEnd { .. }
                     | Instruction::RemoveMessage
                     | Instruction::Wait { .. }
-                    | Instruction::Badmatch { .. }
             )))
         {
             return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);

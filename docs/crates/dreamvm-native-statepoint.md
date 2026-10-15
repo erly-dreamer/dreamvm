@@ -76,6 +76,8 @@ The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
 semantic CFG outcome transfers, clears new Y frames despite Allocate's
 syntactic definitions, propagates Move and Swap roles, and intersects joins.
+A terminal Badmatch belongs to both admission sets. It propagates no successor
+initialization and retains the original before-instruction exception handoff.
 The proof owns its exact complete execution IR; source lookup rejects a foreign
 member or offset. It grants no liveness exclusion, runtime root loan, native
 entry or persistent identity. The independent current-frame join must still
