@@ -78,7 +78,9 @@ fn elixir_reload_calls_rust_with_owned_and_lent_runtimes() {
         );
         assert_eq!(
             String::from_utf8(output.stdout).expect("example output is UTF-8"),
-            format!("mode: {mode}\nbefore reload: 43\nafter reload: 47\nshutdown: Drained\n")
+            format!(
+                "mode: {mode}\nsys inspection: true\nbefore reload: 43\nafter reload: 47\nshutdown: Drained\n"
+            )
         );
     }
 }

@@ -32,9 +32,11 @@ These fields describe the BEAM-visible process. In particular, `memory`,
 memory owned by the Rust service, its async task, or its OS thread.
 
 A native process has no useful BEAM instruction pointer while its Rust body is
-running, so `current_function` may be `undefined`. Native bodies have no BEAM
-process dictionary, so `dictionary` reports an empty list. Treat these as
-process-model answers, not a Rust stack or Rust heap profiler.
+running, so `current_function` may be `undefined`. A plain native body starts
+with an empty process dictionary. Hosted services and supervisors have their
+startup `$ancestors` and `$initial_call` metadata; BEAM calls in the original
+process can also update its dictionary. These fields describe process state,
+not a Rust stack or Rust heap profiler.
 
 `process_info/2` returns `undefined` after the process exits, as it does for any
 other pid.
@@ -210,6 +212,50 @@ Calling either arity on the caller itself exits with
 original argument list. A reply that wins against a simultaneous process exit
 is returned; an exit that wins returns `undefined`. Messages unrelated to the
 request retain their mailbox order across the wait.
+
+## Pause and inspect a hosted service
+
+Typed and raw `ServiceSpec` services support ordinary OTP system requests:
+
+```erlang
+ok = sys:suspend(ServicePid, 2000),
+{status, ServicePid, {module, dreamvm_native_service},
+ [Dictionary, suspended, Parent, [], State]} =
+    sys:get_status(ServicePid, 2000),
+ok = sys:resume(ServicePid, 2000).
+```
+
+`Dictionary` is the actual process dictionary. `Parent` is the original
+admitting parent PID, or `undefined` for a root service; it is independent of
+registered names in `$ancestors`. `State` is the typed service's
+`inspect_state` value, or `'$opaque'` when it has no inspector. The default raw
+status is also `'$opaque'`. The module descriptor identifies native diagnostic
+output and does not name a callable Erlang callback module. The debug list is
+empty.
+
+Suspension takes effect between serialized callbacks, after an active callback
+and any applied BEAM child complete. A deferred reply can remain pending across
+suspend and resume. Ordinary call, cast and info messages stay in the original
+mailbox while system requests continue to be serviced. Termination, including
+the original parent's exit, can still stop the service. Unrelated trapped link
+exits remain queued with ordinary mail. The status mode is `running` or
+`suspended`; it is distinct from `process_info(Pid, status)` scheduling state.
+
+Repeated suspend and resume are idempotent. A relative callback receive timeout
+is paused during suspension and starts its full interval again on resume.
+These operations keep the same service PID and Rust state. They do not apply
+to arbitrary Async, Thread or Fiber bodies with their own receive loops.
+
+Raw `handle_sys` runs on the same serialized boundary. Its explicit replies and
+returned state are retained, including custom `GetState` and `GetStatus`
+replies. Returning `SysReply::Ignore` lets the built-in suspend, resume and
+status behavior run. Suspend and resume always change the driver's mode,
+including when the raw hook supplies its own reply.
+
+Use `try`/`after` to resume after inspection, as shown in the
+[supervision guide](../../guides/supervision.md#pause-a-hosted-service-for-inspection).
+A timed-out system request can still be queued or take effect later; timeout
+does not revoke it.
 
 ## Trace messages across the boundary
 

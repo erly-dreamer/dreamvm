@@ -57,6 +57,21 @@ fn timeout_scale() -> f64 {
 
 const FIRST_PRICING_MODULE: &str = r#"
 defmodule EmbeddedElixir.Pricing do
+  def inspect_service do
+    pid = Process.whereis(:price_engine)
+    :ok = :sys.suspend(pid, 2_000)
+
+    try do
+      {:status, ^pid, {:module, :dreamvm_native_service},
+       [[_ | _], :suspended, :undefined, [], :"$opaque"]} =
+        :sys.get_status(pid, 2_000)
+
+      true
+    after
+      :ok = :sys.resume(pid, 2_000)
+    end
+  end
+
   def quote(subtotal) do
     {:scaled, value} = GenServer.call(:price_engine, {:scale, subtotal})
     value + 1
@@ -133,6 +148,7 @@ impl RuntimeMode {
 
 #[derive(Debug, Eq, PartialEq)]
 struct RunReport {
+    sys_inspected: bool,
     before_reload: i64,
     after_reload: i64,
     shutdown: ShutdownOutcome,
@@ -214,6 +230,14 @@ fn run_owned() -> Result<RunReport, Error> {
     )?;
 
     compile_elixir_blocking(node, FIRST_PRICING_MODULE)?;
+    // This isolated evaluation is an operator client of the original Rust
+    // service. Its system requests do not adopt the service's process scope.
+    let sys_inspected = node.eval_blocking(
+        "Elixir.EmbeddedElixir.Pricing",
+        "inspect_service",
+        &[] as &[i64],
+        scaled(CALL_TIMEOUT),
+    )?;
     let before_reload = quote_blocking(node)?;
 
     // Code.compile_string/1 replaces the module generation in this VM. The
@@ -222,6 +246,7 @@ fn run_owned() -> Result<RunReport, Error> {
     let after_reload = quote_blocking(node)?;
 
     Ok(RunReport {
+        sys_inspected,
         before_reload,
         after_reload,
         shutdown: vm.stop_blocking(),
@@ -239,11 +264,20 @@ async fn run_lent() -> Result<RunReport, Error> {
         .await?;
 
     compile_elixir(node, FIRST_PRICING_MODULE).await?;
+    let sys_inspected = node
+        .eval(
+            "Elixir.EmbeddedElixir.Pricing",
+            "inspect_service",
+            &[] as &[i64],
+            scaled(CALL_TIMEOUT),
+        )
+        .await?;
     let before_reload = quote(node).await?;
     compile_elixir(node, RELOADED_PRICING_MODULE).await?;
     let after_reload = quote(node).await?;
 
     Ok(RunReport {
+        sys_inspected,
         before_reload,
         after_reload,
         shutdown: vm.stop().await?,
@@ -269,7 +303,12 @@ fn run_main() -> Result<(), Error> {
         .into());
     }
 
+    if !report.sys_inspected {
+        return Err(io::Error::other("native service status inspection failed").into());
+    }
+
     println!("mode: {}", mode.as_str());
+    println!("sys inspection: {}", report.sys_inspected);
     println!("before reload: {}", report.before_reload);
     println!("after reload: {}", report.after_reload);
     println!("shutdown: {:?}", report.shutdown);

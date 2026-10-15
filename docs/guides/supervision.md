@@ -195,6 +195,32 @@ An OTP application that owns the supervisor also owns these Rust children.
 Stopping the application shuts down its services and retires their state
 through the existing service termination hooks.
 
+## Pause a hosted service for inspection
+
+Typed and raw services started through `ServiceSpec` accept OTP system
+requests. From another process in the same VM:
+
+```erlang
+ok = sys:suspend(ServicePid, 2000),
+try
+    sys:get_status(ServicePid, 2000)
+after
+    sys:resume(ServicePid, 2000)
+end.
+```
+
+The suspend acknowledgement marks a serialized callback boundary. An active
+callback or applied BEAM child finishes first; a deferred reply does not block
+that boundary. While suspended, ordinary calls, casts and info messages remain
+in the service's original mailbox. System requests and process termination
+still work. Resume continues with the same PID and state, and repeated suspend
+or resume requests are safe.
+
+A system-request timeout does not cancel a command already sent. Keep the
+service PID and arrange to resume it even if inspection fails. See
+[Observing native processes](../reference/rust-sdk/observability.md#pause-and-inspect-a-hosted-service)
+for the status shape and raw custom-hook behavior.
+
 ## Manage children at runtime
 
 Children can be stopped and removed by their identifier:

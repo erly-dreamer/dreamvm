@@ -25,6 +25,7 @@ Expected output:
 
 ```text
 mode: owned
+sys inspection: true
 before reload: 43
 after reload: 47
 shutdown: Drained
@@ -48,7 +49,7 @@ mise exec -- cargo test --frozen \
   --manifest-path examples/embedded-elixir/Cargo.toml
 ```
 
-Both calls into the VM take a deadline, sized for a release build on an idle
+Calls into the VM take a deadline, sized for a release build on an idle
 machine. `Code.compile_string/1` runs the Elixir compiler inside the VM, so an
 unoptimized build makes it seconds of work rather than milliseconds; the example
 already scales its deadlines for a debug build. If you are sharing a machine
@@ -66,6 +67,40 @@ because the lent mode creates the host runtime. For a distributable binary,
 replace the filesystem library directories with `RuntimeBundle::elixir`, or
 assemble the application with `dreamvm build`; the service and call code stay
 the same.
+
+## Inspect the live Rust service from Elixir
+
+Both runtime modes run `EmbeddedElixir.Pricing.inspect_service/0` before the
+pricing calls. This Elixir operator function pauses the registered Rust
+`PriceEngine`, checks its actual status and resumes it through the normal OTP
+system protocol. The example prints `sys inspection: true` only after that
+workflow completes. Its isolated `Node::eval` is a client of the service and
+does not enter the service's process scope.
+
+The function uses this pattern:
+
+```elixir
+pid = Process.whereis(:price_engine)
+:ok = :sys.suspend(pid, 2_000)
+
+try do
+  {:status, ^pid, {:module, :dreamvm_native_service},
+   [dictionary, :suspended, :undefined, [], :"$opaque"]} =
+    :sys.get_status(pid, 2_000)
+
+  dictionary
+after
+  :sys.resume(pid, 2_000)
+end
+```
+
+The callback boundary completes before suspend replies. New pricing calls wait
+in the original mailbox until resume. This example does not implement
+`inspect_state`, so status honestly reports `'$opaque'` for the Rust fields.
+Add an inspector when the application needs a selected diagnostic value.
+The descriptor identifies a native service, not an Erlang callback module.
+A system-request timeout does not revoke an already queued command, so always
+arrange to resume the same PID after inspection.
 
 ## What to read next
 
