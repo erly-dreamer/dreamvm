@@ -1,23 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "4b785a185d330c2434c14bde7fb7325927a8facc",
+  "base_source": "63cb4d360eaf8011b0ef335ec0056f161c5400c7",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 305,
+  "pending_findings": 306,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "6de5b86d564d0e4d148226651745431971e56273c93a00b413f9c915b6095857",
+      "input_sha256": "a8f3c24be7794b93994759fd231645c93788a3e9b693ec88921b17f57703cc39",
       "findings": [
-        {
-          "id": "F-0092",
-          "title": "Process-group notification draining clones services even when its queue is empty"
-        },
-        {
-          "id": "F-0019",
-          "title": "Local-node projections clone an atom owner already returned by value"
-        },
         {
           "id": "F-0126",
           "title": "Nonmoving result writers duplicate the atom-table handle"
@@ -81,6 +73,10 @@
         {
           "id": "F-0162",
           "title": "Dirty NIF admission clones an accounting owner at its final handoff"
+        },
+        {
+          "id": "F-0171",
+          "title": "Native call entry copies an executor already retained by the caller's environment"
         },
         {
           "id": "F-0001",
@@ -295,6 +291,10 @@
           "title": "Suspension reply preparation clones a target whose original is finished"
         },
         {
+          "id": "F-0172",
+          "title": "Inet transfer admission copies the caller retained by its completion"
+        },
+        {
           "id": "F-0119",
           "title": "Gen-call encoders clone identities into a borrowed temporary before retaining them again"
         },
@@ -445,6 +445,10 @@
         {
           "id": "F-0037",
           "title": "Migration reseating scans past the unique pending address it has already restamped"
+        },
+        {
+          "id": "F-0170",
+          "title": "Standalone kernel destruction recreates ingress channels twice"
         },
         {
           "id": "F-0113",
@@ -667,8 +671,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0092",
-            "F-0019",
             "F-0126",
             "F-0038",
             "F-0039",
@@ -685,6 +687,7 @@
             "F-0098",
             "F-0111",
             "F-0162",
+            "F-0171",
             "F-0001",
             "F-0114",
             "F-0040",
@@ -743,6 +746,7 @@
             "F-0068",
             "F-0150",
             "F-0164",
+            "F-0172",
             "F-0119",
             "F-0121",
             "F-0120",
@@ -785,7 +789,8 @@
             "F-0081",
             "F-0105",
             "F-0049",
-            "F-0037"
+            "F-0037",
+            "F-0170"
           ]
         },
         {
@@ -1678,5 +1683,5 @@
     }
   ],
   "refresh_rule": "Preserve appended unresolved entries; refresh arrivals against current reachability when encountered and reassess report priority at report boundaries. Counts and old hashes are snapshot identities, never deletion criteria.",
-  "previous_snapshot_sha256": "e4799eb3ff6e11ee2a19122c3fbde0253d55a82ea8d22ff02ad29d402f67141b"
+  "previous_snapshot_sha256": "2ac50be672629b5c27d056df40ebada41595841dd8735afac95c501d731311d4"
 }

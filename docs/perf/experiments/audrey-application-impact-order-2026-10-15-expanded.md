@@ -1,8 +1,8 @@
 # Expanded application-impact order after initial scheduler fixes
 
-The current prospective inventory contains 305 unresolved findings across
-sixteen reports. The scheduler input now extends through F0169 and contains
-163 unresolved entries. The complete IDs, titles, input hashes and execution
+The current prospective inventory contains 306 unresolved findings across
+sixteen reports. The scheduler input now extends through F0172 and contains
+164 unresolved entries. The complete IDs, titles, input hashes and execution
 order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 The [earlier ordering](audrey-application-impact-order-2026-10-15.md)
@@ -49,7 +49,7 @@ process exit. Optional receive/custom tracing, NIF atom conversion, match-spec
 builds and saved-call capacity retirement stay conditional. Disabling saved
 calls can retire unused capacity without establishing an RSS decrease.
 Configuration, init-stop/logger replacement and exceptional result construction
-remain later. The five bands contain 40/36/33/19/35 unresolved findings.
+remain later. The five bands contain 39/37/34/19/35 unresolved findings.
 
 Source checks distinguish a method's own operations from the frequency of its
 callers. The ordinary-slot GC inventory caller is collection-dependent;
@@ -59,8 +59,9 @@ control, mailbox-await and terminal cleanup rather than every ordinary slot. Nat
 callback, not per pure-BEAM BIF. ETS scalar/point operations and timer setup can
 be frequent in relevant applications but are not unconditional scheduling work.
 
-The next finding is process-group notification service borrowing (F0092), an
-unconditional drain cost including empty passes. Among newer entries, generic
+The next finding is nonmoving result-writer atom-table borrowing (F0126),
+reached through construction, replay and BIF result attempts. The earlier
+process-group and node-owner findings have been removed after qualification. Among newer entries, generic
 synchronous process-BIF settlement (F0155/F0154) is a broad reached join,
 including no-effect/scalar terminals, but excludes traps, earlier dedicated
 handlers and stateless BIFs outside that join. Dirty NIF accounting (F0162)
@@ -74,6 +75,12 @@ or every bytecode map construction. Port command/fixed-result work includes
 tracing-disabled paths, while birth and registered-close costs remain lifecycle
 work. Allocator fanout and binding/system-flag configuration stay requested
 introspection or control operations.
+
+The latest additions separate actual native entry/return crossings (F0171)
+from instructions executed inside a native capsule, inet-transfer completion
+and retry (F0172) from ordinary socket traffic, and standalone kernel destruction
+(F0170) from steady-state scheduling. Their insertion preserves prior unresolved
+relative order.
 
 Fresh-eyes review independently reads the new finding blocks and their callers,
 then checks complete ID coverage and placement. Snapshot counts are not deletion
