@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "dreamvm-gleam-service-example"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+dreamvm-native = { path = "../../crates/dreamvm-native" }
+
+[build-dependencies]
+dreamvm-build = { path = "../../crates/dreamvm-build" }
+
+[dev-dependencies]
+dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
+tempfile = "3"
