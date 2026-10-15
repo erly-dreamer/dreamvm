@@ -18,6 +18,15 @@ binary is not an eligible peer. The four
 The final `work_digest` must equal that row's `expected_digest`, and all
 internal semantic assertions must pass.
 
+Every smoke and timing invocation must inherit an `RLIMIT_NOFILE` soft limit
+of exactly 8192, sufficient for all 4096-socket rows. The controller may raise
+its own soft limit to 8192 within the host's existing hard limit before
+starting either peer; it must preserve that identical inherited setting for
+all smokes, A/A and A/B runs and bind both soft and hard limits in provenance.
+The executable checks the soft limit before constructing the fixture and
+prints both observed limits. Do not shrink a row to accommodate a lower
+limit.
+
 ## Lifecycle and concurrency
 
 The standalone reference `ProcessTable` supplies actual process state, PID

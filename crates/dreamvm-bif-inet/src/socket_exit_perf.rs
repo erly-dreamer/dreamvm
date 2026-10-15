@@ -344,6 +344,9 @@ fn retained(fixture: &mut Fixture, total: usize, stale: bool) -> usize {
 
 pub(crate) fn run_from_env() {
     const { assert!(!cfg!(feature = "test-observability")); }
+    let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    assert_eq!(nofile.current, Some(8192), "inherit the qualified RLIMIT_NOFILE soft limit");
+    println!("nofile_soft=8192 nofile_hard={:?}", nofile.maximum);
     let read = |name| std::env::var(name).unwrap();
     let work = match read("DREAM_SOCKET_EXIT_WORK").as_str() {
         "unrelated" => Work::Unrelated, "io" => Work::Io,
