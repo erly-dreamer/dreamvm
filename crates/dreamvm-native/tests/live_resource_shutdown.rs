@@ -72,14 +72,19 @@ fn await_port_marker(marker: &Path) {
     // Port close releases descriptors asynchronously on its admitting runtime.
     // Match the existing PortTable shutdown control's bounded EOF observation.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !marker.is_file() {
+    loop {
+        match std::fs::read(marker) {
+            Ok(contents) if contents == b"closed" => return,
+            Ok(contents) if contents.is_empty() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            other => panic!("read the actual port EOF marker: {other:?}"),
+        }
         assert!(
             Instant::now() < deadline,
             "the OS child never received command EOF"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(std::fs::read(marker).unwrap(), b"closed");
 }
 
 #[test]
