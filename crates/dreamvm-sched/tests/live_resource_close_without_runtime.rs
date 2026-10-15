@@ -21,6 +21,7 @@ fn drive_readiness(
     scheduler: &mut Scheduler,
     listener: &TcpListener,
     owner: &dreamvm_term::Pid,
+    wait_parked: bool,
 ) -> (TcpStream, Term) {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + TIMEOUT;
@@ -68,6 +69,12 @@ fn drive_readiness(
                 let size = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
                 assert!(size <= 4096, "the real readiness tuple is bounded");
                 if packet.len() == size + 4 {
+                    if !wait_parked {
+                        return (
+                            peer.unwrap(),
+                            erly_etf::decode_with_prefix(&packet[4..]).unwrap(),
+                        );
+                    }
                     match scheduler.test_take_mailbox_message(owner) {
                         Ok(Some(message)) => {
                             parked_marker |= message
@@ -139,20 +146,25 @@ fn await_marker(marker: &Path) {
 
 #[test]
 fn owner_exit_closes_admitted_resources_without_an_entered_runtime() {
-    assert_live_resource_close(false);
+    assert_live_resource_close(false, false);
 }
 
 #[test]
 fn scheduler_drop_closes_admitted_resources_without_an_entered_runtime() {
-    assert_live_resource_close(true);
+    assert_live_resource_close(true, false);
 }
 
-fn assert_live_resource_close(drop_scheduler: bool) {
+#[test]
+fn owner_exit_retires_in_flight_socket_reply_without_an_entered_runtime() {
+    assert_live_resource_close(false, true);
+}
+
+fn assert_live_resource_close(drop_scheduler: bool, in_flight_reply: bool) {
     assert!(tokio::runtime::Handle::try_current().is_err());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let entered = runtime.enter();
     let scratch = std::env::temp_dir().join(format!(
-        "dreamvm-direct-close-{}-{drop_scheduler}",
+        "dreamvm-direct-close-{}-{drop_scheduler}-{in_flight_reply}",
         std::process::id()
     ));
     std::fs::create_dir_all(&scratch).unwrap();
@@ -227,7 +239,19 @@ fn assert_live_resource_close(drop_scheduler: bool) {
         },
         SpawnOpts::default(),
     );
-    let (mut peer, ready) = drive_readiness(&mut scheduler, &listener, &pid);
+    let (mut peer, ready) = drive_readiness(&mut scheduler, &listener, &pid, !in_flight_reply);
+    let deliveries = scheduler.socket_delivery_registry();
+    if in_flight_reply {
+        let deadline = Instant::now() + TIMEOUT;
+        while deliveries.test_pending_inet_reply_count(&pid) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the actual send reply never queued"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(deliveries.test_pending_inet_reply_count(&pid), 1);
+    }
     let Term::Tuple(fields) = &ready else {
         panic!("original readiness tuple");
     };
@@ -262,6 +286,9 @@ fn assert_live_resource_close(drop_scheduler: bool) {
             );
             std::thread::yield_now();
         }
+    }
+    if in_flight_reply {
+        assert_eq!(deliveries.test_pending_inet_reply_count(&pid), 0);
     }
     peer.set_nonblocking(false).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();

@@ -1032,6 +1032,23 @@ impl SocketDeliveryRegistry {
         }
     }
 
+    /// Count this owner's queued command replies without consuming delivery.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_pending_inet_reply_count(&self, owner: &Pid) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_passive
+            .iter()
+            .filter(|pending| {
+                &pending.owner == owner
+                    && matches!(pending.notice, PreparedSocketNoticeKind::InetReply { .. })
+            })
+            .count()
+    }
+
     /// Whether this existing delivery registry belongs to the owner's VM.
     #[doc(hidden)]
     #[must_use]
