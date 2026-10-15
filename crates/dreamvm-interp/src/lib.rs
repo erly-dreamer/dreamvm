@@ -78984,7 +78984,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // frame when `{return_trace}` /
                 // `{exception_trace}` fired.
 
-                let return_trace_mark = None;
+                // Consume the named preflight's exact synthetic frame before
+                // installing the ordinary BEAM continuation. Leaving both
+                // frames would hide its mark from tail-return collapse.
+                let return_trace_mark = self.selected_call_trace_preflight(
+                    &target_owner.dispatch_borrow(),
+                    entry_ip,
+                    false,
+                )?;
                 // ep-5: last_calls record now lives at the head of
                 // op_call_ext (covers BIF + user-module + intercept
                 // paths symmetrically).
@@ -79134,13 +79141,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::UserModule,
                 );
+                let return_trace_mark = self.selected_call_trace_preflight(
+                    &target_owner.dispatch_borrow(),
+                    entry_ip,
+                    false,
+                )?;
                 let caller = self.cur_module.replace(target_owner);
                 self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
-                    return_trace: None,
+                    return_trace: return_trace_mark,
 
                     resident_ets_fold: None,
                     retained_y_ceiling: 0,
@@ -79344,7 +79356,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // unconditionally (OTP beam_bp.c model);
                 // call_time/call_memory and emit gated on TRACE_CALLS.
 
-                let return_trace_mark = None;
+                let return_trace_mark = self.selected_call_trace_preflight(
+                    &target_owner.dispatch_borrow(),
+                    entry_ip,
+                    true,
+                )?;
                 // Tail call: swap modules without pushing a frame. Repair the
                 // active return boundary before the optional tail-trace frame
                 // is pushed. The existing stack may already end in a trace
@@ -79456,7 +79472,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (C16) before the swap so a `None` frame
                 // pushed by a local `call` restores the
                 // right module on the eventual return.
+                let return_trace_mark = self.selected_call_trace_preflight(
+                    &target_owner.dispatch_borrow(),
+                    entry_ip,
+                    true,
+                )?;
                 self.enter_tail_module(target_owner);
+                self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
                 true
             } else {

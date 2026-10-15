@@ -761,7 +761,13 @@ complete mark vector before moving snapshots; abort restores each mark to its
 exact frame and route slot. The existing process and port event recipe is the
 sole return encoder. Native and intercepted calls transfer completion marks
 through the actual return frame; exact caller ownership and invocation
-metadata prevent duplicate entry evaluation. Exception unwind and hibernate
+metadata prevent duplicate entry evaluation. A named call that resolves to
+BEAM code consumes the same preflight frame before installing its ordinary
+continuation, clearing native-only completion metadata. The real frame owns
+the original mark, so a later traced tail call can see and share that session's
+return-to continuation rather than publish a duplicate. This applies to both
+scheduler-backed and registry-free module dispatch.
+Exception unwind and hibernate
 retire completed-entry metadata. Silent executes at its body expression and
 current session flags govern call and terminal emission. Enable, disable and
 trace body actions bind their flag inputs to the same yielding root slab and
