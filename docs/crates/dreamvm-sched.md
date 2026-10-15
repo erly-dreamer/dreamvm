@@ -11,8 +11,8 @@ This matches pinned OTP's empty dictionary in `erl_process.c` and explicit
 also avoids its initial-call tuple and temporary projection tuple, without
 changing the native process-info initial-call descriptor.
 
-Native child admission inherits the exact requester's group leader and
-proc_lib-style ancestry before publication. The parent's actual dictionary
+Proc_lib-style service and supervisor admission inherits the exact
+requester's group leader and ancestry before publication. The parent's actual dictionary
 supplies its inherited list; its registered name, or PID when unnamed,
 heads the child list. Private heap preparation installs `$ancestors` and
 `$initial_call` using the existing native diagnostic descriptor. The
