@@ -6,6 +6,7 @@
 
 use sdk::process::ServiceContext as SvcCtx;
 
+#[cfg(test)]
 use sdk::process::raw::Context as Ctx;
 
 use sdk::embed::BootError;
