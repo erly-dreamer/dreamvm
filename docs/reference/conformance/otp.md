@@ -10673,16 +10673,16 @@ coverage tool, `ct_doctest` on an OTP module).
 
 `lib/stdlib/test/format_SUITE.erl`
 
-- **`hang_1`** — ADDRESS. `io:format/3` with an invalid device answers `ok` where OTP raises. The case
-asserts `?assertException(error, _, io:format({}, "", []))`
-(`format_SUITE.erl:65`) and records `{unexpected_success, ok}`: DREAM accepted
-`{}` as an io device and wrote through it.
+- **`hang_1`** — ADDRESS. This historical run records `io:format/3` accepting an invalid device where
+OTP raises. The case asserts
+`?assertException(error, _, io:format({}, "", []))`
+(`format_SUITE.erl:65`) and records `{unexpected_success, ok}`.
 
-ADDRESS, and the same family as the `io` device rows the parity register
-carries for `calling_self` and for an unregistered atom device that writes to
-the default device instead of raising. One rule underneath all of them: an
-unrecognised device must be refused at the API boundary rather than fall
-through to the default output.
+The current focused device-error oracle runs the real OTP `io` request path,
+including default output, explicit self group leaders, and invalid named
+devices, without exempting the self-leader case. The original
+`format_SUITE:hang_1/1` case has not been rerun; its recorded result and
+classification remain unchanged.
 
 ### `gen_event_SUITE.erl`
 
