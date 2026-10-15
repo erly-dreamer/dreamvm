@@ -22299,7 +22299,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         if !token.is_empty()
             || self.pid != token.pid
-            || !std::sync::Weak::ptr_eq(&token.registry, &Arc::downgrade(&holder.registry))
+            || !std::ptr::eq(token.registry.as_ptr(), Arc::as_ptr(&holder.registry))
             || holder.generation != token.generation
             || holder.resume_ip != token.resume_ip
         {
