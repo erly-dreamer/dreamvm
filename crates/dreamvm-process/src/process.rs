@@ -545,15 +545,17 @@ impl FiberCallTarget {
         }
     }
 
-    /// The pid-shaped key used by process-local monitor bookkeeping.
+    /// Lend the pid-shaped key used by process-local monitor bookkeeping.
     ///
     /// Distributed name monitors are keyed by ref; the placeholder's node is
     /// sufficient for local cleanup and matches the canonical monitor BIF path.
-    pub fn monitor_pid(&self) -> Pid {
+    /// Concrete targets remain borrowed; the name placeholder lives only for
+    /// the synchronous callback. Clone the key only when retaining an owner.
+    pub fn with_monitor_pid<R>(&self, read: impl FnOnce(&Pid) -> R) -> R {
         match self {
-            Self::Pid(pid) => pid.clone(),
+            Self::Pid(pid) => read(pid),
             Self::RemoteName { node, .. } => {
-                Pid::external(ErlPid::new(node.atom().clone(), 0, 0, 0))
+                read(&Pid::external(ErlPid::new(node.atom().clone(), 0, 0, 0)))
             }
         }
     }
