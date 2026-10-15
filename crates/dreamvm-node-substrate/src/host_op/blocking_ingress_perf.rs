@@ -300,7 +300,7 @@ pub(crate) fn run_from_env() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(matches!(owners, 1 | 4) && total > 0 && total <= 65536 && total % owners == 0);
+    assert!(matches!(owners, 1 | 4) && total > 0 && total <= 65536 && total.is_multiple_of(owners));
     let probe = SelectedIngressGate::new();
     println!(
         "ordinary_library=true test=false component=bounded-ingress parking={} gate_handle_bytes={} gate_backing_bytes={} sender_bytes={} affinity=inherited",
