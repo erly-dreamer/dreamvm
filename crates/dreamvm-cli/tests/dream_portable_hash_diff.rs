@@ -92,12 +92,15 @@ fn selected_portable_hash_matches_pinned_otp() {
 // order is authored identically by the actual runtime on both engines.
 const REPEATED_RECORD_PROBE: &str = r#"-module(dream_portable_hash_probe).
 -export([main/0]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
 
 main() ->
-    F = <<"dream_native_record_dup_f">>,
-    G = <<"dream_native_record_dup_g">>,
-    _ = binary_to_atom(F, utf8),
-    _ = binary_to_atom(G, utf8),
+    F = id(<<"dream_native_record_dup_f">>),
+    G = id(<<"dream_native_record_dup_g">>),
+    put(record_field_first, binary_to_atom(F, utf8)),
+    put(record_field_second, binary_to_atom(G, utf8)),
     Cases = [{adjacent, [F,F], [1,2], 0},
              {reversed, [F,F], [2,1], 0},
              {interspersed, [G,F,G,F], [11,22,33,44], 0},
