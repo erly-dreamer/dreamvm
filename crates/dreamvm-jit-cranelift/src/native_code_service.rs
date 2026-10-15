@@ -4750,6 +4750,90 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn ordinary_unpaid_tail_escape_executes_original_source_once() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+        let bifs = dreamvm::build_bif_table();
+        let paths = otp.ebin_dirs().unwrap();
+        let gen_path = paths
+            .iter()
+            .map(|path| path.join("gen.beam"))
+            .find(|path| path.is_file())
+            .expect("pinned gen module");
+        let repr = parse_beam(&std::fs::read(gen_path).unwrap()).unwrap();
+        let gen_module = lower(&repr, &bifs).unwrap();
+        let function = gen_module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3
+                    && gen_module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "call")
+            })
+            .unwrap();
+        let entry = *gen_module.label_offsets.get(&function.entry).unwrap();
+        let BeamSourceIdentity::RawBeam(source) = gen_module.metadata.source_identity else {
+            panic!("pinned raw module")
+        };
+        let identity = RuntimeIdentity {
+            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+            runtime_profile: "minimal".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: Fingerprint::new(*bifs.abi_fingerprint().unwrap().as_bytes()),
+        };
+        let mut vm = dreamvm::Vm::new();
+        vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
+        vm.configure_native_code_service(
+            VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
+                dreamvm_interp::pinned_otp_version(),
+                "minimal",
+                BTreeMap::new(),
+            ),
+            crate::runtime_native_code_service_factory(),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut scheduler = vm.build_persistent_scheduler().unwrap();
+        scheduler
+            .activate_portable_module(lowered_fixture_module("g1_counter", &bifs))
+            .unwrap();
+        let driver = scheduler
+            .activate_portable_module(lowered_fixture_module("ping_pong_bench", &bifs))
+            .unwrap();
+        let run = scheduler.atom_table().intern("run").unwrap();
+        let invocation = scheduler
+            .prepare_selected_direct_entry(run, &[erly_etf::Term::Integer(5000)])
+            .unwrap();
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(driver, invocation)
+            .unwrap();
+        execution_word_invocation::observation::begin_term(source, entry, 3);
+        let result = scheduler.run_entry(&pid).unwrap();
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(result).unwrap(),
+            erly_etf::Term::Integer(5000)
+        );
+        let calls = execution_word_invocation::observation::snapshot();
+        assert!(
+            calls.term_calls > 0,
+            "actual ordinary cold worker admits the unpaid wrapper: {calls:?}"
+        );
+        assert_eq!(
+            calls.term_returns, 0,
+            "wrapper escapes before its original tail call"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn real_gen_server_transaction_returns_after_native_effects() {
         use linked_rustler_consumer as _;
 

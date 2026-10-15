@@ -2224,6 +2224,19 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 }
             });
         }
+        if matches!(
+            self.escape.output,
+            Some(NativeTermControlResult::BeforeInstructionDeopt)
+        ) {
+            // Ordinary dispatch must consume this source once. Keep any paid
+            // debit receipt, but do not offer the same unpaid escape again.
+            // BudgetBeforeInstruction retains its separate next-slot reoffer.
+            let _ = self.loan.with_process(|process, _request, _published| {
+                if let Some(state) = process.native_local_call.active.as_mut() {
+                    state.resume = 0;
+                }
+            });
+        }
         self.loan.mark_published();
         Some(core::mem::take(&mut self.escape))
     }
