@@ -176,19 +176,27 @@ truncated streams, CRC errors, and storage refusal return typed loader errors.
 Raw SHA-256 covers the complete original input; module MD5 covers the decoded
 significant chunks. This follows OTP prepare_loading/2 and beam_file.c iff_init.
 
-### Known runtime-admission gaps
+### Executable interpretation and tooling
 
-The current erly container and disassembly entry points follow tooling rules
-that differ from ERTS loading: first-occurrence chunk selection, strict compile
-source metadata, a fixed code-header offset, an unconditional `StrT` gate,
-decoding of empty optional chunks, and validation of ignored type-table
-versions. The
-[parity register](../reference/otp-parity-gaps.md#address-parity-gaps-to-close)
-owns the individual triggers, pinned-OTP evidence, and closure requirements.
-Closing these gaps requires a coordinated runtime-decoding boundary in erly
-and its adoption here, with executable-loading differentials in addition to
-the existing tooling projection oracle. Raw SHA-256 must continue to cover the
-complete original accepted input, including compression framing when present.
+The executable entry uses erly's shared IFF walk with final-occurrence chunk
+selection before atom or sibling-table decoding. A modern atom table supersedes
+an obsolete table for both lookup and runtime MD5. Empty optional tables are
+absent, and an unused string table may be omitted. Instructions still validate
+all referenced import, literal, lambda and string entries.
+
+The loader lends its decoded imports, literals and line table to the shared
+instruction decoder. Executable bytecode begins at the declared Code-header
+end after validating the known fields and bounds. Type versions 3 and 4 are
+validated; absent and incompatible versions use the any-type fallback while
+preserving encoded register indices. Arbitrary well-formed compile metadata
+remains reflection data. Implicit executable line filenames use the module name
+plus `.erl`; named Line-table files retain their names.
+
+The ordinary erly tooling parse and disassembly APIs keep their own chunk,
+source-name and header projections. The executable differential uses actual
+loading, execution, reflection and runtime MD5 rather than treating tooling
+output as a certificate of executable admission. Remaining concrete gaps stay
+in the [parity register](../reference/otp-parity-gaps.md#address-parity-gaps-to-close).
 
 ## Boundaries
 

@@ -30,22 +30,19 @@
 //! surface as a typed error. It also matches the reference runtime's policy of
 //! rejecting modules compiled with the pre-OTP-20 latin-1-only `Atom` table.
 //!
-//! # Input limits
+//! # Executable input
 //!
 //! Loading accepts ordinary IFF containers and compiler-produced gzip streams.
 //! Decompression retains the declared FORM and validates the complete stream,
 //! including trailing members. Storage growth is fallible; no extra default
-//! byte quota is imposed. Loading currently requires a `StrT` chunk
-//! even when unused, and starts bytecode at `Code` payload offset 20 regardless
-//! of the declared sub-header size. Repeated chunk IDs select their first
-//! occurrence. Present optional chunks must contain decodable payloads; empty
-//! payloads are rejected. Compile information must be a proper list, with a
-//! string-valued `source` entry when present. The instruction
-//! decoder accepts `Type` versions 2, 3, and 4 and validates their contents.
-//! These restrictions differ from OTP 29.0.5's executable loader, which accepts
-//! extended code headers, arbitrary well-formed compile
-//! metadata, and empty optional chunks, selects final chunk occurrences, and
-//! uses type-table facts only for versions 3 and 4.
+//! byte quota is imposed.
+//!
+//! Final chunk occurrences supply executable tables. Empty optional tables are
+//! absent; an unused string table may be omitted. Bytecode starts after the
+//! checked declared Code header. Type versions 3 and 4 are validated; absent or
+//! incompatible versions use the executable any-type fallback. References to
+//! required table entries remain checked. Compile metadata is preserved as its
+//! raw decoded term, independently of executable source locations.
 //!
 //! # Main entry points
 //!
@@ -83,7 +80,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use erly_beam_disasm::{Disassembly, Function, Lambda};
+use erly_beam_disasm::{Disassembly, ExecutableTables, Function, Lambda};
 use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::{Atom, Mfa};
@@ -391,8 +388,8 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 /// IFF parser runs. The raw source digest still covers the original bytes.
 ///
 /// All chunk decoding happens here. Required: an atom table
-/// (`AtU8`/`Atom`) plus `Code`, `ExpT`, `ImpT`, and `StrT`, enforced by
-/// `ParsedBeam::parse`. DREAM rejects an obsolete `Atom`-only table after the
+/// (`AtU8`/`Atom`) plus `Code`, `ExpT`, and `ImpT`, enforced by the
+/// executable parser. DREAM rejects an obsolete `Atom`-only table after the
 /// container has been parsed. Optional chunks represented here include
 /// `LocT`, `LitT`, `Line`, `Attr`, `CInf`, `Type`, and `Recs`.
 ///
@@ -409,7 +406,7 @@ pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     } else {
         bytes
     };
-    let beam = ParsedBeam::parse(container)?;
+    let beam = ParsedBeam::parse_executable(container)?;
 
     // BEAM-compat: reject a file whose only atom table is the obsolete
     // latin-1 `Atom` chunk (no `AtU8`). erly decodes both chunks but stays
@@ -517,7 +514,14 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
 
     // Disassemble the Code chunk. This covers all instruction decoding;
     // IR lowering is dreamvm-ir's job.
-    let disasm: Disassembly = erly_beam_disasm::disassemble(beam)?;
+    let disasm: Disassembly = erly_beam_disasm::disassemble_executable(
+        beam,
+        ExecutableTables {
+            imports: &imports,
+            literals: &literals,
+            lines: line_table.as_ref(),
+        },
+    )?;
     let type_chunk_version = disasm.type_chunk_version;
     let functions: Vec<Function> = disasm.functions;
     let lambdas: Vec<Lambda> = disasm.lambdas;
@@ -1172,18 +1176,28 @@ mod tests {
 
     #[test]
     fn obsolete_atom_only_beam_is_rejected_with_obsolete_atom_table_error() {
-        // A structurally-valid file carrying ONLY the legacy latin-1 `Atom`
-        // chunk -- no `AtU8`. erly accepts it (mechanism-not-policy); the
-        // DREAM loader must reject it to match C BEAM's
-        // BEAMFILE_READ_OBSOLETE_ATOM_TABLE -> PLEASE_RECOMPILE.
-        let atom_payload = build_atom_payload(&[b"mymod", b"hello"]);
-        let beam = build_iff_beam(&[
-            (b"Atom", &atom_payload),
-            (b"Code", &[]),
-            (b"ExpT", &[]),
-            (b"ImpT", &[]),
-            (b"StrT", &[]),
-        ]);
+        // Preserve real compiler Code/import/export payloads so the only
+        // admission fault is the obsolete atom table, not an empty required
+        // chunk. The classic atom payload preserves every original index.
+        let original = ParsedBeam::parse(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("real fixture for obsolete-table mutation");
+        let names: Vec<_> = original
+            .atoms()
+            .iter()
+            .map(|atom| atom.as_str().as_bytes())
+            .collect();
+        let mut chunks = original.to_chunks();
+        let atoms = chunks
+            .iter_mut()
+            .find(|chunk| &chunk.id == b"AtU8")
+            .expect("modern compiler atoms");
+        atoms.id = *b"Atom";
+        atoms.data = build_atom_payload(&names);
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|chunk| (&chunk.id, chunk.data.as_slice()))
+            .collect();
+        let beam = build_iff_beam(&chunks);
         let err = parse_beam(&beam).expect_err("obsolete Atom-only file must be rejected");
         assert!(
             matches!(err, LoaderError::ObsoleteAtomTable),
@@ -1199,11 +1213,8 @@ mod tests {
 
     #[test]
     fn modern_atu8_beam_is_accepted_by_obsolete_check() {
-        // The mirror of the reject case: an `AtU8`-bearing container is the
-        // accept case C BEAM loads without complaint. It must clear the
-        // obsolete-atom-table gate. (build_module_repr then fails on the
-        // empty Code chunk -- expected; the point is the failure is NOT
-        // ObsoleteAtomTable.)
+        // A modern table must not receive the obsolete-table rejection.
+        // Other deliberately empty required chunks still fail admission.
         let atu8_payload = build_atom_payload(&[b"mymod", b"hello"]);
         let beam = build_iff_beam(&[
             (b"AtU8", &atu8_payload),
