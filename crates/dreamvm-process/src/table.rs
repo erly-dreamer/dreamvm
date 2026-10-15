@@ -13449,6 +13449,12 @@ impl ReservedProcess {
         }))
     }
 
+    /// Inherit the actual parent's group leader before child publication.
+    #[doc(hidden)]
+    pub fn prepare_native_parent_group_leader(&mut self, leader: Pid) {
+        stored_process_mut(&mut self.process).group_leader = Some(leader);
+    }
+
     /// Configure an exact native child before its first shared publication.
     #[doc(hidden)]
     pub fn prepare_native_child(

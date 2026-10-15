@@ -2162,16 +2162,32 @@ impl<'a> ChildAdmission<'a> {
         scheduler: &'a mut Scheduler,
         opts: SpawnOpts,
         ready_link: Option<ReadyLinkAuthority>,
+        requester: Option<&ChildRequester>,
     ) -> Result<Self, ChildAdmissionError> {
+        let parent_group_leader = requester
+            .map(|requester| {
+                Self::kernel_mut_of(scheduler)
+                    .with_resident(requester.observed.pid(), |parent| {
+                        parent
+                            .group_leader
+                            .clone()
+                            .unwrap_or_else(|| parent.pid.clone())
+                    })
+                    .ok_or(ChildAdmissionError::RequesterGone)
+            })
+            .transpose()?;
         #[cfg(feature = "beam")]
         let eval_handle = scheduler
             .try_eval_handle()
             .ok_or(ChildAdmissionError::VmStopped)?;
         let pending_plan_storage = crate::resident_store::PreparedPendingPlanStorage::try_new()
             .map_err(|_| ChildAdmissionError::ProcessLimit)?;
-        let reserved = Self::kernel_mut_of(scheduler)
+        let mut reserved = Self::kernel_mut_of(scheduler)
             .reserve_child_process(opts)
             .map_err(|_| ChildAdmissionError::ProcessLimit)?;
+        if let Some(leader) = parent_group_leader {
+            reserved.prepare_native_parent_group_leader(leader);
+        }
         Ok(Self {
             scheduler,
             reserved: Some(reserved),
@@ -5472,7 +5488,7 @@ mod tests {
         let mut attempts = 0usize;
         let mut admitted = Vec::new();
         let pid = loop {
-            let mut admission = ChildAdmission::new(&mut owner, SpawnOpts::default(), None)
+            let mut admission = ChildAdmission::new(&mut owner, SpawnOpts::default(), None, None)
                 .expect("the owner reserves one native child");
             let seat = admission
                 .seat_rust_process(IdleProcess, ChildConfig::new("placed-native-child"))

@@ -3769,7 +3769,12 @@ impl Scheduler {
                             continue;
                         }
                     };
-                    let mut admission = match crate::ChildAdmission::new(self, opts, ready_link) {
+                    let mut admission = match crate::ChildAdmission::new(
+                        self,
+                        opts,
+                        ready_link,
+                        requester.as_deref(),
+                    ) {
                         Ok(admission) => admission,
                         Err(error) => {
                             let _ = reply.send(Err(Box::new(error)));
