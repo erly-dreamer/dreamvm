@@ -70,11 +70,13 @@ has no reduction debit, matching OTP's `is_eq_exact` in
 A cold Badmatch still transfers before its original instruction, preserving the
 original value and exception construction.
 
-The unchanged `ping_pong_bench:run/1` client exercises opaque PID transport,
-ordinary external calls and these atom assertions. Its functional control
-requires a runnable BEAM sibling to complete and full collection after actual
-native entry. This is execution capability qualification, not a performance
-claim or broader nomination policy.
+The unchanged `ping_pong_bench:run/1` client runs against the complete facade
+and pinned OTP modules in the existing integration target. A companion atom
+assertion consumer observes actual native projections, requires a runnable
+BEAM sibling to complete and forces full collection after native entry. It
+checks original mismatch values, error class and source MFA independently
+against bytecode and pinned OTP. This is execution capability qualification,
+not a performance claim or broader nomination policy.
 
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy and existing entry refusal. Passthrough entries and leading
