@@ -8,6 +8,8 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 
 [features]
 default = []
+# Private measured alternative for pressured synchronous external ingress.
+blocking-ingress-parking = []
 # Classic Port transport is consumed only by the BEAM scheduler.
 beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet"]
 

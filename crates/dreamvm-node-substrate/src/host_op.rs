@@ -28,6 +28,16 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::{EvalArgs, LiveNodeIdentity};
 
+#[cfg(not(feature = "blocking-ingress-parking"))]
+type SelectedIngressGateState = std::sync::Mutex<bool>;
+
+#[cfg(feature = "blocking-ingress-parking")]
+#[derive(Debug)]
+struct SelectedIngressGateState {
+    open: std::sync::Mutex<bool>,
+    closed: tokio::sync::Notify,
+}
+
 /// Shared admission fence for scheduler-owned native ingress.
 ///
 /// The gate is held across the open check and channel enqueue. Scheduler
@@ -35,8 +45,9 @@ use crate::{EvalArgs, LiveNodeIdentity};
 /// producer that observed an earlier open state.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct SelectedIngressGate(std::sync::Arc<std::sync::Mutex<bool>>);
+pub struct SelectedIngressGate(std::sync::Arc<SelectedIngressGateState>);
 
+#[cfg(not(feature = "blocking-ingress-parking"))]
 impl SelectedIngressGate {
     #[must_use]
     pub fn new() -> Self {
@@ -64,6 +75,36 @@ impl SelectedIngressGate {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
+#[cfg(feature = "blocking-ingress-parking")]
+impl SelectedIngressGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(SelectedIngressGateState {
+            open: std::sync::Mutex::new(true),
+            closed: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Run one enqueue while shutdown admission remains open.
+    ///
+    /// Returns `None` once shutdown seals this gate.
+    pub fn with_open<R>(&self, enqueue: impl FnOnce() -> R) -> Option<R> {
+        let open = self.0.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*open {
+            return None;
+        }
+        Some(enqueue())
+    }
+
+    /// Seal all current and future clones before scheduler-owned receivers are
+    /// drained.
+    pub fn close(&self) {
+        *self.0.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        // Publication is already excluded; never wake a waiter under the gate.
+        self.0.closed.notify_waiters();
     }
 }
 
@@ -284,6 +325,9 @@ impl SelectedBoundedHostOpSender {
     /// Returns a pointer-sized envelope containing the exact operation when
     /// bounded ingress closes or shutdown seals admission.
     pub fn blocking_send(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        #[cfg(feature = "blocking-ingress-parking")]
+        return self.blocking_send_parked(op);
+        #[cfg(not(feature = "blocking-ingress-parking"))]
         loop {
             match self.sender.try_reserve() {
                 Ok(permit) => {
@@ -305,6 +349,58 @@ impl SelectedBoundedHostOpSender {
             }
         }
     }
+
+    #[cfg(feature = "blocking-ingress-parking")]
+    fn blocking_send_parked(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => SelectedBoundedHostOpPermit { permit: Some(permit), gate: &self.gate },
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                match self.blocking_reserve_parked() {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(SelectedHostOpRejected::new(op)),
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                return Err(SelectedHostOpRejected::new(op));
+            }
+        };
+        permit.send(op)
+    }
+
+    #[cfg(feature = "blocking-ingress-parking")]
+    fn blocking_reserve_parked(&self) -> Result<SelectedBoundedHostOpPermit<'_>, tokio::sync::mpsc::error::SendError<()>> {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWake(std::thread::Thread);
+        impl Wake for ThreadWake {
+            fn wake(self: Arc<Self>) { self.0.unpark(); }
+            fn wake_by_ref(self: &Arc<Self>) { self.0.unpark(); }
+        }
+
+        // Both futures remain pinned across every spurious wake: reservation
+        // cancellation would otherwise lose the original semaphore FIFO place.
+        let mut reservation = std::pin::pin!(self.reserve());
+        let mut closed = std::pin::pin!(self.gate.0.closed.notified());
+        closed.as_mut().enable();
+        // Creating/enabling the close observation precedes this durable read.
+        if self.gate.with_open(|| ()).is_none() {
+            return Err(tokio::sync::mpsc::error::SendError(()));
+        }
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        loop {
+            if closed.as_mut().poll(&mut context).is_ready() {
+                return Err(tokio::sync::mpsc::error::SendError(()));
+            }
+            if let Poll::Ready(permit) = reservation.as_mut().poll(&mut context) {
+                return permit;
+            }
+            std::thread::park();
+        }
+    }
+
 }
 
 /// One reserved bounded slot whose final publication remains shutdown-fenced.

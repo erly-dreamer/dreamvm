@@ -289,6 +289,17 @@ not depend on wider resident or process-state reads.
 
 ## Eval, calls, and native callbacks
 
+The private direct-crate `blocking-ingress-parking` feature retains the ordinary
+immediate reservation and final shutdown-fenced publication. Only a full
+synchronous ingress waits on the existing Tokio reservation with a thread
+waker, alongside a gate-close notification. It keeps one reservation across
+spurious wakes and returns the original operation on closure even while the
+physical receiver remains alive. Async reservation and `try_*` behavior are
+unchanged. The feature adds a notification to the gate backing and allocates
+its thread waker only on the pressured path; it remains default-off pending
+matched pressured, uncontended and threaded qualification. It creates no
+executor, runtime, queue or delivery authority.
+
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
 In the ordinary runtime, `HostOp::Eval` carries one
