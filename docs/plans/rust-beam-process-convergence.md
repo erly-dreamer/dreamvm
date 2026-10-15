@@ -151,8 +151,13 @@ The typed initializer owns the original readiness acknowledgement and moves
 its admitted resource capability into service state. The joined supervised
 service consumer preserves this metadata through nested linked Rust/BEAM
 execution, propagates the original exception and retires captures before a
-fresh replacement serves calls. Structured native crash reports and joined
-application ownership remain required boundaries.
+fresh replacement serves calls. A real OTP application also owns this
+supervisor and its Rust service through start, nested failure, replacement and
+application stop. The original uncaught report owner publishes the native
+proc_lib diagnostic core with actual startup metadata and original BEAM stack;
+the existing logger handler and supervisor report remain independently
+observable. Full neighbour crash-report snapshots and broader application
+lifecycle controls remain open.
 
 ### Caller-owned calls and registry resolution
 

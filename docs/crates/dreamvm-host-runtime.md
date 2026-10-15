@@ -8,6 +8,11 @@ drive owner before any callback. No second resource registry or owner seat is
 introduced. Nested linked Rust/BEAM execution retains this service identity
 through normal completion and propagated error; ordinary supervisor restart
 creates the replacement and runs its initializer before readiness.
+A real OTP application can own that supervisor and compiled Rust child
+through the existing application controller. Its uncaught nested BEAM error
+retains the original structured logger identity and stack, and application
+stop retires service state before VM shutdown. Reporting remains owned by the
+scheduler's existing uncaught completion, not a service-side logging task.
 
 Async and admitted thread homes share one receive intent/completion endpoint.
 Unread mail stays under the resident inbox authority. Receive, cancellation and

@@ -6418,6 +6418,14 @@ physical close and uses the canonical shared delivery route and arrival ingress,
 including sibling schedulers. Prepublication refusal returns original payload
 custody for contained retirement under the existing best-effort report policy;
 accepted arrival publication is never replayed.
+Restored Rust homes and deferred hosted-exit fences retain this completion
+through original scheduler cleanup; neither kernel close nor an ignored
+completion tuple may discard its logger post-effect. An original Rust home's
+uncaught BEAM error snapshots its actual dictionary metadata under the current
+complete heap lease and stages the native proc_lib diagnostic core through the
+same recipe/message owner. Ordinary BEAM formatting and caught-result routing
+are unchanged. Native reports do not collect neighbour process snapshots.
+
 
 Ordinary binary matching joins the existing withdrawn-slot construction path.
 The kernel lends its original term scope and State term lease to the original

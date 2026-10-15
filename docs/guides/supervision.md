@@ -161,6 +161,27 @@ an error propagated out of the service's apply terminates that service with
 its ordinary reason. The supervisor then applies its configured restart rule.
 The replacement initializes afresh before the registered service is ready.
 
+An uncaught BEAM error also reaches the configured OTP logger as a structured
+crash event. A logger handler can match its original identity and diagnostic
+fields:
+
+```erlang
+#{meta := #{pid := Pid, gl := GroupLeader},
+  msg := {report, #{label := {proc_lib, crash}, report := [Info, _]}}} = Event,
+{error_info, {Class, Reason, Stacktrace}} = lists:keyfind(error_info, 1, Info).
+```
+
+The native report includes `pid`, `error_info`, `ancestors`, and a valid
+`initial_call` from the dying process dictionary. It retains the original
+BEAM stack through nested linked Rust callbacks. Native reports collect this
+process's diagnostic core; the neighbour report list is empty. OTP's logger
+continues to own filtering, handler dispatch and formatting, and the supervisor
+publishes its ordinary child-termination report separately.
+
+An OTP application that owns the supervisor also owns these Rust children.
+Stopping the application shuts down its services and retires their state
+through the existing service termination hooks.
+
 ## Manage children at runtime
 
 Children can be stopped and removed by their identifier:
