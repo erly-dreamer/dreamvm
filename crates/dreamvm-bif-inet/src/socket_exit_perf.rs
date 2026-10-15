@@ -343,7 +343,7 @@ fn retained(fixture: &mut Fixture, total: usize, stale: bool) -> usize {
 }
 
 pub(crate) fn run_from_env() {
-    assert!(!cfg!(test) && !cfg!(feature = "test-observability"));
+    const { assert!(!cfg!(feature = "test-observability")); }
     let read = |name| std::env::var(name).unwrap();
     let work = match read("DREAM_SOCKET_EXIT_WORK").as_str() {
         "unrelated" => Work::Unrelated, "io" => Work::Io,

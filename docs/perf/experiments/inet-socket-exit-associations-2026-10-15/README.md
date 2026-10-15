@@ -11,7 +11,9 @@ library benchmark with `cargo bench -p dreamvm-bif-inet --bench socket_exit
 --no-run --features socket-exit-bench` for the baseline and add
 `,socket-exit-associations` to the feature argument for the candidate. Freeze
 each executable immediately after building it. Neither peer enables
-`test-observability`; the benchmark asserts `cfg(test)` is false. The four
+`test-observability`, which the benchmark rejects at compile time. Bind the
+compiler artifact for the owning library with `profile.test = false`; a test
+binary is not an eligible peer. The four
 `DREAM_SOCKET_EXIT_*` environment variables in each input select one row.
 The final `work_digest` must equal that row's `expected_digest`, and all
 internal semantic assertions must pass.
