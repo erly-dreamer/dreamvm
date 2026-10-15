@@ -207,8 +207,8 @@ callbacks use the same process-owned apply rather than another hidden caller.
 ### Public activation
 
 Explicit `#[import(process)]` wrappers consume exclusive Async, Thread, Fiber and
-borrowed service-init contexts. They seal argument recipes before returning a
-future and use the existing caught apply endpoint. Off-VM callers enter an
+borrowed service-init contexts. They seal argument recipes before suspension
+and use the existing caught apply endpoint. Off-VM callers enter an
 explicit process scope or use labeled isolated eval.
 
 Fiber carries the same Prepared argument recipe through the existing cooperative

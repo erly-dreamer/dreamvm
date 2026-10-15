@@ -41,7 +41,9 @@ use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     Sig, classify, classify_scoped,
 };
-use dreamvm_messaging::{ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, SelectedDeliveryProgress};
+use dreamvm_messaging::{
+    ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, SelectedDeliveryProgress,
+};
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
 };
@@ -2060,7 +2062,8 @@ impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, ImportError> {
         use dreamvm_nif::imports::ProcessImportPreparationError as Failure;
         let failure = match dreamvm_nif::imports::prepare_process_import_arguments(
-            arguments, Some(self.identity_domain()),
+            arguments,
+            Some(self.identity_domain()),
         ) {
             Ok(recipe) => return Ok(recipe),
             Err(Failure::Unavailable) => dreamvm_messaging::ProcessApplyError::Unavailable,
@@ -2073,7 +2076,10 @@ impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
                 unreachable!("a selected original source terminal never resumes its coroutine")
             }
         };
-        Err(dreamvm_messaging::process_import_failure(failure, registration))
+        Err(dreamvm_messaging::process_import_failure(
+            failure,
+            registration,
+        ))
     }
 
     fn invoke_process_import(
@@ -2091,6 +2097,7 @@ impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
                 recipe: Box::new(arguments),
             },
             true,
-        ).map_err(|failure| dreamvm_messaging::process_import_failure(failure, registration))
+        )
+        .map_err(|failure| dreamvm_messaging::process_import_failure(failure, registration))
     }
 }

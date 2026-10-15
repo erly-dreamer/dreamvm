@@ -251,6 +251,8 @@ coroutine thread. It has no isolated runner or timeout. A source encoder or
 source-retirement incident selects original orderly `system_limit` through the
 same coroutine channel and never resumes the failed import. Native-only homes
 return typed `Unavailable` while retaining their direct mailbox operations.
+Recipe preparation precedes execution admission, including in native-only
+builds; encoding incidents still select the original source terminal.
 
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery. Pid, process-alias, and

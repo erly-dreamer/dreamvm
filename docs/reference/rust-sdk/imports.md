@@ -134,8 +134,9 @@ semantics. An init call runs before service readiness; only the state factory
 can finish initialization.
 
 Arguments encode and their original Rust owners retire when the generated
-function is called, before its returned future is polled. Borrowed values and
-non-Send input owners therefore do not have to survive a suspension. The
+function is called, before suspension or polling its returned Async future.
+Borrowed values and non-Send input owners therefore do not have to survive a
+suspension. The
 returned future retains the exclusive process borrow and the sealed argument
 recipe. Successful results decode into the declared Rust type. BEAM exceptions
 return `ImportError::Raised` or `ImportError::Undef`, leaving the context usable.
@@ -148,8 +149,10 @@ BEAM call. Native-only runtimes return `ImportError::Unavailable`.
 Generated process wrappers support Async, Thread, Fiber and borrowed service
 initialization contexts. Fiber execution parks cooperatively and resumes on its
 original scheduler thread; exiting a waiting Fiber retires its prepared inputs
-and continuation there. Serialized service callbacks use their existing
-process-owned action APIs, which do not retain a borrowed callback context.
+and continuation there. Fiber seals arguments before execution admission even
+without a BEAM engine, so an encoding failure can precede `Unavailable`.
+Serialized service callbacks use their existing process-owned action APIs,
+which do not retain a borrowed callback context.
 
 ### Await an isolated call with `Node::eval`
 

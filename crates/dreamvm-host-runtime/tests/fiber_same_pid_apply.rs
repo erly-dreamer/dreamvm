@@ -216,7 +216,8 @@ impl dreamvm_nif::Encode for BorrowedNumbers<'_> {
     fn encode_selected<'build>(
         &self,
         context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
-    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+    {
         dreamvm_nif::Encode::encode_selected(self.0.as_ref(), context)
     }
 }
@@ -255,7 +256,10 @@ fn generated_fiber_import_retains_borrowed_inputs_roots_and_original_thread() {
         done.send(original).unwrap();
         Ok(())
     })).unwrap();
-    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), *process.pid());
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        *process.pid()
+    );
 }
 
 #[dreamvm_nif::beam_module("convergence_apply_mailbox")]
@@ -268,21 +272,38 @@ mod imported_wait {
 fn shutdown_drops_generated_fiber_import_on_its_original_thread() {
     let runtime = runtime();
     let (retired, received) = mpsc::channel();
-    let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-        let _original = OriginalThreadDrop {original:std::thread::current().id(),retired};
-        assert!(fiber.try_recv::<u64>().is_none());
-        let _ = imported_wait::take_wait_started_fiber(fiber,atom("release_import"));
-        panic!("shutdown must not resume the active imported continuation")
-    })).unwrap();
-    let deadline = std::time::Instant::now()+Duration::from_secs(5);
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _original = OriginalThreadDrop {
+                original: std::thread::current().id(),
+                retired,
+            };
+            assert!(fiber.try_recv::<u64>().is_none());
+            let _ = imported_wait::take_wait_started_fiber(fiber, atom("release_import"));
+            panic!("shutdown must not resume the active imported continuation")
+        }))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let summary = process.summary_blocking().unwrap().unwrap();
-        if summary.status == "waiting" && summary.message_queue_len == 1 {break;}
-        assert!(std::time::Instant::now()<deadline,"generated target never reached its real receive: {summary:?}");
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "generated target never reached its real receive: {summary:?}"
+        );
         std::thread::yield_now();
     }
-    assert_eq!(runtime.shutdown(),dreamvm_host_runtime::ShutdownOutcome::Drained);
-    let (original,destroyed)=received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(original,destroyed);
-    assert!(matches!(received.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+    let (original, destroyed) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(original, destroyed);
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
 }

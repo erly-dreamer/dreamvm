@@ -575,44 +575,80 @@ fn unpolled_generated_process_import_retires_final_resource_owners() {
 
 #[test]
 fn generated_fiber_import_source_incidents_keep_system_limit_and_original_thread_drop() {
-    struct BodyDrop(std::thread::ThreadId, std::sync::mpsc::Sender<(std::thread::ThreadId,std::thread::ThreadId)>);
+    struct BodyDrop(
+        std::thread::ThreadId,
+        std::sync::mpsc::Sender<(std::thread::ThreadId, std::thread::ThreadId)>,
+    );
     impl Drop for BodyDrop {
-        fn drop(&mut self) { self.1.send((self.0,std::thread::current().id())).unwrap(); }
+        fn drop(&mut self) {
+            self.1.send((self.0, std::thread::current().id())).unwrap();
+        }
     }
-    for panic_encode in [false,true] {
+    for panic_encode in [false, true] {
         let runtime = boot();
         let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let source_drops = drops.clone();
         let (retired, retired_rx) = channel();
-        let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let _body = BodyDrop(std::thread::current().id(),retired);
-            let _ = fiber.apply(
-                erly_symbols::Atom::known("erlang"),erly_symbols::Atom::known("process_flag"),
-                vec![dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("trap_exit")),dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("true"))],
-            ).unwrap();
-            assert!(matches!(fiber.recv::<()>(),dreamvm_messaging::Delivery::Info(())));
-            let argument = |value| ImportArgument {value,drops:source_drops.clone(),panic_encode,panic_drop:true};
-            let _ = source_probe::add_fiber(fiber,argument(7),argument(35));
-            panic!("a source incident must never resume the Fiber continuation")
-        })).unwrap();
+        let process = runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let _body = BodyDrop(std::thread::current().id(), retired);
+                let _ = fiber
+                    .apply(
+                        erly_symbols::Atom::known("erlang"),
+                        erly_symbols::Atom::known("process_flag"),
+                        vec![
+                            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                                "trap_exit",
+                            )),
+                            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                                "true",
+                            )),
+                        ],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    fiber.recv::<()>(),
+                    dreamvm_messaging::Delivery::Info(())
+                ));
+                let argument = |value| ImportArgument {
+                    value,
+                    drops: source_drops.clone(),
+                    panic_encode,
+                    panic_drop: true,
+                };
+                let _ = source_probe::add_fiber(fiber, argument(7), argument(35));
+                panic!("a source incident must never resume the Fiber continuation")
+            }))
+            .unwrap();
         let target = process.pid().clone();
         let (armed, armed_rx) = channel();
         let (reason, reason_rx) = channel();
-        let observer = runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-            let _monitor = context.monitor(target).await.unwrap();
-            context.ready();
-            armed.send(()).unwrap();
-            while let Some(delivery) = context.recv::<u64>().await {
-                if let dreamvm_messaging::Delivery::Down {reason:value,..} = delivery {reason.send(value).unwrap();break;}
-            }
-            Ok(())
-        })).unwrap();
+        let observer = runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+                let _monitor = context.monitor(target).await.unwrap();
+                context.ready();
+                armed.send(()).unwrap();
+                while let Some(delivery) = context.recv::<u64>().await {
+                    if let dreamvm_messaging::Delivery::Down { reason: value, .. } = delivery {
+                        reason.send(value).unwrap();
+                        break;
+                    }
+                }
+                Ok(())
+            }))
+            .unwrap();
         armed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         process.send_blocking(()).unwrap();
-        assert_eq!(dreamvm_etf::owned_to_etf(reason_rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap(),erly_etf::Term::Atom(erly_symbols::Atom::known("system_limit")));
-        let (original,actual) = retired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(original,actual);
-        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed),2);
-        drop((process,observer,runtime));
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reason_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+                .unwrap(),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("system_limit"))
+        );
+        let (original, actual) = retired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(original, actual);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop((process, observer, runtime));
     }
 }

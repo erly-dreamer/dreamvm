@@ -220,13 +220,16 @@ pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
         },
         None => (None, Vec::new(), Some(Failure::Unavailable), None),
     };
-    let retirement = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
-        Ok(retirement) => retirement,
-        Err(incident) => Err(incident),
-    };
-    for retirement in std::iter::once(retirement).chain(roles.into_iter().map(|role| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(role)))
-    })) {
+    let retirement =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
+            Ok(retirement) => retirement,
+            Err(incident) => Err(incident),
+        };
+    for retirement in std::iter::once(retirement).chain(
+        roles
+            .into_iter()
+            .map(|role| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(role)))),
+    ) {
         if let Err(later) = retirement {
             if incident.is_none() {
                 incident = Some(later);
@@ -244,7 +247,9 @@ pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
     if let Some(rejection) = rejection {
         return Err(rejection);
     }
-    Ok(recipe.expect("successful original argument encoding retains its recipe").into_transfer())
+    Ok(recipe
+        .expect("successful original argument encoding retains its recipe")
+        .into_transfer())
 }
 
 /// Exact prepared import custody before its execution future is polled.

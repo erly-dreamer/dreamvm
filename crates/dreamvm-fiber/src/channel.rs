@@ -11,7 +11,9 @@
 
 use std::cell::RefCell;
 
-use dreamvm_messaging::{ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig};
+use dreamvm_messaging::{
+    ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig,
+};
 use dreamvm_nif::ExceptionClass;
 
 use dreamvm_nif::SelectedEncodeRecipe;

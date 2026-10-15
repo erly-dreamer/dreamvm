@@ -397,7 +397,8 @@ pub(crate) fn prepare_original_process_arguments<
         Err(Preparation::Incident(incident)) => {
             mailbox.close();
             if let Err(source) = effects.send_selected_native_exit_source(
-                pid.clone(), SelectedNativeExitSource::system_limit(),
+                pid.clone(),
+                SelectedNativeExitSource::system_limit(),
             ) {
                 crate::retire_selected_native_exit_source(source);
             }
