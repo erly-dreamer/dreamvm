@@ -98316,9 +98316,9 @@ impl ProcessKernel {
                     .expect("a deferred native Service retains its original membership");
                 continue;
             }
-            let pid = observed.pid().clone();
+            let pid = observed.pid();
             let drained = match self
-                .drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service)
+                .drain_native_selected_resident_staging(pid, ResidentStagedDrainIntent::Service)
             {
                 ResidentStagedDrainOutcome::Missing => true,
                 ResidentStagedDrainOutcome::Drained {
@@ -98331,21 +98331,21 @@ impl ProcessKernel {
                         tracing::error!(target: "dreamvm_sched::native_service",
                             "native Service source retired after a contained panic");
                     }
-                    self.drain_native_process_signals(&pid);
+                    self.drain_native_process_signals(pid);
                     true
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
                     false
                 }
                 ResidentStagedDrainOutcome::Fatal(fatal) => {
-                    self.finish_resident_staged_fatal(&pid, fatal);
+                    self.finish_resident_staged_fatal(pid, fatal);
                     true
                 }
             };
             let mut retry = !drained;
             let mut step = false;
-            if drained && self.host_attachments.contains(&pid) {
-                let (advanced, exits, host_retry) = self.drive_rust_host_with(&pid, |_, _, _| {});
+            if drained && self.host_attachments.contains(pid) {
+                let (advanced, exits, host_retry) = self.drive_rust_host_with(pid, |_, _, _| {});
                 for (pid, reason) in exits {
                     self.terminate_process(&pid, reason);
                 }
@@ -98353,7 +98353,7 @@ impl ProcessKernel {
                 retry |= host_retry || advanced;
             }
             retry |= self
-                .with_resident(&pid, |process| {
+                .with_resident(pid, |process| {
                     process.has_deferred_message_builders()
                         || process.has_pending_selected_system_tasks()
                 })
