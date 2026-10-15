@@ -171,9 +171,12 @@ snapshot_target(Caller, Population) ->
     Peers = [Pid || {Pid, _Ref} <- Pairs],
     snapshot_await_watching(Peers),
     lists:foreach(fun(Pid) -> true = erlang:suspend_process(Pid) end, Peers),
-    0 = process_flag(save_calls, Population),
-    snapshot_fill_history(Population),
+    %% This announces identities, not completed preparation. The owning driver
+    %% must observe the original target Waiting, all relationships and exactly
+    %% Population marker calls before it releases any query caller.
     Caller ! {snapshot_ready, Target, Peers},
+    0 = process_flag(save_calls, Population),
+    snapshot_fill_history(Peers),
     snapshot_target_loop(Caller, Pairs).
 
 snapshot_start_peers(0, _Target, Acc) -> lists:reverse(Acc);
@@ -200,10 +203,10 @@ snapshot_await_watching(Peers) ->
             snapshot_await_watching(lists:delete(Peer, Peers))
     end.
 
-snapshot_fill_history(0) -> ok;
-snapshot_fill_history(Left) ->
+snapshot_fill_history([]) -> ok;
+snapshot_fill_history([_Peer | Rest]) ->
     ok = ?MODULE:snapshot_mark(ok),
-    snapshot_fill_history(Left - 1).
+    snapshot_fill_history(Rest).
 
 snapshot_mark(Value) -> Value.
 
