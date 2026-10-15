@@ -2456,21 +2456,25 @@ terminal constructor samples its actual return or exception event using that
 captured mode. The scheduler's unpublished process-tracer preparation chooses
 the final event time without replaying entry or terminal work.
 
-The selected call-trace surface uses explicit `VmRegistries` rather than the
-ambient compatibility registry. Its current `erlang:trace/3` contract accepts
-an exact pid, a boolean, and only `call`, `arity`, and one pid tracer option.
-Enabling requires both `call` and `arity`; every unsupported flag or option is
-rejected before process or registry mutation. Raw owning-term session parsing,
-module-tracer writers, and slot-local module and IP trace queues are inverse
-only. Selected per-session membership and typed destinations reside in
-`SessionMap`; the selected exit snapshot still has a retired side-map read
-until its scheduler terminal can carry every session route. Private
-`erts_internal:trace/4` parses a custom session and exact process target
-through selected native calls. Its yielding scheduler terminal admits the
-count before updating the target PCB and session membership under the trace
-registry guard. OTP `trace:process/4` reaches this row; its displaced raw
-callback is retired. Bulk targets and future-process inheritance still need a
-complete VM-wide settlement. Selected `trace_pattern` compiles
+The selected call-trace surface uses explicit `VmRegistries` and the scoped
+native-call parser. Exact process changes publish session membership and the
+aggregate PCB event gate together under the target owner's transaction, then
+acknowledge through its original typed signal. Exact Port changes retain their
+original Home FIFO. Per-session membership and typed destinations reside in
+`SessionMap`; module state and code admission retire after the original owner
+loan.
+
+Session `erts_internal:trace/4` accepts the `processes` and
+`existing_processes` domains reached by `trace:process/4` with `all` and
+`existing`. Complete option and tracer-module validation precedes the original
+lifecycle reservation. Its installed home grants visit canonical physical
+seats with one bounded existing target probe; a live unequal old tracer is a
+skipped conflict rather than a bulk error or count. Equal compound module
+state and old trace_status callbacks retain the ordinary exact-target
+preparation. Future defaults publish after the visit and only for processes;
+existing_processes leaves them intact. Legacy bulk enable and Port-domain
+bulk enable remain outside this consumer. Exact and future-only controls keep
+their existing selected owners. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
 local-call subset. The selected interpreter owns public

@@ -485,8 +485,9 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   infrastructure. Requalify affected clock behavior when its contract changes.
 
 - **Node-wide enumeration and trace selection.** Complete or qualify
-  system_info(procs) and all/existing process trace selection across scheduler
-  homes using current owners.
+  system_info(procs) using current owners. Session process-domain all/existing
+  selection uses the original global exclusion and physical-seat grants;
+  legacy all and Port-domain bulk enable still need a complete consumer.
   Verify actual target records, returned counts, and publication ordering.
   Remove the old four-surface measurements from current claims; a correct
   global count does not establish global record inspection.

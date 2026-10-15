@@ -177,6 +177,24 @@ process. This is the VM behavior used by `dbg`, `recon_trace`, and `redbug`.
 The `dbg` path is checked by a dedicated tracer probe and the scheduler's trace
 differential tests.
 
+Use session process selectors to configure processes across scheduler homes:
+
+```erlang
+Session = trace:session_create(my_trace, self(), []),
+Matched = trace:process(Session, existing, true, [call]),
+trace:function(Session, {my_module, work, 1}, true, [local]).
+```
+
+`existing` changes current processes. `all` also sets the tracing defaults for
+future processes. Both return the number of existing processes affected;
+an active conflicting tracer is skipped. Disabling `existing` leaves future
+defaults intact, while disabling `all` clears the selected future flags too.
+An empty flag list affects no process. Destroy the session when finished with
+`trace:session_destroy(Session)`.
+
+These process selectors do not establish support for Port-domain bulk enable
+or legacy `erlang:trace(all, true, Flags)`.
+
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
 does not fetch packages from Hex, so it verifies the underlying process-tracer
