@@ -523,9 +523,9 @@ impl ReplyTo {
             });
         }
         let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref.clone())
+            ReplyTarget::Alias(self.reply_ref)
         } else {
-            ReplyTarget::Pid(self.from_pid.clone())
+            ReplyTarget::Pid(self.from_pid)
         };
         Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
     }
@@ -545,9 +545,9 @@ impl ReplyTo {
             });
         }
         let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref.clone())
+            ReplyTarget::Alias(self.reply_ref)
         } else {
-            ReplyTarget::Pid(self.from_pid.clone())
+            ReplyTarget::Pid(self.from_pid)
         };
         Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
     }
@@ -561,9 +561,9 @@ impl ReplyTo {
         value: T,
     ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
         let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref.clone())
+            ReplyTarget::Alias(self.reply_ref)
         } else {
-            ReplyTarget::Pid(self.from_pid.clone())
+            ReplyTarget::Pid(self.from_pid)
         };
         match SelectedEncodeRecipe::try_from_owned((self.reply_tag, value)) {
             Ok(recipe) => Ok((target, recipe)),
