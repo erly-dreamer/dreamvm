@@ -14,31 +14,63 @@ struct Arguments<'scope, 'heap> {
     scope: std::cell::RefCell<&'scope mut ProcessTermScope<'heap>>,
 }
 impl TermScopeBackend for Arguments<'_, '_> {
-    fn argument_count(&self) -> usize { self.words.len() }
-    fn with_argument(&self, index: usize, visitor: &mut dyn RegionTermRefVisitor)
-        -> Result<(), BifArgAccessRejection>
-    {
-        let word = *self.words.get(index).ok_or(BifArgAccessRejection::OutOfRange {
-            index, len: self.words.len(),
-        })?;
-        self.scope.borrow_mut().with_term_ref(word, |value| visitor.visit(value))
+    fn argument_count(&self) -> usize {
+        self.words.len()
+    }
+    fn with_argument(
+        &self,
+        index: usize,
+        visitor: &mut dyn RegionTermRefVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        let word = *self
+            .words
+            .get(index)
+            .ok_or(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.words.len(),
+            })?;
+        self.scope
+            .borrow_mut()
+            .with_term_ref(word, |value| visitor.visit(value))
             .map_err(BifArgAccessRejection::Resident)
     }
-    fn with_argument_pair(&self, left: usize, right: usize,
-        visitor: &mut dyn RegionTermRefPairVisitor) -> Result<(), BifArgAccessRejection>
-    {
-        let get = |index| self.words.get(index).copied().ok_or(
-            BifArgAccessRejection::OutOfRange { index, len: self.words.len() });
-        self.scope.borrow_mut().with_term_ref_pair(get(left)?, get(right)?,
-            |left, right| visitor.visit(left, right)).map_err(BifArgAccessRejection::Resident)
+    fn with_argument_pair(
+        &self,
+        left: usize,
+        right: usize,
+        visitor: &mut dyn RegionTermRefPairVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        let get = |index| {
+            self.words
+                .get(index)
+                .copied()
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index,
+                    len: self.words.len(),
+                })
+        };
+        self.scope
+            .borrow_mut()
+            .with_term_ref_pair(get(left)?, get(right)?, |left, right| {
+                visitor.visit(left, right)
+            })
+            .map_err(BifArgAccessRejection::Resident)
     }
     fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
-        let word = *self.words.get(index).ok_or(BifArgAccessRejection::OutOfRange {
-            index, len: self.words.len(),
-        })?;
-        self.scope.borrow_mut().with_term_ref(word, |value| value.bounded_structural_len(
-            dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT))
-            .map_err(BifArgAccessRejection::Resident)?.map_err(BifArgAccessRejection::Projection)
+        let word = *self
+            .words
+            .get(index)
+            .ok_or(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.words.len(),
+            })?;
+        self.scope
+            .borrow_mut()
+            .with_term_ref(word, |value| {
+                value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT)
+            })
+            .map_err(BifArgAccessRejection::Resident)?
+            .map_err(BifArgAccessRejection::Projection)
     }
 }
 
@@ -64,14 +96,23 @@ impl Fixture {
         use dreamvm_bif_inet::{ClassicBirthPlan, ClassicTcpFamily};
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut processes = ProcessTable::new(Default::default());
-        let owner = processes.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut processes);
+        let owner = processes
+            .reserve_direct_process(SpawnOpts::default())
+            .unwrap()
+            .publish(&mut processes);
         let domain = processes.identity_domain().clone();
         let mut table = PortTable::new(domain.clone());
-        let deliveries = Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()));
-        let monitors = Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new_in_domain(domain.clone()));
+        let deliveries = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
+        );
+        let monitors = Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new_in_domain(
+            domain.clone(),
+        ));
         let registry = Arc::new(dreamvm_bif_inet::tcp::TcpRegistry::new());
         registry.bind_classic_membership(domain, Arc::clone(&table.membership));
-        let mut admission = table.prepare_classic_port_admission(owner.clone(), monitors, Arc::clone(&deliveries)).unwrap();
+        let mut admission = table
+            .prepare_classic_port_admission(owner.clone(), monitors, Arc::clone(&deliveries))
+            .unwrap();
         let listener = admission.port().clone();
         let lease = processes.term_domain_lease();
         let mut heap = ProcessHeap::new_in_term_domain(lease).unwrap();
@@ -84,33 +125,68 @@ impl Fixture {
             let plan = heap.with_term_scope(|mut scope| {
                 let words = [scope.small(0).unwrap(), scope.nil()];
                 let brand = NativeCallBrand::new();
-                let arguments = Arguments { words, scope: std::cell::RefCell::new(&mut scope) };
-                ClassicBirthPlan::tcp_listen(BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)), ClassicTcpFamily::Inet).unwrap()
+                let arguments = Arguments {
+                    words,
+                    scope: std::cell::RefCell::new(&mut scope),
+                };
+                ClassicBirthPlan::tcp_listen(
+                    BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)),
+                    ClassicTcpFamily::Inet,
+                )
+                .unwrap()
             });
             plan
         };
         let route = plan.registry().clone();
         if let dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) = &route {
-            registry.prepare_classic_locator(listener.clone(), table.identity_domain()).unwrap();
+            registry
+                .prepare_classic_locator(listener.clone(), table.identity_domain())
+                .unwrap();
         }
-        let ready = runtime.block_on(plan.start(listener.clone(), admission.activity_source().clone())).unwrap();
-        table.prepare_classic_port_resource(&mut admission, ready.resource(), &route, ready.backend_override()).unwrap();
+        let ready = runtime
+            .block_on(plan.start(listener.clone(), admission.activity_source().clone()))
+            .unwrap();
+        table
+            .prepare_classic_port_resource(
+                &mut admission,
+                ready.resource(),
+                &route,
+                ready.backend_override(),
+            )
+            .unwrap();
         let locator = table.prepared_classic_port_locator(&admission).unwrap();
         let domain = table.identity_domain().clone();
-        route.with_prepared_classic_locator_publication(&listener, &domain, |credit| {
-            table.commit_prepared_classic_port_admission(&mut admission).unwrap();
-            credit.commit(locator);
-        }).unwrap();
+        route
+            .with_prepared_classic_locator_publication(&listener, &domain, |credit| {
+                table
+                    .commit_prepared_classic_port_admission(&mut admission)
+                    .unwrap();
+                credit.commit(locator);
+            })
+            .unwrap();
         admission.retire().unwrap();
         ready.activate();
-        Self { table, processes, listener, _runtime: runtime }
+        Self {
+            table,
+            processes,
+            listener,
+            _runtime: runtime,
+        }
     }
     fn caller(&mut self) -> DreamPid {
-        self.processes.reserve_direct_process(SpawnOpts::default()).unwrap().publish(&mut self.processes)
+        self.processes
+            .reserve_direct_process(SpawnOpts::default())
+            .unwrap()
+            .publish(&mut self.processes)
     }
     fn install(&mut self, caller: &DreamPid) {
-        let (reply, retirement) = self.table.prepare_classic_async_accept(&self.listener, caller,
-            &u32::MAX.to_be_bytes(), self.processes.pid_directory_handle(), self._runtime.handle().clone());
+        let (reply, retirement) = self.table.prepare_classic_async_accept(
+            &self.listener,
+            caller,
+            &u32::MAX.to_be_bytes(),
+            self.processes.pid_directory_handle(),
+            self._runtime.handle().clone(),
+        );
         retirement.retire().unwrap();
         let reply = reply.unwrap().unwrap();
         assert_eq!(reply.len(), 3);
@@ -124,10 +200,14 @@ impl Fixture {
     }
 }
 fn count(table: &PortTable, expected: usize) {
-    let actual: usize = table.classic_ports.values().map(|seat| match seat {
-        ClassicPortSeat::Pending { .. } => 0,
-        ClassicPortSeat::Live { accepts, .. } => accepts.operations.len(),
-    }).sum();
+    let actual: usize = table
+        .classic_ports
+        .values()
+        .map(|seat| match seat {
+            ClassicPortSeat::Pending { .. } => 0,
+            ClassicPortSeat::Live { accepts, .. } => accepts.operations.len(),
+        })
+        .sum();
     assert_eq!(actual, expected);
     #[cfg(feature = "classic-accept-zero-gate")]
     assert_eq!(table.installed_classic_accepts, expected);
@@ -137,7 +217,11 @@ fn count(table: &PortTable, expected: usize) {
 fn installed_accept_count_tracks_pending_detach_restore_and_close_refusal() {
     let mut f = Fixture::new();
     count(&f.table, 0);
-    let reserved = f.table.reserve_classic_async_accept_slot(&f.listener).unwrap().unwrap();
+    let reserved = f
+        .table
+        .reserve_classic_async_accept_slot(&f.listener)
+        .unwrap()
+        .unwrap();
     count(&f.table, 0);
     drop(reserved);
     let caller = f.caller();
@@ -147,7 +231,10 @@ fn installed_accept_count_tracks_pending_detach_restore_and_close_refusal() {
     count(&f.table, 0);
     assert!(work.operation_mut().poll_host().is_pending());
     let mut foreign = PortTable::new(f.table.identity_domain().clone());
-    let work = foreign.restore_classic_async_accept_work(work).err().unwrap();
+    let work = foreign
+        .restore_classic_async_accept_work(work)
+        .err()
+        .unwrap();
     count(&foreign, 0);
     assert!(f.table.restore_classic_async_accept_work(work).is_ok());
     count(&f.table, 1);
@@ -157,7 +244,11 @@ fn installed_accept_count_tracks_pending_detach_restore_and_close_refusal() {
     assert!(f.table.has_pending_messages());
     let mut work = f.table.take_classic_async_accept_front().unwrap();
     assert!(matches!(work.operation.ready(), Some(Err(_))));
-    assert!(!work.operation.commit_ready_with(&mut f.table, None, |_| false));
+    assert!(
+        !work
+            .operation
+            .commit_ready_with(&mut f.table, None, |_| false)
+    );
     f.table.restore_classic_async_accept_front(work);
     count(&f.table, 0);
     let work = f.table.take_classic_async_accept_front().unwrap();
@@ -172,7 +263,11 @@ fn installed_accept_count_excludes_detached_work_after_listener_close() {
     let work = f.table.take_classic_async_accept_work().unwrap();
     count(&f.table, 0);
     f.close();
-    let mut work = f.table.restore_classic_async_accept_work(work).err().unwrap();
+    let mut work = f
+        .table
+        .restore_classic_async_accept_work(work)
+        .err()
+        .unwrap();
     work.operation_mut().rollback(&mut f.table).unwrap();
     work.retire().unwrap();
     count(&f.table, 0);
@@ -191,7 +286,9 @@ fn installed_accept_count_withdraws_mixed_callers_on_shutdown() {
     let shutdown = f.table.shutdown_take_port(&f.listener).unwrap();
     count(&f.table, 0);
     shutdown.finish().unwrap();
-    while let Some(work) = f.table.take_classic_async_accept_front() { work.retire().unwrap(); }
+    while let Some(work) = f.table.take_classic_async_accept_front() {
+        work.retire().unwrap();
+    }
 }
 
 #[test]
@@ -211,9 +308,17 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     let caller = f.caller();
     let before = f.table.classic_ports.len();
     f.table.fail_next_port_delivery_reservation = true;
-    let (reply, retirement) = f.table.prepare_classic_async_accept(&f.listener, &caller,
-        &u32::MAX.to_be_bytes(), f.processes.pid_directory_handle(), f._runtime.handle().clone());
-    assert!(matches!(reply, Err(crate::ResidentPortControlError::SystemLimit)));
+    let (reply, retirement) = f.table.prepare_classic_async_accept(
+        &f.listener,
+        &caller,
+        &u32::MAX.to_be_bytes(),
+        f.processes.pid_directory_handle(),
+        f._runtime.handle().clone(),
+    );
+    assert!(matches!(
+        reply,
+        Err(crate::ResidentPortControlError::SystemLimit)
+    ));
     retirement.retire().unwrap();
     count(&f.table, 0);
     assert_eq!(f.table.classic_ports.len(), before);
