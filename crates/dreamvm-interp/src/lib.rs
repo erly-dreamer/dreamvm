@@ -52800,8 +52800,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 {
                     // Pair admission checks the tagged atom form, while this
                     // lexical resolution preserves unknown-atom rejection.
-                    let left_atom = left.as_atom()?;
-                    let right_atom = right.as_atom()?;
+                    let left_atom = match left_atom {
+                        Some(index) => Some(dreamvm_term::atom_registry::resolve(index)
+                            .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                            .atom_index().atom()),
+                        None => None,
+                    };
+                    let right_atom = match right_atom {
+                        Some(index) => Some(dreamvm_term::atom_registry::resolve(index)
+                            .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                            .atom_index().atom()),
+                        None => None,
+                    };
                     let equal = match (left_small, right_small) {
                         (Some(left), Some(right)) => left == right,
                         _ => match (left_atom, right_atom) {
