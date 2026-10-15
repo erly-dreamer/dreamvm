@@ -92,7 +92,7 @@ impl NativeCallBackend for RecordingCall {
     fn install_return_build(
         &mut self,
         _arguments: &[usize],
-        _pins: &[usize],
+        _pins: Vec<usize>,
         _plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_bif_traits::NativeCallBackendRejection> {
         Err(dreamvm_bif_traits::NativeCallBackendRejection::Invariant)

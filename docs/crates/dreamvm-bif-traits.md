@@ -124,6 +124,13 @@ owner; `NativeOutcome` carries the selected installed terminal, trap future,
 yielding start, or mailbox-await start. This crate never schedules or publishes
 one of those effects itself.
 
+Return-build installation transfers the already admitted scalar pin-ordinal
+buffer into its backend in exact root order. The original backend still owns
+the actual pinned terms across acceptance or refusal. The interpreter admits
+argument storage before boxing that same buffer into its existing terminal;
+it does not reserve or copy a second ordinal buffer. Public `NativeCall`
+arguments, call brands and terminal-latch behavior are unchanged.
+
 The private `NativeCall` retirement-incident handoff leaves an already staged
 terminal unchanged. The selected stateless backend borrows the original cold
 operation cohort's incident seat and retains its first incident without

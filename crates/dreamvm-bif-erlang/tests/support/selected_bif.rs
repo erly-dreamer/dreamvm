@@ -200,17 +200,17 @@ impl NativeCallBackend for Terminal {
             builder.select_result(value)
         })
         .expect("exact pin return plan");
-        self.install_return_build(&[], &[index], plan).is_ok()
+        self.install_return_build(&[], vec![index], plan).is_ok()
     }
     fn install_return_build(
         &mut self,
         arguments: &[usize],
-        pins: &[usize],
+        pins: Vec<usize>,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
         self.pending = Some(PendingTerminal::Build {
             arguments: arguments.to_vec(),
-            pins: pins.to_vec(),
+            pins,
             plan,
         });
         Ok(())

@@ -8745,7 +8745,7 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
     fn install_return_build(
         &mut self,
         arguments: &[usize],
-        pins: &[usize],
+        pins: Vec<usize>,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
         if self.terminal.is_some() {
@@ -8756,14 +8756,9 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
             .try_reserve_exact(arguments.len())
             .map_err(|_| NativeCallBackendRejection::Allocation)?;
         owned_arguments.extend_from_slice(arguments);
-        let mut owned_pins = Vec::new();
-        owned_pins
-            .try_reserve_exact(pins.len())
-            .map_err(|_| NativeCallBackendRejection::Allocation)?;
-        owned_pins.extend_from_slice(pins);
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnBuild {
             arguments: owned_arguments.into_boxed_slice().into(),
-            pins: owned_pins.into_boxed_slice(),
+            pins: pins.into_boxed_slice(),
             plan,
         });
         Ok(())

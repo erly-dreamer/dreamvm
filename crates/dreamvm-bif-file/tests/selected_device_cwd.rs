@@ -90,7 +90,7 @@ impl NativeCallBackend for RecordingCall {
     fn install_return_build(
         &mut self,
         arguments: &[usize],
-        pins: &[usize],
+        pins: Vec<usize>,
         _plan: PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
         assert!(arguments.is_empty());

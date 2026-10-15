@@ -532,7 +532,7 @@ impl NativeCallBackend for TraceDeliveredRecordingCall {
     fn install_return_build(
         &mut self,
         _arguments: &[usize],
-        _pins: &[usize],
+        _pins: Vec<usize>,
         _plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
         self.return_builds += 1;

@@ -150,7 +150,7 @@ impl NativeCallBackend for RecordingCall {
     fn install_return_build(
         &mut self,
         arguments: &[usize],
-        pins: &[usize],
+        pins: Vec<usize>,
         _plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
         assert!(arguments.is_empty());
@@ -158,7 +158,7 @@ impl NativeCallBackend for RecordingCall {
         if let Some(failure) = self.build_failure {
             return Err(failure);
         }
-        self.build_pins.extend_from_slice(pins);
+        self.build_pins.extend(pins);
         Ok(())
     }
 

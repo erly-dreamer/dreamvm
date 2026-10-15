@@ -1347,7 +1347,7 @@ mod selected_test_support {
         fn install_return_build(
             &mut self,
             _arguments: &[usize],
-            _pins: &[usize],
+            _pins: Vec<usize>,
             _plan: PreparedTermBuildPlan,
         ) -> Result<(), NativeCallBackendRejection> {
             Err(NativeCallBackendRejection::Invariant)

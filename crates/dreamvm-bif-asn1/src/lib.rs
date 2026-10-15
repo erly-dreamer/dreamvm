@@ -194,7 +194,7 @@ mod selected_tests {
         fn install_return_build(
             &mut self,
             _arguments: &[usize],
-            _pins: &[usize],
+            _pins: Vec<usize>,
             plan: PreparedTermBuildPlan,
         ) -> Result<(), dreamvm_bif_traits::NativeCallBackendRejection> {
             self.builds.push(plan);

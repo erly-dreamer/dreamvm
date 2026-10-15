@@ -10769,7 +10769,7 @@ mod tests {
         fn install_return_build(
             &mut self,
             arguments: &[usize],
-            pins: &[usize],
+            pins: Vec<usize>,
             plan: PreparedTermBuildPlan,
         ) -> Result<(), NativeCallBackendRejection> {
             if !arguments.is_empty()

@@ -2047,11 +2047,15 @@ pub trait NativeCallBackend {
     }
     /// Stage one destination-scoped semantic build plan.
     ///
+    /// `pins` transfers already admitted scalar ordinals in exact local-root
+    /// order. The backend's retained pin owners remain unchanged on refusal;
+    /// it may discard this ordinal buffer without consuming those owners.
+    ///
     /// An error leaves the terminal slot and both root cohorts unchanged.
     fn install_return_build(
         &mut self,
         arguments: &[usize],
-        pins: &[usize],
+        pins: Vec<usize>,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection>;
     /// Stage one named exception, optionally carrying an owner-qualified pin.
@@ -2588,7 +2592,7 @@ impl<'call> NativeCall<'call> {
             .map_err(|_| NativeCallInstallRejection::Allocation)?;
         pin_ordinals.extend(pins.iter().map(|pin| pin.ordinal));
         self.backend
-            .install_return_build(arguments, &pin_ordinals, plan)
+            .install_return_build(arguments, pin_ordinals, plan)
             .map_err(|failure| match failure {
                 NativeCallBackendRejection::Allocation => NativeCallInstallRejection::Allocation,
                 NativeCallBackendRejection::Invariant => {
@@ -3262,7 +3266,7 @@ mod tests {
         fn install_return_build(
             &mut self,
             arguments: &[usize],
-            pins: &[usize],
+            pins: Vec<usize>,
             _plan: PreparedTermBuildPlan,
         ) -> Result<(), NativeCallBackendRejection> {
             if let Some(failure) = self.build_failure {
