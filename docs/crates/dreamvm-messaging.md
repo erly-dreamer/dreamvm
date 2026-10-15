@@ -80,8 +80,9 @@ capacity retry, preparation failure, and retirement.
 
 ## Same-process application values
 
-The shared `ProcessApplyTarget`, `ProcessApplyError` and `ProcessApplyResult`
-carry an owned MFA or fun and its detached return or exception. They contain
+The shared `ProcessApplyTarget`, `ProcessApplyArguments`, `ProcessApplyError`
+and `ProcessApplyResult` carry an owned MFA or fun, original owned or sealed
+arguments, and its detached return or exception. They contain
 no execution, scheduler, heap loan, acknowledgement or runtime handle.
 Native homes and cooperative fibers use this one vocabulary; node substrate
 reexports it and owns the upper completion transport. Runtime admission and

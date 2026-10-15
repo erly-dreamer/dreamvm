@@ -6,6 +6,50 @@
 use dreamvm_term::OwnedTerm;
 use erly_symbols::Atom;
 
+/// Owned arguments awaiting admission into the original process heap.
+///
+/// An encoded source must produce a proper list of the declared arity. The
+/// scheduler seals it outside resident loans, then qualifies and projects that
+/// list under the same original heap authority as independently owned terms.
+/// Keeping the source Send-safe also permits native-only callers to retain it
+/// until the runtime reports that interpreted execution is unavailable.
+#[doc(hidden)]
+pub enum ProcessApplyArguments {
+    /// Independently owned arguments, never borrowed resident words.
+    Owned(Vec<OwnedTerm>),
+    /// One complete argument-list source, encoded by the destination runtime.
+    Encoded {
+        /// Expected proper-list length, checked before entering the callee.
+        arity: usize,
+        /// Original Rust value and its selected encoding implementation.
+        source: dreamvm_nif::SelectedEncodeSource,
+    },
+    /// A caller-sealed recipe whose borrowed Rust source remains outside the VM.
+    Prepared {
+        /// Expected proper-list length, checked by the original heap installer.
+        arity: usize,
+        /// Inert custody of the exact owned roles and semantic recipe.
+        recipe: Box<dreamvm_nif::SelectedEncodeRecipeTransfer>,
+    },
+}
+
+impl std::fmt::Debug for ProcessApplyArguments {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(values) => formatter.debug_tuple("Owned").field(values).finish(),
+            Self::Encoded { arity, source } => formatter
+                .debug_struct("Encoded")
+                .field("arity", arity)
+                .field("source", source)
+                .finish(),
+            Self::Prepared { arity, .. } => formatter
+                .debug_struct("Prepared")
+                .field("arity", arity)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Why a process-owned BEAM application did not return normally.
 #[derive(Debug)]
 pub enum ProcessApplyError {
@@ -60,4 +104,50 @@ pub enum ProcessApplyTarget {
     },
     /// The original owned fun, interpreted by ordinary `erlang:apply/2`.
     Fun(OwnedTerm),
+}
+
+/// Map an original-process application failure to a generated typed import.
+///
+/// # Panics
+///
+/// Panics if an exception carries a noncanonical runtime class.
+#[doc(hidden)]
+pub fn process_import_failure(
+    failure: dreamvm_messaging::ProcessApplyError,
+    registration: &dreamvm_nif::imports::BeamImportRegistration,
+) -> dreamvm_nif::ImportError {
+    use dreamvm_messaging::ProcessApplyError as Failure;
+    match failure {
+        Failure::Unavailable => dreamvm_nif::ImportError::Unavailable,
+        Failure::Arguments => dreamvm_nif::ImportError::EncodingUnavailable,
+        Failure::Exception {
+            class,
+            reason,
+            stacktrace,
+        } => {
+            let class = if class == Atom::known("error") {
+                dreamvm_nif::ExceptionClass::Error
+            } else if class == Atom::known("exit") {
+                dreamvm_nif::ExceptionClass::Exit
+            } else {
+                assert_eq!(
+                    class,
+                    Atom::known("throw"),
+                    "canonical caught exception class"
+                );
+                dreamvm_nif::ExceptionClass::Throw
+            };
+            dreamvm_nif::imports::raised_import_error(
+                dreamvm_nif::BeamException {
+                    class,
+                    reason,
+                    stacktrace,
+                },
+                registration,
+            )
+        }
+        failure => dreamvm_nif::ImportError::Dispatch {
+            source: Box::new(failure),
+        },
+    }
 }

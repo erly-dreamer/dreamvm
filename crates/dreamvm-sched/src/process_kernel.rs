@@ -98291,6 +98291,11 @@ impl ProcessKernel {
                     progressed = true;
                     let now = dreamvm_timer::now_ms();
                     let park = match desire {
+                        Desire::SystemLimit => {
+                            self.terminate_process(&pid, ExitReason::SystemLimit);
+                            continue;
+                        }
+
                         Desire::SleepMs(ms) => NativeFiberPark::Sleep(now.saturating_add(ms)),
                         Desire::StartupTerminal => {
                             #[cfg(not(feature = "beam"))]

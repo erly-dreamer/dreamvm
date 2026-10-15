@@ -315,7 +315,10 @@ terminates the process and destroys its parked coroutine on that thread.
 Initial targets follow ordinary loading and error-handler rules; embedded
 runtimes admit code explicitly. A runtime without BEAM execution returns
 `ProcessApplyError::Unavailable`. Admission errors preserve the caller.
-`eval` remains an explicitly isolated operation with a separate process.
+A typed `#[import(process)]` exposes the same operation as a generated
+`function_fiber(fiber, arguments)` wrapper. Inputs can borrow local non-Send
+values and retire before suspension. `eval` and plain `#[import]` remain
+explicitly isolated operations with a separate process.
 
 Fibers are experimental. A fiber stays on the scheduler thread that first
 polls it and has a finite stack, which defaults to 1 MiB. Size the stack for

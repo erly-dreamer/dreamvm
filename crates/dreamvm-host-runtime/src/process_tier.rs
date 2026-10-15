@@ -385,74 +385,25 @@ pub(crate) fn prepare_original_process_arguments<
         return Err(Failure::Closed);
     }
     #[cfg(feature = "beam")]
-    let (recipe, roles, rejection, mut incident) = {
-        use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
-        match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
-                &source,
-                effects.identity_domain(),
-            )
-        })) {
-            Ok(Ok(recipe)) => (Some(recipe), Vec::new(), None, None),
-            Ok(Err(failure)) => {
-                let (roles, rejection, incident) = failure.into_parts();
-                let rejection = rejection.map(|failure| match failure {
-                    EncodeFailure::Storage
-                    | EncodeFailure::Plan(
-                        dreamvm_term::RegionSetTermBuildRejection::Allocation
-                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
-                    ) => Failure::Resources,
-                    _ => Failure::Arguments,
-                });
-                (None, roles, rejection, incident)
-            }
-            Err(incident) => (None, Vec::new(), None, Some(incident)),
-        }
-    };
+    let domain = Some(effects.identity_domain());
     #[cfg(not(feature = "beam"))]
-    let mut incident = None;
-    let retirement = match std::panic::catch_unwind(AssertUnwindSafe(|| source.retire())) {
-        Ok(retired) => retired,
-        Err(incident) => Err(incident),
-    };
-    retain_process_argument_incident(&mut incident, retirement);
-    #[cfg(feature = "beam")]
-    for role in roles {
-        retain_process_argument_incident(
-            &mut incident,
-            std::panic::catch_unwind(AssertUnwindSafe(|| drop(role))),
-        );
-    }
-    if let Some(incident) = incident {
-        #[cfg(feature = "beam")]
-        if let Some(recipe) = recipe {
-            let (roles, plan) = recipe.into_parts();
-            for role in roles {
-                retire_native_home_value(role);
+    let domain = None;
+    use dreamvm_nif::imports::ProcessImportPreparationError as Preparation;
+    match dreamvm_nif::imports::prepare_process_import_arguments(source, domain) {
+        Ok(recipe) => Ok(recipe),
+        Err(Preparation::Unavailable) => Err(Failure::Unavailable),
+        Err(Preparation::Arguments) => Err(Failure::Arguments),
+        Err(Preparation::Resources) => Err(Failure::Resources),
+        Err(Preparation::Incident(incident)) => {
+            mailbox.close();
+            if let Err(source) = effects.send_selected_native_exit_source(
+                pid.clone(), SelectedNativeExitSource::system_limit(),
+            ) {
+                crate::retire_selected_native_exit_source(source);
             }
-            retire_native_home_value(plan);
+            retire_native_home_value(incident);
+            Err(Failure::Closed)
         }
-        mailbox.close();
-        if let Err(source) = effects
-            .send_selected_native_exit_source(pid.clone(), SelectedNativeExitSource::system_limit())
-        {
-            crate::retire_selected_native_exit_source(source);
-        }
-        retire_native_home_value(incident);
-        return Err(Failure::Closed);
-    }
-    #[cfg(feature = "beam")]
-    {
-        if let Some(rejection) = rejection {
-            return Err(rejection);
-        }
-        Ok(recipe
-            .expect("successful original argument encoding retains its recipe")
-            .into_transfer())
-    }
-    #[cfg(not(feature = "beam"))]
-    {
-        Err(Failure::Unavailable)
     }
 }
 
@@ -527,45 +478,7 @@ pub(crate) fn process_import_arguments(
     }
 }
 
-pub(crate) fn process_import_failure(
-    failure: dreamvm_messaging::ProcessApplyError,
-    registration: &dreamvm_nif::imports::BeamImportRegistration,
-) -> dreamvm_nif::ImportError {
-    use dreamvm_messaging::ProcessApplyError as Failure;
-    match failure {
-        Failure::Unavailable => dreamvm_nif::ImportError::Unavailable,
-        Failure::Arguments => dreamvm_nif::ImportError::EncodingUnavailable,
-        Failure::Exception {
-            class,
-            reason,
-            stacktrace,
-        } => {
-            let class = if class == Atom::known("error") {
-                dreamvm_nif::ExceptionClass::Error
-            } else if class == Atom::known("exit") {
-                dreamvm_nif::ExceptionClass::Exit
-            } else {
-                assert_eq!(
-                    class,
-                    Atom::known("throw"),
-                    "canonical caught exception class"
-                );
-                dreamvm_nif::ExceptionClass::Throw
-            };
-            dreamvm_nif::imports::raised_import_error(
-                dreamvm_nif::BeamException {
-                    class,
-                    reason,
-                    stacktrace,
-                },
-                registration,
-            )
-        }
-        failure => dreamvm_nif::ImportError::Dispatch {
-            source: Box::new(failure),
-        },
-    }
-}
+pub(crate) use dreamvm_messaging::process_import_failure;
 
 pub(crate) fn process_call_arguments<D: Encode + Send + 'static, R: Encode + Send + 'static>(
     destination: D,

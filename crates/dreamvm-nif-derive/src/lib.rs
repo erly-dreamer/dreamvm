@@ -2158,6 +2158,7 @@ fn process_import_wrapper(
     registration: &Ident,
     result: &TokenStream2,
     blocking_name: &Ident,
+    fiber_name: &Ident,
 ) -> TokenStream2 {
     let name = &function.sig.ident;
     let visibility = &function.vis;
@@ -2264,6 +2265,16 @@ fn process_import_wrapper(
             let value = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
             dreamvm_nif::imports::decode_process_import(value)
         }
+
+        #[doc = "Run under the exclusive cooperative Fiber context. Arguments retire before suspension; execution uses the original process and scheduler thread."]
+        #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
+            host: &mut __H, #(#declarations),*
+        ) -> Result<#result, dreamvm_nif::ImportError> {
+            let arguments = dreamvm_nif::imports::FiberProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
+            let value = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
+            dreamvm_nif::imports::decode_process_import(value)
+        }
+
     }
 }
 
@@ -2326,7 +2337,7 @@ fn expand_beam_module(
         {
             for generated_name in [&blocking_fn_name]
                 .into_iter()
-                .chain((!process).then_some(&fiber_fn_name))
+                .chain(::core::iter::once(&fiber_fn_name))
             {
                 if declared_names.contains(&generated_name.to_string()) {
                     return Err(syn::Error::new_spanned(
@@ -2405,7 +2416,7 @@ fn expand_beam_module(
         };
 
         let wrapper = if process {
-            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name)
+            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name, &fiber_fn_name)
         } else {
             let blocking_arg_decls = arg_decls.clone();
             let fiber_arg_decls = arg_decls.clone();

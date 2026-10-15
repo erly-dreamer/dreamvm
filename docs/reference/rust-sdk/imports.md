@@ -127,7 +127,8 @@ let keys = process_beam::get_keys(&mut context).await?;
 ```
 
 Pass an exclusive `&mut AsyncCtx` or `&mut ServiceInitContext` to the generated
-async function. Pass `&mut ThreadCtx` to `get_keys_blocking`. These calls share the
+async function. Pass `&mut ThreadCtx` to `get_keys_blocking`, or a cooperative
+`&mut Fiber` to `get_keys_fiber`. These calls share the
 original resident mailbox and run ordinary BEAM loading and error-handler
 semantics. An init call runs before service readiness; only the state factory
 can finish initialization.
@@ -144,10 +145,11 @@ original process, so retain and await the future when the process must continue.
 Dropping an unpolled future retires its prepared arguments without submitting a
 BEAM call. Native-only runtimes return `ImportError::Unavailable`.
 
-Generated process wrappers currently support Async, Thread, and borrowed service
-initialization contexts. Fiber and serialized service callbacks use their
-existing process-owned apply or action APIs; `#[import(process)]` does not
-generate a Fiber wrapper or retain a borrowed callback context.
+Generated process wrappers support Async, Thread, Fiber and borrowed service
+initialization contexts. Fiber execution parks cooperatively and resumes on its
+original scheduler thread; exiting a waiting Fiber retires its prepared inputs
+and continuation there. Serialized service callbacks use their existing
+process-owned action APIs, which do not retain a borrowed callback context.
 
 ### Await an isolated call with `Node::eval`
 

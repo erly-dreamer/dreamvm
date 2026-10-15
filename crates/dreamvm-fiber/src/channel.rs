@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_messaging::{ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig};
+use dreamvm_messaging::{ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
 
 use dreamvm_nif::SelectedEncodeRecipe;
@@ -200,12 +200,16 @@ pub enum Desire {
         /// The signal to route to this process.
         signal: Sig,
     },
+    /// Select original orderly system_limit after a contained source incident.
+    /// The owning scheduler retires the coroutine without resuming it.
+    #[doc(hidden)]
+    SystemLimit,
     /// Enter interpreted BEAM under this fiber's original process identity.
     Apply {
         /// Loaded MFA or owned fun, resolved by ordinary interpreter dispatch.
         target: ProcessApplyTarget,
         /// Detached arguments retained through admission and suspension.
-        arguments: Vec<OwnedTerm>,
+        arguments: ProcessApplyArguments,
         /// Whether an exception returns to this original continuation.
         caught: bool,
     },

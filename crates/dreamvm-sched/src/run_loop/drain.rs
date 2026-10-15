@@ -10405,7 +10405,7 @@ impl Scheduler {
                 module: request.module,
                 function: erly_symbols::Atom::known("whereis_name"),
             },
-            vec![request.name],
+            dreamvm_messaging::ProcessApplyArguments::Owned(vec![request.name]),
             true,
         ) {
             self.kernel
@@ -15304,6 +15304,11 @@ impl Scheduler {
             return true;
         };
         match desire {
+            Desire::SystemLimit => {
+                self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                return false;
+            }
+
             Desire::StartupTerminal => {
                 self.kernel.with_resident_mut(pid, |proc| {
                     proc.set_fiber_park(FiberPark::StartupWaiting);
@@ -15744,13 +15749,13 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: Vec<OwnedTerm>,
+        arguments: dreamvm_messaging::ProcessApplyArguments,
         caught: bool,
     ) -> bool {
         let entered = match self.prepare_same_pid_apply_task(
             pid,
             target,
-            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            arguments,
         ) {
             Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
             Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {

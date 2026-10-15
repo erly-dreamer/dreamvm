@@ -948,6 +948,7 @@ mod tests {
                 Ok(())
             }))
             .unwrap();
+        let thread_done = done.clone();
         let threaded = vm
             .node()
             .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
@@ -959,17 +960,85 @@ mod tests {
                 context.send(context.self_pid(), 23_u64).unwrap();
                 assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(23))));
                 assert_eq!(std::thread::current().id(), thread);
-                done.send(context.self_pid()).unwrap();
+                thread_done.send(context.self_pid()).unwrap();
                 Ok(())
             }))
             .unwrap();
+        let cooperative_done = done.clone();
+        let cooperative = vm.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let thread = std::thread::current().id();
+            let original = fiber.self_pid();
+            assert!(matches!(process_imports::length_fiber(fiber,vec![1,2,3]),Err(sdk::imports::ImportError::Unavailable)));
+            fiber.send(original.clone(),29_u64).unwrap();
+            assert!(matches!(fiber.recv::<u64>(),Delivery::Info(29)));
+            assert_eq!(std::thread::current().id(),thread);
+            cooperative_done.send(original).unwrap();
+            Ok(())
+        })).unwrap();
         let completed = [
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
         ];
         assert_ne!(asynchronous.pid(), threaded.pid());
         assert!(completed.contains(asynchronous.pid()));
         assert!(completed.contains(threaded.pid()));
+        assert!(completed.contains(cooperative.pid()));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
+    struct FaultyImportSource(Arc<AtomicUsize>);
+    impl Encode for FaultyImportSource {
+        fn encode_selected<'build>(&self, context: &mut sdk::codec::SelectedEncodeContext<'build, '_>) -> Result<sdk::codec::BuiltTerm<'build>, sdk::codec::RegionSetTermBuildRejection> {
+            Encode::encode_selected(&7_u64,context)
+        }
+    }
+    impl Drop for FaultyImportSource {
+        fn drop(&mut self) {self.0.fetch_add(1,Ordering::Relaxed);panic!("native Fiber import source retirement");}
+    }
+    #[sdk::imports::beam_module("erlang")]
+    mod faulty_imports {
+        #[import(process)]
+        pub(super) fn max(a: FaultyImportSource,b: FaultyImportSource) -> u64;
+    }
+
+    #[test]
+    fn native_fiber_import_source_fault_keeps_original_system_limit() {
+        let vm=Vm::start_blocking(config()).unwrap();
+        let drops=Arc::new(AtomicUsize::new(0));
+        let sources=drops.clone();
+        let process=vm.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            assert!(matches!(fiber.recv::<()>(),Delivery::Info(())));
+            let _=faulty_imports::max_fiber(fiber,FaultyImportSource(sources.clone()),FaultyImportSource(sources));
+            panic!("original terminal must not resume a failed import");
+        })).unwrap();
+        let target=process.pid().clone();
+        let (armed,armed_rx)=std::sync::mpsc::channel();
+        let (reason,reason_rx)=std::sync::mpsc::channel();
+        let observer=vm.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let _monitor=context.monitor(target).await.unwrap();
+            context.ready();
+            armed.send(()).unwrap();
+            while let Some(delivery)=context.recv::<()>().await {
+                if let Delivery::Down {reason:source,..}=delivery {
+                    let mut session=sdk::codec::OwnedDecodeSession::<Atom>::new(source);
+                    let value=loop {match session.resume(64) {
+                        sdk::codec::OwnedDecodeProgress::Pending {session:pending,..}=>session=pending,
+                        sdk::codec::OwnedDecodeProgress::NeedCapacity {session:pending,request:sdk::codec::OwnedDecodeCapacityRequest::CursorWork(required),..}=>session=pending.reserve_cursor_capacity(required).unwrap_or_else(|_|panic!("scalar reason cursor capacity")),
+                        sdk::codec::OwnedDecodeProgress::Ready {value,..}=>break value,
+                        _=>panic!("the original terminal reason is one atom"),
+                    }};
+                    reason.send(value).unwrap();
+                    break;
+                }
+            }
+            Ok(())
+        })).unwrap();
+        armed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        process.send_blocking(()).unwrap();
+        assert_eq!(reason_rx.recv_timeout(Duration::from_secs(5)).unwrap(),atom("system_limit"));
+        assert_eq!(drops.load(Ordering::Relaxed),2);
+        drop((process,observer));
+        assert_eq!(vm.stop_blocking(),ShutdownOutcome::Drained);
+    }
+
 }

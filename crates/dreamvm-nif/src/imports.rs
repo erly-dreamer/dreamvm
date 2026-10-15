@@ -2,9 +2,10 @@
 //!
 //! `#[beam_module]` turns body-less Rust declarations into typed calls to BEAM
 //! module/function/arity targets. Plain imports generate blocking and async
-//! isolated calls. `#[import(process)]` uses an exclusive Async, Thread, or
-//! service initialization context and keeps the original PID. Every wrapper returns `Result<T, ImportError>` because the boundary can fail even
-//! when the target's success value is otherwise infallible.
+//! isolated calls. `#[import(process)]` uses an exclusive Async, Thread, Fiber
+//! or service initialization context and keeps the original PID. Every wrapper
+//! returns `Result<T, ImportError>` because the boundary can fail even when the
+//! target's success value is otherwise infallible.
 //!
 //! This module is the runtime the generated code lands on:
 //!
@@ -173,6 +174,79 @@ pub fn retire_process_import_value<T>(value: T) {
     }
 }
 
+/// Refusal from sealing original-process arguments outside an execution loan.
+#[doc(hidden)]
+pub enum ProcessImportPreparationError {
+    /// This runtime has no BEAM execution provider.
+    Unavailable,
+    /// The argument encoder cannot represent its input.
+    Arguments,
+    /// Original recipe storage could not admit the arguments.
+    Resources,
+    /// The original encoder or independent source retirement panicked.
+    Incident(Box<dyn std::any::Any + Send>),
+}
+
+/// Seal borrowed inputs and retire each source before any process suspension.
+/// A missing domain reports unavailable after retiring the original inputs.
+///
+/// # Panics
+///
+/// Panics if successful internal sealing loses its original recipe.
+#[doc(hidden)]
+pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
+    source: A,
+    domain: Option<&dreamvm_term::VmIdentityDomain>,
+) -> Result<crate::SelectedEncodeRecipeTransfer, ProcessImportPreparationError> {
+    use ProcessImportPreparationError as Failure;
+    let (recipe, roles, rejection, mut incident) = match domain {
+        Some(domain) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::SelectedEncodeRecipe::try_from_borrowed_in(&source, domain)
+        })) {
+            Ok(Ok(recipe)) => (Some(recipe), Vec::new(), None, None),
+            Ok(Err(failure)) => {
+                let (roles, rejection, incident) = failure.into_parts();
+                let rejection = rejection.map(|failure| match failure {
+                    crate::SelectedEncodeRejection::Storage
+                    | crate::SelectedEncodeRejection::Plan(
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                    ) => Failure::Resources,
+                    _ => Failure::Arguments,
+                });
+                (None, roles, rejection, incident)
+            }
+            Err(incident) => (None, Vec::new(), None, Some(incident)),
+        },
+        None => (None, Vec::new(), Some(Failure::Unavailable), None),
+    };
+    let retirement = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
+        Ok(retirement) => retirement,
+        Err(incident) => Err(incident),
+    };
+    for retirement in std::iter::once(retirement).chain(roles.into_iter().map(|role| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(role)))
+    })) {
+        if let Err(later) = retirement {
+            if incident.is_none() {
+                incident = Some(later);
+            } else {
+                retire_process_import_value(later);
+            }
+        }
+    }
+    if let Some(incident) = incident {
+        if let Some(recipe) = recipe {
+            drop(PreparedProcessImport::new(recipe.into_transfer()));
+        }
+        return Err(Failure::Incident(incident));
+    }
+    if let Some(rejection) = rejection {
+        return Err(rejection);
+    }
+    Ok(recipe.expect("successful original argument encoding retains its recipe").into_transfer())
+}
+
 /// Exact prepared import custody before its execution future is polled.
 #[doc(hidden)]
 pub struct PreparedProcessImport(Option<crate::SelectedEncodeRecipeTransfer>);
@@ -234,6 +308,24 @@ pub trait BlockingProcessImportHost {
     ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
 
     /// Invoke the original process on its original OS thread.
+    fn invoke_process_import(
+        &mut self,
+        reg: &BeamImportRegistration,
+        arguments: crate::SelectedEncodeRecipeTransfer,
+    ) -> Result<OwnedTerm, ImportError>;
+}
+
+/// Exclusive cooperative endpoint used by generated process imports.
+#[doc(hidden)]
+pub trait FiberProcessImportHost {
+    /// Seal and retire borrowed arguments before the coroutine suspends.
+    fn prepare_process_import<A: ProcessImportArguments>(
+        &mut self,
+        reg: &BeamImportRegistration,
+        arguments: A,
+    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
+
+    /// Park and resume the original coroutine through its process apply.
     fn invoke_process_import(
         &mut self,
         reg: &BeamImportRegistration,

@@ -236,13 +236,21 @@ even in a BEAM-capable build. `eval_mfa` and `eval_terms_mfa` accept an
 `erly_symbols::Mfa`, reuse its canonical atoms, and reject an argument-count
 mismatch before parking the fiber.
 
-A generated `_fiber` import uses that same runner while preserving the
+A plain generated `_fiber` import uses that same runner while preserving the
 import's declared argument and return types. Missing targets, raised
 exceptions, timeouts, and reply decode failures use the same `ImportError`
 contract as the generated async and blocking wrappers. Its argument recipes
 remain local to the fiber, and its result decoder advances directly over the
 owned completion. The async and blocking wrappers use the distinct off-thread
 source carrier instead.
+
+An explicit `#[import(process)]` generates a `_fiber` wrapper which seals its
+borrowed inputs under the original VM identity before suspending. The existing
+Apply desire carries that exact recipe and resumes its decoder on the original
+coroutine thread. It has no isolated runner or timeout. A source encoder or
+source-retirement incident selects original orderly `system_limit` through the
+same coroutine channel and never resumes the failed import. Native-only homes
+return typed `Unavailable` while retaining their direct mailbox operations.
 
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery. Pid, process-alias, and

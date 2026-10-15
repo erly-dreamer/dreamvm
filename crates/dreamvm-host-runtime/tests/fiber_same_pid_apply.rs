@@ -204,3 +204,85 @@ fn panic_after_preack_apply_retires_original_fiber_on_its_thread() {
         dreamvm_host_runtime::ShutdownOutcome::Drained
     );
 }
+
+#[dreamvm_nif::beam_module("convergence_mixed_target")]
+mod imported_gc {
+    #[import(process)]
+    pub(super) fn gc_then_self() -> dreamvm_term::Pid;
+}
+
+struct BorrowedNumbers<'a>(&'a std::rc::Rc<Vec<u64>>);
+impl dreamvm_nif::Encode for BorrowedNumbers<'_> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        dreamvm_nif::Encode::encode_selected(self.0.as_ref(), context)
+    }
+}
+
+#[dreamvm_nif::beam_module("convergence_apply_pdict")]
+mod imported_dictionary {
+    #[import(process)]
+    pub(super) fn write(key: Atom, value: BorrowedNumbers<'_>) -> Atom;
+    #[import(process)]
+    pub(super) fn read(key: Atom) -> Vec<u64>;
+}
+
+#[dreamvm_nif::beam_module("convergence_apply_exception")]
+mod imported_error {
+    #[import(process)]
+    pub(super) fn raise_error();
+}
+
+#[test]
+fn generated_fiber_import_retains_borrowed_inputs_roots_and_original_thread() {
+    let runtime = runtime();
+    let (done, received) = mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let thread = std::thread::current().id();
+        let original = fiber.self_pid();
+        let values = std::rc::Rc::new((1..=256).collect::<Vec<u64>>());
+        fiber.send(original.clone(), (atom("unread_import"), 7_u64)).unwrap();
+        assert_eq!(imported_dictionary::write_fiber(fiber, atom("import_values"), BorrowedNumbers(&values)).unwrap(), atom("undefined"));
+        assert_eq!(imported_gc::gc_then_self_fiber(fiber).unwrap(), original);
+        assert_eq!(imported_dictionary::read_fiber(fiber, atom("import_values")).unwrap(), *values);
+        let Err(dreamvm_nif::ImportError::Raised(exception)) = imported_error::raise_error_fiber(fiber) else { panic!("caught declared exception") };
+        assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
+        assert_eq!(etf(exception.reason), erly_etf::Term::Atom(atom("boom")));
+        assert!(matches!(fiber.recv::<(Atom,u64)>(), Delivery::Info((tag,7)) if tag == atom("unread_import")));
+        assert_eq!(std::thread::current().id(), thread);
+        done.send(original).unwrap();
+        Ok(())
+    })).unwrap();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), *process.pid());
+}
+
+#[dreamvm_nif::beam_module("convergence_apply_mailbox")]
+mod imported_wait {
+    #[import(process)]
+    pub(super) fn take_wait_started(tag: Atom) -> u64;
+}
+
+#[test]
+fn shutdown_drops_generated_fiber_import_on_its_original_thread() {
+    let runtime = runtime();
+    let (retired, received) = mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let _original = OriginalThreadDrop {original:std::thread::current().id(),retired};
+        assert!(fiber.try_recv::<u64>().is_none());
+        let _ = imported_wait::take_wait_started_fiber(fiber,atom("release_import"));
+        panic!("shutdown must not resume the active imported continuation")
+    })).unwrap();
+    let deadline = std::time::Instant::now()+Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {break;}
+        assert!(std::time::Instant::now()<deadline,"generated target never reached its real receive: {summary:?}");
+        std::thread::yield_now();
+    }
+    assert_eq!(runtime.shutdown(),dreamvm_host_runtime::ShutdownOutcome::Drained);
+    let (original,destroyed)=received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(original,destroyed);
+    assert!(matches!(received.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+}

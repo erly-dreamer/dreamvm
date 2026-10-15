@@ -748,7 +748,8 @@ pub mod imports {
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
     //! These Node adapters require the `beam` feature.
     //! `#[import(process)]` takes an exclusive Async or service initialization
-    //! context and generates a `_blocking` sibling for Thread. It uses the
+    //! context and generates `_blocking` for Thread and `_fiber` for cooperative
+    //! Fiber execution. It uses the
     //! original PID, mailbox and dictionary, without a timeout argument.
     //! Arguments encode and retire before the returned future is polled.
     //! Dropping an active process import cancels that original process.

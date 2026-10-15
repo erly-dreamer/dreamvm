@@ -344,7 +344,8 @@ let quote = rules::last_quote(&mut context).await?;
 ```
 
 The async wrapper accepts an exclusive Async or service initialization context.
-A Thread body calls `last_quote_blocking(&mut context)`. BEAM code uses that
+A Thread body calls `last_quote_blocking(&mut context)`; a Fiber calls
+`last_quote_fiber(fiber)`. BEAM code uses that
 process's PID, mailbox and dictionary, and the return term decodes as `Quote`.
 There is no timeout parameter or isolated helper. Dropping an active call
 cancels the original process. Arguments encode and their Rust owners retire
@@ -352,9 +353,8 @@ before the returned future is polled, so borrowed non-Send inputs do not have
 to survive a suspension.
 
 The [embedded-rules example](../../examples/embedded-rules) uses this form for
-its Async and Thread quote callers and borrowed service initialization. Fiber
-and serialized service callbacks continue to use their process-owned apply and
-action APIs. See the [import reference](../reference/rust-sdk/imports.md) for
+its Async and Thread quote callers and borrowed service initialization.
+Serialized service callbacks use their process-owned action APIs. See the [import reference](../reference/rust-sdk/imports.md) for
 the complete error and cancellation contract.
 
 ## Understand what a call actually does

@@ -58,7 +58,8 @@ worker or resume recipe.
 This crate does not own process state. It describes requests and translates
 erly's substrate operations into those requests.
 
-Process-owned apply arguments can retain either independent owned terms or one
+The messaging layer owns the data-only process apply arguments; this crate
+reexports that exact type beside its completion transport. Arguments can retain either independent owned terms or one
 Send-safe selected encoding source for a complete proper argument list. A
 caller-sealed prepared argument packet moves the existing inert recipe transfer
 with its exact owned roles; no borrowed Rust value enters scheduler ingress.
