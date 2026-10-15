@@ -23,6 +23,18 @@ capacity refusals. Mixed and compound pairs retain the original fallible
 traversal and relation-qualified memo rules. This does not remove source
 preparation or the separate lexical reader's own workspace admission.
 
+The private default-off direct-crate `perf-lexical-semantic-local-stamp`
+experiment lends an already qualified marker stamp from the same invocation
+to its inner rooted pair slices. Marker generation, epoch and weak domain
+are immutable under the owner loan; the matching lease keeps the domain
+alive. VM-capability qualification remains at the original observation point,
+after budget, purpose and capacity refusals. Distinct-child projections and
+live marker checks remain unchanged. Standalone semantic calls still capture
+their own stamp. No additional retained observation, owner or layout is
+introduced, and no facade forwards the feature. Compare the complete original
+ETF roundtrip and stop if equality, work, refusal or collection contracts
+need weakening, or if the deletion does not justify its code cost.
+
 Binary repacking retains the original allocation only through the selected
 `BinaryOwnerLease` representation. Repeated repacks keep that same root and
 captured byte charge without retaining intermediate canonical buffers.

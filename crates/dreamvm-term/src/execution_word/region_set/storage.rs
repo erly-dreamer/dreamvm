@@ -10907,6 +10907,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     PreparedLexicalSemanticSource::RootedResident(right_source),
                     1,
                     &mut failure_work_charged,
+                    #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+                    None,
                 )
                 .map_err(|rejection| match rejection {
                     PreparedLexicalSemanticWorkspaceRejection::PublicationChanged => {
@@ -41803,6 +41805,8 @@ impl RegionSetOwner {
                     candidate_source,
                     1,
                     &mut slice_failure_work,
+                    #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+                    None,
                 )
                 .map_err(|rejection| {
                     let total = work_charged.saturating_add(slice_failure_work);
@@ -44352,6 +44356,14 @@ impl RegionSetOwner {
                     right_source,
                     slice_budget,
                     &mut slice_failure_work,
+                    #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+                    Some((
+                        lease,
+                        workspace
+                            .resident_publication
+                            .as_ref()
+                            .expect("the current lease qualified this publication"),
+                    )),
                 )
                 .map_err(|rejection| {
                     let total = work_charged.saturating_add(slice_failure_work);
@@ -55771,6 +55783,8 @@ impl RegionSetOwner {
             right_source,
             work_budget,
             failure_work_charged,
+            #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+            None,
         )
     }
 
@@ -55787,6 +55801,10 @@ impl RegionSetOwner {
         right_source: PreparedLexicalSemanticSource<'_>,
         work_budget: usize,
         failure_work_charged: &mut usize,
+        #[cfg(feature = "perf-lexical-semantic-local-stamp")] lease_observation: Option<(
+            &SchedulerTermLease,
+            &RegionRootScanIdentity,
+        )>,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection>
     {
         if work_budget == 0 {
@@ -55827,9 +55845,33 @@ impl RegionSetOwner {
                 required_seen,
             });
         }
+        #[cfg(not(feature = "perf-lexical-semantic-local-stamp"))]
         let observed = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+        #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+        let captured;
+        #[cfg(feature = "perf-lexical-semantic-local-stamp")]
+        let observed = match lease_observation {
+            Some((lease, observed)) => {
+                // The caller just matched this marker's domain to the lease.
+                // The held lease keeps that domain alive, so this comparison
+                // is equivalent to the marker's Weak upgrade and VM check.
+                // Its generation and epoch cannot change in this owner loan.
+                if !lease.belongs_to_vm(capability.vm()) {
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::TermDomain(
+                        TermDomainClockRejection::DomainMismatch,
+                    ));
+                }
+                observed
+            }
+            None => {
+                captured = self
+                    .lexical_root_scan_identity(capability.vm())
+                    .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+                &captured
+            }
+        };
         if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
             workspace
                 .revalidate_get_map_elements_selection(&observed, capability.qualification())?;
