@@ -7,7 +7,7 @@
 //! distribution teardown clears them before retiring the old incarnation.
 //! Targets are values and may change wire equality: numeric collisions are
 //! filtered against their current full forward value, never treated as identity.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::{DreamRef, NodeName, Pid, PreparedDistNameMonitorBindFailure};
 
@@ -41,52 +41,57 @@ impl InboundDistNameMonitors {
     // A new cohort stays local until all fallible capacity is admitted. An
     // existing cohort may grow its capacity on refusal, but gains no key.
     fn try_prepare_target(
-        &mut self,
+        by_bucket: &mut HashMap<TargetBucket, HashSet<BindingKey>>,
         bucket: TargetBucket,
     ) -> Result<Option<HashSet<BindingKey>>, std::collections::TryReserveError> {
-        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
+        if let Some(keys) = by_bucket.get_mut(&bucket) {
             keys.try_reserve(1)?;
             Ok(None)
         } else {
-            self.by_bucket.try_reserve(1)?;
+            by_bucket.try_reserve(1)?;
             let mut keys = HashSet::new();
             keys.try_reserve(1)?;
             Ok(Some(keys))
         }
     }
 
-    fn prepare_target(&mut self, bucket: TargetBucket) -> Option<HashSet<BindingKey>> {
-        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
+    fn prepare_target(
+        by_bucket: &mut HashMap<TargetBucket, HashSet<BindingKey>>,
+        bucket: TargetBucket,
+    ) -> Option<HashSet<BindingKey>> {
+        if let Some(keys) = by_bucket.get_mut(&bucket) {
             keys.reserve(1);
             None
         } else {
-            self.by_bucket.reserve(1);
+            by_bucket.reserve(1);
             Some(HashSet::with_capacity(1))
         }
     }
 
     fn install_target_key(
-        &mut self,
+        by_bucket: &mut HashMap<TargetBucket, HashSet<BindingKey>>,
         key: BindingKey,
         bucket: TargetBucket,
         prepared: Option<HashSet<BindingKey>>,
     ) {
         if let Some(keys) = prepared {
-            self.by_bucket.insert(bucket, keys);
+            by_bucket.insert(bucket, keys);
         }
-        self.by_bucket.get_mut(&bucket)
+        by_bucket.get_mut(&bucket)
             .expect("an admitted binding retains its target cohort")
             .insert(key);
     }
 
-    fn detach_target_key(&mut self, key: &BindingKey) {
-        let Some(target) = self.forward.get(key) else { return };
-        let bucket = target_bucket(target);
-        let keys = self.by_bucket.get_mut(&bucket)
+    fn detach_target_key(
+        by_bucket: &mut HashMap<TargetBucket, HashSet<BindingKey>>,
+        key: &BindingKey,
+        bucket: TargetBucket,
+    ) {
+        let keys = by_bucket.get_mut(&bucket)
             .expect("every forward binding retains its target cohort");
         assert!(keys.remove(key), "the cohort contains the exact original binding key");
         if keys.is_empty() {
-            self.by_bucket.remove(&bucket);
+            by_bucket.remove(&bucket);
         }
     }
 
@@ -98,36 +103,44 @@ impl InboundDistNameMonitors {
         // Preserve the original forward-reserve-before-Occupied ordering.
         self.forward.try_reserve(1)
             .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
-        if self.forward.contains_key(&key) {
+        let Entry::Vacant(entry) = self.forward.entry(key) else {
             return Err(PreparedDistNameMonitorBindFailure::Occupied);
-        }
+        };
         let bucket = target_bucket(&target);
-        let prepared = self.try_prepare_target(bucket)
+        let prepared = Self::try_prepare_target(&mut self.by_bucket, bucket)
             .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
-        self.install_target_key(key.clone(), bucket, prepared);
-        self.forward.insert(key, target);
+        Self::install_target_key(&mut self.by_bucket, entry.key().clone(), bucket, prepared);
+        entry.insert(target);
         Ok(())
     }
 
     pub(super) fn insert(&mut self, key: BindingKey, target: Pid) -> Option<Pid> {
         self.forward.reserve(1);
+        let entry = self.forward.entry(key);
         let bucket = target_bucket(&target);
-        let prepared = self.prepare_target(bucket);
-        let old_bucket = self.forward.get(&key).map(target_bucket);
-        if old_bucket != Some(bucket) {
-            self.detach_target_key(&key);
+        let prepared = Self::prepare_target(&mut self.by_bucket, bucket);
+        if let Entry::Occupied(occupied) = &entry {
+            let old_bucket = target_bucket(occupied.get());
+            if old_bucket != bucket {
+                Self::detach_target_key(&mut self.by_bucket, entry.key(), old_bucket);
+            }
         }
-        // HashMap overwrite retains its original key. Keep that exact peer/ref
-        // wrapper in the reverse bucket too, not an equal incoming carrier.
-        let stored_key = self.forward.get_key_value(&key)
-            .map_or_else(|| key.clone(), |(stored, _)| stored.clone());
-        self.install_target_key(stored_key, bucket, prepared);
-        self.forward.insert(key, target)
+        // Entry retains one canonical binding across disjoint bucket admission;
+        // an equal incoming reference origin is never probed again.
+        Self::install_target_key(&mut self.by_bucket, entry.key().clone(), bucket, prepared);
+        match entry {
+            Entry::Occupied(mut occupied) => Some(occupied.insert(target)),
+            Entry::Vacant(vacant) => {
+                vacant.insert(target);
+                None
+            }
+        }
     }
 
     pub(super) fn remove(&mut self, key: &BindingKey) -> Option<Pid> {
-        self.detach_target_key(key);
-        self.forward.remove(key)
+        let (stored_key, target) = self.forward.remove_entry(key)?;
+        Self::detach_target_key(&mut self.by_bucket, &stored_key, target_bucket(&target));
+        Some(target)
     }
 
     pub(super) fn remove_target(&mut self, target: &Pid) {
@@ -254,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_reverse_key_keeps_the_original_forward_reference_origin() {
+    fn paired_mutations_keep_the_original_forward_reference_origin() {
         use dreamvm_term::{NodeIdentityReservation, VmIdentityRuntimeOwner};
         let original_vm = VmIdentityDomain::new();
         let _original_owner = VmIdentityRuntimeOwner::new(original_vm.clone());
@@ -267,6 +280,11 @@ mod tests {
         let first = original_vm.mint_pid(8, 0).unwrap();
         let second = original_vm.mint_pid(9, 0).unwrap();
         let mut index = InboundDistNameMonitors::new();
+        index.insert(original_key.clone(), first.clone());
+        assert_eq!(index.remove(&incoming_key), Some(first.clone()),
+            "removal through an equal probe detaches the actual stored key");
+        index.assert_consistent();
+        assert_eq!(index.get(&original_key), None);
         index.insert(original_key.clone(), first.clone());
         assert_eq!(index.insert(incoming_key.clone(), second.clone()), Some(first));
         let mut incarnation = incoming_vm.begin_distribution_incarnation().unwrap();
