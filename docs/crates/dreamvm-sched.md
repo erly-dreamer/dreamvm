@@ -6129,8 +6129,12 @@ accepted offline binding retains its continuation until that home is online.
 Explicit handoff reuses whole-owner movement, arrival fencing, and source
 rollback. Ordinary evacuation still selects only unbound residents. The
 source token retains the exact binding through refusal and restoration;
-destination admission requires its own requested home. No second pending
-binding or reply owner exists. A parked Rust, Fiber, or callback ancestor
+destination admission requires its own requested home. The original flag
+transaction reserves a PID nomination in the movement owner's cold FIFO before
+changing the binding. Online service checks that FIFO instead of searching the
+Store. Each nomination resolves the original PID and reads its actual binding;
+pre-withdrawal refusal restores the same FIFO head, while started movement owns
+its existing source inverse. No second binding or reply owner exists. A parked Rust, Fiber, or callback ancestor
 retains its original executor affinity, so a cross-home request fails with
 `system_limit` before changing its binding; same-home and unbind requests are local.
 

@@ -3693,33 +3693,35 @@ impl ResidentStore {
         Ok(None)
     }
 
-    /// Find a complete BEAM owner whose explicit binding requests a handoff.
-    /// Ordinary evacuation continues to select only unbound residents.
+    /// Qualify an original nomination against its exact canonical binding.
+    /// Ordinary evacuation continues to discover only unbound residents.
     #[cfg(feature = "beam")]
-    pub(crate) fn binding_migration_candidate(
+    pub(crate) fn binding_migration_destination(
         &self,
-    ) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
+        pid: &Pid,
+    ) -> Result<Option<usize>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        for slot_id in self.index.values() {
-            let slot = &self.arena[slot_id.index()];
-            if slot.migration_arrival_pending
-                || matches!(slot.membership, Membership::Migrating { .. })
-            {
-                continue;
-            }
-            let Some(body) = slot.body.as_ref() else {
-                continue;
-            };
-            if let Some(binding) = body.process.scheduler_binding()
-                && binding != self.home + 1
-                && body.execution.is_migratable_beam()
-                && matches!(slot.membership, Membership::Parked | Membership::Queued(_))
-            {
-                return Ok(Some((body.process.pid.clone(), binding - 1)));
-            }
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let slot = &self.arena[address.slot.index()];
+        if slot.migration_arrival_pending || matches!(slot.membership, Membership::Migrating { .. })
+        {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::RecoveryPending)?;
+        if let Some(binding) = body.process.scheduler_binding()
+            && binding != self.home + 1
+            && body.execution.is_migratable_beam()
+            && matches!(slot.membership, Membership::Parked | Membership::Queued(_))
+        {
+            return Ok(Some(binding - 1));
         }
         Ok(None)
     }
@@ -13268,8 +13270,11 @@ mod tests {
             Some(neighbor.clone())
         );
         assert_eq!(
-            fixture.store.binding_migration_candidate().unwrap(),
-            Some((moving.clone(), 1))
+            fixture
+                .store
+                .binding_migration_destination(&moving)
+                .unwrap(),
+            Some(1)
         );
         let route = directory.resolve_route(&moving).unwrap();
         let original = fixture.store.observe(&moving).unwrap().unwrap();
@@ -13280,8 +13285,11 @@ mod tests {
             .unwrap_or_else(|_| panic!("unpublished movement retains its exact source"));
         assert_eq!(fixture.store.observe(&moving).unwrap(), Some(original));
         assert_eq!(
-            fixture.store.binding_migration_candidate().unwrap(),
-            Some((moving, 1))
+            fixture
+                .store
+                .binding_migration_destination(&moving)
+                .unwrap(),
+            Some(1)
         );
         let lease = fixture.store.dequeue().unwrap().unwrap();
         assert_eq!(lease.process().pid, neighbor);

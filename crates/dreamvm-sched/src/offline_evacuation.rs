@@ -427,12 +427,17 @@ pub(crate) struct MigrationHome {
     pub(crate) receiver: dreamvm_resources::cross_sched::Receiver<MigrationEnvelope>,
     pub(crate) routes: Arc<[MigrationRoute]>,
     pub(crate) source: Option<SourceMigration>,
+    // Original PID transport only; Process.scheduler_binding stays authoritative.
+    pub(crate) binding_nominations: VecDeque<dreamvm_process::Pid>,
     pub(crate) target: Option<TargetMigration>,
 }
 
 impl MigrationHome {
     pub(crate) fn has_pending_custody(&self) -> bool {
-        self.source.is_some() || self.target.is_some() || !self.receiver.is_empty()
+        self.source.is_some()
+            || self.target.is_some()
+            || !self.receiver.is_empty()
+            || !self.binding_nominations.is_empty()
     }
 
     /// Give each physical owner its sole movement consumer. The shared routes
@@ -461,6 +466,7 @@ impl MigrationHome {
                 receiver,
                 routes: Arc::clone(&routes),
                 source: None,
+                binding_nominations: VecDeque::new(),
                 target: None,
             })
             .collect()

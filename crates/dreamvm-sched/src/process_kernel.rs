@@ -3910,6 +3910,10 @@ enum PreparedSelectedProcessMonitor {
 
 #[cfg(feature = "beam")]
 enum PreparedSelectedProcessFlag {
+    Scheduler {
+        binding: usize,
+        nomination: Option<DreamPid>,
+    },
     Plain(dreamvm_process::SelectedProcessFlag),
     ErrorHandler(dreamvm_term::AtomIndex),
     MonitorNodes {
@@ -17880,6 +17884,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
     beam_birth_cursor: &'scope Cell<usize>,
     online_transitions: Option<&'scope Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
+    migration_home: Option<&'scope mut crate::offline_evacuation::MigrationHome>,
 
     classic_datagram_home: Option<LazyHostOpSender<'scope>>,
     monitor_ingress_active: Option<&'scope AtomicBool>,
@@ -40138,12 +40143,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         false,
                     ));
                 }
+                let nomination = if moving {
+                    let admitted = self
+                        .migration_home
+                        .as_mut()
+                        .is_some_and(|owner| owner.binding_nominations.try_reserve(1).is_ok());
+                    if !admitted {
+                        return Ok((
+                            ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                value: None,
+                            },
+                            None,
+                            false,
+                        ));
+                    }
+                    Some(self.process().pid.clone())
+                } else {
+                    None
+                };
                 force_yield = moving;
                 (
                     Prior::Unsigned(self.process().scheduler_binding().unwrap_or(0) as u64),
-                    PreparedSelectedProcessFlag::Plain(
-                        dreamvm_process::SelectedProcessFlag::Scheduler(binding),
-                    ),
+                    PreparedSelectedProcessFlag::Scheduler {
+                        binding,
+                        nomination,
+                    },
                 )
             }
             dreamvm_process::SelectedProcessFlag::TrapExit(value) => (
@@ -40427,6 +40452,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) {
         use dreamvm_process::SelectedProcessFlag as Flag;
         match prepared {
+            PreparedSelectedProcessFlag::Scheduler {
+                binding,
+                nomination,
+            } => {
+                self.process_mut().set_scheduler_binding(binding);
+                if let Some(pid) = nomination {
+                    self.migration_home
+                        .as_mut()
+                        .expect("prepared binding retains its original movement owner")
+                        .binding_nominations
+                        .push_back(pid);
+                }
+            }
             PreparedSelectedProcessFlag::ErrorHandler(value) => {
                 self.process_mut().flags.error_handler = Some(value);
             }
@@ -40459,7 +40497,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             PreparedSelectedProcessFlag::Plain(flag) => match flag {
-                Flag::Scheduler(binding) => self.process_mut().set_scheduler_binding(binding),
                 Flag::TrapExit(value) => self.process_mut().flags.trap_exit = value,
                 Flag::Priority(value) => self.process_mut().flags.priority = value,
                 Flag::AsyncDist(value) => self.process_mut().flags.async_dist = value,
@@ -40487,7 +40524,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.process_mut().flags.message_queue_data_off_heap = value;
                 }
                 Flag::Sensitive(value) => self.process_mut().flags.sensitive = value,
-                Flag::ErrorHandler(_)
+                Flag::Scheduler(_)
+                | Flag::ErrorHandler(_)
                 | Flag::MonitorNodes { .. }
                 | Flag::SaveCalls(_)
                 | Flag::MaxHeapSize { .. } => {
@@ -62989,7 +63027,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             online_transitions,
             #[cfg(feature = "beam")]
-                migration_home: _,
+            migration_home,
             spawn_child_tx: _,
             spawn_child_rx: _,
             #[cfg(feature = "beam")]
@@ -63089,6 +63127,7 @@ impl ProcessKernel {
                         beam_birth_routes: beam_birth_routes.as_ref(),
                         beam_birth_cursor,
                         online_transitions: online_transitions.as_ref(),
+                        migration_home: migration_home.as_deref_mut(),
 
                         classic_datagram_home: Some(classic_datagram_home),
                         monitor_ingress_active: Some(external_ingress_active),
@@ -73920,9 +73959,22 @@ impl ProcessKernel {
             .unwrap_or(1);
         if allow_new_withdrawal
             && home.source.is_none()
-            && let Ok(Some((pid, destination))) = self.residents.binding_migration_candidate()
+            && let Some(pid) = home.binding_nominations.pop_front()
         {
-            let _ = self.begin_resident_owner_transfer(&mut home, pid, destination, halt);
+            match self.residents.binding_migration_destination(&pid) {
+                Ok(Some(destination)) => {
+                    let retry = self
+                        .begin_resident_owner_transfer(&mut home, pid.clone(), destination, halt)
+                        .is_err();
+                    // A pre-withdrawal refusal leaves no source custody. Its
+                    // reserved FIFO slot retains the original nomination.
+                    if retry && home.source.is_none() {
+                        home.binding_nominations.push_front(pid);
+                    }
+                }
+                Err(_) => home.binding_nominations.push_front(pid),
+                Ok(None) => {} // The original process already closed or settled.
+            }
         }
         if allow_new_withdrawal
             && self.online_transitions.is_some()
@@ -73950,7 +74002,6 @@ impl ProcessKernel {
         self.migration_home
             .as_ref()
             .is_some_and(|home| home.has_pending_custody())
-            || matches!(self.residents.binding_migration_candidate(), Ok(Some(_)))
             || self.retained_spawn_child_request.is_some()
             || self
                 .online_transitions
@@ -96634,6 +96685,7 @@ impl ProcessKernel {
                 beam_birth_routes: None,
                 beam_birth_cursor: &Cell::new(0),
                 online_transitions: None,
+                migration_home: None,
                 classic_datagram_home: None,
                 monitor_ingress_active: None,
                 host_op_router: None,
@@ -96704,6 +96756,7 @@ impl ProcessKernel {
                 beam_birth_routes: None,
                 beam_birth_cursor: &Cell::new(0),
                 online_transitions: None,
+                migration_home: None,
                 classic_datagram_home: None,
                 monitor_ingress_active: None,
                 host_op_router: None,
