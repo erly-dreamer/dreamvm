@@ -18630,6 +18630,10 @@ mod migration_tests {
                 assert!(inbox.has_pending_direct_kill());
                 assert!(!inbox.has_high_priority_signal(), "the late kill cannot overtake the marker");
                 assert_eq!(inbox.next_resident_signal_fold_placeholder(), Some(discarded));
+                inbox.restore_resident_signal_fold_placeholder(discarded, source)
+                    .expect("the same source restores after a below-floor removal");
+                let restored = inbox.install_resident_signal_fold_placeholder(discarded).unwrap();
+                assert!(matches!(restored, Signal::Exit { reason: ExitReason::Normal, .. }));
                 assert!(inbox.discard_resident_signal_fold_placeholder(discarded));
                 assert_eq!(inbox.signal_count, 1);
                 assert!(matches!(inbox.next_signal(), Some(Signal::Exit { reason: ExitReason::Kill, .. })));
