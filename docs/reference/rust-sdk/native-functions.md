@@ -11,8 +11,8 @@ is a concrete requirement.
 
 The available authoring boundary is a synchronous lexical `NativeCall` callback
 or a supported Rustler normal/dirty callback. Process-aware `#[bif]` callbacks
-can select `ProcessBifContext::apply` with owned arguments and a one-shot
-completion recipe. The child uses the same pid, dictionary, and resident
+can select `ProcessBifContext::apply` for an MFA or `apply_fun` for an owned
+local or external fun, with owned arguments and a one-shot completion recipe. The child uses the same pid, dictionary, and resident
 mailbox, and the runtime restores the caller before running the continuation.
 A callback cannot retain a process heap borrow across that suspension. See
 [owned callback calls](../../guides/native-functions.md#call-beam-from-a-process-aware-function).

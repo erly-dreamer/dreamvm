@@ -1667,6 +1667,65 @@ impl<'resident> ProcessBifContext<'resident> {
         + Send
         + 'static,
     ) -> Result<SelectedNativeOutcome<'call>, dreamvm_bif_traits::NativeCallInstallRejection> {
+        self.apply_target(
+            call,
+            lexical_arguments,
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            resume,
+        )
+    }
+
+    /// Invoke an owned BEAM fun under this callback's original pid.
+    ///
+    /// Local funs retain their defining generation and captured values;
+    /// external funs use ordinary current-export resolution. The runtime
+    /// qualifies the target through ordinary fun dispatch and keeps its roots
+    /// while BEAM executes, including further process-aware Rust callbacks.
+    /// After restoring the original caller, the one-shot continuation receives
+    /// the owned result or caught exception and completes this native call.
+    /// `badfun` and `badarity` reach that continuation as caught exceptions.
+    ///
+    /// The fun, arguments and continuation are owned; no lexical argument or
+    /// process context escapes the call. Cancellation, process exit and VM
+    /// shutdown retire the continuation without invoking it.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a second selected effect or a refused lexical return marker.
+    pub fn apply_fun<'call>(
+        &mut self,
+        call: &mut NativeCall<'call>,
+        lexical_arguments: BifArgs<'call>,
+        fun: dreamvm_term::OwnedTerm,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+        resume: impl FnOnce(
+            dreamvm_messaging::ProcessApplyResult,
+        ) -> Box<dyn dreamvm_error::ResumeRecipe>
+        + Send
+        + 'static,
+    ) -> Result<SelectedNativeOutcome<'call>, dreamvm_bif_traits::NativeCallInstallRejection> {
+        self.apply_target(
+            call,
+            lexical_arguments,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            resume,
+        )
+    }
+
+    fn apply_target<'call>(
+        &mut self,
+        call: &mut NativeCall<'call>,
+        lexical_arguments: BifArgs<'call>,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+        resume: impl FnOnce(
+            dreamvm_messaging::ProcessApplyResult,
+        ) -> Box<dyn dreamvm_error::ResumeRecipe>
+        + Send
+        + 'static,
+    ) -> Result<SelectedNativeOutcome<'call>, dreamvm_bif_traits::NativeCallInstallRejection> {
         if self.effect.is_some() {
             return Err(dreamvm_bif_traits::NativeCallInstallRejection::BackendInvariant);
         }
@@ -1674,7 +1733,7 @@ impl<'resident> ProcessBifContext<'resident> {
         // The child recipe, rather than nil, completes the original call.
         let outcome = call.return_nil(lexical_arguments)?;
         self.effect = Some(SelectedProcessBifEffect::Apply(SelectedProcessApply {
-            target: dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            target,
             arguments,
             resume: Box::new(resume),
             disposition: SelectedProcessApplyDisposition::Ready,

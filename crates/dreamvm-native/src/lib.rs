@@ -309,8 +309,8 @@ pub mod bif {
     //! `NativeCall` to return a value or raise a BEAM exception.
     //!
     //! Process-aware declarations add a scoped `ProcessBifContext`. Its
-    //! owned `apply` operation can suspend the call and return through a
-    //! one-shot completion recipe. Borrowed arguments and contexts remain
+    //! owned `apply` and `apply_fun` operations can suspend an MFA or owned fun
+    //! call and return through a one-shot completion recipe. Borrowed arguments and contexts remain
     //! confined to the original callback. Dirty BIF registration is unavailable.
     //!
     //! ```

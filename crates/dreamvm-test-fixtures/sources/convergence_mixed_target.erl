@@ -28,6 +28,11 @@
     fairness_sibling/0,
     mixed_linked/0,
     nested_outer/0,
+    cached_policy_fun/0,
+    nested_fun_outer/0,
+    nested_fun_bridge/1,
+    nested_fun_second_bridge/1,
+    nested_fun_control/0,
     nested_bridge/0,
     nested_inner/0,
     nested_error_outer/0,
@@ -252,3 +257,42 @@ nested_wait_outer() ->
     {self(), Reply, Retained}.
 
 nested_wait_bridge() -> convergence_apply_mailbox:take_wait(nested_release).
+
+
+%% A cached policy closure keeps its defining generation and captured graph.
+%% The actual Rust resource stores this owned fun before it is invoked.
+cached_policy_fun() ->
+    Captured = {fun_capture, lists:seq(1, 256)},
+    fun() ->
+        _ = erlang:garbage_collect(),
+        true = erlang:yield(),
+        put(nested_fun_state, inside_fun),
+        Reply = ?MODULE:nested_fun_second_bridge(get(cached_policy_resource)),
+        put(nested_fun_state, after_second),
+        _ = erlang:garbage_collect(),
+        {self(), Reply, get(nested_fun_state), Captured}
+    end.
+
+nested_fun_outer() ->
+    Retained = {outer_fun_root, lists:seq(300, 302)},
+    receive {cached_policy, Resource} ->
+        put(cached_policy_resource, Resource),
+        Reply = ?MODULE:nested_fun_bridge(Resource),
+        {self(), Reply, Retained}
+    end.
+
+nested_fun_bridge(_Resource) -> erlang:error(native_only).
+
+nested_fun_second_bridge(_Resource) ->
+    convergence_apply_mailbox:take_wait_started(nested_fun_release).
+
+%% The stock oracle enters the same closure directly. Rust resource handles
+%% are an additive host boundary, not an OTP term representation.
+nested_fun_control() ->
+    Fun = cached_policy_fun(),
+    put(cached_policy_resource, stock_control),
+    self() ! {nested_fun_release, 42},
+    {Pid, Reply, State, {fun_capture, Captured}} = Fun(),
+    Started = receive {started, nested_fun_release} -> true after 0 -> false end,
+    {Pid =:= self(), Reply =:= 42,
+     State =:= after_second andalso Captured =:= lists:seq(1, 256), Started}.

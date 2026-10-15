@@ -2059,8 +2059,11 @@ tracer's heap, or lends the same owned message to the local Port ETF encoder. Th
 holder retires only after the complete route cohort commits or the receiver
 closes.
 
-`ProcessBifContext::apply` selects one owned MFA application and a one-shot
-result transform. The lexical nil return is only a private admission marker;
+`ProcessBifContext::apply` selects one owned MFA application; `apply_fun`
+selects an owned local or external fun through the same request and one-shot
+result transform. Local funs retain their defining generation and captures,
+while external funs resolve the current export. Further process-aware callbacks
+park additional original tasks under the same ancestry inventory. The lexical nil return is only a private admission marker;
 the scheduler converts the original call into its existing direct trap before
 any synchronous result becomes visible. No borrowed argument or context enters
 the retained effect. The transform receives the caught owned child result only

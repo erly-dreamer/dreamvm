@@ -2261,3 +2261,355 @@ fn old_parent_code_remains_live_while_nested_child_runs_another_module() {
         .recv_timeout(Duration::from_secs(5))
         .expect("returned callback retains no completed code binding");
 }
+
+static LIVE_CACHED_POLICIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[derive(Default)]
+struct CachedPolicyWitness {
+    entered: std::sync::atomic::AtomicUsize,
+    resumed: std::sync::atomic::AtomicUsize,
+    captures_dropped: std::sync::atomic::AtomicUsize,
+    resources_dropped: std::sync::atomic::AtomicUsize,
+    wrong_thread: std::sync::atomic::AtomicBool,
+}
+struct CachedPolicy {
+    fun: std::sync::Mutex<Option<dreamvm_term::OwnedTerm>>,
+    witness: Arc<CachedPolicyWitness>,
+    down: std::sync::mpsc::Sender<dreamvm_term::Pid>,
+}
+impl dreamvm_resources::NifResource for CachedPolicy {
+    const RESOURCE_NAME: &'static str = "cached_nested_policy";
+    fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+        &LIVE_CACHED_POLICIES
+    }
+}
+impl dreamvm_resources::OnOwnerDown for CachedPolicy {
+    fn on_owner_down(&self, owner: &dreamvm_term::Pid) {
+        self.down.send(owner.clone()).unwrap();
+    }
+}
+impl Drop for CachedPolicy {
+    fn drop(&mut self) {
+        self.witness
+            .resources_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+struct CachedPolicyFrame {
+    resource: dreamvm_resources::Resource<CachedPolicy>,
+    witness: Arc<CachedPolicyWitness>,
+    thread: std::thread::ThreadId,
+}
+impl CachedPolicyFrame {
+    fn from_arguments(args: dreamvm_bif_traits::BifArgs<'_>) -> Self {
+        let resource = args
+            .with_term_ref(0, |term| term.retain_resource().unwrap().unwrap())
+            .unwrap();
+        let resource =
+            dreamvm_resources::Resource::<CachedPolicy>::from_resource_ref(&resource).unwrap();
+        let witness = resource
+            .with_value(|state| Arc::clone(&state.witness))
+            .unwrap();
+        witness
+            .entered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            resource,
+            witness,
+            thread: std::thread::current().id(),
+        }
+    }
+    fn finish(
+        self,
+        result: dreamvm_messaging::ProcessApplyResult,
+    ) -> Box<dyn dreamvm_error::ResumeRecipe> {
+        self.witness
+            .resumed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dreamvm_error::resume::return_owned(
+            result.expect("cached policy child returns under its original caller"),
+        )
+    }
+}
+impl Drop for CachedPolicyFrame {
+    fn drop(&mut self) {
+        if self.thread != std::thread::current().id() {
+            self.witness
+                .wrong_thread
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.witness
+            .captures_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_fun_bridge",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_fun_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let frame = CachedPolicyFrame::from_arguments(args);
+    let fun = frame
+        .resource
+        .with_value(|state| state.fun.lock().unwrap().take().unwrap())
+        .unwrap();
+    process
+        .apply_fun(call, args, fun, vec![], move |result| frame.finish(result))
+        .expect("one cached owned fun application")
+}
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_fun_second_bridge",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn nested_fun_second_bridge<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let frame = CachedPolicyFrame::from_arguments(args);
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_apply_mailbox"),
+            atom("take_wait_started"),
+            vec![name("nested_fun_release")],
+            move |result| frame.finish(result),
+        )
+        .expect("second nested callback enters its own BEAM child")
+}
+#[derive(Clone, Copy)]
+enum CachedPolicyFinish {
+    Return,
+    Cancel,
+    VmClose,
+}
+
+fn assert_cached_policy_lifecycle(finish: CachedPolicyFinish) {
+    use std::sync::atomic::Ordering;
+    let runtime = runtime_with_loaded_modules(
+        &[
+            "convergence_apply_identity",
+            "convergence_apply_mailbox",
+            "convergence_mixed_target",
+        ],
+        &["lists", "erlang", "erts_internal"],
+        None,
+    );
+    let node = runtime.node().clone();
+    let witness = Arc::new(CachedPolicyWitness::default());
+    let body_witness = Arc::clone(&witness);
+    let (created, created_rx) = std::sync::mpsc::channel();
+    let (down, down_rx) = std::sync::mpsc::channel();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let (finished, finished_rx) = std::sync::mpsc::channel();
+    let parent = node.spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let fun = context.apply(atom("convergence_mixed_target"), atom("cached_policy_fun"), vec![]).await.unwrap();
+        let owner = context.resource_owner().clone();
+        let resource = dreamvm_resources::Resource::new_owned(CachedPolicy {
+            fun: std::sync::Mutex::new(Some(fun)), witness: body_witness, down,
+        }, &owner).unwrap();
+        created.send((resource.clone(), owner)).unwrap();
+        assert!(matches!(context.recv::<Atom>().await, Some(dreamvm_messaging::Delivery::Info(tag)) if tag == atom("invoke_cached_policy")));
+        context.send(context.self_pid(), atom("unread_before_policy")).unwrap();
+        context.send(context.self_pid(), (atom("cached_policy"), resource)).unwrap();
+        tokio::select! {
+            result = context.apply(atom("convergence_mixed_target"), atom("nested_fun_outer"), vec![]) => {
+                if matches!(finish, CachedPolicyFinish::Return) {
+                    let integer = |value: i32| if value < 256 { erly_etf::Term::SmallInteger(value as u8) } else { erly_etf::Term::Integer(value) };
+                    let pid = erly_etf::Term::Pid(context.self_pid().to_erly());
+                    assert_eq!(dreamvm_etf::owned_to_etf(result.unwrap()).unwrap(), erly_etf::Term::Tuple(vec![
+                        pid.clone(), erly_etf::Term::Tuple(vec![pid, erly_etf::Term::SmallInteger(42), erly_etf::Term::Atom(atom("after_second")), erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::Atom(atom("fun_capture")), erly_etf::Term::List { elements: (1..=256).map(integer).collect(), tail: Box::new(erly_etf::Term::Nil) }
+                        ])]), erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom("outer_fun_root")), erly_etf::Term::List { elements: (300..=302).map(integer).collect(), tail: Box::new(erly_etf::Term::Nil) }])
+                    ]));
+                    assert!(matches!(context.recv::<Atom>().await, Some(dreamvm_messaging::Delivery::Info(tag)) if tag == atom("unread_before_policy")));
+                    assert!(matches!(context.recv::<(Atom, Atom)>().await, Some(dreamvm_messaging::Delivery::Info((tag, name))) if tag == atom("started") && name == atom("nested_fun_release")));
+                } else { assert!(result.is_err(), "closed callback cannot return normally"); }
+            }
+            _ = cancelled => {
+                assert!(matches!(finish, CachedPolicyFinish::Cancel));
+                assert_eq!(context.send(context.self_pid(), atom("after_abandonment")), Err(dreamvm_messaging::ProcessEffectError::ProcessGone));
+            }
+        }
+        finished.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    let (resource, owner) = created_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor
+        .block_on(node.with_process(async |controller| {
+            // Reload identical bytes while the resource still holds the old fun.
+            controller
+                .send(
+                    controller.self_pid(),
+                    dreamvm_nif::Bytes::copy_from_slice(dreamvm_test_fixtures::fixture_bytes(
+                        "convergence_mixed_target",
+                    )),
+                )
+                .unwrap();
+            let bytes = controller
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("binary_from_mail"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let loaded = controller
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_load_binary"),
+                    vec![bytes],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(loaded).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(atom("module")),
+                    erly_etf::Term::Atom(atom("convergence_mixed_target"))
+                ])
+            );
+            controller
+                .send(parent.pid().clone(), atom("invoke_cached_policy"))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let summary = parent.summary().await.unwrap().unwrap();
+                    if summary.status == "waiting"
+                        && summary.message_queue_len == 2
+                        && witness.entered.load(Ordering::Relaxed) == 2
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both callback parents reach the original receiving child");
+            controller
+                .send(controller.self_pid(), parent.pid().clone())
+                .unwrap();
+            let old = controller
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_check_process_code"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(old).unwrap(),
+                erly_etf::Term::Atom(atom("true"))
+            );
+            let purge = controller
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_soft_purge"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(purge).unwrap(),
+                erly_etf::Term::Atom(atom("false"))
+            );
+        }))
+        .unwrap();
+    assert_eq!(witness.resumed.load(Ordering::Relaxed), 0);
+    assert_eq!(witness.captures_dropped.load(Ordering::Relaxed), 0);
+    match finish {
+        CachedPolicyFinish::Return => {
+            parent
+                .send_blocking((atom("nested_fun_release"), 42_u64))
+                .unwrap();
+            finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cached old fun and every original parent return");
+        }
+        CachedPolicyFinish::Cancel => {
+            cancel.send(()).unwrap();
+            finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("original home observes cancelled context");
+        }
+        CachedPolicyFinish::VmClose => {
+            assert_eq!(
+                runtime.shutdown(),
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            );
+        }
+    }
+    assert_eq!(
+        down_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        *parent.pid()
+    );
+    assert!(down_rx.try_recv().is_err());
+    assert_eq!(witness.captures_dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        witness.resumed.load(Ordering::Relaxed),
+        if matches!(finish, CachedPolicyFinish::Return) {
+            2
+        } else {
+            0
+        }
+    );
+    assert!(!witness.wrong_thread.load(Ordering::Relaxed));
+    assert_eq!(
+        resource.track_owner(&owner),
+        Err(if matches!(finish, CachedPolicyFinish::VmClose) {
+            dreamvm_resources::ResourceOwnerError::VmStopped
+        } else {
+            dreamvm_resources::ResourceOwnerError::OwnerExited
+        })
+    );
+    assert_eq!(witness.resources_dropped.load(Ordering::Relaxed), 0);
+    drop(resource);
+    assert_eq!(witness.resources_dropped.load(Ordering::Relaxed), 1);
+    if !matches!(finish, CachedPolicyFinish::VmClose) {
+        executor
+            .block_on(node.with_process(async |controller| {
+                let purge = controller
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("nested_soft_purge"),
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(purge).unwrap(),
+                    erly_etf::Term::Atom(atom("true"))
+                );
+            }))
+            .unwrap();
+    }
+}
+#[test]
+fn cached_owned_fun_reenters_rust_with_old_generation_and_complete_parent_roots() {
+    assert_cached_policy_lifecycle(CachedPolicyFinish::Return);
+}
+#[test]
+fn abandoning_cached_owned_fun_retires_both_callback_captures_and_original_resource() {
+    assert_cached_policy_lifecycle(CachedPolicyFinish::Cancel);
+}
+#[test]
+fn vm_close_retires_cached_owned_fun_and_both_original_callback_captures() {
+    assert_cached_policy_lifecycle(CachedPolicyFinish::VmClose);
+}
