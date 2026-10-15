@@ -160,6 +160,22 @@ pub fn relationship_trace_query_benchmark() {
     }
 }
 
+/// Run the private fixed-work callback ancestry comparison.
+///
+/// # Panics
+/// Panics for invalid controls or changed ownership/classification contracts.
+#[cfg(all(feature = "callback-ancestry-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn callback_ancestry_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("ancestry timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    {
+        println!("library_test_cfg=false test_observability=false");
+        resident_store::callback_ancestry_perf::run_from_env();
+    }
+}
+
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.
 mod resident_store;

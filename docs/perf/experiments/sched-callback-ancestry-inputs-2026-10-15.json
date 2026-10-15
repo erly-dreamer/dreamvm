@@ -1,0 +1,122 @@
+{
+  "finding": "F-0310",
+  "documentation_effect": "maintainer-only private classification; public behavior and API unchanged",
+  "baseline_features": [
+    "callback-ancestry-bench"
+  ],
+  "candidate_features": [
+    "callback-ancestry-bench",
+    "callback-ancestry-walk"
+  ],
+  "library_class": "normal release library test=false no optional observers; System allocator",
+  "workload": "Constructed retained ancestry with real admitted resident, Task banks, exact parked Rust home and original cleanup gate; no callback/fiber execution or application throughput claim.",
+  "interpretation": [
+    "Default-off candidate replaces only Callback classification; direct Rust/Fiber/ordinary BEAM and other original_rust_apply_parent consumers remain.",
+    "Original Rust key takes precedence even beyond a Fiber boot; no-Rust Fiber uses BeamFiber fallback.",
+    "All measured helper calls borrow the same original execution/process; source construction and gate/retirement verification are included in whole-command metrics.",
+    "Original quiescent host is parked through HostAttachmentStore APIs; driver methods panic if any simulated host execution occurs.",
+    "Startup cleanup projection must accept the exact home/key and reject a different real Rust key or BEAM home kind.",
+    "Before acceptance run focused tests plus existing native callback integration; then release A/A and seven interleaved A/B pairs with CPU/instructions/cycles/RSS and honest shallow controls."
+  ],
+  "rows": [
+    {
+      "name": "beam-depth0",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "beam",
+        "DREAM_ANCESTRY_DEPTH": "0",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "rust-depth0",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "rust",
+        "DREAM_ANCESTRY_DEPTH": "0",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "fiber-depth0",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "fiber",
+        "DREAM_ANCESTRY_DEPTH": "0",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "beam-depth1",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "beam",
+        "DREAM_ANCESTRY_DEPTH": "1",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "beam-depth8",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "beam",
+        "DREAM_ANCESTRY_DEPTH": "8",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "beam-depth64",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "beam",
+        "DREAM_ANCESTRY_DEPTH": "64",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "fiber-depth1",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "fiber",
+        "DREAM_ANCESTRY_DEPTH": "1",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "fiber-depth64",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "fiber",
+        "DREAM_ANCESTRY_DEPTH": "64",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "rust-depth64",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "rust",
+        "DREAM_ANCESTRY_DEPTH": "64",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "fiber-rust-depth1",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "fiber-rust",
+        "DREAM_ANCESTRY_DEPTH": "1",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    },
+    {
+      "name": "fiber-rust-depth64",
+      "cpu": "2",
+      "env": {
+        "DREAM_ANCESTRY_HOME": "fiber-rust",
+        "DREAM_ANCESTRY_DEPTH": "64",
+        "DREAM_ANCESTRY_TOTAL": "1048576"
+      }
+    }
+  ]
+}
