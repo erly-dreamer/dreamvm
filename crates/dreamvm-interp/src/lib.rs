@@ -65900,15 +65900,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         label: &Label,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
-        let return_trace_mark = {
-            let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip, false)?
-        };
+        let return_trace_mark = self.selected_call_trace_preflight(module, target_ip, false)?;
 
         // O1: local-call trace + call_count/time/memory. Shared with the
         // tail-call form (`op_call_only`). Returns the `{return_trace}` mark
@@ -65971,10 +65967,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         label: Label,
         target_ip: usize,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let owner = self.cur_module.owner().dispatch_borrow();
-        if arity != 1 || owner.module().module_name().as_str() != "code" {
+        if arity != 1 || self.cur_module.module_name().as_str() != "code" {
             return None;
         }
+        let owner = self.cur_module.owner().dispatch_borrow();
         let function = owner.function_at_ip(target_ip)?;
         if function.entry != label
             || function.arity != arity
@@ -66007,10 +66003,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         label: Label,
         target_ip: usize,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let owner = self.cur_module.owner().dispatch_borrow();
-        if arity != 3 || owner.module().module_name().as_str() != "erts_internal" {
+        if arity != 3 || self.cur_module.module_name().as_str() != "erts_internal" {
             return None;
         }
+        let owner = self.cur_module.owner().dispatch_borrow();
         let function = owner.function_at_ip(target_ip)?;
         if function.entry != label
             || function.arity != arity
@@ -66046,13 +66042,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn local_public_bif(&self, arity: u32, label: Label, target_ip: usize) -> Option<BifRef> {
-        let module = self.cur_module.owner().dispatch_borrow();
         if !self
             .bif_table
-            .has_local_native_module(module.module().module_name().as_str())
+            .has_local_native_module(self.cur_module.module_name().as_str())
         {
             return None;
         }
+        let module = self.cur_module.owner().dispatch_borrow();
         let function = module.function_at_ip(target_ip)?;
         if function.entry != label || function.arity != arity {
             return None;
@@ -66164,7 +66160,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         label: &Label,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         match self.op_call_only_with_native_entry(arity, label, module, None)? {
             NativeTermCallOnlyStep::Dispatch(step) => Ok(step),
@@ -66180,10 +66176,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         label: &Label,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
         native_entry: Option<usize>,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
-        let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
         if let Some(entry_ip) = native_entry
@@ -66193,10 +66188,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(NativeTermCallOnlyStep::Declined);
         }
 
-        let mark = {
-            let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip, true)?
-        };
+        let mark = self.selected_call_trace_preflight(module, target_ip, true)?;
         let has_trace_mark = mark.is_some();
 
         self.push_tail_trace_return_frame(mark);

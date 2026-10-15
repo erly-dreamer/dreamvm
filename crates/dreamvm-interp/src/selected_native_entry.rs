@@ -3950,7 +3950,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if failure_ip.is_some() || entry_ip != request.entry_ip {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
-            match self.op_call_only_with_native_entry(arity, label, module.module(), Some(entry_ip))
+            match self.op_call_only_with_native_entry(arity, label, &module, Some(entry_ip))
             {
                 Ok(NativeTermCallOnlyStep::Declined) => {
                     return Ok(NativeTermOperationDispatchOutcome::Declined);
