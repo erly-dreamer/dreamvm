@@ -2000,6 +2000,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "dreamvm",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-code-server",
@@ -2015,8 +2016,10 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
+ "linked-rustler-consumer",
  "loom",
  "memmap2",
  "object 0.39.1",
@@ -4548,6 +4551,14 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "linked-rustler-consumer"
+version = "0.0.0"
+dependencies = [
+ "dreamvm-test",
+ "rustler",
 ]
 
 [[package]]

@@ -4750,6 +4750,138 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn real_gen_server_transaction_returns_after_native_effects() {
+        use linked_rustler_consumer as _;
+
+        struct TransactionFactory {
+            module: Arc<DreamModule>,
+            bifs: Arc<BifTable>,
+            entry: usize,
+        }
+        impl dreamvm_sched::SelectedNativeServiceBackendFactory for TransactionFactory {
+            fn build(
+                &self,
+                plan: VmNativeTextPlan,
+            ) -> dreamvm_sched::SelectedNativeServiceConstruction {
+                let limits = plan.limits().clone();
+                let (construction, provider) = execution_word_invocation::build_selected(plan);
+                let service = provider.upgrade().expect("original service");
+                let waiter = pending(service.request_term_head(
+                    &self.module,
+                    self.entry,
+                    3,
+                    &self.bifs,
+                    declaration(limits),
+                ));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                construction
+            }
+        }
+
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let bifs = Arc::new(dreamvm::build_bif_table());
+        let module = lowered_fixture_module("native_gen_server_transaction", &bifs);
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 3
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "handle_call")
+            })
+            .expect("actual callback");
+        let entry = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("callback label");
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real source"),
+        };
+        let expected = dreamvm_native_code::RuntimeIdentity {
+            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+            runtime_profile: "minimal".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: dreamvm_native_code::Fingerprint::new(
+                *bifs.abi_fingerprint().unwrap().as_bytes(),
+            ),
+        };
+        let input =
+            dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, BTreeSet::new())
+                .bind_runtime(
+                    dreamvm_interp::pinned_otp_version(),
+                    "minimal",
+                    BTreeMap::new(),
+                );
+        let mut vm = dreamvm::Vm::new();
+        vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
+            otp.ebin_dirs().unwrap(),
+        ));
+        vm.configure_native_code_service(
+            input,
+            dreamvm_sched::SelectedNativeServiceFactory::new(TransactionFactory {
+                module: Arc::clone(&module),
+                bifs,
+                entry,
+            }),
+        );
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "native_gen_server_transaction",
+        ))
+        .unwrap();
+        execution_word_invocation::observation::begin_term(source, entry, 3);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let payload = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::List {
+                elements: (0..4096).map(erly_etf::Term::Integer).collect(),
+                tail: Box::new(erly_etf::Term::Nil),
+            },
+            erly_etf::Term::Binary(vec![0x5a; 192]),
+        ]);
+        let result = vm
+            .run_scheduled_etf(
+                "native_gen_server_transaction",
+                "load_and_run",
+                &[
+                    erly_etf::Term::Binary(
+                        dreamvm_test_fixtures::fixture_bytes("linked_rustler_probe").to_vec(),
+                    ),
+                    payload.clone(),
+                ],
+            )
+            .expect("complete original request/reply");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(result).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::SmallInteger(0),
+                erly_etf::Term::SmallInteger(1),
+                payload,
+            ])
+        );
+        let calls = execution_word_invocation::observation::snapshot();
+        let effects = crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert!(
+            calls.term_calls > 0,
+            "actual callback enters native: {calls:?}"
+        );
+        assert_eq!(
+            calls.term_returns, 1,
+            "actual callback suffix returns from native: {calls:?}"
+        );
+        assert!(
+            effects.call_ext_completed > 0,
+            "actual returning effect: {effects:?}"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn real_scheduler_term_control_preserves_compound_return_and_guard_failure() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;

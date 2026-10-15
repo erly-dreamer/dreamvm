@@ -2227,6 +2227,19 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if self.escape.output.is_none() && self.escape.panic.is_none() {
             return None;
         }
+        if matches!(
+            self.escape.output,
+            Some(NativeTermControlResult::BudgetBeforeInstruction)
+        ) {
+            // This is a before-instruction stop. Direct source traversal may
+            // retain a zero debit, but no effect at this source has executed.
+            let _ = self.loan.with_process(|process, _request, _published| {
+                if let Some(state) = process.native_local_call.active.as_mut() {
+                    debug_assert!(state.paid.is_none_or(|debit| debit == 0));
+                    state.paid = None;
+                }
+            });
+        }
         self.loan.mark_published();
         Some(core::mem::take(&mut self.escape))
     }

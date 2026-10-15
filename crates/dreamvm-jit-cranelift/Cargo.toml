@@ -46,6 +46,9 @@ dreamvm-sched = { path = "../dreamvm-sched", features = ["test-observability"] }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm = { path = "../dreamvm", default-features = false }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+linked-rustler-consumer = { path = "../../tests/external-consumers/linked-rustler" }
 tempfile = { workspace = true }
 
 [[example]]

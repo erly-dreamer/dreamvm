@@ -163,7 +163,14 @@ is not yet qualified for native execution. Its scoped extension must join
 original frame and receive outcomes to source-bound native reentry after each
 effect, including returning bytecode calls, while retaining the original
 register bank and scheduler task. Compiler admission alone cannot qualify the
-remaining callback suffix as native work.
+remaining callback suffix as native work. The in-progress runtime consumer
+loads the real linked Rustler wrapper in that same execution and observes the
+server's actual waiting status before releasing its receive. Returning calls
+use the existing original caller-frame attachment; rootless scoped coordinates
+do not manufacture an executable retirement owner. Before-instruction budget
+stops yield through the original interpreter source and reborrow a fresh
+Dispatcher rather than retaining a context-free effect continuation. These
+paths remain unqualified until the live consumer and refusal laws pass.
 
 The ABI 3.3 mixed scalar and canonical CallExt experiment and the ABI 3.4
 complete borrowed-loop candidate were rejected after their complete-row CPU

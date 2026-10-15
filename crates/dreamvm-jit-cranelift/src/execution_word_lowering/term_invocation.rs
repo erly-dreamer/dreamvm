@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(crate) struct TermInvocationResult {
     pub(crate) status: u32,
+    pub(crate) resume_ip: Option<usize>,
     pub(crate) output: Option<NativeTermControlInvocationEscape>,
 }
 
@@ -122,6 +123,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     let Some(source_ordinal) = scope.source_ordinal() else {
         return TermInvocationResult {
             status: 7,
+            resume_ip: None,
             output: scope.take_output(),
         };
     };
@@ -129,6 +131,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     if entry.is_none() || !scope.matches_plan(packet) {
         return TermInvocationResult {
             status: 7,
+            resume_ip: None,
             output: scope.take_output(),
         };
     }
@@ -171,8 +174,20 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
         ) -> u32 = core::mem::transmute(entry.as_ptr());
         entry(&mut runtime, &code, &mut frame)
     };
+    let resume_ip = (status == 5)
+        .then(|| {
+            frame
+                .lender
+                .source_ordinal()
+                .map(|ordinal| packet.sites()[ordinal as usize].source.offset.index())
+        })
+        .flatten();
     let output = frame.lender.take_output();
-    TermInvocationResult { status, output }
+    TermInvocationResult {
+        status,
+        resume_ip,
+        output,
+    }
 }
 
 #[cfg(test)]

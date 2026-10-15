@@ -379,9 +379,6 @@ impl SelectedNativeExecutor for Executor {
 
         #[cfg(feature = "scoped-term-control-jit")]
         {
-            if request.is_return_resume() {
-                return None;
-            }
             let mode = request.entry_mode();
             if mode != dreamvm_interp::NativeLocalCallEntryMode::TermControl {
                 return None;
@@ -1289,7 +1286,22 @@ fn finish_term_invocation(
         (0, Some(Result::Return(request))) => (SelectedNativeOutcome::Return(request), false),
         (1 | 2, Some(Result::Pending(error))) => (SelectedNativeOutcome::Pending(error), false),
         (5, Some(Result::BudgetBeforeInstruction)) => {
-            (SelectedNativeOutcome::ContinueBytecode, true)
+            // The next slot must borrow its actual Dispatcher. An executable
+            // continuation's context-free resume cannot perform process effects.
+            // The original unpaid source remains in ProcessImpl and offers one
+            // fresh scoped admission before its next ordinary instruction.
+            match result.resume_ip {
+                Some(resume_ip) => (
+                    SelectedNativeOutcome::Pending(dreamvm_interp::InterpError::Yielded {
+                        resume_ip,
+                    }),
+                    false,
+                ),
+                None => (
+                    SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                    false,
+                ),
+            }
         }
         (6, Some(Result::EpochBeforeInstruction))
         | (4, Some(Result::BeforeInstructionDeopt))
@@ -1316,6 +1328,7 @@ pub(super) mod observation {
         pub calls: u64,
         pub term_calls: u64,
         pub term_pending: u64,
+        pub term_returns: u64,
         pub resumes: u64,
         pub scoped_resumes: u64,
         pub exits: [u64; 5],
@@ -1337,7 +1350,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -1350,6 +1363,7 @@ pub(super) mod observation {
                 calls: 0,
                 term_calls: 0,
                 term_pending: 0,
+                term_returns: 0,
                 resumes: 0,
                 scoped_resumes: 0,
                 exits: [0; 5],
@@ -1475,6 +1489,7 @@ pub(super) mod observation {
         {
             watch.counts.term_calls += 1;
             watch.counts.term_pending += u64::from(status == 1);
+            watch.counts.term_returns += u64::from(status == 0);
             WATCH.set(watch);
         }
     }

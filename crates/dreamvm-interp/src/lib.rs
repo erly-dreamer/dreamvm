@@ -59695,7 +59695,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let result = self.run_slot();
         let retain_dispatch_owner = match &result {
             Err(InterpError::NativeLocalCallEntryRequested(request))
-                if !request.is_return_resume() =>
+                if !request.is_return_resume()
+                    || request.entry_mode() == NativeLocalCallEntryMode::TermControl =>
             {
                 request.entry_mode().retains_dispatcher()
             }

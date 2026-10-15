@@ -235,7 +235,7 @@ impl std::ops::DerefMut for NativeExternalCallerAttachmentBox {
 }
 impl NativeExternalCallerAttachmentBox {
     fn try_new(
-        retirement: Box<dyn NativeExternalCallerRetirement>,
+        retirement: Option<Box<dyn NativeExternalCallerRetirement>>,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         let mut exact = Vec::new();
         exact
@@ -247,7 +247,7 @@ impl NativeExternalCallerAttachmentBox {
         exact.push(NativeExternalCallerAttachment {
             state: None,
             successor: None,
-            retirement: Some(retirement),
+            retirement,
         });
         let singleton = exact
             .into_boxed_slice()
@@ -1969,8 +1969,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if let Some(spare) = &mut self.native_local_call.external_spare {
             spare.retirement = Some(retirement);
         } else {
-            self.native_local_call.external_spare =
-                Some(NativeExternalCallerAttachmentBox::try_new(retirement)?);
+            self.native_local_call.external_spare = Some(
+                NativeExternalCallerAttachmentBox::try_new(Some(retirement))?,
+            );
         }
         Ok(())
     }
@@ -2022,8 +2023,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .as_ref()
                 .and_then(|attachment| attachment.state.as_ref())
                 .is_some_and(|state| {
-                    state.source.offset.index() == self.ip
-                        && owner.is_some_and(|owner| state.owner.same_owner(owner))
+                    let at_source = state.source.offset.index() == self.ip;
+                    #[cfg(feature = "scoped-term-control-jit")]
+                    let at_source = at_source
+                        || (state.entry_mode == NativeLocalCallEntryMode::TermControl
+                            && self
+                                .native_local_call
+                                .pending_external
+                                .as_ref()
+                                .and_then(|attachment| attachment.successor)
+                                .is_some_and(|successor| successor.offset.index() == self.ip));
+                    at_source && owner.is_some_and(|owner| state.owner.same_owner(owner))
                 });
         if !retain {
             drop(self.native_local_call.pending_external.take());
@@ -2139,10 +2149,36 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         fcalls: i32,
         steps: u32,
     ) -> Option<NativeLocalCallEntryRequest> {
+        if self.process.native_local_call.active.is_none() {
+            let settled = self
+                .process
+                .native_local_call
+                .pending_external
+                .as_ref()
+                .is_some_and(|attachment| {
+                    attachment.state.as_ref().is_some_and(|state| {
+                        state.entry_mode == NativeLocalCallEntryMode::TermControl
+                            && state.owner.same_owner(self.cur_module.owner())
+                    }) && attachment
+                        .successor
+                        .is_some_and(|successor| successor.offset.index() == ip)
+                });
+            if settled {
+                self.process.ip = ip;
+                let attachment = self.process.native_local_call.pending_external.take()?;
+                let mut request = self
+                    .process
+                    .restore_native_external_caller(attachment, self.cur_module.owner())?;
+                request.slot_steps = steps;
+                self.process.fcalls = fcalls;
+                self.slot_steps = steps;
+                return Some(request);
+            }
+        }
         let state = self.process.native_local_call.active.as_ref()?;
         if state.entry_mode != NativeLocalCallEntryMode::TermControl
             || state.resume == 0
-            || state.source.offset.index() == ip
+            || (state.source.offset.index() == ip && state.paid.is_some())
         {
             return None;
         }
@@ -3574,6 +3610,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let success_ip = checked_call_ext_successor(source.offset.index(), success_ip)?;
+        #[cfg(feature = "scoped-term-control-jit")]
+        if request.entry_mode == NativeLocalCallEntryMode::TermControl {
+            if self.process.native_local_call.pending_external.is_some() {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let mut attachment = match self.process.native_local_call.external_spare.take() {
+                Some(attachment) => attachment,
+                None => NativeExternalCallerAttachmentBox::try_new(None)?,
+            };
+            attachment.successor = Some(InstructionSource {
+                function: source.function,
+                offset: InstructionOffset::new(success_ip),
+            });
+            attachment.state = self.process.native_local_call.active.take();
+            self.process.native_local_call.pending_external = Some(attachment);
+        }
         let call_ext = self.op_call_ext_with_prepared_scope(
             arity,
             dest,

@@ -1013,7 +1013,10 @@ fn run_dispatcher_with_native_term_entry(
             dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
             dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
         };
-        if !supported_entry || request.is_return_resume() {
+        if !supported_entry
+            || (request.is_return_resume()
+                && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
+        {
             return DispatcherSlotOutcome::Interpreter(Err(
                 InterpError::NativeLocalCallEntryRequested(request),
             ));
@@ -1073,7 +1076,10 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
         dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
     };
-    if !supported_entry || request.is_return_resume() {
+    if !supported_entry
+            || (request.is_return_resume()
+                && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
+        {
         return DispatcherSlotOutcome::Interpreter(Err(
             InterpError::NativeLocalCallEntryRequested(request),
         ));
