@@ -223,6 +223,13 @@ loaded OTP wrapper module. An invalid fun or argument count follows BEAM's
 ordinary `badfun` or `badarity` exception behavior. These entry failures include
 `dreamvm_native_apply:apply/2` in the stacktrace. Once the tail call accepts its
 target, that entry frame disappears, including when the called function raises.
+A directly owned fun from another VM is rejected with
+`ProcessApplyError::Arguments`, leaving the caller usable. A fun received as
+ETF bytes and decoded by the receiving VM instead resolves there: local funs
+use their matching defining generation, while external funs use the current
+export. Purging that local generation makes later invocation raise `badfun`;
+it does not rebind the local fun to newer code.
+
 Admission errors leave the original context available; `Resources` reports that
 process storage could not admit the call.
 

@@ -18,6 +18,10 @@ tail entry. Unresolved native MFAs use the same module's apply/3 entry with
 original module/function atoms and a proper list in X0 through X2. The
 ordinary opcode owns service replay, callable admission, errors and code loading for both
 entries. No initial native loaded-only marker changes those rules.
+Wire local-fun metadata resolves its lambda against that invocation's already
+admitted callable owner. A current module snapshot cannot supply the old
+generation's label. Missing matching lambda metadata follows ordinary badfun
+materialization instead of entering an unresolved label.
 No second fun resolver or dormant callable-generation lease is introduced.
 Initial and called-body targets share ordinary loading policy.
 

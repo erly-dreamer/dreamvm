@@ -57396,38 +57396,22 @@ fn classify_selected_apply_list(
 
 fn resolve_selected_wire_local_fun(
     mut metadata: SelectedFunDispatchMetadata,
-    home_module: &ActivatedExecutionModule,
-    module_table: Option<&Arc<ModuleDispatchTable>>,
-) -> SelectedFunDispatchMetadata {
+    module: &ActivatedExecutionModule,
+) -> Option<SelectedFunDispatchMetadata> {
     if metadata.fun_label != u32::MAX || metadata.kind != dreamvm_term::FunKind::Local {
-        return metadata;
+        return Some(metadata);
     }
-    let module = if home_module
-        .atom(home_module.module().name)
-        .is_some_and(|name| name == &metadata.module)
-    {
-        Some(home_module)
-    } else {
-        module_table
-            .and_then(|modules| modules.get(&metadata.module))
-            .map(Arc::as_ref)
-    };
-    let Some(module) = module else {
-        return metadata;
-    };
-    let Some(resolution) = metadata.new_uniq.as_ref().and_then(|digest| {
+    let resolution = metadata.new_uniq.as_ref().and_then(|digest| {
         module
             .module()
             .resolve_wire_lambda(metadata.index, metadata.arity, *digest)
-    }) else {
-        return metadata;
-    };
+    })?;
     metadata.function = module
         .atom(resolution.function)
         .expect("a resolved local fun name was activated with its module")
         .clone();
     metadata.fun_label = resolution.fun_label;
-    metadata
+    Some(metadata)
 }
 
 fn acquire_selected_local_fun_generation(
@@ -83141,12 +83125,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .and_then(|context| context.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
-        let metadata = resolve_selected_wire_local_fun(
-            metadata,
-            self.cur_module.activated_module(),
-            self.process.module_table.as_ref(),
-        );
-
         if metadata.kind == dreamvm_term::FunKind::External {
             let module_name = metadata.module.atom().as_str();
             let function_name = metadata.function.atom().as_str();
@@ -83325,6 +83303,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )
                     .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
             }
+        };
+        // NEW_FUN_EXT identifies a particular code generation. Resolve its
+        // lambda only after the original callable admission chooses that
+        // generation, including old code (OTP external.c's local fun entry).
+        let Some(metadata) =
+            resolve_selected_wire_local_fun(metadata, target_owner.activated_module())
+        else {
+            return Err(self
+                .process
+                .request_call_fun_exception_materialization(
+                    arity_usize,
+                    Some(fun_register),
+                    ResidentCallFunExceptionKind::BadFun,
+                )
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
         };
         let target_borrow = target_owner.dispatch_borrow();
         let entry_ip = resolve_label(&target_borrow, Label(metadata.fun_label))?;
