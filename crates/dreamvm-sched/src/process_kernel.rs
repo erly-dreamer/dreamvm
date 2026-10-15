@@ -67610,7 +67610,7 @@ impl ProcessKernel {
             return Err(());
         }
         if event.prepared.is_none() {
-            let scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
+            let scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
             event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
         }
         self.advance_rootless_trace_postlease(
@@ -67630,7 +67630,7 @@ impl ProcessKernel {
         event: &mut PendingSelectedGcTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         if event.prepared.is_none() {
-            let scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
+            let scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
             event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
         }
         self.advance_rootless_trace_postlease(
@@ -91358,7 +91358,7 @@ impl ProcessKernel {
             }
         }
         #[cfg(feature = "beam")]
-        let tracer_scheduler_id = self.selected_tracer_runtime().map(|(_, id)| id);
+        let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
         loop {
             #[cfg(feature = "beam")]
             if self
@@ -91821,16 +91821,16 @@ impl ProcessKernel {
             // acknowledgements belong to the distribution connection, which
             // emits them before admitting the inbound unlink event.
 
-            let prepared_unlink_ack = if let Some((from, id)) = self
+            let unlink_snapshot = self
                 .with_resident(pid, |process| {
                     process.inbox.next_signal_selected_unlink_source()
                 })
-                .flatten()
-            {
+                .flatten();
+            let prepared_unlink_ack = if let Some((from, id)) = unlink_snapshot.as_ref() {
                 if from.local_parts(self.state().identity_domain()).is_some() {
-                    match self.state_mut().prepare_resident_delivery_route(&from) {
+                    match self.state_mut().prepare_resident_delivery_route(from) {
                         Ok(Some(route)) => {
-                            match route.prepare_dist_unlink_ack(resident_pid.clone(), id) {
+                            match route.prepare_dist_unlink_ack(resident_pid.clone(), *id) {
                                 Ok(delivery) => Some(delivery),
                                 Err(_) => break,
                             }
@@ -91844,24 +91844,20 @@ impl ProcessKernel {
             } else {
                 None
             };
+            #[cfg(not(feature = "beam"))]
+            drop(unlink_snapshot);
             #[cfg(feature = "beam")]
-            let unlink_snapshot = self
-                .with_resident(pid, |process| {
-                    process.inbox.next_signal_selected_unlink_source()
-                })
-                .flatten();
-            #[cfg(feature = "beam")]
-            let trace_vm = self.vm_registries.clone();
-            #[cfg(feature = "beam")]
-            let mut trace_sessions = if link_snapshot.is_some() || unlink_snapshot.is_some() {
-                trace_vm.as_ref().map(|vm| {
-                    vm.trace
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                })
+            let trace_vm = if link_snapshot.is_some() || unlink_snapshot.is_some() {
+                self.vm_registries.clone()
             } else {
                 None
             };
+            #[cfg(feature = "beam")]
+            let mut trace_sessions = trace_vm.as_ref().map(|vm| {
+                vm.trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
             #[cfg(feature = "beam")]
             let prepared_inheritance = if let Some(inheritance) = link_snapshot
                 .as_ref()
@@ -109388,8 +109384,13 @@ mod tests {
         );
         // The acknowledgement owns its accepted arrival until the ordinary
         // staging service installs it at the observer's inbox position.
+        #[cfg(feature = "beam")]
+        let drained = kernel.drain_selected_resident_staging(&observer, None);
+        #[cfg(not(feature = "beam"))]
+        let drained = kernel
+            .drain_native_selected_resident_staging(&observer, ResidentStagedDrainIntent::Service);
         assert!(matches!(
-            kernel.drain_selected_resident_staging(&observer, None),
+            drained,
             ResidentStagedDrainOutcome::Drained {
                 retirement_incident: false,
             }
