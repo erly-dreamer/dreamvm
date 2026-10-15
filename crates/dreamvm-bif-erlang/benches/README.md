@@ -1,0 +1,65 @@
+# Buffer write fixed work
+
+`prim_buffer_write` executes the actual registered `prim_buffer:write/2`
+provider through the committed `fun_call_test:apply_sequence/3` fixture. Its
+private alias changes only the registration name. Each process performs 32
+writes to one retained resource and must return 32 `ok` values.
+
+Build the normal owning library and benchmark with:
+
+```sh
+cargo build --release -p dreamvm-bif-erlang --bench prim_buffer_write \
+  --features prim-buffer-write-bench --message-format=json-render-diagnostics
+```
+
+The experimental peer additionally enables `prim-buffer-owned-chunks`. Both
+peers use the same benchmark-only scheduler helper, which returns an owned
+argument through the existing VM lease and resolver. Test or observer scheduler
+libraries are refused. Frozen build metadata must independently confirm normal
+`dreamvm-bif-erlang` and `dreamvm-sched` libraries, identical release profiles,
+and the intended feature difference; the benchmark target's Cargo test
+classification does not establish either library's configuration.
+
+Run the frozen executable with these variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `DREAM_BUFFER_CASE` | One case from the table below. |
+| `DREAM_BUFFER_ROUNDS` | Positive aggregate batches, at most 65536, divisible by worker count. |
+| `DREAM_BUFFER_CPUS` | One or four distinct allowed Linux CPU numbers, comma separated. |
+
+| Case | Input per write |
+| --- | --- |
+| `small` | One 8-byte binary. |
+| `flush` | One 700-byte binary, repeatedly crossing the small-write flush boundary. |
+| `below` | One 1023-byte binary. |
+| `seeded` | One 1024-byte binary after real 4096-byte then 1024-byte setup writes. |
+| `direct` | One 2048-byte binary. |
+| `large` | One 65536-byte binary, spanning bounded collection slices. |
+| `partial` | 65 eight-byte binaries, crossing the 64-element commit boundary. |
+
+Workers own independent VMs and resources. They pin and validate singleton
+affinity, use the scheduler's interpreter stack size, and retain their owned
+input roots through every execution bank. Batches divide the aggregate count;
+four-worker results do not establish shared-VM or application throughput.
+
+Every batch verifies the complete FIFO byte pattern, length and mutation
+generation before invoking the resource's original `discard_prefix` primitive.
+The seeded case first checks an actual queued segment and 1024 accumulated bytes.
+All input binaries are nonempty: each complete 64-element prefix and final
+nonempty suffix commits once; work-only yields do not commit. Resource discard
+does not increment generation. Retained backing and destination-refusal laws
+are separate functional tests, not simulated benchmark outcomes.
+
+The whitespace-free `work_digest` includes aggregate target write count, target
+byte count and each worker's complete byte fingerprint. Seed writes are common
+setup work in the seeded case; their bytes and generation are also checked.
+Counters include VM setup, process/input/result publication, actual continuation
+execution, byte verification, resource cleanup and destruction. The benchmark
+does not isolate freezing or establish an allocation, memory or application
+speed claim. Source binaries are copied through the original active buffer;
+an already-frozen retry chunk is not a normal zero-copy source path.
+
+Compare matched frozen binaries with seven A/A and seven interleaved A/B pairs,
+reporting instructions, cycles, total child CPU and peak RSS. Retain populated
+and multiworker controls, all digests, source/fixture hashes and build metadata.

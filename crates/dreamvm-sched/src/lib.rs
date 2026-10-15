@@ -317,15 +317,16 @@ pub fn prim_buffer_write_benchmark_argument(
     }
     #[cfg(not(any(test, feature = "test-observability")))]
     {
-    let environment = scheduler.arc_environment();
-    let lease = environment.acquire_scheduler_term_lease().unwrap();
-    let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-        &lease,
-        plan,
-        |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
-    ).unwrap();
-    assert!(!incident);
-    value
+        let environment = scheduler.arc_environment();
+        let lease = environment.acquire_scheduler_term_lease().unwrap();
+        let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &lease,
+            plan,
+            |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        value
     }
 }
 
