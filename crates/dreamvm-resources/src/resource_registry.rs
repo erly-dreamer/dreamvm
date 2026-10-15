@@ -493,3 +493,40 @@ pub fn clear_current_process() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NifResource, OnOwnerDown, Resource};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Probe;
+    impl NifResource for Probe {
+        const RESOURCE_NAME: &'static str = "registry-exit-retirement-probe";
+        fn live_count() -> &'static AtomicUsize {
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            &COUNT
+        }
+    }
+    impl OnOwnerDown for Probe {
+        fn on_owner_down(&self, _: &Pid) {}
+    }
+
+    #[test]
+    fn final_resource_after_owner_exit_retires_the_last_lease_record() {
+        let vm = VmIdentityDomain::new();
+        let registry = Arc::new(ResourceOwnerRegistry::new(vm.clone()));
+        let pid = vm.mint_pid(1, 0).unwrap();
+        let owner = registry.owner(pid.clone()).unwrap();
+        let resource = Resource::new_unregistered(Probe);
+        resource.track_owner(&owner).unwrap();
+        drop(owner);
+        assert_eq!(registry.fire_owner_down(&pid), 1);
+        assert_eq!(registry.tracked_resources(), 0);
+        // Exit removes the hook first. The still-live resource alone retains
+        // its revoked lease until final release, which must retire this record.
+        assert_eq!(registry.state.lock().unwrap().leases.len(), 1);
+        drop(resource);
+        assert!(registry.state.lock().unwrap().leases.is_empty());
+    }
+}
