@@ -6672,7 +6672,7 @@ pub fn any_call_memory_active() -> bool {
 /// interval; exact return marks restore its previous cursor.
 /// The `call_memory` analogue of [`call_time_flush_cursor`].
 fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now_words: u64) {
-    if let Some(frame) = reg.call_memory_cursors.get(pid).cloned() {
+    if let Some(frame) = reg.call_memory_cursors.get(pid) {
         let allocated = now_words.saturating_sub(frame.entered_words);
         if let Some(acc) = reg
             .call_memories
