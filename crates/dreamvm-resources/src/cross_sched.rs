@@ -4866,3 +4866,7 @@ mod recipe_atom_teardown_tests {
 #[cfg(test)]
 #[path = "reply_fence_perf.rs"]
 mod reply_fence_perf;
+
+#[cfg(test)]
+#[path = "reply_fence_candidate.rs"]
+mod reply_fence_candidate;
