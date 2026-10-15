@@ -357,7 +357,10 @@ impl SelectedNativeExecutor for Executor {
         scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
-        #[cfg(feature = "prepared-effect-loop-jit")]
+        #[cfg(any(
+            feature = "prepared-effect-loop-jit",
+            feature = "scoped-term-control-jit"
+        ))]
         let mut scope = scope;
         #[cfg(feature = "prepared-effect-loop-jit")]
         if !request.is_return_resume()
