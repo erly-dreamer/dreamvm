@@ -724,6 +724,27 @@ retired arena and snapshot collectors. It does not describe current test
 features or justify budgets for the sole B5 collector. Current measurements
 must identify the actual build profile and workload.
 
+- **Attribute unresolved HTTP and escript startup failures in the mixed
+  workspace sweep.** The integrated borrowed-process-scope and keyed-host-store
+  sweep reports `HTTPD_EMPTY_RECV` in
+  `httpd_serves_files_matching_c_beam` (HEAD) and
+  `httpd_mod_chain_matches_c_beam` (range and authentication responses).
+  `framed_tcp_packet_size_matches_otp` separately exits before its packet probe
+  with `system_limit` at `epp:epp_request/1` during escript source parsing.
+  The same frozen workspace test binaries pass their exact focused filters
+  with the sweep's scratch directory and Rust stack setting. Separate
+  package-focused HTTP controls also pass. These controls do not establish
+  host load as the cause or resolve the original failures. The finite active
+  credit debit still precedes HTTP frame publication, and the rearm wait arms
+  notifications before checking durable state; no missing credit publication
+  is demonstrated. OTP `epp.erl` monitors the preprocessor at the reported
+  line; its reply wait can also propagate that process exit. The startup
+  failure does not establish a packet-size divergence. Retain both the failed
+  sweep and the focused executable identities, output, and environment under
+  the on-disk `http-scope-keyed-triage` scratch directory. Reproduce and
+  attribute these boundaries before changing runtime behavior, deadlines, or
+  oracle results.
+
 - **One test still declares more sequential budget than its cap allows, and it
   wants a look rather than a number.** `session_cookie_round_trip_returns_200`
   does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
