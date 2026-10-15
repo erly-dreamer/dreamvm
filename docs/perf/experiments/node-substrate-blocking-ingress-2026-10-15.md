@@ -6,7 +6,10 @@ Build the private ordinary executable with:
 cargo build --release -p dreamvm-node-substrate --bin blocking_ingress_consumer --features blocking-ingress-bench
 ```
 
-The candidate adds only direct `blocking-ingress-parking`. A normal executable
+The candidate adds only direct `blocking-ingress-parking`. On initial Full it
+checks the original gate, yields once and retries raw capacity once; a second
+Full enters the original retained-future adapter. Its first future poll can
+still find capacity without actually parking. A normal executable
 keeps the package's scheduler/observer test dependencies out of the product
 library graph. Actual Cargo artifacts must prove normal release `test=false`,
 opt-level 3, debug 0, assertions/overflow checks off and no optional observers.
@@ -52,7 +55,7 @@ post-release intervals are additional latency receipts. Library code has no
 test hooks, hot-path observers or second HostOp queue in these builds. The private
 consumer reports actual gate handle/backing and sender sizes. The candidate
 has a larger gate backing and one source-proven Arc/waker allocation on each
-entered full-lane slow path; it allocates no waker on the original fast path.
+entered reservation-adapter path; initial or retried Ready allocates no waker.
 These source facts are not an allocation-count measurement. Any allocation
 profiling requires a separate matched run and an approved existing profiler;
 no counting allocator or algorithmic unsafe is introduced.

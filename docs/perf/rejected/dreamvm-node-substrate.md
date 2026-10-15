@@ -1,12 +1,12 @@
 # dreamvm-node-substrate rejected performance changes
 
-## Immediate parking on the first full bounded ingress reservation
+## Entering the reservation adapter on the first full ingress reservation
 
 - **Idea:** Replace the unbounded `try_reserve` / gate-check / `thread::yield_now` loop in `SelectedBoundedHostOpSender::blocking_send` with one retained asynchronous reservation driven by a thread-unparking waker. A gate-close notification wakes blocked senders even while the physical receiver remains alive.
 - **Verdict:** `slower` on the populated four-producer steady control. The saturation finding is genuine and remains active; this rejects the immediate-parking variant, not the need to stop indefinite spinning.
 - **Evidence:** Measured 2026-10-15 against the then-current ordinary normal library, with identical source, toolchain, dependency state and profiles; only direct `blocking-ingress-parking` differs. The baseline uses the original unlimited yield loop. Both libraries and the private executable are opt-level 3, debug 0, assertions/overflow checks off, `test=false`, with no observers or scheduler test dependency. Rust is 1.95.0. The host is Intel(R) Core(TM) Ultra 9 285HX. Each row has two warm observations, seven A/A baseline pairs and seven interleaved A/B pairs. One producer uses CPU 2; four producers use CPUs 2–5. All 360 records validate their original receipts. All 720 usable hardware instruction/cycle counters and 360 software task-clock counters are 100% scheduled.
 
-The populated four-producer control regresses CPU from 79.499 to 100.070 ms (+25.876%), with disjoint ranges and all seven pairs adverse (+18.740% to +40.884%). Instructions rise 7.352%, disjoint and all seven adverse (+2.623% to +9.829%); user cycles rise 0.794% inside overlapping ranges. A/A CPU changes −2.026%. The unchanged source API/control is a real capacity-64 channel with 32 existing messages, four OS producers and one concurrent OS consumer sharing four CPUs. It is short-lived contention, not a calibrated hold. This common steady cost outweighs selecting this variant despite its saturation CPU benefit.
+The populated four-producer control regresses CPU from 79.499 to 100.070 ms (+25.876%), with disjoint ranges and all seven pairs adverse (+18.740% to +40.884%). Instructions rise 7.352%, disjoint and all seven adverse (+2.623% to +9.829%); user cycles rise 0.794% inside overlapping ranges. A/A CPU changes −2.026%. The unchanged source API/control is a real capacity-64 channel with 32 existing messages, four OS producers and one concurrent OS consumer sharing four CPUs. It is steady contention without a calibrated hold. An initial Full enters the adapter, whose first future poll can still find ready capacity without parking. The comparison does not count actual parks or isolate the regression solely to wakes; extra scheduling/wakeup work is a hypothesis. This common steady cost outweighs selecting this variant despite its saturation CPU benefit.
 
 All six deliberately held pressure rows cut whole-command CPU 99.663–99.772%, with disjoint CPU/cycle/instruction ranges and all seven pairs favorable. The declared 200 ms hold remains; these are CPU savings while waiting, not reduced waiting duration. All other steady CPU/cycle ranges overlap. Small disjoint instruction increases in fast blocking, one-producer populated and async controls are retained below rather than treated as throughput gains or ignored.
 
@@ -20,75 +20,32 @@ Whole-command CPU is child user+system time from wait4; PMU scope includes the f
 
 ### Full comparison
 
-Values are medians with `[minimum,maximum]` over seven observations per leg. Signs are adverse/favorable/equal pairs (`+/−/=`); higher values are adverse. A/A is baseline against itself. Warm observations are retained in the external raw packet but excluded from these medians.
+A/B values are seven-run medians; deltas are relative to baseline. I/C are user instructions/cycles in millions, CPU is child user+system milliseconds and RSS is KiB. A/A deltas below are I/C/CPU against the same baseline binary. All raw warm observations, A/A and A/B ranges and paired signs remain in the external packet.
 
-#### CPU time (ms)
+| Work | Instructions M A→B (%) | Cycles M A→B (%) | CPU ms A→B (%) | A/A I/C/CPU % | RSS KiB A→B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| blocking-1 | 168.013→168.144 (+0.078) | 106.264→106.007 (-0.242) | 10.925→10.858 (-0.613) | -0.001/+0.715/+0.447 | 11816→11816 |
+| blocking-4 | 193.134→193.317 (+0.095) | 213.821→214.475 (+0.306) | 60.298→59.720 (-0.959) | +0.098/+0.375/+0.039 | 16912→16932 |
+| populated-1 | 168.063→168.194 (+0.078) | 106.480→106.576 (+0.090) | 10.973→11.057 (+0.766) | +0.000/+0.558/+0.958 | 11812→11812 |
+| populated-4 | 202.713→217.617 (+7.352) | 352.819→355.618 (+0.794) | 79.499→100.070 (+25.876) | -0.268/-0.168/-2.026 | 11812→11812 |
+| async-1 | 251.520→253.551 (+0.807) | 156.008→156.649 (+0.411) | 20.398→20.253 (-0.711) | +0.001/+0.526/+1.161 | 11816→11816 |
+| try-1 | 166.063→166.062 (-0.001) | 106.153→106.343 (+0.178) | 10.979→11.137 (+1.439) | -0.000/+0.242/+1.709 | 11812→11812 |
+| release-1 | 163.244→84.085 (-48.491) | 286.391→50.765 (-82.274) | 200.355→0.658 (-99.672) | +0.069/-0.172/-0.010 | 11812→11816 |
+| release-4 | 332.819→84.132 (-74.721) | 1505.927→51.182 (-96.601) | 792.323→1.809 (-99.772) | -0.956/-6.645/-3.177 | 11816→11812 |
+| physical-close-1 | 163.418→84.093 (-48.541) | 282.244→51.245 (-81.844) | 200.352→0.676 (-99.663) | -0.003/-0.633/-0.027 | 11808→11812 |
+| physical-close-4 | 325.847→84.136 (-74.179) | 1506.547→50.883 (-96.623) | 790.541→1.821 (-99.770) | -1.261/+1.398/+0.385 | 11816→11816 |
+| gate-close-1 | 163.020→84.091 (-48.417) | 282.416→50.894 (-81.979) | 200.348→0.643 (-99.679) | +0.071/+0.071/+0.002 | 11812→11816 |
+| gate-close-4 | 324.092→84.145 (-74.037) | 1505.174→51.310 (-96.591) | 785.579→1.946 (-99.752) | -2.838/+3.526/-1.270 | 11816→11796 |
 
-| Work | A median [range] | B median [range] | A/B Δ%; signs | A/A medians [ranges]; Δ%; signs |
-| --- | ---: | ---: | ---: | ---: |
-| blocking-1 | 10.925 [10.816,12.039] | 10.858 [10.785,11.962] | -0.613%; 4/3/0 | 10.953 [10.931,11.331]→11.002 [10.821,11.523]; +0.447%; 3/3/1 |
-| blocking-4 | 60.298 [55.506,61.360] | 59.720 [48.379,63.499] | -0.959%; 4/3/0 | 59.371 [56.383,62.015]→59.394 [57.935,62.837]; +0.039%; 4/3/0 |
-| populated-1 | 10.973 [10.895,11.083] | 11.057 [10.897,11.314] | +0.766%; 6/1/0 | 10.955 [10.863,11.961]→11.060 [10.834,12.177]; +0.958%; 5/2/0 |
-| populated-4 | 79.499 [75.733,82.786] | 100.070 [95.252,110.767] | +25.876%; 7/0/0 | 79.718 [78.432,82.114]→78.103 [75.220,80.183]; -2.026%; 2/5/0 |
-| async-1 | 20.398 [19.844,20.735] | 20.253 [19.992,21.281] | -0.711%; 4/3/0 | 20.072 [19.823,20.346]→20.305 [20.116,20.410]; +1.161%; 6/1/0 |
-| try-1 | 10.979 [10.798,11.524] | 11.137 [10.847,11.449] | +1.439%; 5/2/0 | 11.003 [10.757,11.378]→11.191 [10.752,11.339]; +1.709%; 4/3/0 |
-| release-1 | 200.355 [200.149,200.380] | 0.658 [0.569,0.702] | -99.672%; 0/7/0 | 200.324 [200.159,200.379]→200.303 [200.169,200.347]; -0.010%; 3/4/0 |
-| release-4 | 792.323 [724.394,800.190] | 1.809 [1.549,1.948] | -99.772%; 0/7/0 | 792.934 [725.550,799.643]→767.741 [726.485,798.901]; -3.177%; 3/4/0 |
-| physical-close-1 | 200.352 [200.260,200.393] | 0.676 [0.610,0.707] | -99.663%; 0/7/0 | 200.335 [200.286,200.383]→200.281 [200.217,200.332]; -0.027%; 0/7/0 |
-| physical-close-4 | 790.541 [680.995,799.966] | 1.821 [1.538,2.117] | -99.770%; 0/7/0 | 790.620 [722.236,801.180]→793.663 [724.862,800.554]; +0.385%; 3/4/0 |
-| gate-close-1 | 200.348 [200.207,200.396] | 0.643 [0.615,0.704] | -99.679%; 0/7/0 | 200.310 [200.211,200.337]→200.314 [200.188,200.393]; +0.002%; 4/3/0 |
-| gate-close-4 | 785.579 [746.903,797.409] | 1.946 [1.684,2.106] | -99.752%; 0/7/0 | 779.033 [726.274,798.364]→769.141 [724.271,793.777]; -1.270%; 3/4/0 |
+The critical populated-four CPU ranges are A [75.733,82.786] / B [95.252,110.767] ms; instructions A [201.307,210.106] / B [214.690,223.332] million. Both are disjoint and all seven pairs adverse. User cycles A [336.326,368.596] / B [353.410,364.705] million overlap; five cycle pairs are adverse. The baseline A/A CPU ranges overlap. All six pressure rows have disjoint favorable CPU/cycle/instruction ranges and seven favorable pairs in each metric. All other steady CPU/cycle ranges overlap.
 
-#### User cycles (millions)
+The following smaller steady instruction increases are disjoint and adverse in all seven pairs, while their CPU/cycle ranges overlap:
 
-| Work | A median [range] | B median [range] | A/B Δ%; signs | A/A medians [ranges]; Δ%; signs |
-| --- | ---: | ---: | ---: | ---: |
-| blocking-1 | 106.264 [105.429,112.498] | 106.007 [105.467,112.023] | -0.242%; 4/3/0 | 106.238 [106.137,108.409]→106.998 [105.728,109.592]; +0.715%; 5/2/0 |
-| blocking-4 | 213.821 [202.775,218.059] | 214.475 [197.178,223.685] | +0.306%; 5/2/0 | 212.583 [205.463,218.958]→213.381 [209.520,218.554]; +0.375%; 3/4/0 |
-| populated-1 | 106.480 [105.979,106.733] | 106.576 [105.644,109.720] | +0.090%; 5/2/0 | 106.352 [105.555,111.727]→106.946 [105.824,112.840]; +0.558%; 4/3/0 |
-| populated-4 | 352.819 [336.326,368.596] | 355.618 [353.410,364.705] | +0.794%; 5/2/0 | 355.853 [349.495,364.185]→355.254 [335.451,371.811]; -0.168%; 4/3/0 |
-| async-1 | 156.008 [153.925,158.785] | 156.649 [155.040,161.853] | +0.411%; 5/2/0 | 155.257 [154.708,156.167]→156.074 [154.711,158.092]; +0.526%; 4/3/0 |
-| try-1 | 106.153 [105.562,109.399] | 106.343 [105.520,108.898] | +0.178%; 4/3/0 | 106.252 [105.471,108.794]→106.510 [105.428,108.449]; +0.242%; 5/2/0 |
-| release-1 | 286.391 [277.632,288.307] | 50.765 [50.409,51.091] | -82.274%; 0/7/0 | 281.657 [276.414,282.580]→281.172 [276.044,283.278]; -0.172%; 5/2/0 |
-| release-4 | 1505.927 [1296.734,1546.940] | 51.182 [50.692,52.835] | -96.601%; 0/7/0 | 1572.894 [1311.575,1880.741]→1468.368 [1338.598,1574.635]; -6.645%; 2/5/0 |
-| physical-close-1 | 282.244 [280.218,285.798] | 51.245 [50.772,52.671] | -81.844%; 0/7/0 | 281.254 [276.648,282.090]→279.475 [278.607,283.425]; -0.633%; 3/4/0 |
-| physical-close-4 | 1506.547 [1158.784,1599.449] | 50.883 [50.594,52.801] | -96.623%; 0/7/0 | 1522.702 [1350.000,1565.564]→1543.993 [1301.673,1866.447]; +1.398%; 5/2/0 |
-| gate-close-1 | 282.416 [276.799,286.889] | 50.894 [50.348,51.602] | -81.979%; 0/7/0 | 283.823 [282.420,285.131]→284.024 [283.108,286.366]; +0.071%; 4/3/0 |
-| gate-close-4 | 1505.174 [1368.519,1777.577] | 51.310 [50.737,52.275] | -96.591%; 0/7/0 | 1471.832 [1356.932,1763.494]→1523.735 [1334.251,1719.832]; +3.526%; 3/4/0 |
-
-#### User instructions (millions)
-
-| Work | A median [range] | B median [range] | A/B Δ%; signs | A/A medians [ranges]; Δ%; signs |
-| --- | ---: | ---: | ---: | ---: |
-| blocking-1 | 168.013 [168.011,168.015] | 168.144 [168.069,168.146] | +0.078%; 7/0/0 | 168.014 [168.012,168.016]→168.013 [168.011,168.015]; -0.001%; 2/5/0 |
-| blocking-4 | 193.134 [192.680,193.214] | 193.317 [191.834,193.556] | +0.095%; 4/3/0 | 193.040 [192.766,193.317]→193.229 [193.100,193.335]; +0.098%; 7/0/0 |
-| populated-1 | 168.063 [167.987,168.066] | 168.194 [168.121,168.197] | +0.078%; 7/0/0 | 168.064 [167.993,168.065]→168.064 [167.990,168.066]; +0.000%; 4/3/0 |
-| populated-4 | 202.713 [201.307,210.106] | 217.617 [214.690,223.332] | +7.352%; 7/0/0 | 202.429 [201.912,203.614]→201.886 [201.189,202.753]; -0.268%; 1/6/0 |
-| async-1 | 251.520 [251.520,251.522] | 253.551 [253.479,253.554] | +0.807%; 7/0/0 | 251.521 [251.456,251.541]→251.522 [251.466,251.523]; +0.001%; 3/4/0 |
-| try-1 | 166.063 [166.059,166.064] | 166.062 [166.011,166.064] | -0.001%; 3/4/0 | 166.061 [165.990,166.064]→166.061 [166.059,166.063]; -0.000%; 5/2/0 |
-| release-1 | 163.244 [161.275,163.681] | 84.085 [83.984,84.089] | -48.491%; 0/7/0 | 163.418 [162.184,163.724]→163.531 [162.034,163.801]; +0.069%; 5/2/0 |
-| release-4 | 332.819 [297.590,338.193] | 84.132 [84.131,84.134] | -74.721%; 0/7/0 | 323.621 [299.898,330.656]→320.528 [293.230,334.824]; -0.956%; 3/4/0 |
-| physical-close-1 | 163.418 [163.122,163.724] | 84.093 [84.015,84.095] | -48.541%; 0/7/0 | 163.260 [162.523,163.566]→163.256 [162.467,163.503]; -0.003%; 3/4/0 |
-| physical-close-4 | 325.847 [272.679,336.647] | 84.136 [84.067,84.140] | -74.179%; 0/7/0 | 327.413 [290.321,335.857]→323.285 [291.300,334.648]; -1.261%; 2/5/0 |
-| gate-close-1 | 163.020 [161.639,163.877] | 84.091 [84.089,84.093] | -48.417%; 0/7/0 | 163.838 [163.390,164.040]→163.954 [163.282,164.129]; +0.071%; 4/3/0 |
-| gate-close-4 | 324.092 [300.612,335.893] | 84.145 [84.143,84.146] | -74.037%; 0/7/0 | 322.095 [292.913,331.334]→312.954 [293.127,331.172]; -2.838%; 4/3/0 |
-
-#### Peak RSS (KiB)
-
-| Work | A median [range] | B median [range] | A/B Δ%; signs | A/A medians [ranges]; Δ%; signs |
-| --- | ---: | ---: | ---: | ---: |
-| blocking-1 | 11816 [11636,11816] | 11816 [11640,11816] | +0.000%; 2/1/4 | 11808 [11636,11816]→11816 [11644,11820]; +0.068%; 3/2/2 |
-| blocking-4 | 16912 [16876,17132] | 16932 [16740,17192] | +0.118%; 4/3/0 | 16912 [16892,17100]→16948 [16844,17200]; +0.213%; 3/4/0 |
-| populated-1 | 11812 [11640,11816] | 11812 [11792,11820] | +0.000%; 4/3/0 | 11816 [11636,11816]→11816 [11812,11820]; +0.000%; 1/1/5 |
-| populated-4 | 11812 [11636,11824] | 11812 [11644,11816] | +0.000%; 3/2/2 | 11816 [11796,11816]→11816 [11640,11816]; +0.000%; 2/3/2 |
-| async-1 | 11816 [11776,11816] | 11816 [11636,11816] | +0.000%; 2/1/4 | 11812 [11644,11816]→11816 [11636,11820]; +0.034%; 4/3/0 |
-| try-1 | 11812 [11636,11816] | 11812 [11780,11816] | +0.000%; 3/3/1 | 11816 [11780,11816]→11816 [11780,11816]; +0.000%; 2/2/3 |
-| release-1 | 11812 [11788,11816] | 11816 [11644,11824] | +0.034%; 3/2/2 | 11816 [11780,11816]→11816 [11788,11816]; +0.000%; 3/2/2 |
-| release-4 | 11816 [11776,11816] | 11812 [11792,11816] | -0.034%; 1/3/3 | 11816 [11780,11816]→11812 [11776,11816]; -0.034%; 2/2/3 |
-| physical-close-1 | 11808 [11636,11816] | 11812 [11788,11824] | +0.034%; 4/2/1 | 11816 [11644,11824]→11816 [11640,11816]; +0.000%; 2/3/2 |
-| physical-close-4 | 11816 [11792,11816] | 11816 [11788,11816] | +0.000%; 0/3/4 | 11800 [11640,11816]→11816 [11640,11816]; +0.136%; 3/2/2 |
-| gate-close-1 | 11812 [11780,11816] | 11816 [11780,11816] | +0.034%; 3/3/1 | 11816 [11640,11816]→11808 [11640,11816]; -0.068%; 2/2/3 |
-| gate-close-4 | 11816 [11636,11816] | 11796 [11636,11816] | -0.169%; 2/2/3 | 11792 [11644,11816]→11816 [11776,11816]; +0.204%; 5/2/0 |
+| Work | A instruction range M | B instruction range M | Adverse/favorable/equal |
+| --- | ---: | ---: | ---: |
+| blocking-1 | [168.011,168.015] | [168.069,168.146] | 7/0/0 |
+| populated-1 | [167.987,168.066] | [168.121,168.197] | 7/0/0 |
+| async-1 | [251.520,251.522] | [253.479,253.554] | 7/0/0 |
 
 All RSS ranges overlap; A/B median differences span −20 to +20 KiB. The candidate ELF file grows 5664 bytes (2182400→2188064). Allocated sections grow 4078 bytes: text +3358, data +144, BSS +576. These fixed executable costs do not establish a memory saving.
 
