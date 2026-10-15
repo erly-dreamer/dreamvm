@@ -119,14 +119,21 @@ carries a completion observation to the current owner; the result is published
 in the original scheduler-local channel before that control becomes visible.
 
 The VM Environment owns one `trace_lifecycle` coordination handle for exact
-bulk trace exclusion. Its typed lexical permits carry no process or port
-identity. A reversible request rejects new lifecycle admission, drains existing
-permits, and accepts only topology-minted owner grants before exclusion. Each
-move-only grant belongs to its actual scheduler, with no numeric ACK API.
-Ordinary admission is restored by the same unique request; terminal takeover
-permanently revokes it. Scalar release marks wake debt only; an out-of-guard
-completion flushes it before parking. The bulk mapper remains closed until
-scheduler, native, and port publication consumers join.
+bulk trace exclusion. Its lexical permits carry no process or port identity.
+The original issuer retains a parsed immutable process-domain operation,
+including its session and detached tracer state, while the coordinator carries
+only a weak reference to that source. Per-home visits upgrade it outside owner
+loans and revalidate the same generation and physical seat at publication.
+The issuer releases or revokes its reservation before retiring that source.
+An absent source during a current Exclusive visit is an ownership invariant
+failure, never a successful partial count.
+A reversible request rejects new lifecycle admission, drains existing permits,
+and accepts only topology-minted owner grants before exclusion. Each move-only
+grant belongs to its actual scheduler, with no numeric ACK API. Ordinary
+admission is restored by the same unique request; terminal takeover permanently
+revokes it. Scalar release marks wake debt only; an out-of-guard completion
+flushes it before parking. The process-domain consumer shares these owners;
+legacy all-domain and Port enable remain separate activation boundaries.
 
 An ordered trace-info snapshot transports custom numeric weak indices separately
 from the legacy `default` marker. Its optional index represents the latter as

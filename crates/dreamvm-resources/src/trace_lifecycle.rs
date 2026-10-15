@@ -1,8 +1,8 @@
 //! Reversible lifecycle admission for one exact VM-wide trace control.
 //!
-//! Environment owns this coordinator. It carries no PID, port, trace row,
-//! process word, callback, or alternate membership authority. Runtime owners
-//! must join the admission and boundary protocol before enabling the consumer.
+//! Environment owns this coordinator. It retains scalar progress and a weak
+//! reference to the original parsed operation, never a process heap or alternate
+//! membership authority. The issuer retains the strong source until revocation.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -40,29 +40,47 @@ pub enum TraceLifecycleVisitFailure {
 
 /// Scalar operation observation; the installed home grant supplies authority.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TraceLifecycleProcessVisit {
     /// Original parsed session identity.
     pub session_id: u64,
     /// Original parsed flags removed by this operation.
     pub mask: u32,
+    /// Original immutable issuer source, upgraded only after this visit returns.
+    pub operation: Option<Weak<TraceLifecycleProcessOperation>>,
     /// Next physical canonical Store seat.
     pub next: usize,
     /// This home's frozen physical Store extent.
     pub extent: usize,
 }
 
-#[derive(Clone, Copy)]
-struct DisableAllSpec {
+/// Immutable input retained by the original issuer's yielding purpose.
+///
+/// A home borrows a strong share while preparing one physical-seat visit.
+/// Neither this data nor the coordinator grants publication without the
+/// original home grant's generation and cursor check.
+#[doc(hidden)]
+pub struct TraceLifecycleProcessOperation {
+    /// Parsed flags, target domain and detached tracer state.
+    pub request: dreamvm_error::YieldingTrace4Request,
+    /// Strong session lifetime retained through the operation.
+    pub session: Option<Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>>,
+    /// Original code admission, including module-tracer callback generation.
+    pub admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
+}
+
+#[derive(Clone)]
+struct ProcessDomainSpec {
     session_id: u64,
     mask: u32,
+    operation: Option<Weak<TraceLifecycleProcessOperation>>,
 }
 
 struct State {
     generation: u64,
     admitted: usize,
     acknowledged: Vec<OwnerControlSlot>,
-    disable_all: Option<DisableAllSpec>,
+    process_domain: Option<ProcessDomainSpec>,
     topology: u64,
 }
 
@@ -152,7 +170,7 @@ impl TraceLifecycleControl {
                 generation: 0,
                 admitted: 0,
                 acknowledged: vec![OwnerControlSlot::default(); owners],
-                disable_all: None,
+                process_domain: None,
                 topology: 0,
             }),
             changed: tokio::sync::Notify::new(),
@@ -256,7 +274,7 @@ impl TraceLifecycleControl {
             .checked_add(1)
             .ok_or(TraceLifecycleRefusal::Exhausted)?;
         state.generation = generation;
-        state.disable_all = None;
+        state.process_domain = None;
         state.acknowledged.fill(OwnerControlSlot::default());
         self.phase.store(Phase::Gathering as u8, Ordering::Release);
         drop(state);
@@ -330,6 +348,26 @@ impl TraceLifecycleRequest {
             && std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(&reservation.owner))
     }
 
+    /// Compare original request identity without granting publication authority.
+    #[must_use]
+    pub fn same_operation(&self, other: &Self) -> bool {
+        self.generation == other.generation && Weak::ptr_eq(&self.owner, &other.owner)
+    }
+
+    /// Observe whether this exact generation still owns Exclusive visitation.
+    /// Mutation must still revalidate the original home grant and seat.
+    #[must_use]
+    pub fn is_exclusive(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation == self.generation && owner.phase() == Phase::Exclusive
+    }
+
     /// Whether this exact control still needs an already admitted producer.
     /// Stale, released and terminal requests grant no dispatch permission.
     pub fn needs_accepted_progress(&self) -> bool {
@@ -363,7 +401,7 @@ impl TraceLifecycleOwnerGrant {
         if state.generation != request.generation
             || state.topology != self.topology
             || !matches!(owner.phase(), Phase::Gathering | Phase::Exclusive)
-            || state.disable_all.is_none()
+            || state.process_domain.is_none()
             || self.index >= state.acknowledged.len()
             || state.acknowledged[self.index].acknowledged != request.generation
         {
@@ -397,7 +435,7 @@ impl TraceLifecycleOwnerGrant {
         {
             return None;
         }
-        let spec = state.disable_all?;
+        let spec = state.process_domain.as_ref()?.clone();
         let slot = &mut state.acknowledged[self.index];
         if slot.failed {
             return None;
@@ -406,6 +444,7 @@ impl TraceLifecycleOwnerGrant {
         Some(TraceLifecycleProcessVisit {
             session_id: spec.session_id,
             mask: spec.mask,
+            operation: spec.operation.clone(),
             next: slot.next_process,
             extent,
         })
@@ -437,7 +476,7 @@ impl TraceLifecycleOwnerGrant {
         if owner.phase() != Phase::Exclusive
             || state.generation != request.generation
             || state.topology != self.topology
-            || state.disable_all.is_none()
+            || state.process_domain.is_none()
             || state.acknowledged[self.index].acknowledged != request.generation
         {
             return Ok(None);
@@ -532,11 +571,37 @@ impl TraceLifecycleReservation {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.owner.phase() != Phase::Gathering
             || state.generation != self.generation
-            || state.disable_all.is_some()
+            || state.process_domain.is_some()
         {
             return false;
         }
-        state.disable_all = Some(DisableAllSpec { session_id, mask });
+        state.process_domain = Some(ProcessDomainSpec {
+            session_id,
+            mask,
+            operation: None,
+        });
+        true
+    }
+
+    /// Lend the issuer's immutable process-domain source to the same control.
+    /// The caller retains its strong share until this reservation is revoked.
+    pub fn prepare_process_domain(&self, operation: &Arc<TraceLifecycleProcessOperation>) -> bool {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.owner.phase() != Phase::Gathering
+            || state.generation != self.generation
+            || state.process_domain.is_some()
+        {
+            return false;
+        }
+        state.process_domain = Some(ProcessDomainSpec {
+            session_id: operation.request.session_id,
+            mask: operation.request.flags,
+            operation: Some(Arc::downgrade(operation)),
+        });
         true
     }
 
@@ -591,7 +656,10 @@ impl TraceLifecycleExclusive {
         {
             return None;
         }
-        state.disable_all.map(|spec| (spec.session_id, spec.mask))
+        state
+            .process_domain
+            .as_ref()
+            .map(|spec| (spec.session_id, spec.mask))
     }
 
     /// Qualify the original issuer purpose without exposing its reservation.
@@ -617,7 +685,7 @@ impl TraceLifecycleExclusive {
         if state.acknowledged.iter().any(|slot| slot.failed) {
             return Err(TraceLifecycleVisitFailure::OwnerService);
         }
-        if state.disable_all.is_none()
+        if state.process_domain.is_none()
             || state.acknowledged.iter().any(|slot| {
                 slot.process_extent
                     .is_none_or(|extent| slot.next_process != extent)
