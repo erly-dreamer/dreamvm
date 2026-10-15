@@ -28,16 +28,17 @@
 //! scheduler and a four-worker Tokio runtime.
 //!
 //! The same-pid apply group uses loaded, committed BEAM fixtures from async and
-//! thread and fiber homes. The first-in-process row starts a fresh native process per
-//! operation; VM, module loading and process setup are outside its duration.
+//! thread and fiber homes. The first-in-process row starts a fresh native
+//! process per operation; VM, module loading and process setup are outside its duration.
 //! Warm rows reuse one process after an untimed identity apply. All apply rows
 //! time the complete public ctx.apply and owned-result decoding and checks.
 //! The queued row also includes sending one compound message to self and its
 //! consumption by the applied BEAM receive. The original pid and thread are
 //! checked, and each sample checks that no unread mail remains outside timing.
 //! A bounded Rust control channel carries sample sizes only, never BEAM mail.
-//! Fiber first-receive readiness and scheduler-aware sleep while waiting for a
-//! command are outside timing; each apply resumes on its original scheduler thread.
+//! First-receive readiness and command waiting are outside timing. Fiber
+//! sleeps through its scheduler-aware operation while waiting; each apply
+//! resumes on its original scheduler thread.
 //! Isolated Node eval loads the fixture modules during setup and is not timed
 //! as same-pid work.
 //!
@@ -686,6 +687,10 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
         Home::AsyncTask => node
             .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
                 let pid = ctx.self_pid();
+                if case == ApplyCase::FirstMfa {
+                    assert!(matches!(ctx.recv_timeout::<()>(Duration::ZERO).await,
+                        Err(dreamvm_native::process::RecvTimeout::Timeout)));
+                }
                 if case != ApplyCase::FirstMfa {
                     let identity = ctx
                         .apply(
@@ -704,13 +709,8 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                         .expect("host observes warm process readiness");
                 }
                 loop {
-                    let iterations = if case == ApplyCase::FirstMfa {
-                        1
-                    } else {
-                        let Some(iterations) = requests.recv().await else {
-                            return Ok(());
-                        };
-                        iterations
+                    let Some(iterations) = requests.recv().await else {
+                        return Ok(());
                     };
                     let started = Instant::now();
                     for sequence in 0..iterations {
@@ -748,6 +748,10 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
             .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
                 let pid = ctx.self_pid();
                 let thread = std::thread::current().id();
+                if case == ApplyCase::FirstMfa {
+                    assert!(matches!(ctx.recv_timeout::<()>(Duration::ZERO),
+                        Err(dreamvm_native::process::RecvTimeout::Timeout)));
+                }
                 if case != ApplyCase::FirstMfa {
                     let identity = ctx
                         .apply(
@@ -766,13 +770,8 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                         .expect("host observes warm thread readiness");
                 }
                 loop {
-                    let iterations = if case == ApplyCase::FirstMfa {
-                        1
-                    } else {
-                        let Some(iterations) = requests.blocking_recv() else {
-                            return Ok(());
-                        };
-                        iterations
+                    let Some(iterations) = requests.blocking_recv() else {
+                        return Ok(());
                     };
                     let started = Instant::now();
                     for sequence in 0..iterations {
@@ -833,22 +832,16 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
                             .expect("host observes warm fiber readiness");
                     }
                     loop {
-                        let iterations = if case == ApplyCase::FirstMfa {
-                            1
-                        } else {
-                            loop {
-                                match requests.try_recv() {
-                                    Ok(iterations) => break iterations,
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                        return Ok(());
-                                    }
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        ctx.sleep(Duration::from_millis(1));
-                                    }
-                                }
+                        let iterations = loop {
+                        match requests.try_recv() {
+                            Ok(iterations) => break iterations,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                ctx.sleep(Duration::from_millis(1));
                             }
-                        };
-                        let started = Instant::now();
+                        }
+                    };
+                    let started = Instant::now();
                         for sequence in 0..iterations {
                             if case == ApplyCase::WarmQueuedReceive {
                                 ctx.send(pid.clone(), (tag.clone(), (pid.clone(), sequence)))
@@ -886,7 +879,9 @@ fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess
         commands,
         samples,
     };
-    if case != ApplyCase::FirstMfa {
+    if case == ApplyCase::FirstMfa {
+        process.commands.blocking_send(1).expect("first sample starts after caller accepts readiness");
+    } else {
         assert_eq!(process.sample(), Duration::ZERO);
     }
     process

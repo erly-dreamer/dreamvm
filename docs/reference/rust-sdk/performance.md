@@ -144,8 +144,9 @@ The `native_boundary_same_pid_apply` group measures loaded BEAM calls from
 `AsyncCtx`, `ThreadCtx` and `Fiber`. Each result is returned as an `OwnedTerm`, decoded,
 and checked against the original process pid. The thread row also checks that
 Rust resumes on its original OS thread; Fiber checks its original scheduler
-thread. Fiber acknowledges first-receive readiness and waits for sample
-commands outside timing. `first_in_process_mfa` measures the
+thread. First-operation processes acknowledge readiness through an empty
+receive, then wait for the existing sample command sent after spawn returns.
+Readiness and command waiting remain outside timing. `first_in_process_mfa` measures the
 first apply in a newly spawned native process; it is not a VM-cold measurement.
 `warm_mfa` reuses one native process after an untimed apply. The
 `warm_send_receive` operation sends one compound message to self, consumes it

@@ -464,8 +464,9 @@ times self-send and the real BEAM receive. Host sample commands carry no
 logical mailbox messages. Fixture staging/loading, VM boot, process spawn,
 empty-mailbox checks and final process shutdown stay outside timing.
 
-Fiber readiness and command waiting stay outside timing, and its original
-scheduler thread is checked after every apply. Typed and raw service rows
+First-operation readiness and command waiting stay outside timing; the host
+starts each first sample only after spawn returns. Fiber checks its original
+scheduler thread after every apply. Typed and raw service rows
 include the incoming host call, callback apply and reply. Their caller-owned
 call row admits the required committed OTP modules explicitly and checks the
 actual service pid observed by the target. Each sample probes the service
