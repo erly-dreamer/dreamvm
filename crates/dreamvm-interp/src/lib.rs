@@ -79987,6 +79987,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
+    #[cfg(not(feature = "bif0-dispatch-hints"))]
     fn op_bif0(
         &mut self,
         dest: &ExtFunc,
@@ -80009,6 +80010,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref()
             .and_then(|ctx| ctx.process_bif_table.lookup(module_name, function_name, 0))
+            .and_then(|idx| {
+                self.proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.process_bif_table.selected_index(idx))
+            })
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        trace_dispatch(
+            "Bif0",
+            module_name,
+            function_name,
+            0,
+            DispatchOutcome::ProcessBif,
+        );
+        self.dispatch_direct_process_bif_x_prefix(
+            selected,
+            ResidentStatelessBifSite::Bif,
+            *dst,
+            Label::NO_FAIL,
+            false,
+            self.cur_module.owner().dispatch_borrow(),
+            0,
+        )
+    }
+
+    #[cfg(feature = "bif0-dispatch-hints")]
+    fn op_bif0(
+        &mut self,
+        dest: &ExtFunc,
+        dst: &Register,
+        module: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
+        let module_name = module.atom(dest.module).atom().as_str();
+        let function_name = module.atom(dest.function).atom().as_str();
+        let process_hint = dest.process_bif_index();
+        let static_bif = dest.bif_ref().or_else(|| {
+            if process_hint.is_some() {
+                None
+            } else {
+                self.bif_table.lookup(module_name, function_name, 0)
+            }
+        });
+        if let Some(bif) = static_bif {
+            return self.dispatch_resident_stateless_opcode(
+                bif,
+                &[],
+                *dst,
+                Label::NO_FAIL,
+                false,
+                0,
+            );
+        }
+        let selected = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| process_hint.map(|index| index as usize)
+                .or_else(|| ctx.process_bif_table.lookup(module_name, function_name, 0)))
             .and_then(|idx| {
                 self.proc_ctx
                     .as_deref()

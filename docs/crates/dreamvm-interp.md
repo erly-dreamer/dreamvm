@@ -1022,6 +1022,14 @@ state transitions. Source is grouped by behavior:
   context, such as code loading, module metadata, statistics, and native
   introspection.
 
+The private default-off `bif0-dispatch-hints` comparison consumes the original
+lowered static/process table slot for zero-argument BIF instructions. Unhinted
+operands retain ordinary name lookup, and process slots still qualify through
+`selected_index` before the original direct process-BIF dispatch. It retains
+no new cache or process state. Extra hint-selection branches require matched
+normal-library measurements, including unhinted and provider-composition
+controls; this is not a selected policy.
+
 The standalone `bs_get_binary2`, `bs_get_integer2`, `bs_get_float2`, and
 `bs_skip_bits2` instructions share one match-side field-size classifier with
 the admitted native `bs_get_binary2` helper. In accordance with OTP 29's
