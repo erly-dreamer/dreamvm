@@ -2205,16 +2205,15 @@ impl LiveSet {
     /// ordinary VM operation, before the owning identity domain's final
     /// handle is dropped, cannot hit this.
     pub fn snapshot(&self) -> Vec<Pid> {
-        let guards: Vec<_> = self
+        let guards = self
             .publication
             .shards
-            .iter()
+            .each_ref()
             .map(|shard| {
                 shard
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect();
+            });
         let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.entries.len()).sum());
         for shard in guards {
             pids.extend(shard.entries.iter().filter_map(|(key, entry)| {
