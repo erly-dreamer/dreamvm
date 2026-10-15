@@ -754,28 +754,6 @@ impl NativeResourceDomain {
     }
 
     pub(crate) fn cancel_allocation_monitors(&self, allocation: NativeResourceAllocationKey) {
-        #[cfg(test)]
-        if option_env!("DREAM_MONITOR_COHORT").is_some() {
-            return self.cancel_allocation_monitors_cohort(allocation);
-        }
-        let mut state = self
-            .finalizers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let monitors = state.by_allocation.remove(&allocation).unwrap_or_default();
-        for monitor in monitors {
-            let Some(entry) = state.monitors.remove(&monitor) else {
-                continue;
-            };
-            remove_monitor_from_target_locked(&mut state, entry.target_key, monitor);
-            release_reservation_locked(&mut state);
-        }
-        self.monitors_active
-            .store(!state.monitors.is_empty(), Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn cancel_allocation_monitors_cohort(&self, allocation: NativeResourceAllocationKey) {
         let mut state = self
             .finalizers
             .lock()
@@ -811,57 +789,6 @@ impl NativeResourceDomain {
     /// removed, matching ERTS's destructor-vs-exit race.
     #[doc(hidden)]
     pub fn process_exited(&self, pid: &dreamvm_term::Pid) {
-        #[cfg(test)]
-        if option_env!("DREAM_MONITOR_COHORT").is_some() {
-            return self.process_exited_cohort(pid);
-        }
-        if !self.monitors_active.load(Ordering::Acquire) {
-            return;
-        }
-        let mut state = self
-            .finalizers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(target_key) = state
-            .pid_domain
-            .as_ref()
-            .and_then(|domain| LocalNativeResourcePid::from_pid(pid, domain))
-        else {
-            return;
-        };
-        let monitors = state.by_target.remove(&target_key).unwrap_or_default();
-        let mut queued = false;
-        for monitor in monitors {
-            let Some(entry) = state.monitors.remove(&monitor) else {
-                continue;
-            };
-            remove_monitor_from_allocation_locked(&mut state, entry.allocation_key, monitor);
-            if state.lifecycle == NativeResourceDomainLifecycle::Running
-                && let Some(allocation) = entry.allocation.upgrade()
-            {
-                state
-                    .queue
-                    .push_back(NativeResourceAuxJob::Down(NativeResourceDownJob::new(
-                        allocation,
-                        entry.target,
-                        entry.pid_domain,
-                        monitor,
-                    )));
-                queued = true;
-            } else {
-                release_reservation_locked(&mut state);
-            }
-        }
-        if queued {
-            self.finalizers_pending.store(true, Ordering::Release);
-            notify_one(&mut state);
-        }
-        self.monitors_active
-            .store(!state.monitors.is_empty(), Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn process_exited_cohort(&self, pid: &dreamvm_term::Pid) {
         if !self.monitors_active.load(Ordering::Acquire) {
             return;
         }
@@ -974,6 +901,8 @@ struct NativeResourceFinalizerState {
     pid_domain: Option<dreamvm_bif_traits::LocalPidDomain>,
     process_liveness: Option<Weak<dyn NativeResourceProcessLiveness>>,
     monitors: HashMap<NativeResourceMonitor, NativeResourceMonitorEntry>,
+    // Both indexes append checked monotone serials under this mutex.
+    // Removing tokens preserves their order for allocation-free cohort searches.
     by_target: HashMap<LocalNativeResourcePid, Vec<NativeResourceMonitor>>,
     by_allocation: HashMap<NativeResourceAllocationKey, Vec<NativeResourceMonitor>>,
     notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
@@ -1115,7 +1044,6 @@ fn remove_monitor_from_allocation_locked(
 // mutex. Retain/remove preserve that order, including rollback and demonitor
 // gaps. Filter each opposite bucket only on its first still-present cohort
 // member; later members skip a bucket already reduced to unrelated survivors.
-#[cfg(test)]
 fn remove_monitor_cohort_from_index<K: Eq + std::hash::Hash>(
     index: &mut HashMap<K, Vec<NativeResourceMonitor>>,
     key: K,

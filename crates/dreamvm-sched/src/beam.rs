@@ -9267,9 +9267,14 @@ mod tests {
                 .expect("active scheduler identity domain"),
         )
         .unwrap();
-        let _monitor = resource
-            .monitor_process(&target)
-            .expect("the sibling process is live");
+        let monitors: Vec<_> = (0..18)
+            .map(|_| {
+                resource
+                    .monitor_process(&target)
+                    .expect("the sibling process is live")
+            })
+            .collect();
+        assert!(resource.demonitor_process(monitors[5], None));
 
         sibling.claim_test_resident_home();
         sibling.terminate_process(&target, dreamvm_process::ExitReason::Normal);
@@ -9301,8 +9306,8 @@ mod tests {
         );
         assert!(domain.has_pending_finalizers());
         let _ = primary.run_one();
-        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(&*targets.lock().unwrap(), &[target]);
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 17);
+        assert_eq!(&*targets.lock().unwrap(), &vec![target; 17]);
     }
 
     #[test]

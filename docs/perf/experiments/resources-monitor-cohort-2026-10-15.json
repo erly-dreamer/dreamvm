@@ -396,5 +396,152 @@
       "total": 65536,
       "cpus": "2,3,4,5"
     }
-  ]
+  ],
+  "production_rows": [
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 4,
+      "total": 262140,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 17,
+      "owners": 4,
+      "total": 262140,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "demonitor",
+      "shape": "crossed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "crossed",
+      "cohort": 256,
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "production_selection": "Normal production, no test-only selector or alternate bulk method. Compare original frozen baseline against selected release executable for 18 longer controls."
 }
