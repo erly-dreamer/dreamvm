@@ -13761,7 +13761,7 @@ impl Scheduler {
                 );
                 continue;
             }
-            let owner = delivery.owner.clone();
+            let owner = &delivery.owner;
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by
             // `close_owned_sockets_for_owner` on the owner's exit path; the
@@ -13775,7 +13775,7 @@ impl Scheduler {
             //
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
-            if !self.kernel.resident_is_alive(&owner) {
+            if !self.kernel.resident_is_alive(owner) {
                 if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
                     && let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -13796,7 +13796,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketPassiveBuilder::try_from_delivery(
@@ -13811,7 +13811,7 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_passive_delivery(&owner, builder)
+                    .install_selected_socket_passive_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if let socket_delivery::SocketMessage::ClosedNotice(receipt) =
@@ -13823,9 +13823,9 @@ impl Scheduler {
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -13854,7 +13854,7 @@ impl Scheduler {
             if matches!(&delivery.message, socket_delivery::SocketMessage::Data(_)) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketDataBuilder::try_from_delivery(
@@ -13869,12 +13869,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_data_delivery(&owner, builder)
+                    .install_selected_socket_data_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -13896,7 +13896,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketDatagramBuilder::try_from_delivery(
@@ -13911,12 +13911,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_datagram_delivery(&owner, builder)
+                    .install_selected_socket_datagram_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -13938,7 +13938,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketSctpBuilder::try_from_delivery(
@@ -13953,12 +13953,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_sctp_delivery(&owner, builder)
+                    .install_selected_socket_sctp_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -13980,7 +13980,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketPortDataBuilder::try_from_delivery(
@@ -13995,12 +13995,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_port_data_delivery(&owner, builder)
+                    .install_selected_socket_port_data_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -14022,7 +14022,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketFramedBuilder::try_from_delivery(
@@ -14037,12 +14037,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_framed_delivery(&owner, builder)
+                    .install_selected_socket_framed_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -14064,7 +14064,7 @@ impl Scheduler {
             ) {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 let builder =
                     match socket_delivery::SelectedDeferredSocketListBuilder::try_from_delivery(
@@ -14079,12 +14079,12 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .install_selected_socket_list_delivery(&owner, builder)
+                    .install_selected_socket_list_delivery(owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && self.kernel.resident_is_alive(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
-                                &owner,
+                                owner,
                                 0,
                                 dreamvm_timer::now_ms(),
                             );
@@ -14113,10 +14113,10 @@ impl Scheduler {
             {
                 let should_wake = self
                     .kernel
-                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .with_resident(owner, dreamvm_process::Process::wake_eligible)
                     .unwrap_or(false);
                 match self.kernel.install_selected_http_delivery(
-                    &owner,
+                    owner,
                     parsed.clone(),
                     delivery.socket.clone(),
                     delivery.kind,
@@ -14128,9 +14128,9 @@ impl Scheduler {
                             // taskless, and RustHost owners. The
                             // arrival-positioned placeholder is already
                             // visible before this wake becomes observable.
-                            if self.kernel.resident_is_alive(&owner) {
+                            if self.kernel.resident_is_alive(owner) {
                                 let _ = self.kernel.nominate_pending_resident_service(
-                                    &owner,
+                                    owner,
                                     0,
                                     dreamvm_timer::now_ms(),
                                 );
@@ -14175,11 +14175,11 @@ impl Scheduler {
                     .transpose()
                     .expect("active http_bin passive plan is allocation-complete");
                 self.kernel
-                    .publish_selected_message_build_plan(&owner, data, passive.is_none())
+                    .publish_selected_message_build_plan(owner, data, passive.is_none())
                     .expect("active http_bin data publishes under its destination owner");
                 if let Some(passive) = passive {
                     self.kernel
-                        .publish_selected_message_build_plan(&owner, passive, true)
+                        .publish_selected_message_build_plan(owner, passive, true)
                         .expect(
                             "active http_bin passive notice follows its destination-owned data",
                         );
@@ -14201,7 +14201,7 @@ impl Scheduler {
                 .expect("selected socket terminal plan is allocation-complete")
                 .expect("closed and error are selected socket terminal variants");
                 self.kernel
-                    .publish_selected_message_build_plan(&owner, plan, true)
+                    .publish_selected_message_build_plan(owner, plan, true)
                     .expect("selected socket terminal publishes under its destination owner");
                 continue;
             }
