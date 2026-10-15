@@ -27,7 +27,7 @@ pub enum ProcessApplyArguments {
         /// Expected proper-list length, checked by the original heap installer.
         arity: usize,
         /// Inert custody of the exact owned roles and semantic recipe.
-        recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        recipe: Box<dreamvm_nif::SelectedEncodeRecipeTransfer>,
     },
 }
 

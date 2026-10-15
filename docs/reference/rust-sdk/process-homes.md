@@ -29,8 +29,7 @@ processes. They use BEAM-compatible process semantics even in a Rust-only
 exclusive `AsyncCtx` to your external future. The body may borrow local values
 and remain on a current-thread executor with non-Send state. A multithreaded
 executor may move a Send body between threads; this does not grant Thread or
-Fiber affinity. Repeated MFA, fun,
-typed service call and mailbox operations share its pid and dictionary. Async
+Fiber affinity. Repeated MFA, fun, typed service call and mailbox operations share its pid and dictionary. Async
 call inputs are sealed on that executor before their owned recipe enters the
 original process heap. Encoding and source retirement happen outside heap loans.
 
@@ -39,8 +38,9 @@ the original process before exposing its result. `Spawn` preserves admission
 errors. `Panicked(message)` contains Rust panic and selects the original
 `rust_panic` terminal. Process exit and VM stop return `Closed` and destroy the
 pending borrowed body on its external executor. Dropping a pending future
-requests the original process's kill; an already selected exit keeps its cause. Caught apply exceptions and typed call errors remain values
-inside the body; uncaught apply exceptions close the scope.
+requests the original process's kill; an already selected exit keeps its cause.
+Caught apply exceptions and typed call errors remain values inside the body;
+uncaught apply exceptions close the scope.
 
 Only sending addresses may be cloned. A handle imported through
 `try_assume_pid_scope` grants no execution context. See

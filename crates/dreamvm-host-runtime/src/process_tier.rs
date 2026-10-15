@@ -283,6 +283,16 @@ struct BorrowedCallSources<D, R> {
     destination: Option<D>,
     request: Option<R>,
 }
+impl<D, R> BorrowedCallSources<D, R> {
+    fn into_parts(mut self) -> (D, R) {
+        (
+            self.destination
+                .take()
+                .expect("one original call destination"),
+            self.request.take().expect("one original call request"),
+        )
+    }
+}
 impl<D, R> Drop for BorrowedCallSources<D, R> {
     fn drop(&mut self) {
         retire_native_home_value(self.destination.take());
@@ -2204,6 +2214,7 @@ impl AsyncCtx {
         .await
     }
 
+    #[cfg(feature = "beam")]
     async fn apply_arguments(
         &mut self,
         target: dreamvm_messaging::ProcessApplyTarget,
@@ -2253,7 +2264,7 @@ impl AsyncCtx {
         R: dreamvm_messaging::Request,
         D: Encode,
     {
-        let mut sources = BorrowedCallSources {
+        let sources = BorrowedCallSources {
             destination: Some(destination),
             request: Some(request),
         };
@@ -2267,11 +2278,7 @@ impl AsyncCtx {
                     dreamvm_messaging::ProcessApplyError::Closed,
                 ));
             }
-            let destination = sources
-                .destination
-                .take()
-                .expect("one original call destination");
-            let request = sources.request.take().expect("one original call request");
+            let (destination, request) = sources.into_parts();
             #[cfg(not(feature = "beam"))]
             {
                 let _ = timeout;
@@ -2389,9 +2396,11 @@ impl AsyncCtx {
         }
         Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
             arity: 3,
-            recipe: recipe
-                .expect("successful caller encoding retains one recipe")
-                .into_transfer(),
+            recipe: Box::new(
+                recipe
+                    .expect("successful caller encoding retains one recipe")
+                    .into_transfer(),
+            ),
         })
     }
 

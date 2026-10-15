@@ -8614,7 +8614,7 @@ impl Scheduler {
                         }
                     };
                     self.kernel
-                        .prepare_process_prepared_apply_interp(pid, arity, recipe, bridge)
+                        .prepare_process_prepared_apply_interp(pid, arity, *recipe, bridge)
                 }
             }?;
             interp.ip = entry;
