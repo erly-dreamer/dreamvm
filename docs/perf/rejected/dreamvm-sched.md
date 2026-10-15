@@ -42,10 +42,11 @@ long-running application sample. Exact results and slot digests agree.
 Build each peer with
 `cargo test -p dreamvm-sched --release --lib --no-run --message-format=json`;
 only the private peer has `DREAM_HEAP_MONITOR_ONLY_GC=1` at compile time.
-Run the frozen executable with `--ignored --exact
+Recover the private workload from the frozen source bindings before rebuilding;
+it was deleted with the rejected peers. Run the frozen executable with `--ignored --exact
 run_loop::module_load::heap_monitor_perf::fixed_work --nocapture`, setting
 `DREAM_HEAP_MONITOR_WORK`, `DREAM_HEAP_MONITOR_TOTAL` and
-`DREAM_HEAP_MONITOR_CPUS` from the table. The maintained
+`DREAM_HEAP_MONITOR_CPUS` from the table. The common
 `scripts/perf-fixed-compare.py --task-cpu wait4-total` runner supplies the
 pinned A/A and A/B comparisons. Feature-enabled coverage separately proves
 noncollecting target slots and actual collecting controls; timed binaries
@@ -69,3 +70,120 @@ if gc_did_run {
 **Reopen when:** A changed compiler/layout or a different representative
 consumer establishes a real CPU/cycle benefit for this separate guard. A
 branch-sharing shape is a distinct candidate and requires its own comparison.
+
+The [twenty-four-row packet](../runs/sched-heap-monitor-2026-10-15.json)
+binds exact source trees, compiler environments, executable identities and raw
+results for this experiment. The first peer uses these executable SHA-256 values:
+
+| Peer | Executable SHA-256 |
+| --- | --- |
+| baseline | `3ebbfc9108bf45e9a67fa9e16adc99d8e776b30f94bac5c3b5b7f1f277801251` |
+| candidate | `6dbc242636f6de25c3c1a0ce4f8290f6741e6270cee50cf797a6163217b494a7` |
+
+## Monitor capture in the existing collection-completion branch
+
+**Idea:** Skip the same monitor-only heap observation by moving it into the
+already existing `did_gc_cell.get()` completion branch. Capture remains before
+`complete_running_selected_system_gc` and its error retry nomination. The cell's
+sole true write immediately precedes the successful collection return, which
+also supplies `gc_did_run`; false/refused collections retain unused zeros.
+No new runtime readiness state or independent guard is introduced.
+
+**Verdict:** inconclusive. Neither eight short rows nor eight longer rows
+establish a CPU/cycle benefit for the targeted compute and short-yielding work.
+Long yield executes fewer instructions but costs +0.849%/+0.613% CPU and
++0.394%/+0.656% cycles for one/four owners. Four-owner A/A CPU +1.323%
+prevents calling that an established regression; it also prevents a parity
+claim. Long four-owner explicit self-GC improves CPU1.682%/cycles1.864%, but
+that control does not establish a target or application gain. Keep the simpler
+original capture rather than conditional unused-value handling and additional
+coupling to the completion predicate. Delete the private peer and workload.
+This decision covers the two measured implementations, not every possible way
+to remove the underlying genuinely unused observation.
+
+**Evidence:** Measured 2026-10-15 against the same original scheduler as the
+separate guard: unconditional monitor capture after heap enforcement and before
+self-GC completion, following the empty-autoload and rooted-service/PID fixes.
+Intel Core Ultra9 285HX/Linux, pinned CPU2 or CPUs2–5, matching ordinary
+default-release libtest builds and System allocator. Each row has seven
+alternating A/A pairs followed by seven alternating A/B pairs; CPU is wait4
+child user+system time and hardware events are userspace instructions/cycles.
+Use real one/four SchedulerSet owners, committed fixtures and exact result/slot
+digests through run_entry; include setup, module loading, spawn, validation and
+final-worker teardown. No builds or other timing campaigns run concurrently.
+The short control inputs are unchanged from the first comparison. Longer inputs
+reuse exactly those frozen binaries after a separately committed input revision
+and fresh paired smoke checks. Every phase stays within the ten-second budget.
+
+| Input | Work | Total | Owners | Instructions % | Cycles % | CPU % | A/A CPU % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| merged | tail | 1048576 | 1 | -0.000 | +1.005 | +1.016 | +0.258 |
+| merged | tail | 1048576 | 4 | +0.000 | +0.120 | -0.130 | -0.181 |
+| merged | yield | 4096 | 1 | -0.364 | +0.379 | +0.402 | -0.529 |
+| merged | yield | 4096 | 4 | -0.325 | -0.062 | -0.292 | -1.617 |
+| merged | allocate | 8 | 1 | -0.004 | +0.326 | -0.123 | -0.264 |
+| merged | allocate | 8 | 4 | +0.006 | -1.862 | +1.231 | +4.883 |
+| merged | self-gc | 1024 | 1 | -0.183 | -0.158 | -0.319 | -0.142 |
+| merged | self-gc | 1024 | 4 | -0.154 | -1.112 | -0.218 | -0.229 |
+| merged-long | tail | 4194304 | 1 | -0.001 | +0.542 | +0.772 | +0.785 |
+| merged-long | tail | 4194304 | 4 | -0.001 | +0.499 | +0.505 | +0.114 |
+| merged-long | yield | 32768 | 1 | -0.458 | +0.394 | +0.849 | +0.256 |
+| merged-long | yield | 32768 | 4 | -0.387 | +0.656 | +0.613 | +1.323 |
+| merged-long | allocate | 32 | 1 | -0.001 | +0.253 | +0.566 | -0.010 |
+| merged-long | allocate | 32 | 4 | +0.063 | +3.013 | +2.980 | -2.307 |
+| merged-long | self-gc | 8192 | 1 | -0.247 | +0.172 | +0.172 | -0.243 |
+| merged-long | self-gc | 8192 | 4 | -0.236 | -1.864 | -1.682 | -0.289 |
+
+Build with `cargo test -p dreamvm-sched --release --lib --no-run
+--message-format=json`, with only `DREAM_HEAP_MONITOR_MERGED=1` selecting the
+private peer. Recover its private workload from the packet's source bindings;
+production and workload are restored/deleted after rejection. Run the frozen
+executable with `--ignored --exact
+run_loop::module_load::heap_monitor_perf::fixed_work --nocapture`, setting
+`DREAM_HEAP_MONITOR_WORK`, `DREAM_HEAP_MONITOR_TOTAL` and
+`DREAM_HEAP_MONITOR_CPUS` from the table, through
+`scripts/perf-fixed-compare.py --task-cpu wait4-total`. Feature-enabled census
+proves real collecting/noncollecting cases separately; timed peers use default
+features. The private selector does not select integration-library code, so no
+monitor-event integration coverage is attributed to this rejected peer.
+
+**Source:** The private measured body, before deleting its selector/duplicate
+original path, is equivalent to:
+
+```rust
+if did_gc_cell.get() {
+    let observation = heap_scope.observation();
+    gc_heap_young = observation.young_len;
+    gc_heap_old = observation.old_len;
+    if active_kernel
+        .complete_running_selected_system_gc(task, &mut heap_scope)
+        .is_err()
+    {
+        selected_system_task_retry.replace(Some(erl_pid.clone()));
+    }
+} else {
+    gc_heap_young = 0;
+    gc_heap_old = 0;
+}
+```
+
+This replaces the original unconditionally captured fields plus the existing
+completion guard. It stays at the original capture point at the end of the
+proc borrow's scope; NLL ends the last proc use before completing self-GC.
+Pre-GC, max-heap, collection/refusal, monitor and tracing observations are
+otherwise unchanged.
+
+The [raw packet index](../runs/sched-heap-monitor-2026-10-15.json) records all
+source/binary identities and raw medians/ranges. Executable SHA-256 values:
+
+| Peer | Executable SHA-256 |
+| --- | --- |
+| baseline | `3ebbfc9108bf45e9a67fa9e16adc99d8e776b30f94bac5c3b5b7f1f277801251` |
+| candidate2 | `a8740e0f87e7fd2852e5e44940dbe90e5016ae2378f6ba039d0c1bc375c2c5e6` |
+
+Compressed raw packet SHA-256: `7c5e024cc3813535c8097bf42b703d0b431772dd081c73d35edf5880fcb3007c`.
+
+**Reopen when:** A changed compiler/layout, another concrete capture shape or
+a newly representative application consumer demonstrates a CPU/cycle benefit
+against the current code while preserving the populated/collecting controls.
+Instruction savings or the source observation count alone are insufficient.
