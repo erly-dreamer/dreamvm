@@ -852,178 +852,46 @@ which is a layout question rather than an all-or-nothing one.
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`** — ADDRESS. The recorded run reports incorrect `fprof` callgraph counts.
-The original event counts and the remaining current difference are described below.
+- **`test expands callers`**: ADDRESS. The original Mix case needs current qualification.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
+`fprof` reconstructs its callgraph from ordered `call` and `return_to`
+messages. Locally traced BEAM functions and synchronous native BIFs report
+their original caller, whether or not that caller is itself traced.
+For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
+count 5 and return-to count 10 on both runtimes. Whole eval trace totals
+still differ, with no isolated cause. Per-MFA agreement does not establish
+complete callgraph parity or requalify this profiling case.
 
-Historical probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
+- **`test profiles evaluated expression`**: ADDRESS. The original Mix case needs current qualification.
 
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
+`fprof` reconstructs its callgraph from ordered `call` and `return_to`
+messages. Locally traced BEAM functions and synchronous native BIFs report
+their original caller, whether or not that caller is itself traced.
+For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
+count 5 and return-to count 10 on both runtimes. Whole eval trace totals
+still differ, with no isolated cause. Per-MFA agreement does not establish
+complete callgraph parity or requalify this profiling case.
 
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
+- **`test profiles the script`**: ADDRESS. The original Mix case needs current qualification.
 
-These counts describe the recorded corpus run, not the current selected
-trace authority. Its focused differential now pins exact ordered BEAM,
-stateless BIF, and process BIF returns to both traced and untraced callers.
-OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
-`trace_instrs.tab` reports the original caller continuation without testing
-that caller for a breakpoint. The current native completion also retains
-that continuation, so missing caller marks are not a valid diagnosis.
+`fprof` reconstructs its callgraph from ordered `call` and `return_to`
+messages. Locally traced BEAM functions and synchronous native BIFs report
+their original caller, whether or not that caller is itself traced.
+For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
+count 5 and return-to count 10 on both runtimes. Whole eval trace totals
+still differ, with no isolated cause. Per-MFA agreement does not establish
+complete callgraph parity or requalify this profiling case.
 
-Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
-expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
-count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates that duplicate continuation. After the correction, the original
-expression has `MapSet.new/1` call count 5 and return-to count 10 on both
-runtimes. Whole eval stream totals still differ; this does not establish full
-callgraph parity or requalify the original profiling case.
+- **`test sort options`**: ADDRESS. The original Mix case needs current qualification.
 
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test profiles evaluated expression`** — ADDRESS. The recorded run reports incorrect `fprof` callgraph counts.
-The original event counts and the remaining current difference are described below.
+`fprof` reconstructs its callgraph from ordered `call` and `return_to`
+messages. Locally traced BEAM functions and synchronous native BIFs report
+their original caller, whether or not that caller is itself traced.
+For `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call
+count 5 and return-to count 10 on both runtimes. Whole eval trace totals
+still differ, with no isolated cause. Per-MFA agreement does not establish
+complete callgraph parity or requalify this profiling case.
 
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Historical probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-These counts describe the recorded corpus run, not the current selected
-trace authority. Its focused differential now pins exact ordered BEAM,
-stateless BIF, and process BIF returns to both traced and untraced callers.
-OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
-`trace_instrs.tab` reports the original caller continuation without testing
-that caller for a breakpoint. The current native completion also retains
-that continuation, so missing caller marks are not a valid diagnosis.
-
-Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
-expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
-count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates that duplicate continuation. After the correction, the original
-expression has `MapSet.new/1` call count 5 and return-to count 10 on both
-runtimes. Whole eval stream totals still differ; this does not establish full
-callgraph parity or requalify the original profiling case.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test profiles the script`** — ADDRESS. The recorded run reports incorrect `fprof` callgraph counts.
-The original event counts and the remaining current difference are described below.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Historical probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-These counts describe the recorded corpus run, not the current selected
-trace authority. Its focused differential now pins exact ordered BEAM,
-stateless BIF, and process BIF returns to both traced and untraced callers.
-OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
-`trace_instrs.tab` reports the original caller continuation without testing
-that caller for a breakpoint. The current native completion also retains
-that continuation, so missing caller marks are not a valid diagnosis.
-
-Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
-expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
-count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates that duplicate continuation. After the correction, the original
-expression has `MapSet.new/1` call count 5 and return-to count 10 on both
-runtimes. Whole eval stream totals still differ; this does not establish full
-callgraph parity or requalify the original profiling case.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test sort options`** — ADDRESS. The recorded run reports incorrect `fprof` callgraph counts.
-The original event counts and the remaining current difference are described below.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Historical probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-These counts describe the recorded corpus run, not the current selected
-trace authority. Its focused differential now pins exact ordered BEAM,
-stateless BIF, and process BIF returns to both traced and untraced callers.
-OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
-`trace_instrs.tab` reports the original caller continuation without testing
-that caller for a breakpoint. The current native completion also retains
-that continuation, so missing caller marks are not a valid diagnosis.
-
-Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
-expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
-count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
-isolates that duplicate continuation. After the correction, the original
-expression has `MapSet.new/1` call count 5 and return-to count 10 on both
-runtimes. Whole eval stream totals still differ; this does not establish full
-callgraph parity or requalify the original profiling case.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
 - **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
 to a file is always empty.
 
