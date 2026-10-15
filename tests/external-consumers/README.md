@@ -20,8 +20,10 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
 - `test-facade-consumer` proves test helpers expose their public return types
   through the `dreamvm-test` facade alone.
 - `linked-rustler` loads a committed wrapper through the public VM builder
-  and runs normal/dirty callbacks, exceptions, and resource identity checks
-  from a Rustler-only application crate.
+  and runs normal/dirty callbacks, exceptions, resource identity, independent
+  resource monitors and final-owner cancellation from a Rustler-only
+  application crate. Old local calls and resource callbacks retain their
+  exact activation across wrapper replacement.
 - `rustler-feature-default` proves the Rustler shim's default feature chain
   resolves for an external consumer.
 - `rustler-feature-requester` proves the supported explicit Rustler features

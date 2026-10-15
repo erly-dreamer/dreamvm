@@ -7,8 +7,16 @@ Rustler/DREAM certification. Linked application callbacks execute through curren
 normal/dirty owners. An external Rustler-only consumer uses the public VM
 builder to load a real wrapper and checks return, exceptions, dirty CPU/I/O
 resource identity, repeated-load rejection, and VM isolation against the same
-source on stock Rustler 0.37.4 and pinned OTP. The
-[public native-function reference](../reference/rust-sdk/native-functions.md)
+source on stock Rustler 0.37.4 and pinned OTP.
+
+The same linked consumer also exercises independent same-target resource
+monitors, exact-token demonitor, callbacks and dirty inspection under retained
+old code, final-owner monitor cancellation and separate live VMs. Its unchanged
+Rustler source and committed BEAM control agree on stock Rustler 0.37.4 and
+pinned OTP. These cases protect that existing resource contract; they do not
+certify general callback reentry or every ledger row.
+
+The [public native-function reference](../reference/rust-sdk/native-functions.md)
 describes that available surface. Exact intended APIs, caveats, and
 declines remain in the [shim ledger](rustler-shim-ledger.md). This plan restores
 and protects that compatibility contract while

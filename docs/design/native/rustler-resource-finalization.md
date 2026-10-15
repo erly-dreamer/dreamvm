@@ -164,6 +164,10 @@ callback allocation admission. Monitor coverage must include live/dead and
 foreign targets, independent same-target tokens, exact callback pid/token,
 repeated and cross-resource/VM demonitor, resource destruction, purge,
 shutdown, sibling-scheduler exit, and demonitor/exit/final-release races. A
-stock-Rustler versus DREAM-shim example is the behavioural oracle for the
-custom-destructor contract; the monitor lifecycle is additionally bounded by
-focused DREAM tests until it joins that same-source corpus.
+stock-Rustler versus DREAM-shim example protects the custom-destructor
+contract. The linked application consumer adds same-source resource monitor
+multiplicity, exact-token demonitor, retained-generation callbacks and
+final-owner cancellation. Its real BEAM control checks callback ordering and
+once-only messages against stock Rustler and pinned OTP. Broader resource
+race, shutdown and callback-admission laws remain in the focused DREAM tests;
+these selected oracle cases do not certify every combination.
