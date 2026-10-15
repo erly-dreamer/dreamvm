@@ -12467,18 +12467,13 @@ pub struct Inbox {
     /// it inserted. Scanners check the scalar bound; the mixed mutation law
     /// reconciles the complete prefix and signal count without hot-path scans.
     signal_floor: usize,
-    /// Monotone count of entries removed via [`Inbox::remove_entry`].
+    /// Nonrepeating receive-coordinate generation advanced by removals.
     ///
-    /// A native selective-receive (`NativeOutcome::AwaitMailbox`) holds a
-    /// physical-index WATERMARK on its await state (outside this inbox, so the
-    /// `remove_entry` save-pointer shift-adjust never reaches it). A removal
-    /// below that watermark would shift the entry it addresses, so the await
-    /// snapshots this counter and forces a conservative full re-scan whenever it
-    /// moved. Bumped in `remove_entry` -- the sole removal path a live await sees
-    /// (its own `take_matching` removal and the exit-interrupt poll-once both
-    /// route through it; a process's own bytecode `receive` cannot run while it
-    /// is parked on an await, so the direct message-consume paths never race a
-    /// live watermark).
+    /// Independent mailbox-await cursors and bounded native detaches retain
+    /// physical indices outside the inbox's save-pointer adjustment. A
+    /// committed removal conservatively invalidates those coordinates,
+    /// including non-converting signals settled through `discard_signal_slot`.
+    /// Reversible signal withdrawals leave this unchanged until settlement.
     removals: u64,
 }
 
@@ -15331,9 +15326,9 @@ impl Inbox {
         self.entries.len() + self.priority_messages.len()
     }
 
-    /// Monotone count of entries removed via `Inbox::remove_entry` since this
-    /// inbox was created. A mailbox-await snapshots this so a removal below its
-    /// watermark forces a conservative full re-scan.
+    /// Monotone removal generation since this inbox was created. An independent
+    /// mailbox-await snapshots this so a removal below its watermark forces a
+    /// conservative full re-scan.
     pub fn removals(&self) -> u64 {
         self.removals
     }
@@ -16251,7 +16246,12 @@ impl Inbox {
     /// maintains. A signal at or after the pointer leaves it untouched. `index`
     /// is the original removal index and the save pointer is still its pre-take
     /// value (the take did not adjust it), so this reproduces `remove_entry`'s
-    /// condition exactly.
+    /// condition exactly. Settlement also invalidates independent receive
+    /// coordinates, just like an ordinary entry removal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the canonical receive generation is exhausted.
     pub fn discard_signal_slot(&mut self, index: usize) {
         self.bump_receive_generation()
             .expect("resident inbox receive generation exhausted");
