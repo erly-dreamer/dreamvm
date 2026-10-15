@@ -3224,6 +3224,8 @@ mod tests {
             "../../dreamvm-test-fixtures/fixtures/subsys_binparse.beam"
         ))
         .expect("retained parser fixture");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+            .expect("parser list construction and fold dependency");
         let result = vm
             .run_scheduled_etf(
                 "subsys_binparse",
@@ -3234,12 +3236,13 @@ mod tests {
         // Pinned OTP returns this exact checksum and separator accounting.
         assert_eq!(
             run_value_etf(result),
-            TestEtfTerm::Tuple(
-                [1024, 2139128064, 4, 5, 1020]
-                    .into_iter()
-                    .map(TestEtfTerm::Integer)
-                    .collect(),
-            ),
+            TestEtfTerm::Tuple(vec![
+                TestEtfTerm::Integer(1024),
+                TestEtfTerm::Integer(2139128064),
+                TestEtfTerm::SmallInteger(4),
+                TestEtfTerm::SmallInteger(5),
+                TestEtfTerm::Integer(1020),
+            ]),
         );
     }
 
