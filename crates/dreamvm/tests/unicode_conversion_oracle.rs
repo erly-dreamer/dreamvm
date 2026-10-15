@@ -580,3 +580,52 @@ fn bad_encoding_two_argument_calls_keep_public_error_frame() {
         );
     }
 }
+
+#[test]
+fn list_publication_preserves_each_bounded_batch_boundary() {
+    let vm = build_vm();
+    for len in [0, 1, 63, 64, 65, 129, 8_193] {
+        let bytes = vec![b'a'; len];
+        assert_conv(
+            &vm,
+            "bounded_list_publication",
+            "ctl2",
+            &[bin(&bytes), atom("utf8")],
+            elist(vec![E::Int(97); len]),
+        );
+    }
+}
+
+#[test]
+fn utf8_window_boundary_keeps_multibyte_and_error_cursors_exact() {
+    let vm = build_vm();
+    let prefix = vec![b'a'; 4_095];
+    for suffix in [&[226, 130, 172, b'z'][..], &[226, 40][..], &[226, 130][..]] {
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(suffix);
+        let expected_binary = match suffix {
+            [226, 130, 172, b'z'] => ebin(&bytes),
+            [226, 40] => err(ebin(&prefix), ebin(suffix)),
+            _ => incomplete(ebin(&prefix), ebin(suffix)),
+        };
+        let converted = elist(vec![E::Int(97); prefix.len()]);
+        let expected_list = match suffix {
+            [226, 130, 172, b'z'] => {
+                let mut values = vec![E::Int(97); prefix.len()];
+                values.extend([E::Int(8364), E::Int(122)]);
+                elist(values)
+            }
+            [226, 40] => err(converted, ebin(suffix)),
+            _ => incomplete(converted, ebin(suffix)),
+        };
+        for (fun, expected) in [("ctb2", expected_binary), ("ctl2", expected_list)] {
+            assert_conv(
+                &vm,
+                "window_boundary",
+                fun,
+                &[bin(&bytes), atom("utf8")],
+                expected,
+            );
+        }
+    }
+}

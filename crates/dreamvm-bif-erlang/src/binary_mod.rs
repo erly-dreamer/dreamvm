@@ -1052,7 +1052,8 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<CompiledPattern, Excep
         return Err(ExceptionSpec::Badarg);
     }
     let tag = if patterns.len() == 1 { "bm" } else { "ac" };
-    let compiled = CompiledPattern::build(patterns.iter(), tag).ok_or(ExceptionSpec::SystemLimit)?;
+    let compiled =
+        CompiledPattern::build(patterns.iter(), tag).ok_or(ExceptionSpec::SystemLimit)?;
     Ok(compiled)
 }
 
@@ -1090,7 +1091,9 @@ enum MatchWindow {
 /// NFA, state, and scalar offsets; the subject remains in the process root.
 /// Terminal polling preserves its candidate. Repeating callers explicitly
 /// restart only after retaining a match, inside the next lent window callback.
-fn selected_match_scanner(compiled: CompiledPattern) -> Result<SelectedMatchScanner, ExceptionSpec> {
+fn selected_match_scanner(
+    compiled: CompiledPattern,
+) -> Result<SelectedMatchScanner, ExceptionSpec> {
     let automaton = compiled.automaton;
     let start = automaton
         .start_state(Anchored::No)
