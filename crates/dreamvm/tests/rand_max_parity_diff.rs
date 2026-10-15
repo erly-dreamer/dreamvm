@@ -4,7 +4,9 @@
 //! refill path for `exsplus`, `exs64`, and `exs1024`, then exercises both
 //! normal APIs and a seeded `uniform_s/1` control stream.  The same bytecode
 //! runs on pinned C BEAM and DREAM; exact float bits and projected raw states
-//! compare both values and generator advancement.
+//! compare both values and generator advancement. A deterministic plug-in
+//! also checks handler overrides, next-based fallbacks, and caller roots
+//! through GC and a caught handler error.
 
 use std::{path::Path, process::Command};
 
@@ -69,6 +71,6 @@ fn public_rand_max_handler_semantics_match_pinned_otp() {
     assert_eq!(
         selected_value::into_etf(actual),
         expected,
-        "max-based rand algorithms must match OTP's exact refill, normal, and state semantics"
+        "rand algorithms and plug-in callbacks must match pinned OTP state and caller semantics"
     );
 }
