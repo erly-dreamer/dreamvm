@@ -934,7 +934,7 @@ impl HamtSemanticAuthority {
 /// both the descriptor and every token that names it.
 #[repr(C)]
 struct ResidentMapOriginDescriptor {
-    children: ResidentChildren,
+    children: [ExecutionWord; 2],
 }
 
 impl ResidentMapOriginDescriptor {
@@ -942,21 +942,8 @@ impl ResidentMapOriginDescriptor {
     const KEY_OFFSET: u64 = 1;
     const VALUE_OFFSET: u64 = 2;
 
-    fn new(children: Box<[ExecutionWord]>) -> Result<Self, DescriptorPayloadRejection> {
-        let descriptor = Self {
-            children: ResidentChildren::new(children),
-        };
-        descriptor.validate()?;
-        Ok(descriptor)
-    }
-
-    fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
-        if self.children.len() != Self::CHILD_COUNT {
-            return Err(DescriptorPayloadRejection::ResidentMapOriginChildCount {
-                observed: self.children.len(),
-            });
-        }
-        Ok(())
+    const fn new(children: [ExecutionWord; 2]) -> Self {
+        Self { children }
     }
 
     fn child(&self, offset: u64) -> Option<ExecutionWord> {
@@ -965,7 +952,7 @@ impl ResidentMapOriginDescriptor {
             Self::VALUE_OFFSET => 1,
             _ => return None,
         };
-        self.children.slots.get(index).copied()
+        self.children.get(index).copied()
     }
 }
 
@@ -26297,7 +26284,6 @@ impl<'owner> LiveB5Source<'owner> {
         // SAFETY: the exact private kind, checked slot generation, record
         // extent, and still-live enclosing RegionSet qualify this payload.
         let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
-        descriptor.validate()?;
         if descriptor.child(reference.word_offset()).is_none() {
             return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         }
@@ -27106,7 +27092,6 @@ enum DescriptorPayloadRejection {
     InvalidFun,
     FlatMapChildCount { pair_count: usize, children: usize },
     HamtMap(HamtDescriptorRejection),
-    ResidentMapOriginChildCount { observed: usize },
     BinaryLease(BinaryOwnerLeaseRejection),
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
@@ -39460,15 +39445,6 @@ impl RegionSetOwner {
                 unreachable!("Flat points take the separate stopped builder")
             }
         };
-        let mut origin_children = Vec::new();
-        if !removing {
-            origin_children
-                .try_reserve_exact(ResidentMapOriginDescriptor::CHILD_COUNT)
-                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-            if !has_exact_capacity(&origin_children, ResidentMapOriginDescriptor::CHILD_COUNT) {
-                return Err(RegionSetMapUpdatePointRejection::Allocation);
-            }
-        }
         // A new young HAMT descriptor retains its Store leases separately,
         // even when the immutable Store is shared with the original map.
         // Its exact census is the only new binary charge; origin children
@@ -39572,18 +39548,7 @@ impl RegionSetOwner {
                 let origin = if removing {
                     None
                 } else {
-                    origin_children.push(key);
-                    origin_children.push(value);
-                    Some(
-                        ResidentMapOriginDescriptor::new(
-                            finish_exact_box(
-                                origin_children,
-                                ResidentMapOriginDescriptor::CHILD_COUNT,
-                            )
-                            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
-                        )
-                        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?,
-                    )
+                    Some(ResidentMapOriginDescriptor::new([key, value]))
                 };
                 let result = HamtDescriptor::relocated(
                     replacement_store,
@@ -39732,13 +39697,10 @@ impl RegionSetOwner {
         )
         .map_err(map_map_update_point_relocation_rejection)?;
         if !removing {
-            origin_children.push(rewritten_roots[receipt.key_role]);
-            origin_children.push(rewritten_roots[receipt.value_role]);
-            let origin = ResidentMapOriginDescriptor::new(
-                finish_exact_box(origin_children, ResidentMapOriginDescriptor::CHILD_COUNT)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
-            )
-            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let origin = ResidentMapOriginDescriptor::new([
+                rewritten_roots[receipt.key_role],
+                rewritten_roots[receipt.value_role],
+            ]);
             let origin_plan = write_resident_descriptor_record(
                 &mut draft,
                 new_origin_index,
@@ -40410,16 +40372,7 @@ impl RegionSetOwner {
         if !has_exact_capacity(&origin_children, replacement_pair_count) {
             return Err(RegionSetMapUpdatePointRejection::Allocation);
         }
-        for _ in 0..replacement_pair_count {
-            let mut children = Vec::new();
-            children
-                .try_reserve_exact(ResidentMapOriginDescriptor::CHILD_COUNT)
-                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-            if !has_exact_capacity(&children, ResidentMapOriginDescriptor::CHILD_COUNT) {
-                return Err(RegionSetMapUpdatePointRejection::Allocation);
-            }
-            origin_children.push(children);
-        }
+        origin_children.resize(replacement_pair_count, [ExecutionWord::nil(); 2]);
         let store = Arc::new(PersistentMapStore::new_hamt_dynamic(
             lease.vm_identity_domain(),
         ));
@@ -40498,16 +40451,12 @@ impl RegionSetOwner {
                         .get_mut(output_pair)
                         .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
                     if output_pair == insertion {
-                        children.push(
-                            *existing_roots
-                                .get(receipt.key_role)
-                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
-                        );
-                        children.push(
-                            *existing_roots
-                                .get(receipt.value_role)
-                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
-                        );
+                        children[0] = *existing_roots
+                            .get(receipt.key_role)
+                            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+                        children[1] = *existing_roots
+                            .get(receipt.value_role)
+                            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
                     } else {
                         let pair = if output_pair > insertion {
                             output_pair - 1
@@ -40517,20 +40466,16 @@ impl RegionSetOwner {
                         let key = pair
                             .checked_mul(2)
                             .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-                        children.push(
-                            *descriptor
-                                .children
-                                .slots
-                                .get(key)
-                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
-                        );
-                        children.push(
-                            *descriptor
-                                .children
-                                .slots
-                                .get(key + 1)
-                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
-                        );
+                        children[0] = *descriptor
+                            .children
+                            .slots
+                            .get(key)
+                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                        children[1] = *descriptor
+                            .children
+                            .slots
+                            .get(key + 1)
+                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
                     }
                     for word in children.iter().copied() {
                         admission
@@ -40551,12 +40496,7 @@ impl RegionSetOwner {
                     let record = if ordinal == 0 {
                         None
                     } else {
-                        let children = core::mem::take(&mut origin_children[ordinal - 1]);
-                        let origin = ResidentMapOriginDescriptor::new(
-                            finish_exact_box(children, ResidentMapOriginDescriptor::CHILD_COUNT)
-                                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
-                        )
-                        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                        let origin = ResidentMapOriginDescriptor::new(origin_children[ordinal - 1]);
                         Some(PreparedTermBuildTailRecord::Resident(
                             ResidentDescriptorInput::MapOrigin(origin),
                         ))
@@ -40746,14 +40686,11 @@ impl RegionSetOwner {
             Ok(rewritten)
         };
         for output_pair in 0..replacement_pair_count {
-            let mut children = core::mem::take(
-                origin_children
-                    .get_mut(output_pair)
-                    .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
-            );
-            if output_pair == insertion {
-                children.push(rewritten_roots[receipt.key_role]);
-                children.push(rewritten_roots[receipt.value_role]);
+            let children = if output_pair == insertion {
+                [
+                    rewritten_roots[receipt.key_role],
+                    rewritten_roots[receipt.value_role],
+                ]
             } else {
                 let source_pair = if output_pair > insertion {
                     output_pair - 1
@@ -40763,19 +40700,17 @@ impl RegionSetOwner {
                 let key_index = source_pair
                     .checked_mul(2)
                     .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-                children.push(rewrite_child(key_index, &mut work)?);
-                children.push(rewrite_child(
-                    key_index
-                        .checked_add(1)
-                        .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,
-                    &mut work,
-                )?);
-            }
-            let origin = ResidentMapOriginDescriptor::new(
-                finish_exact_box(children, ResidentMapOriginDescriptor::CHILD_COUNT)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
-            )
-            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                [
+                    rewrite_child(key_index, &mut work)?,
+                    rewrite_child(
+                        key_index
+                            .checked_add(1)
+                            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,
+                        &mut work,
+                    )?,
+                ]
+            };
+            let origin = ResidentMapOriginDescriptor::new(children);
             let origin_index = origin_start
                 .checked_add(output_pair)
                 .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
@@ -51224,7 +51159,7 @@ impl RegionSetOwner {
         word: ExecutionWord,
     ) -> Result<(), B5ProjectionRejection> {
         let (_, kind, record) = self.validated_descriptor_locus(one_based_slot)?;
-        let children = match kind {
+        let children: &mut [ExecutionWord] = match kind {
             DescriptorRecordKind::ResidentBigInt
             | DescriptorRecordKind::ResidentFloat
             | DescriptorRecordKind::ResidentRef
@@ -51248,11 +51183,7 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentMapOrigin => {
                 // SAFETY: the validated locus selects this private record and
                 // exclusive owner access permits mutating its shallow child.
-                unsafe {
-                    &mut (*record.cast::<ResidentMapOriginDescriptor>().as_ptr())
-                        .children
-                        .slots
-                }
+                unsafe { &mut (*record.cast::<ResidentMapOriginDescriptor>().as_ptr()).children }
             }
             DescriptorRecordKind::ResidentFun => {
                 // SAFETY: the validated locus selects this concrete record and
@@ -57429,18 +57360,39 @@ fn initialize_relocated_descriptors(
                 // process-local origin record for the source borrow.
                 let source_descriptor =
                     unsafe { &*source_record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
-                source_descriptor.validate()?;
-                let children = rewrite_descriptor_children(
-                    &source_descriptor.children.slots,
-                    one_based_slot,
-                    source,
-                    draft.base(),
-                    destination,
-                    collection,
-                    faults,
-                    work,
-                )?;
-                ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new(children)?)
+                let mut children = source_descriptor.children;
+                for (index, word) in children.iter_mut().enumerate() {
+                    let location = RelocationWordLocation::DescriptorChild {
+                        one_based_slot,
+                        index,
+                    };
+                    *word = match collection {
+                        Some(collection) => source.rewrite_collected_execution_word(
+                            *word,
+                            location,
+                            draft.base(),
+                            destination,
+                            collection,
+                            work,
+                        )?,
+                        None => source.rewrite_execution_word(
+                            *word,
+                            location,
+                            draft.base(),
+                            destination,
+                            work,
+                        )?,
+                    };
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                    faults.check(RelocationFaultPoint::AfterDescriptorChildRewrite {
+                        one_based_slot: one_based_slot.get() as usize,
+                        completed: index + 1,
+                    })?;
+                }
+                ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new(children))
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the validated source plan selects this complete
@@ -64419,13 +64371,8 @@ fn extend_b5_reachability(
                                         .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
                                 )
                                 .expect("a one-based origin slot is nonzero");
-                                for (child_index, child) in qualified
-                                    .descriptor
-                                    .children
-                                    .slots
-                                    .iter()
-                                    .copied()
-                                    .enumerate()
+                                for (child_index, child) in
+                                    qualified.descriptor.children.iter().copied().enumerate()
                                 {
                                     push_b5_trace_work(
                                         pending,
@@ -65053,7 +65000,6 @@ fn b5_trace_traversal_bound(
                 // SAFETY: checked record kind and extent select this complete
                 // private origin descriptor.
                 let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
-                descriptor.validate()?;
                 descriptor.children.len()
             }
             DescriptorRecordKind::ResidentBinaryLease => {
@@ -83415,14 +83361,10 @@ mod tests {
                     Arc::from(vec![0x5a; 1024]),
                 )),
                 Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(8).unwrap(),
-                            ExecutionWord::small(80).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(8).unwrap(),
+                        ExecutionWord::small(80).unwrap(),
+                    ]),
                 )),
                 Some(ResidentDescriptorInput::MatchContext(
                     ResidentMatchContextDescriptor::new(nil_word(), 0, 0).unwrap(),
@@ -84884,10 +84826,9 @@ mod tests {
                 // SAFETY: the checked record reference names this exact live
                 // private descriptor kind in the stopped test owner.
                 let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
-                descriptor.validate().unwrap();
                 descriptors.push(DescriptorProjectionState::MapOrigin {
                     reference,
-                    children: descriptor.children.slots.clone(),
+                    children: Box::new(descriptor.children),
                 });
                 continue;
             }
@@ -87173,14 +87114,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(8).unwrap(),
-                            ExecutionWord::small(80).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(8).unwrap(),
+                        ExecutionWord::small(80).unwrap(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![FreshHamtDescriptorInput {
@@ -89994,11 +89931,10 @@ mod tests {
                         .unwrap(),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(2), ExecutionWord::small(80).unwrap()]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            external_word(2),
+                            ExecutionWord::small(80).unwrap(),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -92545,15 +92481,11 @@ mod tests {
                 young: input,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index())
-                                .unwrap(),
-                            ExecutionWord::nil(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index())
+                            .unwrap(),
+                        ExecutionWord::nil(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
@@ -104994,14 +104926,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            ExecutionWord::small(99).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(1).unwrap(),
+                        ExecutionWord::small(99).unwrap(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
@@ -105136,10 +105064,7 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(2), external_word(2)].into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([external_word(2), external_word(2)]),
                     )),
                     Some(ResidentDescriptorInput::FlatMap(
                         ResidentFlatMapDescriptor::new(
@@ -105398,14 +105323,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            ExecutionWord::small(99).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(1).unwrap(),
+                        ExecutionWord::small(99).unwrap(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
@@ -105532,11 +105453,10 @@ mod tests {
                 resident_descriptors: vec![
                     Some(big_int(ResidentBigIntSign::Positive, &[99, 1])),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![ExecutionWord::small(1).unwrap(), external_word(1)]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(1).unwrap(),
+                            external_word(1),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -105748,11 +105668,10 @@ mod tests {
                 resident_descriptors: vec![
                     Some(resource(resource_ref)),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![ExecutionWord::small(1).unwrap(), external_word(1)]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(1).unwrap(),
+                            external_word(1),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -105843,11 +105762,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![ExecutionWord::small(1).unwrap(), ExecutionWord::nil()]
-                            .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(1).unwrap(),
+                        ExecutionWord::nil(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
@@ -105889,20 +105807,13 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(3).unwrap(),
-                                ExecutionWord::small(30).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(3).unwrap(),
+                            ExecutionWord::small(30).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(3), external_word(3)].into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([external_word(3), external_word(3)]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -106300,14 +106211,10 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(0).unwrap(),
-                                ExecutionWord::small(0).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(0).unwrap(),
+                            ExecutionWord::small(0).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::FlatMap(
                         ResidentFlatMapDescriptor::new(
@@ -106647,14 +106554,10 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(1).unwrap(),
-                                ExecutionWord::small(99).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(99).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::FlatMap(
                         ResidentFlatMapDescriptor::new(
@@ -106751,18 +106654,16 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(4), ExecutionWord::small(99).unwrap()]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            external_word(4),
+                            ExecutionWord::small(99).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(3), ExecutionWord::small(99).unwrap()]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            external_word(3),
+                            ExecutionWord::small(99).unwrap(),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -106843,28 +106744,22 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(0).unwrap(),
-                                ExecutionWord::small(0).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(0).unwrap(),
+                            ExecutionWord::small(0).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(4), ExecutionWord::small(99).unwrap()]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            external_word(4),
+                            ExecutionWord::small(99).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(4), ExecutionWord::small(99).unwrap()]
-                                .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            external_word(4),
+                            ExecutionWord::small(99).unwrap(),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -107041,14 +106936,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(8).unwrap(),
-                            ExecutionWord::small(80).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(8).unwrap(),
+                        ExecutionWord::small(80).unwrap(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(&domain, 1, 1)]
@@ -107321,24 +107212,16 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(8).unwrap(),
-                                ExecutionWord::small(80).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(8).unwrap(),
+                            ExecutionWord::small(80).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(9).unwrap(),
-                                ExecutionWord::small(90).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(9).unwrap(),
+                            ExecutionWord::small(90).unwrap(),
+                        ]),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -109648,14 +109531,10 @@ mod tests {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(8).unwrap(),
-                            ExecutionWord::small(80).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(8).unwrap(),
+                        ExecutionWord::small(80).unwrap(),
+                    ]),
                 ))]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(&domain, 1, 1)]
@@ -109812,20 +109691,13 @@ mod tests {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![
-                                ExecutionWord::small(3).unwrap(),
-                                ExecutionWord::small(30).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(3).unwrap(),
+                            ExecutionWord::small(30).unwrap(),
+                        ]),
                     )),
                     Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new(
-                            vec![external_word(3), external_word(3)].into_boxed_slice(),
-                        )
-                        .unwrap(),
+                        ResidentMapOriginDescriptor::new([external_word(3), external_word(3)]),
                     )),
                 ]
                 .into_boxed_slice(),

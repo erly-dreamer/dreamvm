@@ -1,5 +1,13 @@
 # `dreamvm-term`
 
+Resident HAMT origin descriptors retain their key/value words in one fixed
+array inside the existing private record. Record extent, child offsets and
+slot-generation qualification stay unchanged. Point updates and promotion
+construct the pair directly; relocation rewrites a local pair with the same
+per-child work and fault receipts. Variable-width descriptor children keep
+their existing fallible buffers. This removes the origin pair's separate
+allocation without adding a representation selector or changing map order.
+
 Equivalent equality carries its relation with each graph task and memo pair.
 Map keys compare exactly through all descendants; map values inherit the
 outer relation. An equivalent completion cannot certify a later exact key.
