@@ -17464,11 +17464,9 @@ fn release_suspend_of_without_wake(
 /// Drop every suspend `suspender` holds over a co-resident target.
 pub(crate) fn release_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
     let Some(targets) = owner.with_resident_mut(suspender, |proc| {
-        proc.rare_mut()
-            .suspending
-            .drain()
-            .map(|(pid, _)| pid)
-            .collect::<Vec<Pid>>()
+        proc.rare_opt_mut().map_or_else(Vec::new, |rare| {
+            rare.suspending.drain().map(|(pid, _)| pid).collect::<Vec<Pid>>()
+        })
     }) else {
         return;
     };
@@ -17480,10 +17478,9 @@ pub(crate) fn release_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pi
 /// Drop every suspend `suspender` holds over a sibling-owned target.
 pub(crate) fn release_remote_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
     let Some(targets) = owner.with_resident_mut(suspender, |proc| {
-        proc.rare_mut()
-            .suspending_remote
-            .drain()
-            .collect::<Vec<Pid>>()
+        proc.rare_opt_mut().map_or_else(Vec::new, |rare| {
+            rare.suspending_remote.drain().collect::<Vec<Pid>>()
+        })
     }) else {
         return;
     };
