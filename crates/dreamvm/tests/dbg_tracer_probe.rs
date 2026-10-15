@@ -100,6 +100,13 @@ fn dbg_tracer_and_p_work() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
+    // Raw scheduler I/O traps borrow this runtime through scheduler teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("dbg probe I/O runtime");
+    let _runtime_context = runtime.enter();
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
         .expect("qualified test VM clock");
     for ebin in &ebins {
@@ -218,6 +225,13 @@ fn dbg_tracer_tpl_and_traced_call() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
+    // Raw scheduler I/O traps borrow this runtime through scheduler teardown.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("dbg probe I/O runtime");
+    let _runtime_context = runtime.enter();
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
         .expect("qualified test VM clock");
     for ebin in &ebins {
