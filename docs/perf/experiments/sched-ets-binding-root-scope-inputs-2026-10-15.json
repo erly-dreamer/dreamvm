@@ -155,5 +155,16 @@
       },
       "expected_digest": 8192
     }
+  ],
+  "metric_scope": "whole-command userspace instructions/cycles including wait4 wrapper and inherited child; wait4 benchmark-child user+system CPU; benchmark-child peak RSS",
+  "interpretation": [
+    "one/four explicitly independent VMs created and retired on their final pinned owner threads; not shared-VM scaling",
+    "real complete ETS match entries verify every compound capture; actual collecting control invokes garbage_collect every 16 rounds per owner",
+    "setup, fixture activation, full row verification, queued-message FIFO cleanup, and VM destruction remain included",
+    "retained graph and ordinary mailbox controls prove custody, not linear root-census scaling or physical migration",
+    "recursion control runs the same fixture entry machinery without ETS; no isolated publication latency or application throughput claim",
+    "System allocator process peak RSS is observed; no allocation-saving, per-resident storage or per-VM memory claim",
+    "custom fixture is read via compiled CARGO_MANIFEST_DIR at runtime; exact file path/hash checked around each smoke and measured row outside measured subprocesses",
+    "baseline source may advance after other accepted decisions; both peers must be rebuilt from one explicit future committed expected source before freeze"
   ]
 }
