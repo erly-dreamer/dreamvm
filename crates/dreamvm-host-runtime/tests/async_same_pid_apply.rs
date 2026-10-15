@@ -2270,6 +2270,8 @@ struct CachedPolicyWitness {
     resumed: std::sync::atomic::AtomicUsize,
     captures_dropped: std::sync::atomic::AtomicUsize,
     resources_dropped: std::sync::atomic::AtomicUsize,
+    fiber_home_drops: std::sync::atomic::AtomicUsize,
+    fiber_home_resumes: std::sync::atomic::AtomicUsize,
     wrong_thread: std::sync::atomic::AtomicBool,
     callback_thread: std::sync::Mutex<Option<std::thread::ThreadId>>,
     dropped_in_callback: std::sync::atomic::AtomicBool,
@@ -2315,6 +2317,26 @@ impl Drop for CachedPolicy {
         self.dropped.send(()).unwrap();
     }
 }
+struct CachedPolicyFiberCapture {
+    thread: std::thread::ThreadId,
+    witness: Arc<CachedPolicyWitness>,
+    local: std::rc::Rc<Vec<u64>>,
+}
+impl Drop for CachedPolicyFiberCapture {
+    fn drop(&mut self) {
+        if self.thread != std::thread::current().id()
+            || *self.witness.callback_thread.lock().unwrap() != Some(self.thread)
+        {
+            self.witness
+                .wrong_thread
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.witness
+            .fiber_home_drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct CachedPolicyFrame {
     resource: dreamvm_resources::Resource<CachedPolicy>,
     witness: Arc<CachedPolicyWitness>,
@@ -2510,9 +2532,12 @@ fn assert_cached_policy_home_lifecycle(
     let parent = match home {
         CachedPolicyHome::Fiber => node
             .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-                assert!(matches!(finish, CachedPolicyFinish::Return));
                 let thread = std::thread::current().id();
-                let retained = std::rc::Rc::new(vec![7_u64, 11, 13]);
+                let capture = CachedPolicyFiberCapture {
+                    thread,
+                    witness: body_witness.clone(),
+                    local: std::rc::Rc::new(vec![7_u64, 11, 13]),
+                };
                 let fun = fiber
                     .apply(atom("convergence_mixed_target"), atom("cached_policy_fun"), vec![])
                     .unwrap();
@@ -2534,10 +2559,13 @@ fn assert_cached_policy_home_lifecycle(
                 let original = fiber.self_pid();
                 fiber.send(original.clone(), atom("unread_before_policy")).unwrap();
                 fiber.send(original.clone(), (atom("cached_policy"), resource)).unwrap();
-                let result = fiber
-                    .apply(atom("convergence_mixed_target"), atom("nested_fun_outer"), vec![])
-                    .unwrap();
-                assert_cached_policy_result(result, &original);
+                let result = fiber.apply(
+                    atom("convergence_mixed_target"), atom("nested_fun_outer"), vec![],
+                );
+                body_witness.fiber_home_resumes.fetch_add(1, Ordering::Relaxed);
+                assert!(matches!(finish, CachedPolicyFinish::Return),
+                    "terminal cleanup cannot resume the original Fiber continuation");
+                assert_cached_policy_result(result.unwrap(), &original);
                 assert!(matches!(fiber.recv::<Atom>(),
                     dreamvm_messaging::Delivery::Info(tag)
                         if tag == atom("unread_before_policy")));
@@ -2546,7 +2574,7 @@ fn assert_cached_policy_home_lifecycle(
                         if tag == atom("started") && name == atom("nested_fun_release")));
                 assert_eq!(std::thread::current().id(), thread);
                 assert_eq!(*body_witness.callback_thread.lock().unwrap(), Some(thread));
-                assert_eq!(retained.as_slice(), &[7, 11, 13]);
+                assert_eq!(capture.local.as_slice(), &[7, 11, 13]);
                 finished.send(()).unwrap();
                 Ok(())
             }))
@@ -2678,12 +2706,27 @@ fn assert_cached_policy_home_lifecycle(
                 .recv_timeout(Duration::from_secs(5))
                 .expect("cached old fun and every original parent return");
         }
-        CachedPolicyFinish::Cancel => {
-            cancel.send(()).unwrap();
-            finished_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("original home observes cancelled context");
-        }
+        CachedPolicyFinish::Cancel => match home {
+            CachedPolicyHome::Async => {
+                cancel.send(()).unwrap();
+                finished_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("original home observes cancelled context");
+            }
+            CachedPolicyHome::Fiber => {
+                executor.block_on(node.with_process(async |controller| {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let _monitor = controller.monitor(parent.pid().clone()).await.unwrap();
+                        controller.exit(parent.pid().clone(), atom("kill")).await.unwrap();
+                        let Some(dreamvm_messaging::Delivery::Down { reason, .. }) =
+                            controller.recv::<Atom>().await
+                        else { panic!("the original Fiber monitor observes its terminal"); };
+                        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            erly_etf::Term::Atom(atom("killed")));
+                    }).await.expect("the monitored original Fiber kill completes");
+                })).unwrap();
+            }
+        },
         CachedPolicyFinish::VmClose => {
             assert_eq!(
                 runtime.shutdown(),
@@ -2705,6 +2748,21 @@ fn assert_cached_policy_home_lifecycle(
             0
         }
     );
+    assert_eq!(
+        witness.fiber_home_drops.load(Ordering::Relaxed),
+        usize::from(matches!(home, CachedPolicyHome::Fiber))
+    );
+    assert_eq!(
+        witness.fiber_home_resumes.load(Ordering::Relaxed),
+        usize::from(matches!(home, CachedPolicyHome::Fiber)
+            && matches!(finish, CachedPolicyFinish::Return))
+    );
+    if matches!(home, CachedPolicyHome::Fiber)
+        && !matches!(finish, CachedPolicyFinish::Return)
+    {
+        assert!(matches!(finished_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
     assert!(!witness.wrong_thread.load(Ordering::Relaxed));
     assert!(!witness.dropped_in_callback.load(Ordering::Relaxed));
     assert_eq!(
@@ -2748,6 +2806,21 @@ fn cached_owned_fun_reenters_rust_with_old_generation_and_complete_parent_roots(
 #[test]
 fn cached_owned_fun_restores_original_fiber_after_nested_old_generation_execution() {
     assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::Return, true);
+}
+
+#[test]
+fn killing_cached_owned_fun_retires_original_fiber_and_both_callback_captures() {
+    assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::Cancel, true);
+}
+
+#[test]
+fn vm_close_retires_cached_owned_fun_and_original_fiber_capture() {
+    assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::VmClose, true);
+}
+
+#[test]
+fn cached_owned_fun_identical_reload_preserves_original_fiber_generation_identity() {
+    assert_cached_policy_home_lifecycle(CachedPolicyHome::Fiber, CachedPolicyFinish::Return, false);
 }
 
 #[test]

@@ -956,8 +956,15 @@ class, reason and stacktrace to the parent. Abandoning a dispatched apply closes
 the context immediately and queues ordinary resident termination. Native-only
 builds expose no apply verb. `apply_fun` and `apply_fun_caught` use the same
 request, acknowledgement and cancellation owners with an owned fun target;
-ordinary interpreter apply/2 supplies callable and exception semantics. Other
-homes retain their existing eval routes.
+ordinary interpreter apply/2 supplies callable and exception semantics. Fiber
+uses that same target and root authority while retaining its original coroutine
+and boot-task restoration. Its cached-fun consumer suspends beneath both linked
+Rust callbacks across distinct and identical-byte reloads. Old-code and purge
+checks, forced collection, captured roots, unread mail and original-thread
+callback and non-Send home-capture retirement remain under the same original
+PID. Normal return resumes the original coroutine; monitored external kill and
+VM close retire both callback captures and that coroutine without resuming it.
+Isolated evaluation remains a separate operation.
 
 Every home also exposes a VM-scoped resource-owner capability through
 `resource_owner()`. Pass it to `Resource::new_owned` or `track_owner` when a
