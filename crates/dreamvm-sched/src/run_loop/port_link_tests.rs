@@ -153,11 +153,13 @@ fn run_link_close(trapping: bool) {
                 result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
                 break;
             }
-            crate::RunResult::Exited(pid, crate::SchedulerExitReason::Abnormal(reason), _)
-                if pid == caller && !trapping =>
-            {
+            crate::RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) if pid == caller && !trapping => {
+                assert_eq!(exception.class(), dreamvm_error::Class::Exit);
                 assert_eq!(
-                    dreamvm_etf::owned_to_etf(reason).unwrap(),
+                    dreamvm_etf::owned_to_etf(exception.reason().clone()).unwrap(),
                     erly_etf::Term::Atom(Atom::known("noproc"))
                 );
                 return;
