@@ -14992,10 +14992,7 @@ impl PreparedSelectedResidentTerminal {
                 self.retain_preclose_panic(receipt.take_wake_incident());
                 self.prepared.cleanup.classic_exit.advance_cursor();
                 // Only actual endpoint progress starts a new backoff episode.
-                #[cfg(feature = "port-exit-progress-backoff")]
-                {
-                    self.retry_attempt = 0;
-                }
+                self.retry_attempt = 0;
             }
             if self.prepared.cleanup.classic_exit.pending.is_none() {
                 let progress = &self.prepared.cleanup.classic_exit;
@@ -15028,10 +15025,7 @@ impl PreparedSelectedResidentTerminal {
                 }) else {
                     self.prepared.cleanup.classic_exit.advance_cursor();
                     // Only actual endpoint progress starts a new backoff episode.
-                    #[cfg(feature = "port-exit-progress-backoff")]
-                    {
-                        self.retry_attempt = 0;
-                    }
+                    self.retry_attempt = 0;
                     continue;
                 };
                 let receipt =
@@ -15097,10 +15091,7 @@ impl PreparedSelectedResidentTerminal {
                         self.retain_preclose_panic(request.retire());
                         self.prepared.cleanup.classic_exit.advance_cursor();
                         // Only actual endpoint progress starts a new backoff episode.
-                        #[cfg(feature = "port-exit-progress-backoff")]
-                        {
-                            self.retry_attempt = 0;
-                        }
+                        self.retry_attempt = 0;
                         continue;
                     }
                     Some(current_home) => assert_eq!(
