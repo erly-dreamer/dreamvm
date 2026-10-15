@@ -12742,6 +12742,17 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn relationship_trace_query_qualifies_enabled_exact_routes() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let _directory = route_fixture_residents(&mut fixture);
+        let before = fixture.queue_state();
+        assert!(!fixture.store.resident_has_pending_relationship_trace(&pid).unwrap());
+        assert_eq!(fixture.queue_state(), before);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn relationship_trace_query_keeps_the_original_retained_source() {
         let mut fixture = Fixture::new();
         let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
@@ -12802,6 +12813,11 @@ mod tests {
             fixture.store.arena[address.slot.index()].membership = invalid;
             assert!(matches!(fixture.store.resident_has_pending_relationship_trace(&pid), Err(ResidentSeatError::StaleDirectory)));
         }
+        fixture.store.arena[address.slot.index()].membership = Membership::Migrating { transfer: LeaseGeneration(1), origin: LeaseOrigin::Parked };
+        // The existing unit-only observe rule treats an in-flight seat as
+        // absent; ordinary preflight still refuses that membership.
+        assert!(!fixture.store.resident_has_pending_relationship_trace(&pid).unwrap());
+        assert!(matches!(fixture.store.prevalidate_lease(address), Err(ResidentSeatError::StaleDirectory)));
         fixture.store.arena[address.slot.index()].membership = original;
         let original_route = fixture.store.arena[address.slot.index()].route_epoch;
         fixture.store.arena[address.slot.index()].directory_generation = None;
