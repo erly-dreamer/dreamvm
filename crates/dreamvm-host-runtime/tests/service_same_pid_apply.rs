@@ -2015,8 +2015,9 @@ fn generated_service_import_retires_unused_roles_and_preserves_source_first_caus
     }
 }
 
-// The raw factory has no Rust capture input. These counters belong only to
-// this nextest-isolated consumer and are reset after each joined termination.
+// The raw factory has no Rust capture input. Serialize the shared counters
+// across direct test runners and reset them after each joined termination.
+static RAW_IMPORT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RAW_IMPORT_SOURCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RAW_IMPORT_STATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RAW_IMPORT_TERMINATIONS: std::sync::atomic::AtomicUsize =
@@ -2129,6 +2130,7 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawImportRetirement {
 #[test]
 fn raw_generated_import_failure_suppresses_initial_reply_and_action() {
     use std::sync::atomic::Ordering;
+    let _guard = RAW_IMPORT_TEST.lock().unwrap();
     for action in [false, true] {
         let runtime = runtime_with_modules(
             &["convergence_apply_identity", "convergence_apply_pdict"],
@@ -2178,6 +2180,7 @@ fn raw_generated_import_failure_suppresses_initial_reply_and_action() {
 #[test]
 fn raw_generated_import_failure_suppresses_custom_sys_reply() {
     use std::sync::atomic::Ordering;
+    let _guard = RAW_IMPORT_TEST.lock().unwrap();
     let runtime = runtime_with_modules(&["convergence_apply_pdict"], &[]);
     let service = runtime
         .node()
