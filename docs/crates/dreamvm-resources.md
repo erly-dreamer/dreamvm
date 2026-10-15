@@ -68,7 +68,11 @@ APIs retain their original resource allocation. Port registration and owner
 transfer require the registry's exact VM identity domain. HTTP builders use the
 same custody and destination construction path. Under test observability, a
 read-only owner-qualified count observes queued inet replies in the original
-notice FIFO without consuming, duplicating or publishing a delivery.
+notice FIFO without consuming, duplicating or publishing a delivery. A
+feature-only exact-owner selection hold keeps the actual inet reply in that
+same queue while a lifecycle consumer establishes its terminal cut. Releasing
+the hold lets ordinary delivery consume the original notice; production builds
+contain neither the hold field nor its selection branch.
 
 The concrete `port_profile` journal and activity token also live here so
 canonical classic readers can retain the same source admission without an

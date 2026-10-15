@@ -841,6 +841,8 @@ struct RegistryInner {
     next_id: u64,
     sockets: HashMap<u64, SocketRegistration>,
     pending_passive: VecDeque<PendingPassive>,
+    #[cfg(feature = "test-observability")]
+    held_inet_reply_owner: Option<Pid>,
     reserved_notices: usize,
 }
 
@@ -1022,6 +1024,8 @@ impl SocketDeliveryRegistry {
                 next_id: 1,
                 sockets: HashMap::new(),
                 pending_passive: VecDeque::new(),
+                #[cfg(feature = "test-observability")]
+                held_inet_reply_owner: None,
                 reserved_notices: 0,
             }),
             registered_count: AtomicUsize::new(0),
@@ -1030,6 +1034,17 @@ impl SocketDeliveryRegistry {
             delivered_total: AtomicU64::new(0),
             drain_burst_high_water: AtomicUsize::new(0),
         }
+    }
+
+    /// Hold one owner's actual command replies in their original queue.
+    /// Clear the hold before driving the delivery under test.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_hold_inet_replies(&self, owner: Option<Pid>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held_inet_reply_owner = owner;
     }
 
     /// Count this owner's queued command replies without consuming delivery.
@@ -1681,11 +1696,19 @@ impl SocketDeliveryRegistry {
         let selected: Vec<bool> = reg
             .pending_passive
             .iter()
-            .map(|pending| match &pending.notice {
-                PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
-                    home == Some(*original)
+            .map(|pending| {
+                #[cfg(feature = "test-observability")]
+                if reg.held_inet_reply_owner.as_ref() == Some(&pending.owner)
+                    && matches!(pending.notice, PreparedSocketNoticeKind::InetReply { .. })
+                {
+                    return false;
                 }
-                _ => owner_keep(&pending.owner),
+                match &pending.notice {
+                    PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
+                        home == Some(*original)
+                    }
+                    _ => owner_keep(&pending.owner),
+                }
             })
             .collect();
         // Retain the queue allocation promised to accepted subscription credits.

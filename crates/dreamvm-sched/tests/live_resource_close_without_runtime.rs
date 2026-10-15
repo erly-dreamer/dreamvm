@@ -239,8 +239,14 @@ fn assert_live_resource_close(drop_scheduler: bool, in_flight_reply: bool) {
         },
         SpawnOpts::default(),
     );
-    let (mut peer, ready) = drive_readiness(&mut scheduler, &listener, &pid, !in_flight_reply);
     let deliveries = scheduler.socket_delivery_registry();
+    if in_flight_reply {
+        // The send task can publish between any two scheduler turns. Keep its
+        // actual reply in the original queue until the owner is closing, so a
+        // readiness-observation turn cannot consume the incident's source.
+        deliveries.test_hold_inet_replies(Some(pid.clone()));
+    }
+    let (mut peer, ready) = drive_readiness(&mut scheduler, &listener, &pid, !in_flight_reply);
     if in_flight_reply {
         let deadline = Instant::now() + TIMEOUT;
         while deliveries.test_pending_inet_reply_count(&pid) == 0 {
@@ -277,6 +283,9 @@ fn assert_live_resource_close(drop_scheduler: bool, in_flight_reply: bool) {
     } else {
         let scheduler = retained_scheduler.as_mut().unwrap();
         scheduler.terminate_process(&pid, ExitReason::Normal);
+        if in_flight_reply {
+            deliveries.test_hold_inet_replies(None);
+        }
         let deadline = Instant::now() + TIMEOUT;
         while scheduler.test_contains_resident(&pid) {
             let result = scheduler.run_one();
