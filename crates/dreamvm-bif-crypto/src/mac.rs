@@ -154,6 +154,43 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
     read.map_err(access_error)?
 }
 
+#[cfg(feature = "borrow-direct-binary-data")]
+enum MacData {
+    DirectBinary { len: usize },
+    Owned(Vec<u8>),
+}
+
+#[cfg(feature = "borrow-direct-binary-data")]
+impl MacData {
+    fn len(&self) -> usize {
+        match self { Self::DirectBinary { len } => *len, Self::Owned(bytes) => bytes.len() }
+    }
+}
+
+#[cfg(feature = "borrow-direct-binary-data")]
+fn read_mac_data(args: BifArgs<'_>, index: usize) -> Result<MacData, MacFailure> {
+    let binary_len = args.with_term_ref(index, |value| value.with_binary_bytes(<[u8]>::len))
+        .map_err(access_error)?.map_err(projection_error)?;
+    match binary_len {
+        Some(len) if len <= DIRECT_TEXT_MAX => Ok(MacData::DirectBinary { len }),
+        _ => read_iodata(args, index).map(MacData::Owned),
+    }
+}
+
+#[cfg(feature = "borrow-direct-binary-data")]
+fn with_mac_data(
+    args: BifArgs<'_>, index: usize, data: &MacData,
+    read: impl FnOnce(&[u8]) -> MacResult,
+) -> MacResult {
+    match data {
+        MacData::Owned(bytes) => read(bytes),
+        // This branded argument stays immutable through the intervening
+        // argument projections. No source loan spans those projections.
+        MacData::DirectBinary { .. } => args.with_term_ref(index, |value| value.with_binary_bytes(read))
+            .map_err(access_error)?.map_err(projection_error)?.ok_or(MacFailure::Badarg)?,
+    }
+}
+
 fn return_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -212,7 +249,14 @@ pub fn bif_mac_nif_4_selected<'call>(
 ) -> NativeOutcome<'call> {
     // The NIF checks text before key or algorithms. The public BEAM wrapper
     // already converted Key0 to binary before reaching this private leaf.
+    #[cfg(not(feature = "borrow-direct-binary-data"))]
     let data = match read_iodata(args, 3) {
+        Ok(data) if data.len() <= i32::MAX as usize => data,
+        Ok(_) => return raise(call, MacFailure::Badarg),
+        Err(failure) => return raise(call, failure),
+    };
+    #[cfg(feature = "borrow-direct-binary-data")]
+    let data = match read_mac_data(args, 3) {
         Ok(data) if data.len() <= i32::MAX as usize => data,
         Ok(_) => return raise(call, MacFailure::Badarg),
         Err(failure) => return raise(call, failure),
@@ -233,11 +277,21 @@ pub fn bif_mac_nif_4_selected<'call>(
         _ => String::new(),
     };
     if data.len() <= DIRECT_TEXT_MAX {
+        #[cfg(not(feature = "borrow-direct-binary-data"))]
         return match compute_mac(&mac_type, &subtype, &key, &data, &CancelToken::never()) {
             Ok(bytes) => return_binary(call, args, bytes),
             Err(failure) => raise(call, failure),
         };
+        #[cfg(feature = "borrow-direct-binary-data")]
+        return match with_mac_data(args, 3, &data, |bytes|
+            compute_mac(&mac_type, &subtype, &key, bytes, &CancelToken::never())
+        ) {
+            Ok(bytes) => return_binary(call, args, bytes),
+            Err(failure) => raise(call, failure),
+        };
     }
+    #[cfg(feature = "borrow-direct-binary-data")]
+    let MacData::Owned(data) = data else { unreachable!("direct binary is bounded by the direct threshold") };
     let work = move |cancel| compute_mac(&mac_type, &subtype, &key, &data, &cancel);
     match trap_blocking_resume_future_with(
         work,

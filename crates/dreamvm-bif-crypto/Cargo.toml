@@ -10,6 +10,8 @@ description = "DREAM's native crypto and public_key BIF implementations"
 default = []
 # Private matched experiment for complete-tag ChaCha20-Poly1305 decryption.
 chacha-full-tag-decrypt = []
+# Private direct-binary data lending experiment; no facade forwarding.
+borrow-direct-binary-data = []
 # Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
 # toolchain at build time. Purely additive: it only fills sites that return
 # `notsup` in the default build. ADR 0026.
