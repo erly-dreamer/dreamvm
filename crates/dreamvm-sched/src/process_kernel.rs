@@ -18053,9 +18053,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 heap_scope,
                 environment,
             };
-            let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
-            let step = continuation.resume(&mut context);
-            (step, context.into_terminal())
+            #[cfg(test)]
+            if getopts_snapshot_tests::targets_query(&destination) {
+                getopts_snapshot_tests::resume_direct_refusal_law(
+                    continuation.as_mut(),
+                    &mut destination,
+                )
+            } else {
+                let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+                let step = continuation.resume(&mut context);
+                (step, context.into_terminal())
+            }
+            #[cfg(not(test))]
+            {
+                let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+                let step = continuation.resume(&mut context);
+                (step, context.into_terminal())
+            }
         };
         match (step, terminal) {
             (
@@ -60133,6 +60147,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         local_roots: &[dreamvm_error::YieldingRootId],
         target: dreamvm_error::YieldingBuildTarget,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        #[cfg(test)]
+        if getopts_snapshot_tests::refuse_one_plan() {
+            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+        }
         let target = self
             .task
             .interp
@@ -111150,3 +111168,7 @@ pub(crate) mod host_op_capture_perf;
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel_ets_binding_tests.rs"]
 mod ets_binding_scope_tests;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/getopts_snapshot_tests.rs"]
+mod getopts_snapshot_tests;

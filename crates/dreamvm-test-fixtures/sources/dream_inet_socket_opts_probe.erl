@@ -1,6 +1,6 @@
 %% The same socket-option differential driver runs under both escript engines.
 -module(dream_inet_socket_opts_probe).
--export([main/1, run_home/0, sibling_home/1, tcp_outputv_trace/1]).
+-export([main/1, run_home/0, sibling_home/1, tcp_outputv_trace/1, snapshot_retry/0]).
 
 main(_) ->
     tcp_connected(),
@@ -393,3 +393,11 @@ sibling_home(Parent) ->
         Parent ! {checked, self(), true}
     after 5000 -> erlang:error(no_home_ports)
     end.
+
+%% Private scheduler component-provider test; main/1 never calls this alias.
+%% The scheduler retries the same selected Query directly after one refusal.
+snapshot_retry() ->
+    {ok, U} = gen_udp:open(0, [binary, {active, false}, {reuseaddr, false}]),
+    {ok, [{reuseaddr, false}, {mode, binary}, {reuseaddr, false}]} =
+        dream_inet_snapshot_native:getopts(U, [reuseaddr, mode, reuseaddr]),
+    snapshot_retained.
