@@ -70,7 +70,6 @@ use std::time::Duration;
 
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
-
 #[cfg(all(feature = "socket-exit-bench", target_os = "linux"))]
 #[path = "socket_exit_perf.rs"]
 pub(crate) mod socket_exit_perf;
@@ -978,8 +977,6 @@ impl Slot {
         }
     }
 
-
-
     /// The process that currently controls this descriptor.
     fn owner(&self) -> Option<Pid> {
         self.owner.lock().expect("socket owner poisoned").clone()
@@ -1494,14 +1491,7 @@ fn admit_operation_ref(
     handle: dreamvm_term::Ref,
     owner: Pid,
 ) -> QueueAdmission {
-    admit_operation_ref_with_sendfile(
-        queue,
-        pending,
-        key,
-        handle,
-        owner,
-        None,
-    )
+    admit_operation_ref_with_sendfile(queue, pending, key, handle, owner, None)
 }
 
 fn admit_writer_ref(
@@ -1547,11 +1537,7 @@ fn admit_operation_ref_with_sendfile(
                 }
                 cancel_select_registration(&previous);
             }
-            let registration = new_select_registration_ref(
-                handle,
-                owner,
-                true,
-            );
+            let registration = new_select_registration_ref(handle, owner, true);
             pending.insert(key, Arc::clone(&registration));
             queue.current = Some(key);
             QueueAdmission::Active(registration)
@@ -1577,21 +1563,13 @@ fn admit_operation_ref_with_sendfile(
             if queue.waiting.len() >= MAX_OPERATION_WAITERS {
                 return QueueAdmission::SystemLimit;
             }
-            let registration = new_select_registration_ref(
-                handle,
-                owner,
-                false,
-            );
+            let registration = new_select_registration_ref(handle, owner, false);
             pending.insert(key, Arc::clone(&registration));
             queue.waiting.push_back(key);
             QueueAdmission::Waiting(registration)
         }
     } else {
-        let registration = new_select_registration_ref(
-            handle,
-            owner,
-            true,
-        );
+        let registration = new_select_registration_ref(handle, owner, true);
         pending.insert(key, Arc::clone(&registration));
         queue.current = Some(key);
         QueueAdmission::Active(registration)
@@ -4559,11 +4537,7 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
                 });
         }
         *connecting = true;
-        let registration = new_select_registration_ref(
-            handle,
-            owner.clone(),
-            true,
-        );
+        let registration = new_select_registration_ref(handle, owner.clone(), true);
         if let Some(previous) = slot
             .pending_connect
             .lock()
@@ -4697,11 +4671,7 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     }
     let readiness_socket = socket2::SockRef::from(&stream).try_clone();
     *state = SockState::Connecting(stream);
-    let registration = new_select_registration_ref(
-        handle,
-        owner.clone(),
-        true,
-    );
+    let registration = new_select_registration_ref(handle, owner.clone(), true);
     if let Some(previous) = slot
         .pending_connect
         .lock()
@@ -11749,8 +11719,6 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-
-
     #[test]
     fn operation_queue_withholds_ready_successor_until_fifo_promotion() {
         let registry = Arc::new(PrimSocketRegistry::new(
@@ -11768,22 +11736,10 @@ mod tests {
         let pending = Mutex::new(HashMap::new());
 
         assert!(matches!(
-            admit_operation_ref(
-                &queue,
-                &pending,
-                key1,
-                handle1,
-                owner1.clone(),
-            ),
+            admit_operation_ref(&queue, &pending, key1, handle1, owner1.clone(),),
             QueueAdmission::Active(_)
         ));
-        let second = match admit_operation_ref(
-            &queue,
-            &pending,
-            key2,
-            handle2,
-            owner2.clone(),
-        ) {
+        let second = match admit_operation_ref(&queue, &pending, key2, handle2, owner2.clone()) {
             QueueAdmission::Waiting(registration) => registration,
             _ => panic!("second requestor must join the FIFO"),
         };
@@ -12912,11 +12868,7 @@ mod tests {
         native_message_inbox::set_current_inbox(inbox);
         let owner = test_pid(&registry, 52);
         let (handle, _) = selected_test_ref(&registry);
-        let registration = new_select_registration_ref(
-            handle,
-            owner,
-            true,
-        );
+        let registration = new_select_registration_ref(handle, owner, true);
         let task = runtime.spawn(std::future::pending::<()>());
 
         assert_eq!(
