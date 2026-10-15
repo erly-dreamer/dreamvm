@@ -395,7 +395,7 @@ fn executable_chunk_admission_matches_pinned_otp() {
                             {{factorial,fact,_,Info}}=hd(Stack),
                             proplists:get_value(file,Info)
                         end,
-                    R={{factorial:fact(5),factorial:module_info(compile),factorial:module_info(md5),Location}},
+                    R={{factorial:fact(5),factorial:module_info(compile),factorial:module_info(md5),Location,code:module_md5(B)}},
                     code:purge(factorial), code:delete(factorial), R;
                 {{error,badfile}} -> badfile
             end,
@@ -434,7 +434,12 @@ fn executable_chunk_admission_matches_pinned_otp() {
             let erly_etf::Term::Tuple(fields) = &expected_case else {
                 unreachable!()
             };
-            let location = fields.last().expect("runtime source location observation");
+            let location = fields.get(3).expect("runtime source location observation");
+            assert_eq!(
+                fields.get(2),
+                fields.get(4),
+                "loaded and queried OTP MD5 differ for {name}"
+            );
             if name == "empty_Line" {
                 assert!(
                     matches!(location, erly_etf::Term::Atom(atom) if atom.as_str() == "undefined")
@@ -459,6 +464,182 @@ fn executable_chunk_admission_matches_pinned_otp() {
             etf_line(&actual, &marker),
             expected_case,
             "executable admission differs for {name}\nDREAM:\n{actual}\nOTP:\n{expected}"
+        );
+    }
+}
+
+#[test]
+fn module_digest_query_matches_otp_structural_validation() {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+    let scratch = tempfile::tempdir().expect("on-disk module digest scratch");
+    let original = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("factorial"));
+    let replace = |id, payload| {
+        let mut chunks = original.clone();
+        chunks.retain(|(chunk, _)| *chunk != id);
+        chunks.push((id, payload));
+        fixture_form(&chunks)
+    };
+    let mut inputs = vec![("baseline", fixture_form(&original), true, true)];
+    for (name, id) in [
+        ("zero_import_atom", *b"ImpT"),
+        ("zero_export_atom", *b"ExpT"),
+    ] {
+        let mut payload = original
+            .iter()
+            .find(|(chunk, _)| *chunk == id)
+            .expect("compiler index table")
+            .1
+            .clone();
+        payload[4..8].copy_from_slice(&0_u32.to_be_bytes());
+        inputs.push((name, replace(id, payload), true, true));
+    }
+    for (name, id, offset) in [
+        ("wide_import_arity", *b"ImpT", 12),
+        ("wide_export_arity", *b"ExpT", 8),
+    ] {
+        let mut payload = original
+            .iter()
+            .find(|(chunk, _)| *chunk == id)
+            .expect("compiler index table")
+            .1
+            .clone();
+        payload[offset..offset + 4].copy_from_slice(&256_u32.to_be_bytes());
+        inputs.push((name, replace(id, payload), false, false));
+    }
+    let mut lambda = 1_u32.to_be_bytes().to_vec();
+    for value in [0_u32, 0, 1, 0, 0, 0] {
+        lambda.extend_from_slice(&value.to_be_bytes());
+    }
+    inputs.push((
+        "zero_lambda_atom",
+        replace(*b"FunT", lambda.clone()),
+        true,
+        true,
+    ));
+    lambda[..4].copy_from_slice(&0_u32.to_be_bytes());
+    inputs.push((
+        "unused_complete_lambda_tail",
+        replace(*b"FunT", lambda),
+        true,
+        true,
+    ));
+    // beamfile_read validates structural tables, but Code instructions and raw
+    // metadata ETF are checked only by later executable-loading phases.
+    inputs.push((
+        "malformed_compile",
+        replace(*b"CInf", vec![131]),
+        true,
+        true,
+    ));
+    let mut code = original
+        .iter()
+        .find(|(id, _)| id == b"Code")
+        .expect("compiler Code")
+        .1
+        .clone();
+    code[20] = 0;
+    inputs.push(("unknown_instruction", replace(*b"Code", code), true, true));
+    for (name, id) in [
+        ("bad_imports", *b"ImpT"),
+        ("bad_exports", *b"ExpT"),
+        ("bad_literals", *b"LitT"),
+        ("bad_lambdas", *b"FunT"),
+        ("bad_records", *b"Recs"),
+    ] {
+        inputs.push((name, replace(id, vec![0; 3]), false, false));
+    }
+    inputs.push(("bad_line", replace(*b"Line", vec![0; 4]), false, false));
+    inputs.push((
+        "bad_type",
+        replace(*b"Type", 4_u32.to_be_bytes().to_vec()),
+        false,
+        false,
+    ));
+    inputs.push((
+        "ignored_type",
+        replace(*b"Type", 5_u32.to_be_bytes().to_vec()),
+        true,
+        true,
+    ));
+    inputs.push((
+        "short_code_header",
+        replace(*b"Code", vec![0; 12]),
+        false,
+        false,
+    ));
+    let mut chunks = original.clone();
+    chunks.retain(|(id, _)| id != b"StrT");
+    inputs.push(("unused_strings_absent", fixture_form(&chunks), true, true));
+    let compressed = dreamvm_test_fixtures::fixture_bytes("compressed_loader").to_vec();
+    inputs.push(("compiler_gzip", compressed.clone(), true, false));
+    let mut corrupt = compressed;
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    inputs.push(("corrupt_gzip", corrupt, false, false));
+    let names: Vec<_> = inputs
+        .iter()
+        .map(|(name, bytes, _, _)| {
+            std::fs::write(scratch.path().join(format!("{name}.beam")), bytes)
+                .expect("write query fixture");
+            format!("\"{name}\"")
+        })
+        .collect();
+    let eval = format!(
+        r#"
+        lists:foreach(fun(Name) ->
+            {{ok,B}}=file:read_file(Name++".beam"),
+            R={{code:module_md5(B),erts_internal:beamfile_module_md5(B)}},
+            io:format("MD5|~s|~s~n",[Name,binary:encode_hex(term_to_binary(R))])
+        end,[{}]),halt().
+    "#,
+        names.join(",")
+    );
+    let paths = [scratch.path().to_path_buf(), scratch.path().to_path_buf()];
+    let expected = run(
+        &otp.executable("erl").expect("pinned erl"),
+        false,
+        otp.root(),
+        scratch.path(),
+        scratch.path(),
+        &paths,
+        &eval,
+    );
+    let actual = run(
+        &PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")),
+        true,
+        otp.root(),
+        scratch.path(),
+        scratch.path(),
+        &paths,
+        &eval,
+    );
+    for (name, _, wrapper, raw) in &inputs {
+        let result = etf_line(&expected, &format!("MD5|{name}|"));
+        let erly_etf::Term::Tuple(fields) = &result else {
+            panic!("OTP query tuple")
+        };
+        for (value, succeeds) in fields.iter().zip([*wrapper, *raw]) {
+            if succeeds {
+                assert!(
+                    matches!(value, erly_etf::Term::Binary(bytes) if bytes.len() == 16),
+                    "OTP query refused {name}: {value:?}"
+                );
+            } else {
+                assert!(
+                    matches!(value, erly_etf::Term::Atom(atom) if atom.as_str() == "undefined"),
+                    "OTP query admitted {name}: {value:?}"
+                );
+            }
+        }
+    }
+    for (name, _, _, _) in inputs {
+        let marker = format!("MD5|{name}|");
+        assert_eq!(
+            etf_line(&actual, &marker),
+            etf_line(&expected, &marker),
+            "module digest query differs for {name}\nDREAM:\n{actual}\nOTP:\n{expected}"
         );
     }
 }
