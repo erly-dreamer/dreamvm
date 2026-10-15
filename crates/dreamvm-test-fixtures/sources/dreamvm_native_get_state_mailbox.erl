@@ -7,6 +7,7 @@
     ordered/3,
     waiting_caller1/2,
     waiting_caller/3,
+    waiting_caller_many/4,
     self1/0,
     self2/1,
     target/1,
@@ -48,6 +49,32 @@ waiting_caller(Target, Timeout, Observer) ->
 waiting_caller1(Target, Observer) ->
     Result = dreamvm_native:get_state(Target),
     wait_after_result(Result, Observer).
+
+%% Owning scan qualification retains every unmatched source until this real
+%% caller consumes it. No receive pattern may skip an out-of-order message.
+waiting_caller_many(Target, Timeout, Observer, Count) ->
+    Result = dreamvm_native:get_state(Target, Timeout),
+    TokenInfo = {erlang:seq_trace_info(label), erlang:seq_trace_info(serial)},
+    Observer ! {result_token, self(), Result, TokenInfo},
+    receive
+        {finish, Token, Owner, Round, Ref} ->
+            Count = drain_unrelated(Count, Ref, Owner, Round, 0),
+            receive
+                Extra -> error({unexpected_after_await, Extra})
+            after 0 ->
+                {done, Result, Token, Count, Owner, Round, TokenInfo}
+            end
+    end.
+
+drain_unrelated(0, _Ref, _Owner, _Round, Count) -> Count;
+drain_unrelated(Remaining, Ref, Owner, Round, Index) ->
+    receive
+        Message ->
+            {Ref, {unrelated, Owner, Round, Index}} = Message,
+            drain_unrelated(Remaining - 1, Ref, Owner, Round, Index + 1)
+    after 0 ->
+        error({missing_unrelated, Index})
+    end.
 
 wait_after_result(Result, Observer) ->
     Observer ! {result, self(), Result},
@@ -92,6 +119,12 @@ next_count(many) -> many.
 
 target_wait(Observer, From, Count) ->
     receive
+        {reply_traced, Payload, Label} ->
+            erlang:seq_trace(label, Label),
+            erlang:seq_trace(send, true),
+            erlang:seq_trace('receive', true),
+            send_reply(From, Payload),
+            target_loop(Observer, Count);
         {reply, Payload} ->
             send_reply(From, Payload),
             target_loop(Observer, Count);
