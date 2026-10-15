@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Stop disproved ETF string projections, 2026-10-15](etf-list-string-projection-2026-10-15.md)
+
 - [Caller/native integration basket screen, 2026-10-15](caller-native-basket-screen-2026-10-15.md)
 
 - [Native Fibonacci logical-work attribution, 2026-10-14](native-fib-attribution-2026-10-14.md)
