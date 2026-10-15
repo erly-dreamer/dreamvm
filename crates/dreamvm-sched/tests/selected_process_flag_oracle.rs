@@ -855,16 +855,20 @@ fn remote_process_flag_preserves_reference_reply_and_issued_mutation() {
         Value::atom("badtype"),
     ]);
     assert_eq!(scenario.run("remote_run"), expected);
+    assert_eq!(
+        scenario.run("remote_exit"),
+        Value::tuple([Value::atom("true"), Value::atom("badarg")])
+    );
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
-        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), io:format(\"~0p~n\",[{FIXTURE}:remote_run()]), halt().",
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), io:format(\"~0p~n\",[{FIXTURE}:remote_run()]), io:format(\"~0p~n\",[{FIXTURE}:remote_exit()]), halt().",
         fixture.display()
     );
     let output = Command::new("timeout")
         .arg("10s")
         .arg(otp.executable("erl").expect("stock erl"))
-        .args(["+S", "2:2", "-noshell", "-eval", &eval])
+        .args(["+S", "1:1", "-noshell", "-eval", &eval])
         .output()
         .expect("run pinned remote flag oracle");
     assert!(
@@ -874,6 +878,6 @@ fn remote_process_flag_preserves_reference_reply_and_issued_mutation() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "{0,3,badarg,0,4,badarg,2,badarg,5,badtype,badtype}\n"
+        "{0,3,badarg,0,4,badarg,2,badarg,5,badtype,badtype}\n{true,badarg}\n"
     );
 }

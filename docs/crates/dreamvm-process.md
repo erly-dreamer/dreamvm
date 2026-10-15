@@ -1,7 +1,9 @@
 # dreamvm-process
 
-Remote save-calls changes use one rootless typed request in the original
-signal queue. Its prepared reply retains the caller reference and defaults
+Remote save-calls changes use one typed control in the original signal
+queue, alongside the immutable owned cohort of original flag and value
+inputs. Those inputs retain off-heap resources until target callback or
+request retirement, independently of requester exit. Its prepared reply retains the caller reference and defaults
 to `badarg` if the target exits before mutation. The request remains issued
 when its requester exits; only the original reply route may retire. The
 same destination-built reply owner publishes the ordinary `{Ref, Result}`

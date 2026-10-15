@@ -41,6 +41,19 @@ not a Rust stack or Rust heap profiler.
 `process_info/2` returns `undefined` after the process exits, as it does for any
 other pid.
 
+To retain recent BEAM calls in another local process, enable its call history:
+
+```erlang
+PreviousDepth = process_flag(Pid, save_calls, 16),
+process_info(Pid, last_calls).
+```
+
+`process_flag/3` accepts only `save_calls`, with a depth from zero through
+10000. It returns the previous depth and replaces the history buffer; zero
+disables recording. The target processes the change in signal order. An
+invalid flag, depth, or nonlocal or exited target raises `badarg`. This records
+BEAM calls, not the Rust body's stack.
+
 ## Read the native process view
 
 `dreamvm:native_info/0` enumerates native pids in pages:

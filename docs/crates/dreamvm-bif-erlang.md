@@ -7,7 +7,9 @@ returns its canonical reference before the target posts `{Ref, Result}`.
 Invalid remote flag or value inputs remain ordered target requests with a
 `badarg` outcome. Nonlocal or non-PID inputs, and local targets absent at request admission,
 return the internal `badtype` value. The loaded OTP wrapper owns public error framing and selective reply
-receive; no generic RPC closure or arbitrary argument graph is retained.
+receive. The issued signal retains the original flag and value graphs until
+target service or retirement, including invalid operations and caller exit.
+No generic RPC closure or caller heap word crosses that boundary.
 
 
 Equality BIFs finish synchronously only for a validated Small/Float/Atom/Nil

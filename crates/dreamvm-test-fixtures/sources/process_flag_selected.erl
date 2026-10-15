@@ -8,7 +8,7 @@
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
          async_dist_consumer/0, async_dist_plain/0,
-         remote_run/0, remote_target/1]).
+         remote_run/0, remote_target/1, remote_exit/0]).
 
 run() ->
     Trap0 = process_flag(trap_exit, true),
@@ -308,3 +308,12 @@ remote_target(Parent) ->
             remote_target(Parent);
         stop -> ok
     end.
+
+%% With one scheduler, both signals are issued in this caller turn. The
+%% target must settle the already issued reference even though kill is first.
+remote_exit() ->
+    Target = spawn(fun() -> receive after infinity -> ok end end),
+    exit(Target, kill),
+    Ref = erts_internal:process_flag(Target, save_calls, 2),
+    IsReference = is_reference(Ref),
+    receive {Ref, Result} -> {IsReference, Result} end.
