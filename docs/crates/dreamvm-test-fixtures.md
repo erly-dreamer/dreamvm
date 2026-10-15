@@ -58,7 +58,10 @@ OTP fixtures should be loaded through the byte API.
 
 `gen-fixtures` compiles `.erl` sources with the mise-pinned `erlc`,
 `+deterministic`, and a scrubbed compiler environment. It recompiles when a
-source hash, the OTP pin, or the compile-pipeline fingerprint changes. Pass
+source hash, the OTP pin, or the compile-pipeline fingerprint changes. A source
+may select whole-file gzip output with `-compile(compressed).`, using the
+same compiler pipeline and provenance checks. The compressed loader fixture
+exercises this executable representation. Pass
 `--force` when validating the whole corpus from scratch.
 
 When a test needs two generations of the same module, keep the first source

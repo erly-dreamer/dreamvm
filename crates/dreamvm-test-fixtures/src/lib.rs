@@ -3054,6 +3054,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "comparison_bif_sites",
         "compiled_magic_ref_test",
+        "compressed_loader",
         "cons_ops_test",
         "context_reductions",
         "conv_bif_oracle",
@@ -3122,7 +3123,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "exc_sweep",
         "exceptions",
         "export_table_gate",
-        "compressed_loader",
         "factorial",
         "factorial_no_type_opt",
         "fairness_balanced",
@@ -3609,8 +3609,8 @@ mod tests {
             let bytes = fixture_bytes(name);
             assert!(!bytes.is_empty(), "{name}.beam must be non-empty");
             assert!(
-                bytes.starts_with(b"FOR1"),
-                "{name}.beam must start with BEAM IFF magic b\"FOR1\""
+                bytes.starts_with(b"FOR1") || bytes.starts_with(b"\x1f\x8b\x08"),
+                "{name}.beam must use BEAM IFF or compiler gzip framing"
             );
         }
     }
