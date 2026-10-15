@@ -3220,8 +3220,10 @@ mod tests {
     #[test]
     fn binary_parser_field_walk_matches_pinned_otp() {
         let mut vm = Vm::new();
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("subsys_binparse"))
-            .expect("retained parser fixture");
+        vm.load_bytes(include_bytes!(
+            "../../dreamvm-test-fixtures/fixtures/subsys_binparse.beam"
+        ))
+        .expect("retained parser fixture");
         let result = vm
             .run_scheduled_etf(
                 "subsys_binparse",
