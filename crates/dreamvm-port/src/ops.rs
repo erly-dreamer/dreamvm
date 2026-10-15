@@ -509,7 +509,6 @@ mod selected_tests {
 
     #[test]
     fn selected_port_exit_reservation_rejection_returns_the_exact_reason_source() {
-        let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = test_owner(&table);
         let port = table

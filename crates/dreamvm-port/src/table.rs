@@ -9723,13 +9723,12 @@ mod tests {
         table: &mut PortTable,
         owner: &DreamPid,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
-        let handle = local_handle();
         let mut closed = Vec::new();
         while let Some(port) = table.shutdown_next_port(Some(owner))? {
             let prepared = table
                 .prepare_port_close(&port)?
                 .expect("original fixture Port");
-            let (source, _) = prepared.commit(&handle, &normal_owned_down_reason());
+            let (source, _) = prepared.commit(&normal_owned_down_reason());
             let (port, owner, data) = source.into_parts();
             data.retire().expect("original fixture data retires");
             closed.push((port, owner));
@@ -9842,7 +9841,7 @@ mod tests {
             .prepare_port_close(&port)
             .expect("local Port")
             .expect("live original Port");
-        let (closed, _) = prepared.commit(&handle, &reason);
+        let (closed, _) = prepared.commit(&reason);
         closed
             .retire_port_data()
             .expect("original close sources retire");
@@ -9969,7 +9968,6 @@ mod tests {
 
     #[test]
     fn selected_delivery_guard_reserves_before_withdrawal_and_keeps_fifo() {
-        let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let port = table
@@ -10160,12 +10158,11 @@ mod tests {
             reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("old_reason")),
         });
 
-        let handle = local_handle();
         let (closed, _) = table
             .prepare_port_close(&port)
             .expect("local Port")
             .expect("live fixture Port")
-            .commit(&handle, &normal_owned_down_reason());
+            .commit(&normal_owned_down_reason());
         closed
             .retire_port_data()
             .expect("original close sources retire");
@@ -10324,7 +10321,6 @@ mod tests {
 
     #[test]
     fn selected_bang_close_preserves_then_retires_exact_terminal_sources() {
-        let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let observer = make_pid(&table, 2);
@@ -10382,7 +10378,7 @@ mod tests {
             .expect("local selected identities")
             .expect("selected port remains live");
         let acknowledgement = prepared.defer_closed_delivery();
-        let (closed, _profiled) = prepared.commit(&handle, &normal);
+        let (closed, _profiled) = prepared.commit(&normal);
         assert!(table.pending_port_deliveries.is_empty());
         assert_eq!(
             table.pending_port_delivery_credits.load(Ordering::Acquire),
@@ -10616,7 +10612,6 @@ mod tests {
 
     #[test]
     fn selected_command_force_distinguishes_live_driver_from_dead_port() {
-        let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let port = table
@@ -11111,7 +11106,7 @@ mod tests {
             .prepare_port_close(&port)
             .expect("local original Port")
             .expect("live original Port");
-        let (closed, _) = prepared.commit(&local_handle(), &reason);
+        let (closed, _) = prepared.commit(&reason);
         assert_eq!(closed.port, port);
         closed.retire_port_data().expect("original sources retire");
         assert!(!table.is_port_open(&port).expect("local port"));
@@ -11706,7 +11701,7 @@ mod tests {
             .prepare_port_close(&port)
             .expect("local port")
             .expect("live port")
-            .commit(&local_handle(), &normal);
+            .commit(&normal);
         assert!(captured);
         closed.retire_port_data().expect("empty port data retires");
         for expected in [true, false] {
@@ -11723,7 +11718,7 @@ mod tests {
             .prepare_port_bang_close(&bang_port, &owner)
             .expect("local port and pid")
             .expect("live owner")
-            .commit(&local_handle(), &normal);
+            .commit(&normal);
         assert!(captured);
         closed.retire_port_data().expect("empty port data retires");
         for expected in [true, false] {
@@ -12517,7 +12512,6 @@ mod tests {
         table
             .close_port_with_owned_reason(
                 &port,
-                &local_handle(),
                 &OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
             )
             .expect("local selected port")
@@ -12596,7 +12590,6 @@ mod tests {
 
     #[test]
     fn close_port_unknown_id_returns_none() {
-        let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let unknown = table
             .identity_domain()
