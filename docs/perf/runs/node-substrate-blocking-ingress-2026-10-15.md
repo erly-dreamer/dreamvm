@@ -25,7 +25,7 @@ CPU is wait4 child user+system time, including all worker threads, setup, source
 | gate-close-1 | 200.318→0.632 | -99.685% | -0.001% | -82.267% | -48.526% | 11812→11812 |
 | gate-close-4 | 792.875→1.906 | -99.760% | -4.849% | -96.603% | -74.255% | 11816→11816 |
 
-Populated-four CPU ranges are A [76.302,81.054]ms and B [81.747,94.370]ms, disjoint with all seven pairs adverse (+2.282..+17.051%). Instructions ranges are A [201.760,202.958]M and B [205.878,212.451]M, disjoint/all seven adverse. Cycles −2.944% has overlapping ranges. A/A CPU −0.747% overlaps. Blocking-one/populated-one/async-one instruction increases (+0.078/+0.076/+0.808%) are disjoint, while their CPU/cycle ranges overlap. Every pressure row has disjoint favorable CPU/cycle/instruction ranges and seven favorable pairs. All twelve RSS ranges overlap (median changes −16..+44KiB). Full per-phase ranges and paired signs are in the companion JSON.
+Populated-four CPU ranges are A [76.302,81.054]ms and B [81.747,94.370]ms, disjoint with all seven pairs adverse (+2.282..+17.051%). Instructions ranges are A [201.760,202.958]M and B [205.878,212.451]M, disjoint/all seven adverse. Cycles −2.944% has overlapping ranges. A/A CPU −0.747% overlaps. Blocking-one/populated-one/async-one instruction increases (+0.078/+0.076/+0.808%) are disjoint, while their CPU/cycle ranges overlap. Every pressure row has disjoint favorable CPU/cycle/instruction ranges and seven favorable pairs. All twelve RSS ranges overlap (median changes −16..+44KiB). Full per-phase ranges and paired signs remain in the external raw packet and independent audit summary.
 
 ## Completion latency and allocation
 
