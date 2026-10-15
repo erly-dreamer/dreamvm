@@ -20,6 +20,45 @@ enum Phase {
     Done,
 }
 
+struct WorkerDiagnostic {
+    enabled: bool,
+    owner: usize,
+    service_steps: Cell<usize>,
+    service_exits: Cell<usize>,
+    service_exceptions: Cell<usize>,
+}
+
+impl WorkerDiagnostic {
+    fn observe_service(&self, step: &crate::RunResult) {
+        if !self.enabled {
+            return;
+        }
+        self.service_steps.set(self.service_steps.get() + 1);
+        match step {
+            crate::RunResult::Exited(pid, reason, _) => {
+                self.service_exits.set(self.service_exits.get() + 1);
+                eprintln!("diagnostic owner={} external-service exit pid={pid:?} reason={reason:?}", self.owner);
+            }
+            crate::RunResult::Exception(pid, error) => {
+                self.service_exceptions.set(self.service_exceptions.get() + 1);
+                eprintln!("diagnostic owner={} external-service exception pid={pid:?} error={error:?}", self.owner);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for WorkerDiagnostic {
+    fn drop(&mut self) {
+        if self.enabled {
+            // run_entry drives internally; these counts cover only the explicit
+            // post-result/peer service calls observed by this harness.
+            eprintln!("diagnostic owner={} external-service-only steps={} exits={} exceptions={}",
+                self.owner, self.service_steps.get(), self.service_exits.get(), self.service_exceptions.get());
+        }
+    }
+}
+
 fn pin(cpu: usize) {
     let mut affinity = rustix::thread::CpuSet::new();
     affinity.set(cpu);
@@ -57,6 +96,8 @@ fn run_fixture(
     module: &str,
     count: Option<usize>,
     service_polls: &mut usize,
+    diagnostic: &WorkerDiagnostic,
+    round: Option<usize>,
 ) -> erly_etf::Term {
     let name = scheduler.atom_table().intern(module).unwrap();
     let activated = scheduler
@@ -73,11 +114,18 @@ fn run_fixture(
         args,
     };
     let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
+    if diagnostic.enabled {
+        eprintln!("diagnostic owner={} fixture={module} round={round:?} start pid={pid:?}", diagnostic.owner);
+    }
     let value = scheduler.run_entry(&pid).unwrap_or_else(|error| match error {
         dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+            if diagnostic.enabled {
+                eprintln!("diagnostic owner={} fixture={module} round={round:?} failed snapshot={}",
+                    diagnostic.owner, scheduler.render_process_snapshot());
+            }
             let (class, flags, reason, stack) = exception.into_parts();
             panic!(
-                "fixture {module}:run: raised {class:?}, flags={flags:?}, reason={:?}, stack={:?}",
+                "fixture {module}:run round={round:?}: raised {class:?}, flags={flags:?}, reason={:?}, stack={:?}",
                 dreamvm_etf::owned_to_etf(reason),
                 dreamvm_etf::owned_to_etf(stack),
             );
@@ -85,20 +133,24 @@ fn run_fixture(
         other => panic!("fixture {module}:run: entry fault: {other:?}"),
     });
     let result = dreamvm_etf::owned_to_etf(value).unwrap();
+    if diagnostic.enabled {
+        eprintln!("diagnostic owner={} fixture={module} round={round:?} returned {result:?}", diagnostic.owner);
+    }
     // The monitor parent can return before its child finishes. Complete that
     // original computation before installing another global monitor recipient.
     let deadline = Instant::now() + DEADLINE;
     while scheduler.kernel.has_beam_tasks() {
         assert!(Instant::now() < deadline, "fixture child drain deadline");
         let step = scheduler.run_one();
+        diagnostic.observe_service(&step);
         *service_polls += 1;
         assert!(!matches!(step, crate::RunResult::Exception(..)), "{step:?}");
     }
     result
 }
 
-fn compute(scheduler: &mut crate::Scheduler, count: usize, service_polls: &mut usize) {
-    let result = run_fixture(scheduler, "jit_tailchain", Some(count), service_polls);
+fn compute(scheduler: &mut crate::Scheduler, count: usize, service_polls: &mut usize, diagnostic: &WorkerDiagnostic) {
+    let result = run_fixture(scheduler, "jit_tailchain", Some(count), service_polls, diagnostic, None);
     assert!(
         matches!(result, erly_etf::Term::Integer(n) if i64::from(n)==count as i64)
             || matches!(result, erly_etf::Term::SmallInteger(n) if usize::from(n)==count)
@@ -119,6 +171,7 @@ pub(crate) fn run_from_env() {
         std::mem::size_of::<LazyHostOpSender<'static>>()
     );
     let read = |key: &str| std::env::var(key).unwrap();
+    let diagnostics = std::env::var_os("DREAM_HOST_CAPTURE_DIAGNOSTIC").is_some();
     let work = match read("DREAM_HOST_CAPTURE_WORK").as_str() {
         "empty" => Work::Empty,
         "compute" => Work::Compute,
@@ -207,6 +260,13 @@ pub(crate) fn run_from_env() {
                 // Keep the entered handle through scheduler destruction on
                 // both normal return and unwind.
                 let mut scheduler = scheduler;
+                let diagnostic = WorkerDiagnostic {
+                    enabled: diagnostics,
+                    owner: index,
+                    service_steps: Cell::new(0),
+                    service_exits: Cell::new(0),
+                    service_exceptions: Cell::new(0),
+                };
                 scheduler.kernel.claim_resident_home().unwrap();
                 report.send(Phase::Ready).unwrap();
                 start.recv_timeout(DEADLINE).unwrap();
@@ -229,23 +289,23 @@ pub(crate) fn run_from_env() {
                         format!("owner={index}:empty-drives={}", total / owners)
                     }
                     Work::Compute => {
-                        compute(&mut scheduler, total / owners, &mut service_polls);
+                        compute(&mut scheduler, total / owners, &mut service_polls, &diagnostic);
                         format!("owner={index}:compute={}", total / owners)
                     }
                     Work::Monitor | Work::Port if index != 0 => {
-                        compute(&mut scheduler, peer_total, &mut service_polls);
+                        compute(&mut scheduler, peer_total, &mut service_polls, &diagnostic);
                         format!("owner={index}:peer-compute={peer_total}")
                     }
                     Work::Monitor => {
-                        for _ in 0..total {
-                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", None, &mut service_polls),
+                        for round in 0..total {
+                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", None, &mut service_polls, &diagnostic, Some(round)),
                                 erly_etf::Term::Atom(ref atom) if atom.as_str()=="pass"));
                         }
                         format!("owner=0:monitor-receipts={total}")
                     }
                     Work::Port => {
-                        for _ in 0..total {
-                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", None, &mut service_polls);
+                        for round in 0..total {
+                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", None, &mut service_polls, &diagnostic, Some(round));
                             assert!(matches!(&result, erly_etf::Term::Tuple(items) if items.len()==7 && items.iter().all(|item|
                                 matches!(item, erly_etf::Term::Atom(atom) if atom.as_str()=="true"))));
                         }
@@ -261,6 +321,7 @@ pub(crate) fn run_from_env() {
                     while !producer_done.load(Ordering::Acquire) || scheduler.kernel.has_beam_tasks() {
                         assert!(Instant::now() < deadline, "peer service deadline");
                         let step = scheduler.run_one();
+                        diagnostic.observe_service(&step);
                         service_polls += 1;
                         assert!(!matches!(step, crate::RunResult::Exception(..)), "{step:?}");
                     }
