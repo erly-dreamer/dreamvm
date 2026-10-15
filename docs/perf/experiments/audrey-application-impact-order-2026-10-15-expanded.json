@@ -1,15 +1,27 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "9153eb7a2d937726312162b4124afd000a78be82",
+  "base_source": "37e303032ce9c37bce7df61a8bc0b43acc57315b",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 446,
+  "pending_findings": 483,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "a54df0ffe0507233a0972792367f56b06a3bd4f19e2b147f0e2e7ccbd601e94b",
+      "input_sha256": "c95da81c4afa6d117445ed217c35f368086a211e96da9b68f340bf5fd2d3b06c",
       "findings": [
+        {
+          "id": "F-0293",
+          "title": "Every BEAM slot captures a complete host sender before any resident or host effect is selected"
+        },
+        {
+          "id": "F-0275",
+          "title": "Literal list, tuple and map-default installation bypass an existing nonmoving installer"
+        },
+        {
+          "id": "F-0274",
+          "title": "ETS match binding counts all running roots but never uses the inventory"
+        },
         {
           "id": "F-0236",
           "title": "A relationship-trace Boolean query withdraws and restores the resident"
@@ -19,16 +31,32 @@
           "title": "Arrival-claim commit discards its prepared exact address and looks up the PID again"
         },
         {
+          "id": "F-0291",
+          "title": "GC split consumers clone a table that the returned state already owns and can lend"
+        },
+        {
           "id": "F-0248",
           "title": "Empty child-request drains retain a sender and shutdown gate"
+        },
+        {
+          "id": "F-0292",
+          "title": "Rust-host send preparation retains VM metrics for source phases that never use them"
         },
         {
           "id": "F-0188",
           "title": "Native signal-message construction retains an atom table for one synchronous loan"
         },
         {
+          "id": "F-0309",
+          "title": "Native Service drive copies a PID already owned by its independent observation"
+        },
+        {
           "id": "F-0173",
           "title": "Native arrival draining retains the atom table once per front"
+        },
+        {
+          "id": "F-0304",
+          "title": "Nested native returns search parked callers from the oldest frame and lock every skipped control"
         },
         {
           "id": "F-0009",
@@ -39,8 +67,16 @@
           "title": "Named native sends clone a name solely to wrap it for lookup"
         },
         {
+          "id": "F-0273",
+          "title": "Mailbox-await scanning clones both watched references for every candidate"
+        },
+        {
           "id": "F-0098",
           "title": "Native mailbox reads clone the VM domain for exclusively borrowed uses"
+        },
+        {
+          "id": "F-0290",
+          "title": "ETF atom existence checks obtain and immediately discard an owning AtomIndex"
         },
         {
           "id": "F-0267",
@@ -55,6 +91,10 @@
           "title": "NIF send admission retains a domain across a check that cannot change it"
         },
         {
+          "id": "F-0303",
+          "title": "Limited-host filtering reclones a canonical PID that its input inventory already owns"
+        },
+        {
           "id": "F-0162",
           "title": "Dirty NIF admission clones an accounting owner at its final handoff"
         },
@@ -65,6 +105,10 @@
         {
           "id": "F-0001",
           "title": "Yielding root checks allocate ordinal maps that they immediately discard"
+        },
+        {
+          "id": "F-0310",
+          "title": "Callback execution classification walks its apply ancestry twice"
         },
         {
           "id": "F-0216",
@@ -197,10 +241,6 @@
         {
           "id": "F-0071",
           "title": "Inet control settlement copies an already admitted owned reply into another Vec"
-        },
-        {
-          "id": "F-0178",
-          "title": "Successful trap completion interns an exception atom that it never uses"
         },
         {
           "id": "F-0197",
@@ -363,6 +403,42 @@
           "title": "Non-inet control requests reserve an unused fixed reply buffer"
         },
         {
+          "id": "F-0285",
+          "title": "Port-home binding replaces already concrete targets with equivalent cloned Ports"
+        },
+        {
+          "id": "F-0286",
+          "title": "Node-monitor removal shifts unrelated subscriptions although their vector order is not used"
+        },
+        {
+          "id": "F-0289",
+          "title": "Registered Port lookup manufactures an owning atom wrapper for a borrowed name"
+        },
+        {
+          "id": "F-0294",
+          "title": "Payload-free deadline expiry scans native message-timer owners that cannot contain its reference"
+        },
+        {
+          "id": "F-0296",
+          "title": "Directory completion captures warning-only identities when there are no warnings"
+        },
+        {
+          "id": "F-0297",
+          "title": "Port-home enqueue clones a routed sender solely for its borrowed send call"
+        },
+        {
+          "id": "F-0298",
+          "title": "Message-free Port scheduling snapshots RECEIVE routes that it immediately discards or never reads"
+        },
+        {
+          "id": "F-0300",
+          "title": "Primitive connect waiting clones its stored runtime handle only to lend it back"
+        },
+        {
+          "id": "F-0301",
+          "title": "Standalone quiescence retry copies its acknowledgement at the final handoff"
+        },
+        {
           "id": "F-0143",
           "title": "Spawn name admission clones the atom table once per name lookup"
         },
@@ -384,7 +460,7 @@
         },
         {
           "id": "F-0056",
-          "title": "Three process builders clone the local PID at its final Task handoff"
+          "title": "Direct-child and Fiber Eval builders clone the PID at its final Task handoff"
         },
         {
           "id": "F-0142",
@@ -413,10 +489,6 @@
         {
           "id": "F-0263",
           "title": "Name-registry operations retain a handle only to lock it"
-        },
-        {
-          "id": "F-0255",
-          "title": "Fiber desires clone the canonical PID at their final owning handoff"
         },
         {
           "id": "F-0271",
@@ -512,7 +584,7 @@
         },
         {
           "id": "F-0055",
-          "title": "Direct and fiber entry preparation clones atom tables for synchronous imports"
+          "title": "Direct and Fiber Eval entry preparation retains atom tables for synchronous imports"
         },
         {
           "id": "F-0057",
@@ -520,11 +592,11 @@
         },
         {
           "id": "F-0059",
-          "title": "Fiber runner selection discards its resolved entry and performs the lookup again"
+          "title": "Fiber Eval selection discards its resolved entry and performs the lookup again"
         },
         {
           "id": "F-0060",
-          "title": "Fiber native lookup builds packed atom wrappers that it immediately unpacks"
+          "title": "Fiber Eval native lookup builds atom wrappers that it immediately unpacks"
         },
         {
           "id": "F-0077",
@@ -577,6 +649,34 @@
         {
           "id": "F-0259",
           "title": "Spawn monitor-tag selection rebuilds a growing path for every option"
+        },
+        {
+          "id": "F-0277",
+          "title": "Direct exit classifies an owned local target through another temporary identity owner"
+        },
+        {
+          "id": "F-0279",
+          "title": "Link and unlink copy an event target before discovering there are no trace routes"
+        },
+        {
+          "id": "F-0288",
+          "title": "Monitor preparation constructs DOWN objects that successful and self-monitor paths discard"
+        },
+        {
+          "id": "F-0295",
+          "title": "Native timer decomposition clones identity fields solely because its parent owns a destructor"
+        },
+        {
+          "id": "F-0306",
+          "title": "Single-host service allocates a vector to return at most one exit"
+        },
+        {
+          "id": "F-0307",
+          "title": "MFA apply bridging shifts its argument owners twice to prepend two values"
+        },
+        {
+          "id": "F-0308",
+          "title": "Apply restoration reads the same immutable Task four times to classify one ready result"
         },
         {
           "id": "F-0209",
@@ -705,6 +805,26 @@
         {
           "id": "F-0101",
           "title": "Self-monitor setup clones the registered identity at its final ownership handoff"
+        },
+        {
+          "id": "F-0276",
+          "title": "Repeated enabled save_calls updates allocate a new ring despite sufficient existing capacity"
+        },
+        {
+          "id": "F-0278",
+          "title": "Read-only sequential-token queries clone metadata that their consumed snapshot already owns"
+        },
+        {
+          "id": "F-0280",
+          "title": "Sequential-token settlement reserves two pin slots even when it needs none"
+        },
+        {
+          "id": "F-0299",
+          "title": "Custom-trace preparation retains its callback context before it has a callback to run"
+        },
+        {
+          "id": "F-0302",
+          "title": "Exclusive trace completion retains VM registries solely for an immutable lock scope"
         },
         {
           "id": "F-0261",
@@ -981,26 +1101,69 @@
         {
           "id": "F-0268",
           "title": "NIF initialization retains the resource domain when no callback will use it"
+        },
+        {
+          "id": "F-0281",
+          "title": "Runtime count queries retain registry handles solely for synchronous scalar reads"
+        },
+        {
+          "id": "F-0282",
+          "title": "Queue statistics materialize result vectors before reducing them to a scalar or list"
+        },
+        {
+          "id": "F-0283",
+          "title": "Scheduler binding broadcasts allocate reply channels whose receivers are immediately discarded"
+        },
+        {
+          "id": "F-0284",
+          "title": "Unrelated scalar system flags take a preliminary setter lock used only by other variants"
+        },
+        {
+          "id": "F-0287",
+          "title": "System-GC completion allocates a boolean vector containing only true"
+        },
+        {
+          "id": "F-0305",
+          "title": "Crash snapshots allocate an owned status string for every process although status labels are static"
+        },
+        {
+          "id": "F-0311",
+          "title": "Native crash dictionary scanning clones every atom key just to inspect its name"
+        },
+        {
+          "id": "F-0313",
+          "title": "Native crash-report source owns a class Atom only to clone it into its one-shot plan"
         }
       ],
       "priority_bands": [
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
+            "F-0293",
+            "F-0275",
+            "F-0274",
             "F-0236",
             "F-0264",
+            "F-0291",
             "F-0248",
+            "F-0292",
             "F-0188",
+            "F-0309",
             "F-0173",
+            "F-0304",
             "F-0009",
             "F-0256",
+            "F-0273",
             "F-0098",
+            "F-0290",
             "F-0267",
             "F-0111",
             "F-0187",
+            "F-0303",
             "F-0162",
             "F-0171",
             "F-0001",
+            "F-0310",
             "F-0216",
             "F-0233",
             "F-0114",
@@ -1039,7 +1202,6 @@
             "F-0203",
             "F-0091",
             "F-0071",
-            "F-0178",
             "F-0197",
             "F-0074",
             "F-0124",
@@ -1079,7 +1241,16 @@
             "F-0125",
             "F-0127",
             "F-0249",
-            "F-0250"
+            "F-0250",
+            "F-0285",
+            "F-0286",
+            "F-0289",
+            "F-0294",
+            "F-0296",
+            "F-0297",
+            "F-0298",
+            "F-0300",
+            "F-0301"
           ]
         },
         {
@@ -1098,7 +1269,6 @@
             "F-0252",
             "F-0253",
             "F-0263",
-            "F-0255",
             "F-0271",
             "F-0157",
             "F-0161",
@@ -1138,7 +1308,14 @@
             "F-0235",
             "F-0217",
             "F-0170",
-            "F-0259"
+            "F-0259",
+            "F-0277",
+            "F-0279",
+            "F-0288",
+            "F-0295",
+            "F-0306",
+            "F-0307",
+            "F-0308"
           ]
         },
         {
@@ -1175,7 +1352,12 @@
             "F-0148",
             "F-0165",
             "F-0141",
-            "F-0101"
+            "F-0101",
+            "F-0276",
+            "F-0278",
+            "F-0280",
+            "F-0299",
+            "F-0302"
           ]
         },
         {
@@ -1249,7 +1431,15 @@
             "F-0054",
             "F-0047",
             "F-0048",
-            "F-0268"
+            "F-0268",
+            "F-0281",
+            "F-0282",
+            "F-0283",
+            "F-0284",
+            "F-0287",
+            "F-0305",
+            "F-0311",
+            "F-0313"
           ]
         }
       ]
@@ -1258,7 +1448,7 @@
       "report_rank": 2,
       "crate": "dreamvm-interp",
       "report": "performance-and-efficiency-dreamvm-interp-findings.md",
-      "input_sha256": "c5ca5e41a559f23d5f177f84a6e22d84486a28a80e185dd3bdf94efa88cee897",
+      "input_sha256": "8be164a538cae07402647c1243730366c69159244bf17eea78ae66d8da1dabbf",
       "findings": [
         {
           "id": "F-0029",
@@ -1497,10 +1687,6 @@
           "title": "Module breakpoint enumeration rescans every site for every function"
         },
         {
-          "id": "F-0058",
-          "title": "Successful debugger enumeration constructs two unused error atoms"
-        },
-        {
           "id": "F-0049",
           "title": "Enabled send diagnostics allocate owned strings for fixed type labels"
         },
@@ -1565,10 +1751,6 @@
           "title": "External-call fallback copies target names already lent by its caller"
         },
         {
-          "id": "F-0027",
-          "title": "Undefined-function hook dispatch rescans metadata despite the existing export index"
-        },
-        {
           "id": "F-0046",
           "title": "Load-binary client teardown repeats its transition's service notification"
         },
@@ -1595,6 +1777,10 @@
         {
           "id": "F-0079",
           "title": "Code-service observations update module counters even when their increment is zero"
+        },
+        {
+          "id": "F-0085",
+          "title": "Dispatch-owner seeding consumes a cloned module even when both owners are already installed"
         }
       ],
       "priority_bands": [
@@ -1685,7 +1871,6 @@
             "F-0003",
             "F-0002",
             "F-0040",
-            "F-0058",
             "F-0049"
           ]
         },
@@ -1707,14 +1892,14 @@
             "F-0048",
             "F-0045",
             "F-0076",
-            "F-0027",
             "F-0046",
             "F-0047",
             "F-0001",
             "F-0063",
             "F-0056",
             "F-0069",
-            "F-0079"
+            "F-0079",
+            "F-0085"
           ]
         }
       ]
@@ -2429,7 +2614,7 @@
       "report_rank": 23
     }
   ],
-  "refresh_rule": "Frozen input snapshot with scheduler through F0272, interpreter through F0084, xtask through F0018 and new rustler through F0006. Reconcile later arrivals before changing their blocks; preserve prior unresolved relative order within bands unless reachability evidence changes it. Later arrivals remain in the active goal, not assumed processed.",
-  "previous_snapshot_sha256": "22e1340dfe743cea864a33a4f5c77f047fbc91a0c319c10288effc63cbf8b8a0",
-  "input_snapshot_captured_utc": "2026-10-15T07:22:25Z"
+  "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign.",
+  "previous_snapshot_sha256": "9e6632ecf6cf881f087590c8d8251e30d7bf5f0c0c5af9457011c43813dec450",
+  "input_snapshot_captured_utc": "2026-10-15T09:16:27.806985+00:00"
 }

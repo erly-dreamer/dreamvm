@@ -1,8 +1,8 @@
 # Application-impact execution order
 
-The frozen input snapshot contains 446 unresolved findings across
-23 reports: 243 scheduler findings through F0272, 84 interpreter findings
-through F0084, eighteen xtask findings through F0018, and six new Rustler
+The frozen input snapshot contains 483 unresolved findings across
+23 reports: 281 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
+through F0085, eighteen xtask findings through F0018, and six new Rustler
 shim findings through F0006. The complete IDs,
 titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
@@ -14,7 +14,12 @@ scaling, allocation or lock costs. It is prospective ordering, not a measured
 cost share or acceptance of the audit's proposed fix. Cold and small genuine
 costs remain included. None are moved to a backlog. Preserve previous
 unresolved relative order within bands unless new reachability evidence changes
-it; work each report end to end before advancing to the next report.
+it. Dispatch the highest-impact independent boundaries concurrently in persistent
+agent-pool slots; integration follows this priority subject to dependencies and
+completed qualification. The integrator owns all build, test and timing leases.
+No worker runs preflight. During comparative timing all workers stop builds,
+tests and other CPU-heavy commands, and acknowledge the hold. Keep slot targets
+warm between assignments; do not create a new worktree for each finding.
 
 | Order | Report | Primary reach |
 | ---: | --- | --- |
@@ -42,8 +47,20 @@ it; work each report end to end before advancing to the next report.
 | 22 | xtask | Maintainer compilation, oracle and integrity commands |
 | 23 | dreamvm-bif-macro | Attribute expansion during compilation |
 
+New slot sender capture F0293 leads: every BEAM drive captures the complete
+HostOpSender before dequeue, even when no host effect runs. A private borrowed
+capture source must retain exact directory/accounting authority; its lazy cell
+and borrowed boundary need complete empty/compute and real effect/monitor
+controls. Literal-cohort installation F0275 follows because common list/tuple
+projection and map defaults unconditionally admit roots despite an existing
+nonmoving fitting installer. Keep the initial census and complete fallback.
+ETS binding publication F0274 then removes a complete root census that its
+noncollecting publication never uses, while preserving all execution exclusions
+and lexical authority guards. Neither root proposal grants unchecked heap access.
+These larger hypotheses require measured positive-path and refusal controls.
+
 Relationship-trace existence
-F0236 leads: the Boolean withdraws/restores a resident, including queue,
+F0236 follows: the Boolean withdraws/restores a resident, including queue,
 depth and generation work on false results. Preserve every structural/refusal
 check in any shared-read replacement. Routed arrival F0264 then reuses an
 already prepared exact address on the message path. Empty child-request sender
@@ -103,7 +120,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 38/50/54/32/69 entries in this snapshot.
+The five scheduler bands contain 49/58/60/37/77 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -145,6 +162,24 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0236, F0264, F0248, F0188 and F0173. Every
-proposed fix still requires independent source verification and its owning
-correctness or matched measurement controls.
+The next scheduler findings are F0293, F0275, F0274, F0236 and F0264.
+Per-message split-table borrowing F0291 and native Build/Owned metric capture
+F0292 follow their actual producers. Native await reference projection F0273,
+ETF admission Boolean F0290 and limited-host PID lending F0303 remain shared
+boundary work. Nested-return reverse lookup F0304 and callback ancestry F0310
+scale with actual nesting; preserve exact invocation and Rust-beyond-Fiber
+priority rather than treating nesting as a simple stack proof.
+
+Port sender lending F0297, omitted unused RECEIVE snapshots F0298 and disjoint
+resident-deadline native-owner scans F0294 join I/O work. Required admission,
+traces and actual Bare/Wrapped timer ownership remain. Node-monitor row removal
+F0286 is unordered only within a node's subscription count, not recipient order.
+Other new Port, lifecycle, sequential-trace, configuration and crash-report work
+stays in its appropriate band; cold work is included without inventing a hot path.
+Interpreter owner seeding F0085 is introspection/setup work, not opcode work.
+
+Four IDs from the preceding inventory are absent from the captured live reports
+(scheduler F0178/F0255, interpreter F0027/F0058). They are excluded from this
+live-input inventory without claiming them as work completed by this campaign.
+Every proposed fix still requires independent source verification and its owning
+correctness or matched measurement controls. The ranking is not a speedup claim.
