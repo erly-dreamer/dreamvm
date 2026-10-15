@@ -61,6 +61,8 @@ host-op-capture-bench = ["beam"]
 socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
 # Private real scheduler consumer; decision stays direct in dreamvm-port.
 classic-accept-poll-bench = ["beam"]
+# Private per-endpoint owner-exit retry comparator; no facade forwarding.
+port-exit-progress-backoff = ["beam"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]

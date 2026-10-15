@@ -14991,6 +14991,11 @@ impl PreparedSelectedResidentTerminal {
                     .expect("settled original receipt");
                 self.retain_preclose_panic(receipt.take_wake_incident());
                 self.prepared.cleanup.classic_exit.advance_cursor();
+                // Only actual endpoint progress starts a new backoff episode.
+                #[cfg(feature = "port-exit-progress-backoff")]
+                {
+                    self.retry_attempt = 0;
+                }
             }
             if self.prepared.cleanup.classic_exit.pending.is_none() {
                 let progress = &self.prepared.cleanup.classic_exit;
@@ -15022,6 +15027,11 @@ impl PreparedSelectedResidentTerminal {
                     None => table.selected_port_home(&port)?,
                 }) else {
                     self.prepared.cleanup.classic_exit.advance_cursor();
+                    // Only actual endpoint progress starts a new backoff episode.
+                    #[cfg(feature = "port-exit-progress-backoff")]
+                    {
+                        self.retry_attempt = 0;
+                    }
                     continue;
                 };
                 let receipt =
@@ -15086,6 +15096,11 @@ impl PreparedSelectedResidentTerminal {
                             .expect("the exact retired Port keeps its refused source");
                         self.retain_preclose_panic(request.retire());
                         self.prepared.cleanup.classic_exit.advance_cursor();
+                        // Only actual endpoint progress starts a new backoff episode.
+                        #[cfg(feature = "port-exit-progress-backoff")]
+                        {
+                            self.retry_attempt = 0;
+                        }
                         continue;
                     }
                     Some(current_home) => assert_eq!(
@@ -15113,7 +15128,6 @@ impl PreparedSelectedResidentTerminal {
         }
         Ok(false)
     }
-
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn reason(&self) -> &OwnedTerm {
         self.prepared.cleanup.owner_exit().external_reason()

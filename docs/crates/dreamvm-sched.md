@@ -6929,3 +6929,13 @@ any closed-notice receipt before continuing; it does not close the socket again.
 The same EOF, rebind and OS-child observations remain required before runtime
 teardown. The separate SDK TLS consumer checks graceful close_notify and
 forced transport release through the original OTP SSL implementation.
+
+### Private linked-Port exit progress comparator
+
+The direct default-off `port-exit-progress-backoff` comparator resets the
+existing owner-exit retry attempt only after the original endpoint cursor
+advances: its Home receipt settled, or the same endpoint was proved retired.
+An unsettled receipt, refused ingress or storage refusal at the same endpoint
+keeps its existing exponential delay. The original endpoint, reason, receipt,
+Home FIFO and physical-retirement gate remain unchanged. This is private
+qualification; ordinary code retains the prior retry policy until selection.
