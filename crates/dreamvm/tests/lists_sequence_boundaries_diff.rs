@@ -1,5 +1,6 @@
 //! Real-bytecode seq/2,3 results at physical immediate and i64 boundaries.
-use std::path::Path;
+#![cfg(unix)]
+
 use std::process::Command;
 use dreamvm::{CodePath, Vm};
 use dreamvm_test_toolchain::OtpInstallation;
@@ -10,11 +11,21 @@ mod selected_value;
 #[test]
 fn sequence_bignums_inside_i64_match_pinned_otp() {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
-    let output = Command::new(otp.executable("erl").unwrap())
-        .arg("-noshell").arg("-pz").arg(&fixtures).arg("-eval")
+    // Isolate this module from committed OTP-named fixtures on the code path.
+    let scratch = tempfile::tempdir().expect("sequence oracle scratch directory");
+    std::fs::write(
+        scratch.path().join("lists_sequence_boundaries.beam"),
+        dreamvm_test_fixtures::fixture_bytes("lists_sequence_boundaries"),
+    ).expect("copy only the real sequence boundary fixture");
+    // Existing Unix differential tests use timeout(1). Its process-group timeout
+    // bounds OTP and descendants well before nextest's 180-second backstop.
+    let output = Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "2:2", "-noshell", "-pz"]).arg(scratch.path()).arg("-eval")
         .arg("Bin=term_to_binary(lists_sequence_boundaries:run()), io:format(\"~s~n\",[binary:encode_hex(Bin)]), halt().")
-        .output().expect("run pinned OTP sequence boundary fixture");
+        .current_dir(scratch.path())
+        .output().expect("run bounded pinned OTP sequence boundary fixture");
     assert!(output.status.success(), "OTP sequence boundary oracle failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let hex = stdout.lines().last().expect("OTP returned complete ETF");
