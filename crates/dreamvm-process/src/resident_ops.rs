@@ -6773,18 +6773,8 @@ impl ProcessTermContext<'_> {
             return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
         }
         process.with_prepared_resident_seq_trace_for_send(|token| {
-            let mut label_roles = Vec::new();
-            if label_roles.try_reserve_exact(2).is_err() {
-                return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
-            }
-            if let Some(token) = token {
-                label_roles.push(token.label);
-                label_roles.push(token.label);
-            }
-            let labels = if label_roles.is_empty() {
-                None
-            } else {
-                match self.detach_owned_term_cohort(lease, &label_roles) {
+            let labels = if let Some(token) = token {
+                match self.detach_owned_term_cohort(lease, &[token.label, token.label]) {
                     Ok(labels) => Some(labels),
                     Err(failure) => {
                         return Err(fail(
@@ -6793,6 +6783,8 @@ impl ProcessTermContext<'_> {
                         ));
                     }
                 }
+            } else {
+                None
             };
 
             ordinary_trace_messages
