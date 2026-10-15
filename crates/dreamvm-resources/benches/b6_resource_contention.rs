@@ -1,49 +1,20 @@
-// B6 resource-contention rig (NIF-3). MEASUREMENT, not a pass/fail gate: it
-// answers, with numbers, whether the NIF-3 additions carry a contention cost
-// that would justify sharding the owner registry or changing the counting path.
+// Resource lifecycle and shared owner-registry measurements.
 //
-// # What is measured and the guidance each case informs
+// create_drop/plain and create_drop/counted measure complete allocation and
+// final release, with optional live counting. with_value measures synchronous
+// access; downcast measures typed decoding from an existing resource reference.
 //
-//   create_drop/plain      -- `Resource::new` + drop: the pre-NIF-3 baseline
-//                             (one Arc alloc, no counter, no registry).
-//   create_drop/counted    -- `Resource::new` + drop: adds one relaxed
-//                             atomic increment (construct) + decrement (drop).
-//                             The gap vs `plain` is the resource_info counting
-//                             overhead. Should be ~noise (a relaxed atomic).
-//   with_value             -- one uncontended mutex lock/unlock (the access path).
-//   downcast               -- `from_resource_ref`: Arc upcast + `Arc::downcast`
-//                             (the typed-decode cost per BIF argument).
-//   owner_register/1t..8t  -- N threads each registering owner-down hooks into
-//                             ONE shared registry (the create-path lock). If this
-//                             scales POORLY with thread count, the single
-//                             `Mutex<HashMap>` is the contention point and a
-//                             sharded / per-owner-striped registry is justified.
-//                             If it scales fine, the single lock is adequate and
-//                             sharding is premature (the guidance NIF-3 wants).
-//   owner_fire             -- draining + firing one owner's hooks (the exit-sweep
-//                             cost; runs once per process exit, not hot).
+// owner_register/1t..8t is an end-to-end threaded workload: thread creation and
+// joining, resource creation, hook registration and final teardown all count.
+// It does not isolate registration or mutex contention from those other costs.
+// owner_fire prepares one owner and 256 resources outside timing, then measures
+// canonical PID construction, registry drain and hook callbacks. Returning the
+// resource batch and registry leaves final resource destruction to Criterion
+// after timing.
 //
-// Run: `cargo bench -p dreamvm-resources --bench b6_resource_contention`.
-//
-// # Guidance (measured on the dev box, OTP-free, quiet)
-//
-//   create_drop/plain     ~11.4 ns
-//   create_drop/counted   ~19.4 ns   (+~8 ns: the resource_info atomic inc/dec)
-//   with_value            ~9.2 ns    (one uncontended mutex)
-//   downcast              ~8.9 ns    (Arc upcast + Arc::downcast per BIF arg)
-//   owner_register 1t     ~57 µs / 256 regs  = ~223 ns/reg
-//   owner_register 4t     ~320 µs / 1024 regs = ~313 ns/reg
-//   owner_register 8t     ~832 µs / 2048 regs = ~406 ns/reg
-//   owner_fire            ~9.7 µs / 256 hooks = ~38 ns/hook
-//
-// Verdict: the single `Mutex<HashMap>` owner registry is ADEQUATE. Registration
-// is a create-path op (a resource is created far less often than it is used or
-// dropped), and even at 8 contending threads it amortises to ~406 ns/reg -- the
-// lock serialises but does not collapse. The counting overhead (+8 ns/create)
-// and the typed downcast (~9 ns) are negligible next to the Arc allocation they
-// ride on. Sharding the registry by owner-pid hash is the documented escape
-// hatch IF a real workload shows a resource-creation STORM fanned across
-// schedulers; NIF-3 does not pre-shard (no consumer exhibits it -- premature).
+// Run: cargo bench -p dreamvm-resources --bench b6_resource_contention
+// Use current matched measurements before making a registry-sharding decision;
+// historical end-to-end numbers do not establish isolated hook cost.
 
 #![allow(missing_docs)]
 
@@ -165,7 +136,9 @@ fn bench_resource(c: &mut Criterion) {
             },
             |(reg, batch)| {
                 let n = reg.fire_owner_down(&pid(1));
-                black_box((n, batch));
+                // Criterion drops output after the measured interval. Keep
+                // batch teardown before registry retirement, as before.
+                black_box((batch, reg, n))
             },
             criterion::BatchSize::SmallInput,
         );
