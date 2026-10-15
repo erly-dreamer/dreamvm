@@ -639,6 +639,10 @@ pub(crate) struct PendingResidentFiberResolver {
 }
 
 /// Selected resolver payload retained before its owner-backed build.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain the move-only send recipe inline without adding a per-message allocation"
+)]
 pub(crate) enum PendingResidentFiberResolverOperation {
     Send {
         message: PendingNativeResidentSendSource,
@@ -7672,6 +7676,10 @@ impl PendingResidentSendFlight {
 }
 // Exact native source progress in whole resident owner-transfer custody.
 #[cfg(feature = "beam")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain the move-only send recipe inline without adding a per-message allocation"
+)]
 pub(crate) enum PendingResidentFiberResolverOperationFlight {
     Send {
         message: PendingNativeResidentSendSourceFlight,

@@ -1152,10 +1152,14 @@ fn fiber_via_resolver_contract_matches_pinned_otp() {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,fiber_via_registry}} = code:load_abs(\"{}\"), \
-         P = self(), \
-         io:format(\"~0p~n\", \
-                   [fiber_via_registry:whereis_name({{P,resolver_probe}}) =:= P]), \
-         halt().",
+         P = self(), Values = lists:seq(1, 256), put(caller_state, Values), \
+         Same = fiber_via_registry:whereis_name({{P,resolver_probe}}) =:= P, \
+         GcSame = fiber_via_registry:whereis_name({{P,{{resolver_gc_probe,caller_state}}}}) =:= P, \
+         Mail = receive {{resolver_probe,P,Values}} -> true after 0 -> false end, \
+         Missing = fiber_via_registry:whereis_name(undefined_name) =:= undefined, \
+         Raised = try fiber_via_registry:whereis_name(invalid_name), false \
+                  catch error:function_clause -> true end, \
+         io:format(\"~0p~n\", [{{Same,GcSame,Mail,Missing,Raised}}]), halt().",
         fixture_stem.display(),
     );
     let output = Command::new(otp.root().join("bin/erl"))
@@ -1168,7 +1172,10 @@ fn fiber_via_resolver_contract_matches_pinned_otp() {
         "OTP resolver oracle failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "true\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "{true,true,true,true,true}\n"
+    );
 }
 
 #[test]

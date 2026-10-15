@@ -689,6 +689,15 @@ fn fiber_call_resolves_under_original_identity_with_borrowed_request_and_infinit
         assert_eq!(class, atom("error"));
         assert_eq!(decode_owned::<Atom>(reason), atom("function_clause"));
         assert_eq!(std::thread::current().id(), thread);
+        let missing = Dest::via(atom("fiber_via_registry"), atom("undefined_name"))
+            .unwrap_or_else(|_| panic!("seal absent resolver input"));
+        let error = fiber.call(missing, Inspect { values: vec![1] }, TIMEOUT).unwrap_err();
+        let dreamvm_fiber::CallError::ServerDown(reason) = error else {
+            panic!("undefined registry target retains noproc: {error:?}");
+        };
+        assert_eq!(decode_owned::<Atom>(reason), atom("noproc"));
+        assert_eq!(fiber.call(target_pid, Inspect { values: vec![42] }, TIMEOUT).unwrap(),
+            (original.clone(), 42));
         done.send(original).unwrap();
         Ok(())
     })).unwrap();

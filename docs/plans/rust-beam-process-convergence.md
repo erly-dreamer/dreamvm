@@ -149,11 +149,14 @@ capability. The scheduler owns bounded preparation, complete roots and refusal.
 Preserve these controls as the remaining homes and external scopes activate:
 original registry caller and dictionary, moving GC, unread mail, serialized
 callbacks, exact `DOWN` and timeout behavior, late replies, source retirement,
-native-only refusal, cancellation and ordinary initial-target loading. Fiber's
-existing selected call and registry route remains a distinct consumer to
-reconcile with the common typed call API; sharing an enum alone does not
-qualify that cut. Reusable external process scopes need their own actual caller
-and terminal consumer.
+native-only refusal, cancellation and ordinary initial-target loading.
+Fiber call resolution now uses the original-process application consumer
+before its selected monitored request. Borrowed non-Send input, infinity,
+original dictionary/mail, moving GC and original-thread destruction have real
+consumers. Direct calls retain their native-only route. Registry-based Fiber
+send resolution remains a separate transient-process boundary to reconcile.
+Reusable external process scopes need their own actual caller and terminal
+consumer.
 
 ### Funs, nesting, and generation lifetime
 

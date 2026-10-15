@@ -37,6 +37,10 @@ dictionary. Reply aliases, timeout and cancellation follow the ordinary call
 and process-terminal contracts. Public behavior lives in the
 [process-home reference](../reference/rust-sdk/process-homes.md).
 
+Fiber typed calls also resolve `global` and `via` under the original process,
+then retain their selected monitored request, borrowed inputs and infinity
+contract. Registry-based Fiber sends still use a transient resolver process.
+
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.
 Process-aware callback reentry, reusable external process scopes, broader

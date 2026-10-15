@@ -36,6 +36,9 @@ Async, Thread, service actions and initialization can call a typed service and
 resolve its registry name under the original pid and dictionary. Existing
 aliases, monitors, reply timeouts, cancellation and terminal receipts remain
 in authority; no helper pid or second unread queue serves these operations.
+Fiber call resolution uses the same original-process application authority,
+then its existing monitored request path. Its borrowed input and infinity
+contracts remain; registry-based sends retain a separate resolver boundary.
 
 Extend the existing handoff to process-aware nested callbacks and reusable
 external process scopes. Qualify supported homes together with actual hosted
