@@ -1,6 +1,7 @@
 //! Public `crypto.beam` AEAD behavior on the same committed bytecode in DREAM
 //! and pinned OTP 29.0.5. The fixture covers reusable GCM resources and
-//! truncated ChaCha20-Poly1305 tags, including authentication failure.
+//! truncated ChaCha20-Poly1305 tags, including authentication failure, plus
+//! direct/dirty MAC and cipher data boundaries and source-view value parity.
 
 use std::{path::Path, process::Command};
 
@@ -24,12 +25,21 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 
 #[test]
 fn stateful_gcm_and_short_chacha_tags_match_pinned_otp() {
+    compare_entry("run");
+}
+
+#[test]
+fn direct_crypto_data_boundaries_and_errors_match_pinned_otp() {
+    compare_entry("direct_data");
+}
+
+fn compare_entry(entry: &str) {
     let otp = OtpInstallation::discover().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
     let eval = format!(
-        "Bin = term_to_binary({FIXTURE}:run()), \
+        "Bin = term_to_binary({FIXTURE}:{entry}()), \
          io:format(\"~s~s~n\", [\"{MARKER}\",binary:encode_hex(Bin)]), halt()."
     );
     let output = Command::new(otp.executable("erl").expect("pinned erl executable"))
@@ -67,7 +77,7 @@ fn stateful_gcm_and_short_chacha_tags_match_pinned_otp() {
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("committed AEAD fixture loads");
     let actual = selected_value::into_etf(
-        vm.run_scheduled(FIXTURE, "run", &[])
+        vm.run_scheduled(FIXTURE, entry, &[])
             .expect("AEAD fixture completes on DREAM"),
     );
     assert_eq!(actual, expected, "selected AEAD diverged from pinned OTP");
