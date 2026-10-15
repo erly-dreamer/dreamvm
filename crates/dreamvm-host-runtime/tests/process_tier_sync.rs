@@ -23,9 +23,7 @@ use dreamvm_bif_erlang::BifTable;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::EvalError as FiberEvalError;
 use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SelectedNativeExitSource, SpawnError};
-#[cfg(feature = "beam")]
-use dreamvm_messaging::Dest;
-use dreamvm_messaging::{Delivery, Request};
+use dreamvm_messaging::{Delivery, Dest, Request};
 use dreamvm_nif::{
     Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
     OwnedTerm,
@@ -189,6 +187,43 @@ fn native_only_fiber_eval_reports_that_beam_is_unavailable() {
     assert!(
         rx.recv_timeout(Duration::from_secs(1))
             .expect("fiber reports eval outcome")
+    );
+}
+
+#[cfg(not(feature = "beam"))]
+#[test]
+fn native_only_fiber_registry_send_refuses_and_preserves_direct_send() {
+    let vm = booted_vm();
+    let (tx, rx) = channel();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _ = fiber.try_recv::<u8>();
+            let thread = std::thread::current().id();
+            let values = vec![1_u64, 2, 3];
+            let destinations = [
+                Dest::global(atom("native_registry_name"))
+                    .unwrap_or_else(|_| panic!("prepare global name")),
+                Dest::via(atom("fiber_via_registry"), atom("native_registry_name"))
+                    .unwrap_or_else(|_| panic!("prepare via name")),
+            ];
+            for destination in destinations {
+                assert_eq!(
+                    fiber.send(destination, &values),
+                    Err(dreamvm_messaging::ProcessEffectError::UnroutableDestination)
+                );
+                assert_eq!(std::thread::current().id(), thread);
+            }
+            let pid = fiber.self_pid();
+            fiber.send(pid.clone(), &values).unwrap();
+            assert!(matches!(fiber.recv::<Vec<u64>>(), Delivery::Info(value) if value == values));
+            tx.send(pid).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        *process.pid()
     );
 }
 
