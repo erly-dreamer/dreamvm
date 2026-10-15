@@ -9,7 +9,8 @@ Neither peer includes optional observers or a test-configured library.
 Every await originates in committed bytecode calling the actual
 `dreamvm_native:get_state/2` BIF. Normal admission owns its original recipe,
 reply alias, monitor, optional timer and scan. Control inputs use the original
-canonical ETF recipe and scheduler mailbox publication; no inbox, cursor,
+canonical ETF recipe and scheduler mailbox publication; ordinary replies retain
+the admitted reference capability through a typed term build. No inbox, cursor,
 selected request or cleanup authority is replaced.
 
 One or four real `SchedulerSet` homes share one VM identity domain. Workers
@@ -58,3 +59,9 @@ loop. Freeze both peers from one committed source, bind embedded fixture and
 toolchain inputs, qualify every reduced smoke, then obtain a quiet-host lease
 for A/A and seven interleaved A/B pairs. Report CPU, cycles, instructions,
 peak RSS and ELF footprint without an application or allocation-saving claim.
+
+`DREAM_AWAIT_DIAGNOSTIC` enables bounded qualification diagnostics. The header
+reports `diagnostic=true`; this mode retains the first 64 non-drained slot
+outcomes (plus the first drained outcome), counts outcomes and prints the
+current peer/closing/completion state only on failure. Comparative runs require
+`diagnostic=false` for both peers and an identical committed harness.
