@@ -1128,3 +1128,82 @@ fn timer_refusal_preserves_identity_and_payload_error_precedence_without_publica
     ));
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
+
+#[test]
+fn typed_and_mref_send_destinations_preserve_classification_and_external_fallback() {
+    let (mut sub, rx) = substrate();
+    let local = test_pid(7);
+    let stale = ErlPid::new(local.node().clone(), 7, 0, local.creation().wrapping_add(1));
+    let malformed = ErlPid::new(local.node().clone(), 1 << 28, 0, local.creation());
+    let cases = [
+        (local, true),
+        (remote_pid(7), false),
+        (stale, false),
+        (malformed, false),
+    ];
+    for (target, local) in cases {
+        for operation in 0..3 {
+            let reference = test_ref(42);
+            let envelope = GenCallEnvelope {
+                from_pid: target.clone(),
+                tag: GenCallTag::Mref(reference.clone()),
+                request: EtfTerm::Nil,
+            };
+            match operation {
+                0 => sub.send_typed_pid(target.clone(), 7_u8).unwrap(),
+                1 => sub.reply_gen_call_source_typed(&envelope, 7_u8).unwrap(),
+                2 => sub
+                    .reply_gen_call(&envelope, EtfTerm::SmallInteger(7))
+                    .unwrap(),
+                _ => unreachable!(),
+            }
+            let ObservedHostOp::Send { from, dest, msg } = sub.observe_send(rx.try_recv().unwrap())
+            else {
+                panic!("the original send source is published");
+            };
+            assert_eq!(from, sub.send_from());
+            let pid = match dest {
+                SendDest::LocalPid(pid) => {
+                    assert!(local);
+                    pid
+                }
+                SendDest::RemotePid(pid) => {
+                    assert!(!local);
+                    pid
+                }
+                other => panic!("unchanged PID destination, got {other:?}"),
+            };
+            assert_eq!(pid.to_erly(), target);
+            assert_eq!(pid.local_parts(&sub.identity_domain).is_some(), local);
+            let expected = if operation == 2 {
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Reference(reference),
+                    EtfTerm::SmallInteger(7),
+                ])
+            } else {
+                EtfTerm::SmallInteger(7)
+            };
+            assert_eq!(wire(msg), expected);
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
+}
+
+#[test]
+fn typed_pid_send_and_mref_reply_return_the_original_source_when_ingress_is_closed() {
+    let (mut sub, rx) = substrate();
+    drop(rx);
+    let target = test_pid(7);
+    let reference = test_ref(42);
+    let envelope = GenCallEnvelope {
+        from_pid: target.clone(),
+        tag: GenCallTag::Mref(reference),
+        request: EtfTerm::Nil,
+    };
+    let send = sub.send_typed_pid(target, 17_u8).unwrap_err();
+    assert_eq!(wire(sub.materialize(send)), EtfTerm::SmallInteger(17));
+    let reply = sub
+        .reply_gen_call_source_typed(&envelope, 19_u8)
+        .unwrap_err();
+    assert_eq!(wire(sub.materialize(reply)), EtfTerm::SmallInteger(19));
+}
