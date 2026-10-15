@@ -32807,20 +32807,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         // The exact original opcode remains borrowed. Canonical preparation
         // takes its ordinary snapshots again, before any destination publishes.
-        let preparation = (|| {
-            let mut destinations = Vec::new();
-            destinations
-                .try_reserve_exact(answer.destinations.len())
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            destinations.extend(answer.destinations);
-            self.prepare_resident_binary_match(
-                core::slice::from_ref(ctx),
-                destinations,
-                *fail,
-                owner.shared_dispatch_borrow(),
-                answer.operation,
-            )
-        })();
+        let preparation = self.prepare_resident_binary_match(
+            core::slice::from_ref(ctx),
+            answer.destinations,
+            *fail,
+            owner.shared_dispatch_borrow(),
+            answer.operation,
+        );
         match preparation {
             Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
             Err(error) => {
@@ -32872,14 +32865,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn prepare_resident_binary_match(
         &mut self,
         inputs: &[Operand],
-        destinations: Vec<Register>,
+        destinations: smallvec::SmallVec<[Register; 4]>,
         fail: Label,
         owner: ExecutionModuleDispatchBorrow,
         operation: ResidentBinaryMatchOperation,
     ) -> Result<(), InterpError> {
         if inputs.is_empty()
             || destinations.is_empty()
-            || destinations.capacity() != destinations.len()
+            || (destinations.spilled() && destinations.capacity() != destinations.len())
         {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }
@@ -32894,7 +32887,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let answer = ResidentBinaryMatchAnswer {
             operation,
             input_count: inputs.len(),
-            destinations: smallvec::SmallVec::from_vec(destinations),
+            destinations,
             cursor_update: None,
         };
         let operands = (0..total).map(|ordinal| {
@@ -84012,7 +84005,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(src),
-                Vec::from([*dst]),
+                smallvec::smallvec![*dst],
                 Label::NO_FAIL,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Tail,
@@ -84086,7 +84079,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | BsMatchCommand::Utf32 { .. }
                     ))
             });
-            let mut destinations = Vec::new();
+            let mut destinations = smallvec::SmallVec::<[Register; 4]>::new();
             destinations
                 .try_reserve_exact(output_count)
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
@@ -84165,7 +84158,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ctx),
-                Vec::from([*dst]),
+                smallvec::smallvec![*dst],
                 Label::NO_FAIL,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Position,
@@ -84196,7 +84189,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             self.process.prepare_resident_binary_match(
                 &[ctx.clone(), pos.clone()],
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 Label::NO_FAIL,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SetPosition,
@@ -84260,7 +84253,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         self.process.prepare_resident_binary_match(
             core::slice::from_ref(source),
-            Vec::from([destination]),
+            smallvec::smallvec![destination],
             fail,
             self.cur_module.owner().dispatch_borrow(),
             ResidentBinaryMatchOperation::Start,
@@ -84474,7 +84467,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 &[ms.clone(), size.clone()],
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Skip { unit: *unit },
@@ -84507,7 +84500,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::TestTail { bits: *bits },
@@ -84540,7 +84533,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             bytes.extend_from_slice(string);
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::MatchString {
@@ -84583,7 +84576,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if *size_all {
                 self.process.prepare_resident_binary_match(
                     core::slice::from_ref(ms),
-                    Vec::from([context, *dst]),
+                    smallvec::smallvec![context, *dst],
                     *fail,
                     self.cur_module.owner().dispatch_borrow(),
                     operation,
@@ -84591,7 +84584,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 self.process.prepare_resident_binary_match(
                     &[ms.clone(), size.clone()],
-                    Vec::from([context, *dst]),
+                    smallvec::smallvec![context, *dst],
                     *fail,
                     self.cur_module.owner().dispatch_borrow(),
                     operation,
@@ -84628,7 +84621,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 &[ms.clone(), size.clone()],
-                Vec::from([context, *dst]),
+                smallvec::smallvec![context, *dst],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetInteger {
@@ -84666,7 +84659,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 &[ms.clone(), size.clone()],
-                Vec::from([context, *dst]),
+                smallvec::smallvec![context, *dst],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetFloat {
@@ -84700,7 +84693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context, *dst]),
+                smallvec::smallvec![context, *dst],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf8,
@@ -84729,7 +84722,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf8,
@@ -84761,7 +84754,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf16 { flags: *flags },
@@ -84792,7 +84785,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context]),
+                smallvec::smallvec![context],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf32 { flags: *flags },
@@ -84823,7 +84816,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context, *dst]),
+                smallvec::smallvec![context, *dst],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf16 { flags: *flags },
@@ -84855,7 +84848,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(ms),
-                Vec::from([context, *dst]),
+                smallvec::smallvec![context, *dst],
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf32 { flags: *flags },
