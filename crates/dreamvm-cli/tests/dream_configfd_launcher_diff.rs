@@ -120,7 +120,14 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
         .args(["--signal=KILL", "20s"])
         .arg(binary)
         .args(prefix);
-    command.args(["+S", "2:2", "-noshell", "-sname", "kernel_sync_probe"]);
+    let node_name = directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace('-', "_");
+    command
+        .args(["+S", "2:2", "-noshell", "-sname"])
+        .arg(node_name);
     for (index, contents) in configs.iter().enumerate() {
         let path = directory.join(format!("kernel-{index}.config"));
         std::fs::write(&path, contents).expect("write kernel configuration");
