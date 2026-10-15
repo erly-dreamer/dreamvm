@@ -17337,7 +17337,7 @@ impl RuntimeDebuggerNotifyAnswer {
 
 impl ResidentMakeFun3Answer {
     fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
-        let answer = self.clone();
+        let answer = self;
         PreparedTermBuildPlan::build(answer.environment_len, move |builder, roots| {
             if roots.len() != answer.environment_len {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
