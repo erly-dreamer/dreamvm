@@ -2402,10 +2402,7 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
                 panic!("the original loader publishes its identity tuple");
             };
             assert_eq!(fields.len(), 2);
-            assert_eq!(
-                fields[0],
-                Term::Atom(erly_symbols::Atom::from_str("started").unwrap())
-            );
+            assert_eq!(fields[0], Term::Atom(erly_symbols::Atom::known("started")));
             let Term::Pid(wire_loader) = &fields[1] else {
                 panic!("the original started handshake retains the loader PID");
             };
@@ -2423,9 +2420,9 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
             assert!(
                 sched.test_deliver_owned_message(
                     &entry,
-                    dreamvm_term::OwnedTerm::portable_atom(
-                        erly_symbols::Atom::from_str("load_admitted").unwrap(),
-                    )
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                        "load_admitted"
+                    ))
                 ),
                 "the original supervisor receives the load-admission handshake"
             );
