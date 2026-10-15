@@ -1,5 +1,58 @@
 # dreamvm-resources rejected performance changes
 
+## Batching every resource-monitor cohort above one token
+
+- **Idea:** Use the already sorted owning monitor vector to filter each
+  opposite allocation/target bucket once, rather than repeatedly retaining it
+  for every token. Start batching at two tokens; retain the original singleton
+  helper and a singleton opposite-bucket fast path. Add no layout or scratch
+  allocation, and preserve primary removal and callback registration order.
+- **Verdict:** slower on small populated cohorts. Reject the above-one cutoff;
+  the selected implementation retains original cleanup through sixteen tokens.
+  This does not reject cohort filtering for larger inputs or establish a
+  universal crossover at sixteen.
+- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux, default-feature
+  owning-crate release executables, System allocator, CPU 2 or CPUs 2–5.
+  Every one of 38 rows has seven alternating pinned A/A pairs followed by
+  seven alternating A/B pairs against the original per-token cleanup, with
+  builds and timing serialized. The maintained actual NativeResourceArc
+  lifecycle admits 65536 primary monitors total, creates/finally releases
+  real resources, exits real domain liveness records or demonitors, and drains
+  real callbacks. Mixed cases interleave 64 unrelated survivor monitors;
+  one/four owners share one resource domain. Exact indexes, reservations,
+  callback tokens and single-owner FIFO are checked. Full fixture bookkeeping
+  is included, so these are neither isolated mutex-hold nor application gains.
+
+  Mixed N16 exit instructions are -0.817%/-0.822%, cycles +2.677%/+0.841%,
+  child user+system CPU +3.157%/+0.406%, A/A CPU -0.194%/+1.040%.
+  Mixed N16 final release instructions are -1.120%/-0.154%, cycles
+  +1.752%/+14.203%, CPU +2.807%/+10.467%, A/A -0.014%/-1.227%.
+  Four-owner fan-in exit N256 costs +5.672% CPU/+1.948% cycles
+  (A/A CPU -2.859%); one-owner fan-out final release N4096 costs
+  +0.853% CPU/+1.131% cycles (A/A -0.484%). Unchanged four-owner
+  demonitor N16 is +1.839% CPU/+3.983% cycles with A/A +4.162%:
+  retain this coupled threaded control rather than claiming parity.
+  Dense N4096 exit improves CPU 48.436%/12.237%, and final release
+  60.547%/23.749%; large-input gains do not erase the small-input costs.
+  Monitor entries remain 64 bytes, with the same index vectors and no added
+  allocation. The later cutoff16 and production campaigns compare separately
+  against the original baseline; their ratios are not a direct cutoff1-versus-
+  cutoff16 comparison. All raw results remain in the
+  [monitor-cohort packet](../runs/resources-monitor-cohort-2026-10-15.json).
+- **Source:** In both bulk methods, borrow the immutable withdrawn vector
+  in registration order. After each original primary-map removal, use the
+  original opposite-index single-token helper if cohort.len() <= 1; otherwise
+  call one generic index helper. For an opposite bucket of length <= 1,
+  retain(candidate != member). Otherwise binary-search for the member serial;
+  only if still present, retain tokens whose serial is absent from the sorted
+  owning cohort. Remove empty keys. Keep original reservation/job/notification
+  actions in their original order. The selected source changes only the bulk
+  cutoff to <= 16. Temporary methods and compile-time selector are deleted;
+  source history retains the tested variant without extra tags or branches.
+- **Reopen when:** A direct comparison against selected cleanup shows that
+  batching smaller cohorts pays for its searches on populated and threaded
+  controls, including the actual lifecycle and exact callback contracts.
+
 ## Conditional stores for the port profile queued-edge hint
 
 - **Idea:** Keep a derived AtomicBool under the existing journal mutex, but
