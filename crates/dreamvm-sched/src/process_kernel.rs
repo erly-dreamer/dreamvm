@@ -31684,6 +31684,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 _ => ListDeconstructionFailure::ActivatedLiteralUnavailable,
                             },
                         )?;
+                        #[cfg(feature = "literal-projection-direct")]
+                        let literals = match heap_scope.try_install_direct_module_literal_batch(
+                            term_lease, literals, |_| {},
+                        ) {
+                            Ok(Ok(built)) => return Ok(built),
+                            Ok(Err(literals)) => literals,
+                            Err((literals, _failure)) => {
+                                let _retirement_incident = literals.retire_contained();
+                                return Err(ListDeconstructionFailure::HeapInstall);
+                            }
+                        };
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                             term_lease,
@@ -31807,6 +31818,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 _ => TupleElementProjectionFailure::ActivatedLiteralUnavailable,
                             },
                         )?;
+                        #[cfg(feature = "literal-projection-direct")]
+                        let literals = match heap_scope.try_install_direct_module_literal_batch(
+                            term_lease, literals, |_| {},
+                        ) {
+                            Ok(Ok(built)) => return Ok(built),
+                            Ok(Err(literals)) => literals,
+                            Err((literals, _failure)) => {
+                                let _retirement_incident = literals.retire_contained();
+                                return Err(TupleElementProjectionFailure::HeapInstall);
+                            }
+                        };
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                             term_lease,
@@ -32989,6 +33011,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         y_extent,
                         root_plan,
                         |term_lease, inventory| {
+                            #[cfg(feature = "literal-projection-direct")]
+                            let literals = match heap_scope.try_install_direct_module_literal_batch(
+                                term_lease, literals, |_| {},
+                            ) {
+                                Ok(Ok(built)) => return Ok(built),
+                                Ok(Err(literals)) => literals,
+                                Err((literals, failure)) => {
+                                    let retirement_incident = literals.retire_contained();
+                                    return Err(if !failure.retirement_incident
+                                        && !retirement_incident
+                                        && matches!(failure.rejection,
+                                            dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure)
+                                    {
+                                        Failure::Allocation
+                                    } else {
+                                        Failure::HeapInstall
+                                    });
+                                }
+                            };
                             let mut retained_zero_roots = None;
                             let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                                 term_lease,
