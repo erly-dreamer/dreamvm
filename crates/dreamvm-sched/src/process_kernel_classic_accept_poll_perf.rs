@@ -335,7 +335,7 @@ fn receipt(
     accepted: Option<&DreamPort>,
 ) {
     let value = result(scheduler, caller);
-    let Term::Tuple(pair) = value else {
+    let Term::Tuple(pair) = &value else {
         panic!("real collect2 result")
     };
     assert_eq!(pair.len(), 2);
