@@ -41,6 +41,13 @@ and selected term ownership. The paths below identify the runnable evidence.
   [embedded Elixir](../../examples/embedded-elixir) show Rust-driven BEAM
   execution. [Interop testing](../../examples/interop-testing) keeps a real
   `.beam` fixture and OTP oracle beside a live Rust service test.
+- **Rust LiveView.** The [Tokenboard counter](../../examples/tokenboard/)
+  uses typed Rust assigns and enum events with Phoenix-owned socket state.
+  Its HTTP and WebSocket consumer compares an independent stock Phoenix view
+  with Rust mount, escaped rendering, tracked diffs, named event payloads,
+  server-origin updates, push events, and original-channel retirement. See
+  [Phoenix and LiveView](../guides/phoenix-liveview.md) for the supported
+  flat-template surface and explicit pinned host-Mix setup.
 - **Selected term and resource ownership.** `dreamvm-test` runs real `.beam`
   fixtures with selected entry arguments and detached results. The selected
   resource echo fixture checks exact ownership through the NIF codec. The
