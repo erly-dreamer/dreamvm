@@ -3522,6 +3522,33 @@ fn encode_port_trace_clock(
     (output, cursor)
 }
 
+/// Complete only an unpublished call or terminal Port clock after encoding.
+/// The original mode survives retries; accepted frames never return here.
+#[cfg(feature = "beam")]
+pub(crate) fn complete_unpublished_call_port_clock(
+    parts: &mut dreamvm_process::inbox::ResidentTracePortParts,
+) -> Option<(usize, [u8; 35], usize)> {
+    use dreamvm_process::inbox::ResidentTracePortParts as Parts;
+    use dreamvm_trace::{flags, message::TraceTimestampSnapshot as Clock};
+    let timestamp = match parts {
+        Parts::Call { timestamp, .. }
+        | Parts::ReturnFrom { timestamp, .. }
+        | Parts::ReturnTo { timestamp, .. }
+        | Parts::ExceptionFrom { timestamp, .. } => timestamp,
+        _ => return None,
+    };
+    let mode = match timestamp {
+        Clock::None => return None,
+        Clock::Now { .. } => flags::TRACE_TS_NOW,
+        Clock::Monotonic(_) => flags::TRACE_TS_MONOTONIC,
+        Clock::StrictMonotonic { .. } => flags::TRACE_TS_STRICT_MONOTONIC,
+    };
+    let (_, original_length) = encode_port_trace_clock(*timestamp);
+    *timestamp = dreamvm_trace::message::snapshot_timestamp(mode);
+    let (suffix, length) = encode_port_trace_clock(*timestamp);
+    Some((original_length, suffix, length))
+}
+
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
     Schedule {
@@ -19658,9 +19685,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).err(),
             );
         }
-        let delivered = prepared
-            .commit_next(port_table)
-            .expect("one exception Port route owns one admitted ETF frame");
+        let clock = complete_unpublished_call_port_clock(&mut event.parts);
+        let delivered = match clock {
+            Some((original_length, suffix, length)) => {
+                match prepared.complete_next_trace_suffix(original_length, &suffix[..length]) {
+                    Ok(()) => prepared
+                        .commit_next(port_table)
+                        .expect("one exception Port route owns one admitted ETF frame"),
+                    Err(outcome) => {
+                        if let Err(incident) = outcome.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        false
+                    }
+                }
+            }
+            None => prepared
+                .commit_next(port_table)
+                .expect("one exception Port route owns one admitted ETF frame"),
+        };
         RunningResidentExceptionFromSettlement::Settled(if delivered {
             event.finish_after_port_commit().err()
         } else {
@@ -20111,9 +20154,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .unwrap_or(Failure::ProgramGeneration);
             return RunningResidentMaterialization::Fatal(failure);
         }
-        let delivered = prepared
-            .commit_next(port_table)
-            .expect("one call Port route owns one admitted ETF frame");
+        let clock = complete_unpublished_call_port_clock(
+            &mut pending.port.as_mut().expect("original local event").parts,
+        );
+        let delivered = match clock {
+            Some((original_length, suffix, length)) => {
+                match prepared.complete_next_trace_suffix(original_length, &suffix[..length]) {
+                    Ok(()) => prepared
+                        .commit_next(port_table)
+                        .expect("one call Port route owns one admitted ETF frame"),
+                    Err(outcome) => {
+                        if let Err(incident) = outcome.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        false
+                    }
+                }
+            }
+            None => prepared
+                .commit_next(port_table)
+                .expect("one call Port route owns one admitted ETF frame"),
+        };
         if let Some(event) = pending.port.take() {
             let retirement = if delivered {
                 event.finish_after_port_commit()

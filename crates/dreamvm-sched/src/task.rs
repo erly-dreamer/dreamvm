@@ -2960,7 +2960,20 @@ impl PendingRoutedPortTrace {
     }
 
     pub(crate) fn advance(&mut self, table: &dreamvm_port::PortTable) -> bool {
-        if let Some(frame) = self.frame.take() {
+        if let Some(mut frame) = self.frame.take() {
+            if let Some(parts) = frame.parts.as_mut()
+                && let Some((original_length, suffix, length)) =
+                    crate::process_kernel::complete_unpublished_call_port_clock(parts)
+            {
+                let payload = frame.payload.as_mut().expect("original encoded frame");
+                let prefix = payload.len() - original_length;
+                assert!(
+                    prefix + length <= payload.capacity(),
+                    "clock capacity precedes publication"
+                );
+                payload.truncate(prefix);
+                payload.extend_from_slice(&suffix[..length]);
+            }
             let port = frame.port.clone();
             let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.sender
@@ -3813,7 +3826,11 @@ impl PendingSelectedPortTrace {
         // Clock completion uses the same output admission. The extra capacity
         // is never part of the provisional or emitted wire length.
         let clock_capacity = match &self.parts {
-            dreamvm_process::inbox::ResidentTracePortParts::PortSchedule { timestamp, .. }
+            dreamvm_process::inbox::ResidentTracePortParts::Call { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::ReturnFrom { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::ReturnTo { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::ExceptionFrom { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortSchedule { timestamp, .. }
             | dreamvm_process::inbox::ResidentTracePortParts::PortSendMessage {
                 timestamp, ..
             }
