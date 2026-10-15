@@ -14752,7 +14752,7 @@ impl Scheduler {
     fn deliver_selected_pg_notifications(&mut self) {
         const PG_NOTIFICATION_PASS_BOUND: usize = 64;
 
-        let services = Arc::clone(&self.env.vm_registries.services);
+        let services = &self.env.vm_registries.services;
         for _ in 0..PG_NOTIFICATION_PASS_BOUND {
             let Some(notification) = services.take_pg_notification() else {
                 break;

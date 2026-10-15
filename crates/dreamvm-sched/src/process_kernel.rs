@@ -97379,7 +97379,7 @@ impl ProcessKernel {
     /// This VM's local node name.
     #[cfg(any(test, feature = "beam"))]
     pub(crate) fn local_node(&self) -> erly_symbols::Atom {
-        self.state().local_node().clone()
+        self.state().local_node()
     }
 
     /// Route one cross-scheduler signal to its owning sibling.

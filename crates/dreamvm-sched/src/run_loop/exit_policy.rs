@@ -118,7 +118,7 @@ impl Scheduler {
 
     /// Publish selected port-monitor DOWNs from their guarded source FIFO.
     pub(super) fn flush_port_monitor_downs(&mut self) {
-        let local_node = self.kernel.state().local_node().clone();
+        let local_node = self.kernel.state().local_node();
         loop {
             let older_prefix_target = {
                 let downs = self.io.port_table.guard_monitor_downs();
