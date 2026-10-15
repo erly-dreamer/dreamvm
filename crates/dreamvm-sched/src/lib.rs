@@ -225,12 +225,6 @@ pub mod runtime_observation {
     };
 }
 
-#[cfg(feature = "beam")]
-include!("beam.rs");
-
-#[cfg(not(feature = "beam"))]
-pub use process_kernel::{RunResult, Scheduler, fiber};
-
 #[cfg(all(
     feature = "resource-finalizer-bench",
     target_os = "linux",
@@ -251,3 +245,9 @@ pub fn resource_finalizer_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     resource_finalizer_perf::run_from_env();
 }
+
+#[cfg(feature = "beam")]
+include!("beam.rs");
+
+#[cfg(not(feature = "beam"))]
+pub use process_kernel::{RunResult, Scheduler, fiber};
