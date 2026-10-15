@@ -3105,6 +3105,7 @@ mod tests {
         returned: bool,
         returned_terms: Vec<RegionSetPinnedTerm>,
         retained_pins: Vec<RegionSetPinnedTerm>,
+        build_pin_ordinals: Vec<usize>,
         built: bool,
         retain_failure: Option<NativeCallBackendRejection>,
         build_failure: Option<NativeCallBackendRejection>,
@@ -3269,12 +3270,13 @@ mod tests {
             pins: Vec<usize>,
             _plan: PreparedTermBuildPlan,
         ) -> Result<(), NativeCallBackendRejection> {
+            self.build_pin_ordinals = pins;
             if let Some(failure) = self.build_failure {
                 return Err(failure);
             }
-            self.built = (arguments == [0] && pins.is_empty())
-                || (arguments.is_empty() && pins == [0])
-                || (arguments.is_empty() && pins.is_empty());
+            self.built = (arguments == [0] && self.build_pin_ordinals.is_empty())
+                || (arguments.is_empty()
+                    && self.build_pin_ordinals.iter().all(|ordinal| *ordinal < self.retained_pins.len()));
             self.built
                 .then_some(())
                 .ok_or(NativeCallBackendRejection::Invariant)
@@ -4320,6 +4322,70 @@ mod tests {
         );
         assert!(recording.built);
         drop(resident);
+    }
+
+    #[test]
+    fn return_build_transfers_pin_order_without_consuming_source_owners_on_refusal() {
+        let resident = resident_list(3, None);
+        for failure in [
+            None,
+            Some(NativeCallBackendRejection::Allocation),
+            Some(NativeCallBackendRejection::Invariant),
+        ] {
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+            let mut recording = RecordingCall {
+                build_failure: failure,
+                ..RecordingCall::default()
+            };
+            {
+                let mut call = NativeCall::from_backend(&brand, &mut recording);
+                let first = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
+                let second = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
+                let third = args.with_term_ref(0, |value| call.pin(value)).unwrap().unwrap();
+                let result = call.return_built_with_pins(
+                    args,
+                    &[],
+                    &[third, first, second],
+                    |builder| {
+                        let third = builder.pinned(0)?;
+                        let first = builder.pinned(1)?;
+                        let second = builder.pinned(2)?;
+                        let aliases = builder.tuple(&[third, first, third, second])?;
+                        builder.select(aliases)
+                    },
+                );
+                match failure {
+                    None => {
+                        assert!(matches!(result, Ok(NativeOutcome::Return(_))));
+                        assert!(matches!(
+                            call.return_nil(args),
+                            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+                        ));
+                    }
+                    Some(failure) => {
+                        assert!(matches!(result, Err(actual) if actual == match failure {
+                            NativeCallBackendRejection::Allocation => NativeCallInstallRejection::Allocation,
+                            NativeCallBackendRejection::Invariant => NativeCallInstallRejection::BackendInvariant,
+                        }));
+                        assert!(matches!(
+                            call.raise(ExceptionSpec::RustPanic),
+                            Ok(NativeOutcome::Except(_))
+                        ));
+                    }
+                }
+            }
+            assert_eq!(recording.build_pin_ordinals, [2, 0, 1]);
+            assert_eq!(recording.built, failure.is_none());
+            assert_eq!(recording.retained_pins.len(), 3);
+            let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
+            assert!(resident.owner.combine_complete_roots_and_pins(
+                &identity,
+                0,
+                core::iter::empty(),
+                recording.retained_pins,
+            ).is_ok());
+        }
     }
 
     #[test]
