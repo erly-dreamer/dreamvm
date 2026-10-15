@@ -111,6 +111,10 @@ use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 
 #[cfg(all(feature = "alias-owner-bench", not(test), not(feature = "test-observability")))]
 pub(crate) mod alias_owner_perf;
+#[cfg(feature = "inbound-name-monitor-index")]
+mod inbound_name_monitors;
+#[cfg(feature = "inbound-name-monitor-index")]
+use inbound_name_monitors::InboundDistNameMonitors;
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::{DirectoryGeneration, PublicationPhase, RouteEpoch, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
@@ -1055,7 +1059,9 @@ impl PendingDistNameMonitorBind {
     }
 }
 
-type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<(NodeName, DreamRef), Pid>>>;
+#[cfg(not(feature = "inbound-name-monitor-index"))]
+type InboundDistNameMonitors = HashMap<(NodeName, DreamRef), Pid>;
+type SharedInboundDistNameMonitors = Arc<RwLock<InboundDistNameMonitors>>;
 
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
@@ -3043,7 +3049,7 @@ pub struct PreparedDistNameMonitorBind {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparedDistNameMonitorBindFailure {
-    /// One of the two destination stores rejected capacity.
+    /// A destination store rejected capacity.
     Storage,
     /// The connection ref already names an admitted relationship.
     Occupied,
@@ -7044,12 +7050,20 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         );
     }
     owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel);
+    #[cfg(not(feature = "inbound-name-monitor-index"))]
     owner
         .state()
         .inbound_dist_name_monitors
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, target| target != pid);
+    #[cfg(feature = "inbound-name-monitor-index")]
+    owner
+        .state()
+        .inbound_dist_name_monitors
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove_target(pid);
 
     let mut cancelled_mailbox_monitor = None;
     if let Some(cleanup) = mailbox_await_cleanup {
@@ -7412,13 +7426,18 @@ impl ProcessState {
                 .inbound_dist_name_monitors
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry
-                .try_reserve(1)
-                .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
-            if registry.contains_key(&key) {
-                return Err(PreparedDistNameMonitorBindFailure::Occupied);
+            #[cfg(not(feature = "inbound-name-monitor-index"))]
+            {
+                registry
+                    .try_reserve(1)
+                    .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
+                if registry.contains_key(&key) {
+                    return Err(PreparedDistNameMonitorBindFailure::Occupied);
+                }
+                registry.insert(key.clone(), target.clone());
             }
-            registry.insert(key.clone(), target.clone());
+            #[cfg(feature = "inbound-name-monitor-index")]
+            registry.try_insert_fresh(key.clone(), target.clone())?;
         }
         Ok(PreparedDistNameMonitorBind {
             registry: Arc::clone(&self.inbound_dist_name_monitors),
@@ -9526,7 +9545,7 @@ impl ProcessState {
             established_off_vm_remote_channel_monitors: HashMap::new(),
             pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
-            inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
+            inbound_dist_name_monitors: Arc::new(RwLock::new(InboundDistNameMonitors::new())),
 
             pending_dist_demonitors: OwnedBatchQueue::new(),
             pending_dist_links: Vec::new(),

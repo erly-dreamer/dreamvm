@@ -13,6 +13,8 @@ process-owner-alias-index = []
 alias-owner-bench = ["dep:core_affinity"]
 # Private marker-terminal search experiment, owned by the inbox candidate.
 signal-fold-floor = []
+# Private exact inbound name-monitor target-cohort experiment.
+inbound-name-monitor-index = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]
