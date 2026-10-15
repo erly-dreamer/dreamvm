@@ -42,6 +42,16 @@ impl TermScopeBackend for Arguments<'_, '_> {
     }
 }
 
+// Test-thread scopes must end even when a real admission assertion panics.
+struct ResetTls;
+impl Drop for ResetTls {
+    fn drop(&mut self) {
+        dreamvm_resources::async_bif::clear_current_pid();
+        dreamvm_resources::socket_delivery::clear_current_registry();
+        dreamvm_bif_inet::tcp::clear_current_tcp_registry();
+    }
+}
+
 struct Fixture {
     // The original admitting executor outlives the table and descriptor sources.
     table: PortTable,
@@ -67,6 +77,7 @@ impl Fixture {
         let mut heap = ProcessHeap::new_in_term_domain(lease).unwrap();
         let plan = {
             let _entered = runtime.enter();
+            let _reset = ResetTls;
             dreamvm_resources::async_bif::set_current_pid(owner);
             dreamvm_resources::socket_delivery::set_current_registry(deliveries);
             dreamvm_bif_inet::tcp::set_current_tcp_registry(registry);
@@ -76,9 +87,6 @@ impl Fixture {
                 let arguments = Arguments { words, scope: std::cell::RefCell::new(&mut scope) };
                 ClassicBirthPlan::tcp_listen(BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)), ClassicTcpFamily::Inet).unwrap()
             });
-            dreamvm_resources::async_bif::clear_current_pid();
-            dreamvm_resources::socket_delivery::clear_current_registry();
-            dreamvm_bif_inet::tcp::clear_current_tcp_registry();
             plan
         };
         let route = plan.registry().clone();
