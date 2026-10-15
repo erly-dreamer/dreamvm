@@ -405,11 +405,15 @@ impl CompiledPattern {
     /// `tag` is the `bm`/`ac` label the resulting `cp()` will wear, derived by
     /// the caller from the pattern count exactly as OTP's
     /// `do_binary_match_compile` does (`words == 1` -> `am_bm`).
-    fn build(patterns: &[&[u8]], tag: &'static str) -> Option<Arc<Self>> {
+    fn build<I, P>(patterns: I, tag: &'static str) -> Option<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<[u8]>,
+    {
         let mut builder = NFA::builder();
         builder.match_kind(MatchKind::LeftmostLongest);
         let automaton = Arc::new(builder.build(patterns).ok()?);
-        Some(Arc::new(Self { automaton, tag }))
+        Some(Self { automaton, tag })
     }
 }
 
@@ -461,7 +465,7 @@ pub fn bif_binary_compile_pattern_1_selected<'call>(
     let identity = crate::vm_registries::with_current_or_fallback(|vm| vm.mint_magic_ref());
     match call.return_built(args, &[], move |builder| {
         let tag = builder.atom(erly_symbols::Atom::known(tag))?;
-        let reference = builder.magic_reference(identity, MagicPayload::new(compiled))?;
+        let reference = builder.magic_reference(identity, MagicPayload::new(Arc::new(compiled)))?;
         let pair = builder.tuple(&[tag, reference])?;
         builder.select(pair)
     }) {
@@ -947,7 +951,7 @@ fn selected_match_scope(
     Ok((lo, hi))
 }
 
-fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, ExceptionSpec> {
+fn selected_match_pattern(pattern: TermRef<'_>) -> Result<CompiledPattern, ExceptionSpec> {
     if pattern
         .bitstring_bit_len()
         .map_err(crate::arith::selected_projection_exception)?
@@ -959,7 +963,7 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
                     return Err(ExceptionSpec::Badarg);
                 }
                 let compiled =
-                    CompiledPattern::build(&[bytes], "bm").ok_or(ExceptionSpec::SystemLimit)?;
+                    CompiledPattern::build([bytes], "bm").ok_or(ExceptionSpec::SystemLimit)?;
                 Ok(compiled)
             })
             .map_err(crate::arith::selected_projection_exception)?
@@ -996,7 +1000,7 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
             .with_tuple_element(1, |value| {
                 value.with_magic_ref(|magic| {
                     magic.with_downcast::<CompiledPattern, _>(|compiled| {
-                        (compiled.tag == tag).then(|| Arc::new(compiled.clone()))
+                        (compiled.tag == tag).then(|| compiled.clone())
                     })
                 })
             })
@@ -1048,8 +1052,7 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
         return Err(ExceptionSpec::Badarg);
     }
     let tag = if patterns.len() == 1 { "bm" } else { "ac" };
-    let slices: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
-    let compiled = CompiledPattern::build(&slices, tag).ok_or(ExceptionSpec::SystemLimit)?;
+    let compiled = CompiledPattern::build(patterns.iter(), tag).ok_or(ExceptionSpec::SystemLimit)?;
     Ok(compiled)
 }
 
@@ -1087,10 +1090,8 @@ enum MatchWindow {
 /// NFA, state, and scalar offsets; the subject remains in the process root.
 /// Terminal polling preserves its candidate. Repeating callers explicitly
 /// restart only after retaining a match, inside the next lent window callback.
-fn selected_match_scanner(
-    compiled: Arc<CompiledPattern>,
-) -> Result<SelectedMatchScanner, ExceptionSpec> {
-    let automaton = Arc::clone(&compiled.automaton);
+fn selected_match_scanner(compiled: CompiledPattern) -> Result<SelectedMatchScanner, ExceptionSpec> {
+    let automaton = compiled.automaton;
     let start = automaton
         .start_state(Anchored::No)
         .map_err(|_| ExceptionSpec::RustPanic)?;
@@ -1135,7 +1136,7 @@ mod scanner_reuse_tests {
 
     #[test]
     fn restart_preserves_longest_candidate_and_terminal_polling() {
-        let pattern = CompiledPattern::build(&[b"a", b"ab"], "ac").unwrap();
+        let pattern = CompiledPattern::build([b"a".as_slice(), b"ab".as_slice()], "ac").unwrap();
         let mut scan = selected_match_scanner(pattern).unwrap();
         assert_eq!(
             scan(b"xa", 0, false, MatchScanMode::Continue),
@@ -1173,12 +1174,12 @@ mod scanner_reuse_tests {
     #[test]
     fn reused_searches_preserve_fresh_window_progress_and_charges() {
         fn trace(
-            pattern: &Arc<CompiledPattern>,
+            pattern: &CompiledPattern,
             subject: &[u8],
             window: usize,
             reuse: bool,
         ) -> Vec<(usize, MatchWindow, usize)> {
-            let mut scan = selected_match_scanner(Arc::clone(pattern)).unwrap();
+            let mut scan = selected_match_scanner(pattern.clone()).unwrap();
             let mut cursor = 0;
             let mut search_start = 0;
             let mut restart = false;
@@ -1188,7 +1189,7 @@ mod scanner_reuse_tests {
                     if reuse {
                         MatchScanMode::Restart
                     } else {
-                        scan = selected_match_scanner(Arc::clone(pattern)).unwrap();
+                        scan = selected_match_scanner(pattern.clone()).unwrap();
                         MatchScanMode::Continue
                     }
                 } else {
@@ -1250,7 +1251,7 @@ mod scanner_reuse_tests {
         ] {
             subject[offset..offset + 2].copy_from_slice(b"ab");
         }
-        let pattern = CompiledPattern::build(&[b"a", b"ab"], "ac").unwrap();
+        let pattern = CompiledPattern::build([b"a".as_slice(), b"ab".as_slice()], "ac").unwrap();
         assert_eq!(
             trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, true),
             trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, false)
