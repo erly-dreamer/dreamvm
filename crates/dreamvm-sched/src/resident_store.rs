@@ -3670,11 +3670,14 @@ impl ResidentStore {
                 feature = "pending-fifo-experiment"
             ))]
             {
-                let address = pending
-                    .order
-                    .remove(index)
-                    .expect("the selected local pending owner remains indexed");
-                pending.order.push_back(address);
+                // The original one-element suffix rotation is an identity.
+                if index + 1 < pending.order.len() {
+                    let address = pending
+                        .order
+                        .remove(index)
+                        .expect("the selected local pending owner remains indexed");
+                    pending.order.push_back(address);
+                }
             }
         }
     }

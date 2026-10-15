@@ -371,5 +371,218 @@
     "resident_store::pending_fifo_perf::fixed_work",
     "--nocapture"
   ],
-  "candidate_features": "pending-fifo-bench,pending-fifo-experiment"
+  "candidate_features": "pending-fifo-bench,pending-fifo-experiment",
+  "guard_rows": [
+    {
+      "work": "deferred",
+      "population_per_owner": 1,
+      "rounds": 500000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 1,
+      "rounds": 500000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 64,
+      "rounds": 5000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 64,
+      "rounds": 5000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 10000,
+      "rounds": 4,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 10000,
+      "rounds": 4,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 0,
+      "rounds": 4000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 0,
+      "rounds": 4000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 1,
+      "rounds": 100000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 1,
+      "rounds": 100000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 10000,
+      "rounds": 4,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "due",
+      "population_per_owner": 10000,
+      "rounds": 4,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "rotate",
+      "population_per_owner": 1,
+      "rounds": 4000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "rotate",
+      "population_per_owner": 1,
+      "rounds": 4000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "restore",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "restore",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "cancel",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "cancel",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "custody",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "custody",
+      "population_per_owner": 1,
+      "rounds": 2000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 64,
+      "rounds": 5000,
+      "prefix": 3,
+      "cpus": "2"
+    },
+    {
+      "work": "deferred",
+      "population_per_owner": 64,
+      "rounds": 5000,
+      "prefix": 3,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 0,
+      "rounds": 1000000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 0,
+      "rounds": 1000000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 1,
+      "rounds": 100000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 1,
+      "rounds": 100000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 64,
+      "rounds": 2000,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 64,
+      "rounds": 2000,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 1024,
+      "rounds": 128,
+      "prefix": 0,
+      "cpus": "2"
+    },
+    {
+      "work": "pids",
+      "population_per_owner": 1024,
+      "rounds": 128,
+      "prefix": 0,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "guard_question": "Preserve identity suffix rotation; revisit small real-Service costs, actual pending_pids drain, primitive costs, and large Service gain against a freshly built matched Vec baseline."
 }

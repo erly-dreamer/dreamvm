@@ -15,6 +15,7 @@ enum Work {
     Restore,
     Cancel,
     Custody,
+    Pids,
 }
 
 impl Work {
@@ -147,6 +148,15 @@ fn worker(
                 }
                 pending.restore_drained_storage(drained);
             }
+            Work::Pids => {
+                let drained = kernel.residents.pending_pids(kind);
+                assert_eq!(drained, pids);
+                digest = digest.wrapping_add(black_box(drained.len()) as u64);
+                for pid in &pids {
+                    let prepared = kernel.residents.prepare_pending_pid(pid, kind).unwrap();
+                    kernel.residents.commit_prepared_pending(prepared);
+                }
+            }
         }
     }
     let pending = kernel.residents.pending_index_mut(kind);
@@ -245,6 +255,7 @@ pub(crate) fn run_from_env() {
         "restore" => Work::Restore,
         "cancel" => Work::Cancel,
         "custody" => Work::Custody,
+        "pids" => Work::Pids,
         _ => panic!("unknown pending workload"),
     };
     let population: usize = std::env::var("DREAM_PENDING_POPULATION")

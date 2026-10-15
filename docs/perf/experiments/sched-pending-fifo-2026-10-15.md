@@ -32,8 +32,8 @@ The unit-build guard and smoke executables retain the existing cfg(test)
 address-validation counter. They qualify ordering and inputs, not production
 Service timing. Decision timing uses the private `pending_fifo` owning-crate
 bench with the normal library: cfg(test) is false and optional observers are
-absent. The bench entry rejects test-configured or observer-enabled libraries. Both sides enable only the
-same direct-crate benchmark entry in addition to default features; the candidate
+absent. The bench entry rejects test-configured or observer-enabled libraries.
+Both sides enable only the same direct-crate benchmark entry in addition to default features; the candidate
 also enables its private container selection. No facade forwards either feature.
 Ordinary runtime consumers retain Vec, even with the container feature alone.
 
@@ -57,6 +57,21 @@ A correct, clearer container with a measured gain is eligible even when the
 gain is small. Unexplained regressions, capacity/refusal or custody failures
 stop promotion. A rejection deletes the candidate and records the exact
 measured shape and reopening condition. A retained change must also qualify
-the ordinary production selection and affected semantic/failure consumers. No decision or
-speedup is established by this input plan. Documentation effect: maintainer
+the ordinary production selection and affected semantic/failure consumers.
+No decision or speedup is established by this input plan. Documentation effect: maintainer
 measurement only; no public behavior or API change is intended.
+
+The unconditional deque shape has completed its fifty-row comparison and is
+rejected in the owning performance ledger for measured small-queue costs.
+The next named decision is preserving the original identity rotation when
+the selected suffix contains only one item. The separate `guard_rows` inputs
+retain small Service and primitive costs, large Service controls, and add
+the real pending_pids drain consumer. Rebuild both sides from this common
+workload revision; earlier raw samples and source identities stay unchanged.
+The revised shape remains private until its own measurements qualify it.
+
+The added Pids workload invokes the real Action-index pending_pids drain,
+checks its complete returned PID order, then re-admits the same cohort through
+normal preparation/commit. The returned PID owners remain alive throughout
+that re-admission and retire at the end of the iteration on both sides. This
+is the full index drain consumer, without claiming Action terminal execution.
