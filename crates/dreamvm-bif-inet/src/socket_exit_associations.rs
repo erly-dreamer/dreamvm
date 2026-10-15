@@ -1,0 +1,152 @@
+//! Private derived lookup for the measured modern-socket exit candidate.
+//!
+//! This table never authorizes a PID, descriptor, or operation. Callers retain
+//! the original registry and operation-queue checks. In particular, controller
+//! lookup must happen under the original live-slot lock, independently of the
+//! earlier requestor lookup.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_term::{Pid, VmIdentityDomain};
+
+type SocketKey = [u32; 3];
+
+pub(super) struct Associations {
+    identity_domain: VmIdentityDomain,
+    by_process: Mutex<HashMap<Pid, HashMap<SocketKey, usize>>>,
+}
+
+impl Associations {
+    pub(super) fn new(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            identity_domain,
+            by_process: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Reserve lookup membership before publishing its original owner.
+    ///
+    /// Allocation refusal leaves the table unchanged. The returned ticket is
+    /// the inverse for every later preparation failure; dropping it does not
+    /// acquire a registry, owner, queue, registration-state, or descriptor lock.
+    pub(super) fn try_associate(
+        self: &Arc<Self>,
+        owner: &Pid,
+        socket: SocketKey,
+    ) -> Result<Ticket, ()> {
+        if owner.local_parts(&self.identity_domain).is_none() {
+            return Err(());
+        }
+        let mut by_process = self.by_process.lock().expect("socket associations poisoned");
+        if let Some(sockets) = by_process.get_mut(owner) {
+            if let Some(count) = sockets.get_mut(&socket) {
+                *count = count.checked_add(1).ok_or(())?;
+            } else {
+                sockets.try_reserve(1).map_err(|_| ())?;
+                sockets.insert(socket, 1);
+            }
+        } else {
+            // Prepare the complete inner row before inserting any state.
+            let mut sockets = HashMap::new();
+            sockets.try_reserve(1).map_err(|_| ())?;
+            sockets.insert(socket, 1);
+            by_process.try_reserve(1).map_err(|_| ())?;
+            by_process.insert(owner.clone(), sockets);
+        }
+        Ok(Ticket {
+            associations: Arc::clone(self),
+            owner: owner.clone(),
+            socket,
+        })
+    }
+
+    /// Copy keys without retaining any socket or taking another owner's lock.
+    pub(super) fn try_keys(&self, owner: &Pid) -> Result<Vec<SocketKey>, ()> {
+        if owner.local_parts(&self.identity_domain).is_none() {
+            return Ok(Vec::new());
+        }
+        let by_process = self.by_process.lock().expect("socket associations poisoned");
+        let Some(sockets) = by_process.get(owner) else {
+            return Ok(Vec::new());
+        };
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(sockets.len()).map_err(|_| ())?;
+        keys.extend(sockets.keys().copied());
+        Ok(keys)
+    }
+}
+
+/// One controller or original select-registration membership. Keeping this
+/// ticket through the registration's final Arc drop may conservatively retain
+/// stale keys after cancellation. It cannot omit a still-live requestor, does
+/// not retain a socket, and cannot change readiness publication or FIFO order.
+pub(super) struct Ticket {
+    associations: Arc<Associations>,
+    owner: Pid,
+    socket: SocketKey,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut by_process = self
+            .associations
+            .by_process
+            .lock()
+            .expect("socket associations poisoned");
+        let sockets = by_process
+            .get_mut(&self.owner)
+            .expect("live socket association must retain its PID row");
+        let count = sockets
+            .get_mut(&self.socket)
+            .expect("live socket association must retain its socket row");
+        *count -= 1;
+        if *count == 0 {
+            sockets.remove(&self.socket);
+        }
+        if sockets.is_empty() {
+            by_process.remove(&self.owner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn association_tickets_preserve_other_classes_and_withdraw_final_rows() {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(51, 0).unwrap();
+        let other = domain.mint_pid(52, 0).unwrap();
+        let associations = Arc::new(Associations::new(domain));
+        let first = associations.try_associate(&owner, [1, 0, 0]).unwrap();
+        let same_socket = associations.try_associate(&owner, [1, 0, 0]).unwrap();
+        let high_word = associations.try_associate(&owner, [1, 0, 1]).unwrap();
+        let other_owner = associations.try_associate(&other, [1, 0, 0]).unwrap();
+        assert_eq!(associations.try_keys(&owner).unwrap().len(), 2);
+        drop(first);
+        assert_eq!(associations.try_keys(&owner).unwrap().len(), 2);
+        drop(same_socket);
+        assert_eq!(associations.try_keys(&owner).unwrap(), vec![[1, 0, 1]]);
+        drop(high_word);
+        assert!(associations.try_keys(&owner).unwrap().is_empty());
+        assert_eq!(associations.try_keys(&other).unwrap(), vec![[1, 0, 0]]);
+        drop(other_owner);
+        assert!(associations.by_process.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn equal_wire_foreign_pid_cannot_query_or_admit_membership() {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(51, 0).unwrap();
+        let foreign = VmIdentityDomain::new().mint_pid(51, 0).unwrap();
+        assert_eq!(owner, foreign);
+        let associations = Arc::new(Associations::new(domain));
+        let ticket = associations.try_associate(&owner, [1, 0, 0]).unwrap();
+        assert!(associations.try_keys(&foreign).unwrap().is_empty());
+        assert!(associations.try_associate(&foreign, [1, 0, 0]).is_err());
+        assert_eq!(associations.try_keys(&owner).unwrap(), vec![[1, 0, 0]]);
+        drop(ticket);
+    }
+}
