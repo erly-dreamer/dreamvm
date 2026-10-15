@@ -1,5 +1,5 @@
 -module(process_edge_parity_probe).
--export([main/1]).
+-export([main/1, unlink_visibility/0]).
 
 has_monitor_message(Ref, [{_, R, _, _, _} | _]) when R =:= Ref -> true;
 has_monitor_message(Ref, [_ | Rest]) -> has_monitor_message(Ref, Rest);
@@ -646,3 +646,37 @@ main(_) ->
               [{erlang:bump_reductions(0), erlang:bump_reductions(2001),
                 BadBump(-1), BadBump(1 bsl 80)}]),
     halt(0).
+
+%% The internal link node remains correlated until UNLINK_ACK, but OTP omits
+%% that unlinking node from process_info immediately. Target introspection
+%% follows the unlink signal from the same caller and observes its ordered half.
+unlink_visibility() ->
+    io:format("unlink_same_home|~0p~n", [unlink_visibility_on(1)]),
+    io:format("unlink_cross_home|~0p~n", [unlink_visibility_on(2)]),
+    ok.
+
+unlink_visibility_on(Home) ->
+    Self = self(),
+    put(unlink_visibility_marker, kept),
+    Target = spawn_opt(fun() -> receive stop -> ok end end,
+                       [{scheduler, Home}]),
+    Ref = monitor(process, Target),
+    true = link(Target),
+    {links, Before} = process_info(Self, links),
+    true = unlink(Target),
+    true = unlink(Target),
+    {links, Immediate} = process_info(Self, links),
+    {links, PeerAfter} = process_info(Target, links),
+    true = link(Target),
+    {links, Relinked} = process_info(Self, links),
+    {links, PeerRelinked} = process_info(Target, links),
+    true = unlink(Target),
+    Target ! stop,
+    receive {'DOWN', Ref, process, Target, normal} -> ok
+    after 2000 -> error(unlink_target_timeout)
+    end,
+    {links, Final} = process_info(Self, links),
+    {lists:member(Target, Before), lists:member(Target, Immediate),
+     lists:member(Self, PeerAfter), lists:member(Target, Relinked),
+     lists:member(Self, PeerRelinked), lists:member(Target, Final),
+     erase(unlink_visibility_marker)}.
