@@ -152,6 +152,9 @@ impl Worker {
                     let live = self.scheduler.kernel.state().live_set_handle();
                     assert!(all.iter().all(|pid| !live.contains(pid) && !self.scheduler.kernel.contains_resident(pid)));
                     assert!(self.physically_absent(all));
+                    assert_eq!(self.scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                    assert_eq!(self.scheduler.kernel.pending_resident_service_len(), 0);
+                    assert_eq!(self.scheduler.kernel.pending_resident_action_len(), 0);
                     assert_eq!(self.scheduler.env.resident_ets_registry.table_count(), 0);
                     return format!("home={} calls={} walks={} terminal_calls={} normal_exits={} service_steps={} caller_yields={} drained_parks={} full_graphs_verified=true physical_retirement=true registry_empty=true", self.scheduler.id.0, self.calls, self.walks, self.walks, self.exited.len(), self.steps, self.caller_yields, self.parks);
                 },
@@ -172,6 +175,9 @@ impl Worker {
             }
             if finishing && !announced && self.exited.len() == self.births.len()
                 && self.physically_absent(&self.births) && !self.scheduler.kernel.has_beam_tasks()
+                && self.scheduler.kernel.pending_owner_exit_retry_len() == 0
+                && self.scheduler.kernel.pending_resident_service_len() == 0
+                && self.scheduler.kernel.pending_resident_action_len() == 0
             {
                 announced = true;
                 report.send(Event::Done(self.home, self.exited.len())).unwrap();

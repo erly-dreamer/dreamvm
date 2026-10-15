@@ -53,9 +53,13 @@ kernel and empty-registry conservation use the original runner. Only genuine
 Drained results park through the original1ms adapter; all homes continue
 ordinary service until global release.
 
-The input uses the runner's existing `DREAM_ETS_SLOT_*` keys. Reduced replays
-must retain declared table populations and at least one complete walk per
-home; no measured row uses reduced counts. Shared absolute phase budgets are
+The input uses the runner's existing `DREAM_ETS_SLOT_*` keys. Its predeclared
+`reduced_logical_units` is four aggregate queries/cycles for ordinary cases
+and N times the home count for key walks, exactly one whole walk per home.
+Reduced replays retain every declared table population; no measured row uses
+reduced counts. Done and Release also require the original owner-exit, service
+and resident-action queues empty while ordinary service continues under the
+same deadline. Shared absolute phase budgets are
 prep600/work180/teardown600 seconds, with outer TERM1500/KILL5. Preserve first
 failures, exact inputs, complete semantic receipts and source bindings. Use
 warmup plus seven AA and seven interleaved AB pairs, pinned to CPU2 or CPU2..5.
