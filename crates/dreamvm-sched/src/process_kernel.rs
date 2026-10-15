@@ -62707,10 +62707,20 @@ impl ProcessKernel {
             lease
                 .with_active_beam(|scope| {
                     let (task, _heap, _store, _resident) = scope.into_parts();
-                    task.parked_native_callers
-                        .iter()
-                        .position(|control| control.matches(&request))
-                        .and_then(|index| task.parked_native_callers.remove(index).take())
+                    #[cfg(feature = "native-caller-reverse")]
+                    {
+                        task.parked_native_callers
+                            .iter()
+                            .rposition(|control| control.matches(&request))
+                            .and_then(|index| task.parked_native_callers.remove(index).take())
+                    }
+                    #[cfg(not(feature = "native-caller-reverse"))]
+                    {
+                        task.parked_native_callers
+                            .iter()
+                            .position(|control| control.matches(&request))
+                            .and_then(|index| task.parked_native_callers.remove(index).take())
+                    }
                 })
                 .expect("native return retains its BEAM resident")
         } else {
