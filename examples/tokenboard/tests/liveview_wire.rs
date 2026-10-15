@@ -72,7 +72,7 @@ impl Server {
                 return;
             }
             assert!(Instant::now() < deadline, "server did not stop");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -129,6 +129,8 @@ async fn event(
     .await
     .unwrap();
     let reply = frame(ws, Some(r), "phx_reply", deadline).await;
+    assert_eq!(reply[0], "1");
+    assert_eq!(reply[2], topic);
     assert_eq!(reply[4]["status"], "ok");
     reply[4]["response"]["diff"].clone()
 }
@@ -180,13 +182,24 @@ async fn exercise(
     .await
     .unwrap();
     let join = frame(&mut ws, Some("1"), "phx_reply", deadline).await;
+    assert_eq!(join[0], "1");
+    assert_eq!(join[2], topic);
     assert_eq!(join[4]["status"], "ok", "{join}");
+    eprintln!("join stock={stock}: {join}");
     let rendered = &join[4]["response"]["rendered"];
     assert!(
         rendered.get("r").is_none(),
         "multi-root template advertised one root: {join}"
     );
-    assert_eq!(rendered["s"].as_array().unwrap().len(), 4);
+    let statics = rendered["s"].as_array().unwrap_or_else(|| {
+        rendered["p"][rendered["s"]
+            .as_u64()
+            .expect("static reference")
+            .to_string()]
+        .as_array()
+        .expect("referenced static segments")
+    });
+    assert_eq!(statics.len(), 4);
     assert_eq!(rendered["0"], "0", "{join}");
     assert_eq!(rendered["1"], "&lt;Rust &amp; Phoenix&gt;", "{join}");
     let owner = unescape(rendered["2"].as_str().unwrap());
@@ -224,6 +237,8 @@ async fn exercise(
         format!("TICK_SENT={owner}")
     );
     let info = frame(&mut ws, None, "diff", deadline).await;
+    assert_eq!(info[0], "1");
+    assert_eq!(info[2], topic);
     assert_eq!(info[4]["0"], "2", "{info}");
     assert_eq!(info[4]["e"], json!([["server-push",{"count":2}]]));
     assert!(info[4].get("1").is_none() && info[4].get("2").is_none());
@@ -231,12 +246,21 @@ async fn exercise(
         .await
         .unwrap();
     let left = frame(&mut ws, Some("5"), "phx_reply", deadline).await;
+    assert_eq!(left[0], "1");
+    assert_eq!(left[2], topic);
     assert_eq!(left[4]["status"], "ok");
     server.command("retired");
     assert_eq!(
         server.line("CHANNEL_RETIRED=", deadline),
         format!("CHANNEL_RETIRED={owner}")
     );
+    // The channel must already be gone before transport cleanup can stop it.
+    ws.send_frame(tls_client::WsOpcode::Close, &[])
+        .await
+        .unwrap();
+    let closed = ws.read_frame(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(closed.opcode, tls_client::WsOpcode::Close);
+    drop(ws);
     server.command("quit");
     server.line(
         if stock {

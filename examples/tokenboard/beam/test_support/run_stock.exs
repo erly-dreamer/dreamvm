@@ -20,7 +20,7 @@ Enum.reduce_while(IO.stream(:stdio, :line), nil, fn line, pid ->
       wait = fn wait ->
         if Process.alive?(pid) do
           true = System.monotonic_time(:millisecond) < deadline
-          Process.sleep(1)
+          Process.sleep(10)
           wait.(wait)
         end
       end

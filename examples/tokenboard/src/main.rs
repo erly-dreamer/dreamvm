@@ -122,17 +122,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match command.as_str() {
             "pid" => println!("CHANNEL_PID={pid}"),
             "tick" => {
-                vm.node().send_blocking(pid.clone(), atom("tick"))?;
+                vm.node()
+                    .try_assume_pid_scope(pid.to_erly())?
+                    .send_blocking(atom("tick"))?;
                 println!("TICK_SENT={pid}");
             }
             "retired" => {
-                let address = vm.node().try_assume_pid_scope(pid.clone())?;
+                let address = vm.node().try_assume_pid_scope(pid.to_erly())?;
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while address.summary_blocking()?.is_some() {
                     if Instant::now() >= deadline {
                         return Err("original channel did not retire after leave".into());
                     }
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 println!("CHANNEL_RETIRED={pid}");
             }
