@@ -1431,6 +1431,142 @@ fn native_fun_apply_rejects_foreign_owned_source_and_preserves_its_caller() {
         .expect("foreign direct owner refuses without closing caller");
 }
 
+async fn decode_wire_fun(
+    context: &mut dreamvm_host_runtime::AsyncCtx,
+    bytes: &[u8],
+) -> dreamvm_term::OwnedTerm {
+    context
+        .send(
+            context.self_pid(),
+            dreamvm_nif::Bytes::copy_from_slice(bytes),
+        )
+        .unwrap();
+    let binary = context
+        .apply(
+            atom("convergence_apply_identity"),
+            atom("binary_from_mail"),
+            vec![],
+        )
+        .await
+        .unwrap();
+    context
+        .apply(atom("erlang"), atom("binary_to_term"), vec![binary])
+        .await
+        .unwrap()
+}
+
+#[test]
+fn wire_fun_apply_resolves_receiver_generations_after_foreign_owner_refusal() {
+    let source_runtime = runtime();
+    let (source, source_rx) = std::sync::mpsc::channel();
+    source_runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            load_fun_generation(&mut context, "convergence_fun_gen_v1").await;
+            let direct = context
+                .apply(atom("convergence_fun_gen"), atom("make_local"), vec![])
+                .await
+                .unwrap();
+            let local = context
+                .apply(atom("convergence_fun_gen"), atom("make_local"), vec![])
+                .await
+                .unwrap();
+            let external = context
+                .apply(atom("convergence_fun_gen"), atom("make_external"), vec![])
+                .await
+                .unwrap();
+            let local_bytes =
+                erly_etf::encode_with_prefix(&dreamvm_etf::owned_to_etf(local).unwrap());
+            let external_bytes =
+                erly_etf::encode_with_prefix(&dreamvm_etf::owned_to_etf(external).unwrap());
+            source.send((direct, local_bytes, external_bytes)).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let (direct, local_bytes, external_bytes) =
+        source_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let target_runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    target_runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            load_fun_generation(&mut context, "convergence_fun_gen_v1").await;
+            load_fun_generation(&mut context, "convergence_fun_gen_v2").await;
+            context.send(context.self_pid(), atom("unread_wire_mail")).unwrap();
+            let _ = context.apply(atom("convergence_apply_pdict"), atom("write"),
+                vec![name("wire_caller"), small(73)]).await.unwrap();
+            assert!(matches!(
+                context.apply_fun_caught(direct, vec![]).await,
+                Err(dreamvm_host_runtime::ProcessApplyError::Arguments)
+            ));
+            let local = decode_wire_fun(&mut context, &local_bytes).await;
+            let result = context.apply_fun(local, vec![]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(atom("local_from_generation")),
+                    erly_etf::Term::SmallInteger(1),
+                ])
+            );
+            let external = decode_wire_fun(&mut context, &external_bytes).await;
+            let result = context.apply_fun(external, vec![]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::SmallInteger(2)
+            );
+            let purged = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("soft_purge_fun_generation"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(purged).unwrap(),
+                erly_etf::Term::Atom(atom("true"))
+            );
+            let local = decode_wire_fun(&mut context, &local_bytes).await;
+            let failure = context.apply_fun_caught(local, vec![]).await.unwrap_err();
+            let dreamvm_host_runtime::ProcessApplyError::Exception { class, reason, .. } = failure
+            else {
+                panic!("wire local fun retains its purged generation identity");
+            };
+            assert_eq!(class, atom("error"));
+            assert!(matches!(dreamvm_etf::owned_to_etf(reason).unwrap(),
+                erly_etf::Term::Tuple(ref parts) if parts[0] == erly_etf::Term::Atom(atom("badfun"))));
+            let external = decode_wire_fun(&mut context, &external_bytes).await;
+            let result = context.apply_fun(external, vec![]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::SmallInteger(2)
+            );
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            let dictionary = context.apply(atom("convergence_apply_pdict"), atom("read"),
+                vec![name("wire_caller")]).await.unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(dictionary).unwrap(), erly_etf::Term::SmallInteger(73));
+            assert!(matches!(context.recv::<Atom>().await,
+                Some(dreamvm_messaging::Delivery::Info(message)) if message == atom("unread_wire_mail")));
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receiver resolves wire funs independently of foreign direct ownership");
+}
+
 // Keep the actual caller receipt unconsumed after Ready. An interpreted exit
 // must not overtake the caller's acceptance of that same startup terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
