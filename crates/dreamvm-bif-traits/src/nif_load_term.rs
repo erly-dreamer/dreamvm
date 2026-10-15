@@ -1023,7 +1023,7 @@ impl NifCallTermDocument {
     ) -> Option<impl ExactSizeIterator<Item = Option<(Arc<Self>, Arc<Self>)>> + '_> {
         #[cfg(not(feature = "bounded-sibling-cursors"))]
         {
-            Some((0..self.map_pair_count()?).map(|index| self.map_pair(index)))
+            Some((0..self.map_pair_count()?).map(move |index| self.map_pair(index)))
         }
         #[cfg(feature = "bounded-sibling-cursors")]
         {
