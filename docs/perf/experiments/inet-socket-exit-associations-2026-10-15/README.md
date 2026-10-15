@@ -16,10 +16,11 @@ throughput.
 
 `inputs.json` specifies the complete fourteen-row workload. Build the ordinary
 consumer benchmark with `cargo bench -p dreamvm-sched --bench socket_exit
---no-run --features socket-exit-consumer-bench` for the baseline and add
-`,dreamvm-bif-inet/socket-exit-associations` for the candidate. The consumer
-feature enables only the existing owning inet benchmark interface; the
-candidate remains a direct inet dependency feature. Freeze
+--no-run --features socket-exit-consumer-bench`. The consumer feature enables
+only the existing owning inet benchmark interface. At the historical frozen
+experiment source, the candidate additionally enabled the direct inet feature
+`dreamvm-bif-inet/socket-exit-associations`; that feature is unavailable in
+current source. Historical comparison preparation required freezing
 each executable immediately after building it. Neither peer enables
 `test-observability`, which the benchmark rejects at compile time. Bind the
 compiler artifacts for both sched and inet libraries with `profile.test =
@@ -87,7 +88,7 @@ The I/O rows admit a real writer, send a sixteen-byte datagram through the
 registry's original nonblocking UDP descriptor, receive it on a real loopback
 peer, check its worker and round payload, and complete the operation. Every
 registration must become cancelled and leave an empty pending queue. The
-peer receive has a five-second timeout. This prices real admission, liveness
+peer receive has a five-second timeout. The historical candidate priced real admission, liveness
 lookup, index locking, completion, and host I/O together; it does not isolate
 syscall latency or execute the public BIF return path.
 
@@ -126,18 +127,18 @@ high-water mark. Do not report the enclosing counter totals as isolated
 registry-kernel instructions or cycles.
 The orchestrator grants every build and measurement window.
 
-The candidate reports actual index PID rows, socket pairs, tickets, and hash
+The historical candidate reported actual index PID rows, socket pairs, tickets, and hash
 table capacities at admitted, completed, retired, and retained-Arc boundaries.
-The baseline reports zero for those absent index fields. Both print `Slot`
+The maintained baseline reports zero for those absent index fields. Both peers printed `Slot`
 and registration type sizes. Capacity counts are not allocated byte counts;
 process RSS includes all fixture and runtime allocations. Record ELF size as
 an executable cost, not a per-registry memory estimate. The stale and populated
 controls must remain in a decision even if negative exits improve.
 
-Separate focused crate tests qualify deterministic Closing/admission and
+Historical candidate-only focused crate tests qualified deterministic Closing/admission and
 controller-transfer races, reservation and snapshot failure, shared-read and
 sendfile admission, and complete cleanup fallback when liveness is unbound.
-Those tests do not establish throughput. The four-scheduler rows qualify this
+Those tests were removed with the rejected kernel and did not establish throughput. The four-scheduler rows qualify this
 fixed admission/halt/observer component, including shared Store/LiveSet work;
 the remaining rows retain reference-owner limits. No row establishes general
 scheduler scaling, loaded application gain, isolated callback/exit latency,
