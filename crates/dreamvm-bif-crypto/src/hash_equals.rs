@@ -65,26 +65,20 @@ pub fn bif_hash_equals_nif_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let pair = match args.with_term_ref_pair(0, 1, |left, right| {
-        let first = left.as_binary_bytes()?;
-        let second = if first.is_some() {
-            right.as_binary_bytes()?
-        } else {
-            None
-        };
-        Ok::<_, RegionSetTermProjectionRejection>((first, second))
+    let equal = match args.with_term_ref_pair(0, 1, |left, right| {
+        left.with_binary_bytes(|first| {
+            right.with_binary_bytes(|second| {
+                if first.len() != second.len() {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                Ok(constant_time_eq(first, second))
+            }).map_err(projection_exception)?.ok_or(ExceptionSpec::Badarg)?
+        }).map_err(projection_exception)?.ok_or(ExceptionSpec::Badarg)?
     }) {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
+        Ok(Ok(equal)) => equal,
+        Ok(Err(exception)) => return raise(call, exception),
         Err(rejection) => return raise(call, access_exception(rejection)),
     };
-    let (Some(left), Some(right)) = pair else {
-        return raise(call, ExceptionSpec::Badarg);
-    };
-    if left.len() != right.len() {
-        return raise(call, ExceptionSpec::Badarg);
-    }
-    let equal = constant_time_eq(&left, &right);
     match call.return_bool(args, equal) {
         Ok(outcome) => outcome,
         Err(rejection) => raise(call, install_exception(rejection)),
