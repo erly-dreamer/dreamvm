@@ -698,17 +698,25 @@ impl Drop for CommittedPendingHostAttachment<'_> {
         let Some(store) = self.store.take() else {
             return;
         };
-        let index = store.entries.iter().position(|entry| {
-            HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
-                && matches!(entry.phase, HostAttachmentPhase::Pending { .. })
-        });
+        let index = store
+            .entries
+            .get_index_of(&self.key.resident)
+            .filter(|index| {
+                let entry = &store.entries[*index];
+                HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
+                    && matches!(entry.phase, HostAttachmentPhase::Pending { .. })
+            });
         let Some(index) = index else {
             if std::thread::panicking() {
                 return;
             }
             panic!("an armed pending host attachment remains installed");
         };
-        let entry = store.entries.remove(index);
+        let entry = store
+            .entries
+            .shift_remove_index(index)
+            .expect("the exact rollback seat remains installed")
+            .1;
         let host = match entry.phase {
             HostAttachmentPhase::Pending { host, .. } => host,
             _ => unreachable!("the private pending attachment remains pending"),
@@ -746,17 +754,25 @@ impl Drop for CommittedActiveHostAttachment<'_> {
         let Some(store) = self.store.take() else {
             return;
         };
-        let index = store.entries.iter().position(|entry| {
-            HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
-                && matches!(entry.phase, HostAttachmentPhase::Active(_))
-        });
+        let index = store
+            .entries
+            .get_index_of(&self.key.resident)
+            .filter(|index| {
+                let entry = &store.entries[*index];
+                HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
+                    && matches!(entry.phase, HostAttachmentPhase::Active(_))
+            });
         let Some(index) = index else {
             if std::thread::panicking() {
                 return;
             }
             panic!("an armed private host attachment remains installed");
         };
-        let entry = store.entries.remove(index);
+        let entry = store
+            .entries
+            .shift_remove_index(index)
+            .expect("the exact rollback seat remains installed")
+            .1;
         let host = match entry.phase {
             HostAttachmentPhase::Active(host) => host,
             _ => unreachable!("the private active attachment remains active"),
@@ -807,12 +823,13 @@ impl PreparedHostAttachment {
 
 /// One scheduler's concrete opaque Rust-host attachment authority.
 ///
-/// The `Vec` preserves the established host drive order. It is private storage,
+/// The ordered map preserves the established host drive order and resolves
+/// exact resident keys without scanning unrelated PIDs. It is private storage,
 /// not a second backend or generic attachment abstraction. Fiber ownership
 /// remains in its separate thread-affine registry.
 pub(crate) struct HostAttachmentStore {
     identity_domain: VmIdentityDomain,
-    entries: Vec<HostAttachmentEntry>,
+    entries: indexmap::IndexMap<ResidentKey, HostAttachmentEntry>,
     #[cfg(test)]
     fail_next_active_prepare: bool,
     #[cfg(all(test, feature = "beam"))]
@@ -823,7 +840,7 @@ impl HostAttachmentStore {
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             identity_domain,
-            entries: Vec::new(),
+            entries: indexmap::IndexMap::new(),
             #[cfg(test)]
             fail_next_active_prepare: false,
             #[cfg(all(test, feature = "beam"))]
@@ -834,7 +851,7 @@ impl HostAttachmentStore {
     #[cfg_attr(not(feature = "beam"), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries
-            .iter()
+            .values()
             .all(|entry| matches!(entry.phase, HostAttachmentPhase::Closing { .. }))
     }
 
@@ -856,9 +873,32 @@ impl HostAttachmentStore {
     }
 
     fn has_resident(&self, resident: ResidentKey) -> bool {
+        self.entries.contains_key(&resident)
+    }
+
+    fn entry_for_pid(&self, pid: &Pid) -> Option<&HostAttachmentEntry> {
+        let resident = ResidentKey::from_pid(&self.identity_domain, pid)?;
         self.entries
-            .iter()
-            .any(|entry| entry.key.resident == resident)
+            .get(&resident)
+            .filter(|entry| entry.pid == *pid)
+    }
+
+    fn entry_for_pid_mut(&mut self, pid: &Pid) -> Option<&mut HostAttachmentEntry> {
+        let resident = ResidentKey::from_pid(&self.identity_domain, pid)?;
+        self.entries
+            .get_mut(&resident)
+            .filter(|entry| entry.pid == *pid)
+    }
+
+    fn install_entry(&mut self, entry: HostAttachmentEntry) {
+        assert!(
+            self.entries.len() < self.entries.capacity(),
+            "the complete host seat is reserved before publication"
+        );
+        let indexmap::map::Entry::Vacant(seat) = self.entries.entry(entry.key.resident) else {
+            panic!("one resident generation retains at most one host attachment");
+        };
+        seat.insert(entry);
     }
 
     /// Reserve all required store capacity and bind one closed host before the
@@ -934,7 +974,7 @@ impl HostAttachmentStore {
             !self.has_resident(prepared.key.resident),
             "a prepared Rust host cannot replace a live attachment"
         );
-        self.entries.push(HostAttachmentEntry {
+        self.install_entry(HostAttachmentEntry {
             #[cfg(feature = "beam")]
             native_apply_generation: 0,
             key: prepared.key,
@@ -968,7 +1008,7 @@ impl HostAttachmentStore {
             !self.has_resident(prepared.key.resident),
             "a prepared Rust host cannot replace a live attachment"
         );
-        self.entries.push(HostAttachmentEntry {
+        self.install_entry(HostAttachmentEntry {
             #[cfg(feature = "beam")]
             native_apply_generation: 0,
             key: prepared.key,
@@ -1025,9 +1065,10 @@ impl HostAttachmentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn begin_process_apply(&mut self, pid: &Pid, generation: u64) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry.pid == *pid && matches!(entry.phase, HostAttachmentPhase::Active(_))
-        }) else {
+        let Some(entry) = self
+            .entry_for_pid_mut(pid)
+            .filter(|entry| matches!(entry.phase, HostAttachmentPhase::Active(_)))
+        else {
             return false;
         };
         if generation <= entry.native_apply_generation {
@@ -1039,9 +1080,8 @@ impl HostAttachmentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn matches_process_apply(&self, pid: &Pid, generation: u64) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.pid == *pid && entry.native_apply_generation == generation)
+        self.entry_for_pid(pid)
+            .is_some_and(|entry| entry.native_apply_generation == generation)
     }
 
     #[cfg(feature = "beam")]
@@ -1052,8 +1092,8 @@ impl HostAttachmentStore {
     ) -> Option<ParkedRustHome> {
         let index = self
             .entries
-            .iter()
-            .position(|entry| Self::entry_matches(entry, pid, key))?;
+            .get_index_of(&key.resident)
+            .filter(|index| Self::entry_matches(&self.entries[*index], pid, key))?;
         let entry = &self.entries[index];
         if !matches!(entry.phase, HostAttachmentPhase::Active(_))
             || entry.pending_receive_trace.is_some()
@@ -1068,7 +1108,12 @@ impl HostAttachmentStore {
             return None;
         }
         Some(ParkedRustHome {
-            entry: Some(self.entries.swap_remove(index)),
+            entry: Some(
+                self.entries
+                    .swap_remove_index(index)
+                    .expect("the exact apply seat remains installed")
+                    .1,
+            ),
         })
     }
 
@@ -1094,14 +1139,14 @@ impl HostAttachmentStore {
             .expect("one native parent retains one original host");
         assert!(!self.has_resident(entry.key.resident));
         assert!(self.entries.len() < self.entries.capacity());
-        self.entries.push(entry);
+        self.install_entry(entry);
     }
 
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
         };
-        self.entries.iter().any(|entry| {
+        self.entries.get(&resident).is_some_and(|entry| {
             entry.key.resident == resident && entry.pid == *pid && entry.phase.host().is_some()
         })
     }
@@ -1115,8 +1160,8 @@ impl HostAttachmentStore {
         let key = self.key_for(pid, directory)?;
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         if !matches!(entry.phase, HostAttachmentPhase::Active(_)) {
             return None;
         }
@@ -1141,8 +1186,8 @@ impl HostAttachmentStore {
         }
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         if !matches!(
             entry.phase,
             HostAttachmentPhase::Pending { .. }
@@ -1169,8 +1214,8 @@ impl HostAttachmentStore {
         let key = self.key_for(pid, directory)?;
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         if !matches!(
             entry.phase,
             HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. }
@@ -1209,8 +1254,8 @@ impl HostAttachmentStore {
         }
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         if !matches!(
             entry.phase,
             HostAttachmentPhase::Active(_) | HostAttachmentPhase::ActiveGated { .. }
@@ -1227,7 +1272,7 @@ impl HostAttachmentStore {
 
     pub(crate) fn pids(&self) -> impl Iterator<Item = &Pid> {
         self.entries
-            .iter()
+            .values()
             .filter(|entry| entry.phase.host().is_some())
             .map(|entry| &entry.pid)
     }
@@ -1242,7 +1287,7 @@ impl HostAttachmentStore {
         if self.key_for(pid, directory) != Some(key) {
             return false;
         }
-        self.entries.iter().any(|entry| {
+        self.entries.get(&key.resident).is_some_and(|entry| {
             Self::entry_matches(entry, pid, key)
                 && match &entry.phase {
                     HostAttachmentPhase::Pending {
@@ -1270,8 +1315,8 @@ impl HostAttachmentStore {
     ) {
         let entry = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
             .expect("validated pending Rust host remains installed");
         let phase = std::mem::replace(
             &mut entry.phase,
@@ -1304,8 +1349,8 @@ impl HostAttachmentStore {
         let key = self.key_for(pid, directory)?;
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         let HostAttachmentPhase::ActiveGated { gate, .. } = &entry.phase else {
             return None;
         };
@@ -1324,8 +1369,8 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return false;
         };
@@ -1361,8 +1406,8 @@ impl HostAttachmentStore {
         self.key_for(pid, directory) == Some(key)
             && self
                 .entries
-                .iter()
-                .any(|entry| Self::entry_matches(entry, pid, key))
+                .get(&key.resident)
+                .is_some_and(|entry| Self::entry_matches(entry, pid, key))
     }
 
     /// Validate the exact payload or deferred tombstone named by a resident.
@@ -1376,8 +1421,8 @@ impl HostAttachmentStore {
         key.matches(&self.identity_domain, pid, directory)
             && self
                 .entries
-                .iter()
-                .any(|entry| Self::entry_matches(entry, pid, key))
+                .get(&key.resident)
+                .is_some_and(|entry| Self::entry_matches(entry, pid, key))
     }
 
     /// Whether any phase remains installed for this exact full PID.
@@ -1391,8 +1436,8 @@ impl HostAttachmentStore {
             return false;
         };
         self.entries
-            .iter()
-            .any(|entry| entry.key.resident == resident && entry.pid == *pid)
+            .get(&resident)
+            .is_some_and(|entry| entry.key.resident == resident && entry.pid == *pid)
     }
 
     /// Prevalidate one exact payload or tombstone without moving it.
@@ -1407,8 +1452,8 @@ impl HostAttachmentStore {
         }
         let entry = self
             .entries
-            .iter()
-            .find(|entry| Self::entry_matches(entry, pid, key))?;
+            .get(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))?;
         let phase = entry.phase.prepared_terminal_phase()?;
         Some(PreparedHostTerminalAttachment {
             pid: pid.clone(),
@@ -1420,9 +1465,8 @@ impl HostAttachmentStore {
 
     /// Whether one exact host still owes its pre-callback receive event.
     pub(crate) fn receive_trace_pending(&self, pid: &Pid) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.pid == *pid
-                && matches!(entry.phase, HostAttachmentPhase::Active(_))
+        self.entry_for_pid(pid).is_some_and(|entry| {
+            matches!(entry.phase, HostAttachmentPhase::Active(_))
                 && entry.pending_receive_trace.is_some()
         })
     }
@@ -1432,7 +1476,7 @@ impl HostAttachmentStore {
         &self,
         mut has_detach: impl FnMut(&Pid) -> bool,
     ) -> bool {
-        self.entries.iter().any(|entry| {
+        self.entries.values().any(|entry| {
             let HostAttachmentPhase::Active(host) = &entry.phase else {
                 return false;
             };
@@ -1446,14 +1490,14 @@ impl HostAttachmentStore {
     #[cfg(feature = "beam")]
     pub(crate) fn selected_send_pending(&self) -> bool {
         self.entries
-            .iter()
+            .values()
             .any(|entry| entry.pending_send.is_some())
     }
 
     /// Whether one move-only Rust-host operation blocks the ordered HostOp
     /// lane.
     pub(crate) fn selected_operation_pending(&self) -> bool {
-        self.entries.iter().any(|entry| {
+        self.entries.values().any(|entry| {
             #[cfg(feature = "beam")]
             if entry.pending_send.is_some() {
                 return true;
@@ -1468,7 +1512,7 @@ impl HostAttachmentStore {
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
         let entry = self
             .entries
-            .iter()
+            .values()
             .find(|entry| entry.pending_hosted_exit.is_some())?;
         Some((
             entry.pid.clone(),
@@ -1484,7 +1528,7 @@ impl HostAttachmentStore {
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
         let entry = self
             .entries
-            .iter()
+            .values()
             .find(|entry| entry.pending_send.is_some())?;
         Some((
             entry.pid.clone(),
@@ -1499,9 +1543,9 @@ impl HostAttachmentStore {
         &self,
         pid: &Pid,
     ) -> Option<(DirectoryGeneration, HostAttachmentKey)> {
-        let entry = self.entries.iter().find(|entry| {
-            entry.pid == *pid && matches!(entry.phase, HostAttachmentPhase::Active(_))
-        })?;
+        let entry = self
+            .entry_for_pid(pid)
+            .filter(|entry| matches!(entry.phase, HostAttachmentPhase::Active(_)))?;
         Some((entry.key.directory_generation(), entry.key))
     }
 
@@ -1513,12 +1557,11 @@ impl HostAttachmentStore {
         &self,
         pid: &Pid,
     ) -> Option<(DirectoryGeneration, HostAttachmentKey)> {
-        let entry = self.entries.iter().find(|entry| {
-            entry.pid == *pid
-                && matches!(
-                    entry.phase,
-                    HostAttachmentPhase::Active(_) | HostAttachmentPhase::TerminalPending { .. }
-                )
+        let entry = self.entry_for_pid(pid).filter(|entry| {
+            matches!(
+                entry.phase,
+                HostAttachmentPhase::Active(_) | HostAttachmentPhase::TerminalPending { .. }
+            )
         })?;
         Some((entry.key.directory_generation(), entry.key))
     }
@@ -1541,8 +1584,8 @@ impl HostAttachmentStore {
         };
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
@@ -1586,8 +1629,8 @@ impl HostAttachmentStore {
         };
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
@@ -1612,7 +1655,7 @@ impl HostAttachmentStore {
     )> {
         let entry = self
             .entries
-            .iter_mut()
+            .values_mut()
             .find(|entry| entry.pending_hosted_exit.is_some())?;
         Some((
             entry.pid.clone(),
@@ -1641,8 +1684,8 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
@@ -1664,38 +1707,41 @@ impl HostAttachmentStore {
     ) -> bool {
         prepared.pid == *pid
             && prepared.directory == directory
-            && self.entries.iter().any(|entry| {
-                Self::entry_matches(entry, pid, prepared.key)
-                    && matches!(
-                        entry.phase,
-                        HostAttachmentPhase::TerminalPending { .. }
-                            | HostAttachmentPhase::Closing { .. }
-                    )
-            })
+            && self
+                .entries
+                .get(&prepared.key.resident)
+                .is_some_and(|entry| {
+                    Self::entry_matches(entry, pid, prepared.key)
+                        && matches!(
+                            entry.phase,
+                            HostAttachmentPhase::TerminalPending { .. }
+                                | HostAttachmentPhase::Closing { .. }
+                        )
+                })
     }
 
     /// Whether one prepared live host is owned by its callback-requested exit
     /// producer rather than by a scheduler callback.
     pub(crate) fn callback_exit_waiting(&self, prepared: &PreparedHostTerminalAttachment) -> bool {
-        self.entries.iter().any(|entry| {
-            Self::entry_matches(entry, &prepared.pid, prepared.key)
-                && matches!(
-                    entry
-                        .pending_hosted_exit
-                        .as_ref()
-                        .map(|pending| pending.state.as_ref()),
-                    Some(Some(PendingSelectedHostedExitState::Waiting { .. }))
-                )
-        })
+        self.entries
+            .get(&prepared.key.resident)
+            .is_some_and(|entry| {
+                Self::entry_matches(entry, &prepared.pid, prepared.key)
+                    && matches!(
+                        entry
+                            .pending_hosted_exit
+                            .as_ref()
+                            .map(|pending| pending.state.as_ref()),
+                        Some(Some(PendingSelectedHostedExitState::Waiting { .. }))
+                    )
+            })
     }
 
     /// Whether the callback abandoned its build result after owner-exit
     /// selection began.
     #[cfg(feature = "beam")]
     pub(crate) fn selected_hosted_exit_callback_abandoned(&self, pid: &Pid) -> bool {
-        self.entries
-            .iter()
-            .find(|entry| entry.pid == *pid)
+        self.entry_for_pid(pid)
             .and_then(|entry| entry.pending_hosted_exit.as_ref())
             .and_then(|pending| pending.ack.as_ref())
             .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
@@ -1704,7 +1750,7 @@ impl HostAttachmentStore {
     /// Release the rootless FIFO cutoff after the complete owner-exit
     /// transaction is parked for the callback's later completion fence.
     pub(crate) fn complete_selected_hosted_exit_preparation(&mut self, pid: &Pid) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == *pid) else {
+        let Some(entry) = self.entry_for_pid_mut(pid) else {
             return false;
         };
         let Some(pending) = entry.pending_hosted_exit.take() else {
@@ -1733,7 +1779,7 @@ impl HostAttachmentStore {
     )> {
         let entry = self
             .entries
-            .iter_mut()
+            .values_mut()
             .find(|entry| entry.pending_send.is_some())?;
         Some((
             entry.pid.clone(),
@@ -1763,8 +1809,8 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
@@ -1805,8 +1851,8 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .iter_mut()
-            .find(|entry| Self::entry_matches(entry, pid, key))
+            .get_mut(&key.resident)
+            .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return false;
         };
@@ -1847,13 +1893,18 @@ impl HostAttachmentStore {
         {
             return Err(());
         }
-        let Some(index) = self.entries.iter().position(|entry| {
-            Self::entry_matches(entry, &prepared.pid, prepared.key)
-                && matches!(
-                    entry.phase.prepared_terminal_phase(),
-                    Some(PreparedHostTerminalPhase::Live)
-                )
-        }) else {
+        let Some(index) = self
+            .entries
+            .get_index_of(&prepared.key.resident)
+            .filter(|index| {
+                let entry = &self.entries[*index];
+                Self::entry_matches(entry, &prepared.pid, prepared.key)
+                    && matches!(
+                        entry.phase.prepared_terminal_phase(),
+                        Some(PreparedHostTerminalPhase::Live)
+                    )
+            })
+        else {
             return Err(());
         };
 
@@ -1927,14 +1978,19 @@ impl HostAttachmentStore {
         {
             return Err(());
         }
-        let Some(index) = self.entries.iter().position(|entry| {
-            Self::entry_matches(entry, &prepared.pid, prepared.key)
-                && matches!(
-                    entry.phase.prepared_terminal_phase(),
-                    Some(PreparedHostTerminalPhase::Live)
-                )
-                && entry.pending_hosted_exit.is_some()
-        }) else {
+        let Some(index) = self
+            .entries
+            .get_index_of(&prepared.key.resident)
+            .filter(|index| {
+                let entry = &self.entries[*index];
+                Self::entry_matches(entry, &prepared.pid, prepared.key)
+                    && matches!(
+                        entry.phase.prepared_terminal_phase(),
+                        Some(PreparedHostTerminalPhase::Live)
+                    )
+                    && entry.pending_hosted_exit.is_some()
+            })
+        else {
             return Err(());
         };
         mark_exiting();
@@ -1978,9 +2034,13 @@ impl HostAttachmentStore {
         }
         let index = self
             .entries
-            .iter()
-            .position(|entry| Self::entry_matches(entry, pid, key))?;
-        let entry = self.entries.remove(index);
+            .get_index_of(&key.resident)
+            .filter(|index| Self::entry_matches(&self.entries[*index], pid, key))?;
+        let entry = self
+            .entries
+            .shift_remove_index(index)
+            .expect("the exact terminal seat remains installed")
+            .1;
         Some(match entry.phase {
             HostAttachmentPhase::Pending { host, .. }
             | HostAttachmentPhase::ActiveGated { host, .. }
@@ -2037,7 +2097,7 @@ impl HostAttachmentStore {
     ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>) {
         let mut progressed = false;
         let mut fatal_exits = Vec::new();
-        for entry in &mut self.entries {
+        for entry in self.entries.values_mut() {
             let HostAttachmentPhase::Active(host) = &mut entry.phase else {
                 continue;
             };
@@ -2117,9 +2177,7 @@ impl HostAttachmentStore {
         recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe,
     ) {
         let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.pid == *pid)
+            .entry_for_pid_mut(pid)
             .expect("the fixture host is installed");
         assert!(matches!(entry.phase, HostAttachmentPhase::Active(_)));
         assert!(entry.pending_receive_trace.is_none());
@@ -2238,6 +2296,142 @@ mod selected_tests {
     }
 
     #[test]
+    fn keyed_host_slots_preserve_sparse_identity_and_original_removal_order() {
+        let Fixture {
+            mut store,
+            pid,
+            key,
+            directory,
+            pending_message,
+            ..
+        } = fixture();
+        pending_message.store(false, Ordering::SeqCst);
+        let additional = [(1 << 20, 3), (1 << 20, 4), (17, 9)]
+            .map(|(id, serial)| store.identity_domain.mint_pid(id, serial).unwrap());
+        let mut keys = Vec::new();
+        for added in &additional {
+            let prepared = store
+                .prepare_active(
+                    Box::new(SelectedTestHost {
+                        pid: added.clone(),
+                        pending_message: Arc::new(AtomicBool::new(false)),
+                        exits: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    directory,
+                )
+                .unwrap();
+            let capacity = store.entries.capacity();
+            keys.push(store.install_prepared_active(prepared));
+            assert_eq!(store.entries.capacity(), capacity);
+        }
+        assert_ne!(keys[0].resident, keys[1].resident);
+        assert_eq!(store.entries.len(), 4);
+        for (added, added_key) in additional.iter().zip(&keys) {
+            assert!(store.contains(added));
+            assert_eq!(store.active_identity(added), Some((directory, *added_key)));
+            assert!(
+                store
+                    .exact_active_root_authority(added, directory)
+                    .is_some()
+            );
+            let wrong_attachment = HostAttachmentKey {
+                attachment: HostAttachmentGeneration(2),
+                ..*added_key
+            };
+            assert!(!store.exact_key_matches(added, directory, wrong_attachment));
+        }
+        let other = crate::ProcessKernel::new();
+        let foreign = other
+            .state()
+            .identity_domain()
+            .mint_pid(1 << 20, 3)
+            .unwrap();
+        assert!(!store.contains(&foreign));
+        assert!(store.active_identity(&foreign).is_none());
+
+        let parked = store.park_for_apply(&pid, key).unwrap();
+        assert!(!store.contains(&pid));
+        assert_eq!(
+            store.pids().cloned().collect::<Vec<_>>(),
+            [
+                additional[2].clone(),
+                additional[0].clone(),
+                additional[1].clone()
+            ]
+        );
+        assert!(store.reserve_apply_restore());
+        store.restore_after_apply(parked);
+        assert_eq!(store.active_identity(&pid), Some((directory, key)));
+        assert_eq!(
+            store.pids().cloned().collect::<Vec<_>>(),
+            [
+                additional[2].clone(),
+                additional[0].clone(),
+                additional[1].clone(),
+                pid.clone()
+            ]
+        );
+        drop(
+            store
+                .take_exact_terminal(&additional[0], directory, keys[0])
+                .unwrap(),
+        );
+        assert_eq!(
+            store.pids().cloned().collect::<Vec<_>>(),
+            [additional[2].clone(), additional[1].clone(), pid]
+        );
+    }
+
+    #[test]
+    fn keyed_terminal_host_cannot_be_overwritten_by_another_binding() {
+        let Fixture {
+            mut store,
+            pid,
+            key,
+            directory,
+            ..
+        } = fixture();
+        let entry = store.entries.get_mut(&key.resident).unwrap();
+        let HostAttachmentPhase::Active(host) = std::mem::replace(
+            &mut entry.phase,
+            HostAttachmentPhase::Closing {
+                reason: None,
+                drop_panic: None,
+            },
+        ) else {
+            panic!("the fixture starts active")
+        };
+        entry.phase = HostAttachmentPhase::TerminalPending {
+            host,
+            reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+            callback_panic: None,
+        };
+        assert!(
+            store
+                .exact_callback_root_authority(&pid, directory)
+                .is_some()
+        );
+        assert!(store.active_identity(&pid).is_none());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.prepare_active(
+                    Box::new(SelectedTestHost {
+                        pid: pid.clone(),
+                        pending_message: Arc::new(AtomicBool::new(false)),
+                        exits: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    directory,
+                )
+            }))
+            .is_err()
+        );
+        assert_eq!(store.entries.len(), 1);
+        assert!(store.exact_key_matches(&pid, directory, key));
+        drop(store.take_exact_terminal(&pid, directory, key).unwrap());
+        assert!(store.is_vacant());
+    }
+
+    #[test]
     fn pending_send_retry_blocks_callback_and_retains_the_exact_head() {
         let Fixture {
             kernel: _kernel,
@@ -2251,7 +2445,7 @@ mod selected_tests {
         let gate = ChildDriveGate::closed();
         let entry = store
             .entries
-            .iter_mut()
+            .values_mut()
             .find(|entry| entry.pid == pid)
             .unwrap();
         let phase = std::mem::replace(

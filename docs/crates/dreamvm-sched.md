@@ -1,5 +1,15 @@
 # dreamvm-sched
 
+Scheduler-local Rust host attachments use one ordered keyed store. The
+existing VM-local PID coordinate selects an entry without comparing unrelated
+PIDs; full PID, directory generation, attachment generation and phase still
+qualify each exact borrow. Both key and entry capacity are reserved before
+publication. Cohort iteration keeps its established order, terminal and
+rollback removal preserve successors, and apply parking keeps its existing
+swap removal followed by restoration at the end. Sparse resident identities
+do not allocate an ID-sized directory. The owning store retains every phase,
+payload and deferred tombstone; there is no separate lookup cache or owner.
+
 Code-service publication accepts a loaded wrapper without a native binding.
 The wrapper's bytecode remains callable; native callback admission separately
 requires the exact loaded generation. A link-time declaration cannot turn a

@@ -80,6 +80,7 @@ allocator-api2 = "0.2.21"
 triomphe = { version = "0.1.16", default-features = false, features = ["std"] }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 arc-swap.workspace = true
+indexmap.workspace = true
 num-bigint.workspace = true
 dreamvm-config = { path = "../dreamvm-config", optional = true }
 dreamvm-error = { path = "../dreamvm-error" }
