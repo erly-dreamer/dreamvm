@@ -170,7 +170,7 @@ exit_case(Request, Reason, Reporting) ->
             %% post-close publication precedes replacement execution. OTP's
             %% proc_lib publishes before DOWN. The real logger proxy processes
             %% its earlier event before this system-message acknowledgement.
-            _ = sys:get_state(logger),
+            _ = sys:get_state(logger_proxy),
             receive {hosted_report, #{meta := #{pid := Old}}} -> false
             after 0 -> true
             end
