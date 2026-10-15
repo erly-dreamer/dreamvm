@@ -43,14 +43,18 @@ fn fixture_bif_table() -> BifTable {
 
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
-    for arity in [1, 2] {
-        assert!(
-            table
-                .resolve_bif(&Atom::known("lists"), &Atom::known("reverse"), arity)
-                .is_some(),
-            "real charlist construction must use the production lists:reverse/{arity} provider",
-        );
-    }
+    assert!(
+        table
+            .resolve_bif(&Atom::known("lists"), &Atom::known("reverse"), 2)
+            .is_some(),
+        "real charlist construction must use canonical native lists:reverse/2",
+    );
+    assert!(
+        table
+            .resolve_bif(&Atom::known("lists"), &Atom::known("reverse"), 1)
+            .is_none(),
+        "lists:reverse/1 uses the OTP wrapper admitted by its charlist consumer",
+    );
     table.extend_process_bif_resolver();
     let list_to_atom = table
         .resolve_bif(
