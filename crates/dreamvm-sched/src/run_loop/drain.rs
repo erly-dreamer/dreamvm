@@ -13445,7 +13445,6 @@ impl Scheduler {
         };
 
         if self.io.pending_selected_os_signal.is_none() {
-            #[cfg(feature = "os-signal-pending-gate")]
             if !self.env.vm_registries.os_signal_inbox.has_pending() {
                 return;
             }
