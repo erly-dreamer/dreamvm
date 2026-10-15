@@ -17911,9 +17911,15 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn classic_datagram_home(&self) -> Option<&dreamvm_node_substrate::HostOpSender> {
         #[cfg(not(feature = "host-op-capture-lazy"))]
-        { self.classic_datagram_home.as_ref() }
+        {
+            self.classic_datagram_home.as_ref()
+        }
         #[cfg(feature = "host-op-capture-lazy")]
-        { self.classic_datagram_home.as_ref().map(LazyHostOpSender::get) }
+        {
+            self.classic_datagram_home
+                .as_ref()
+                .map(LazyHostOpSender::get)
+        }
     }
 
     pub(crate) fn prepare_emulator_report_message(
@@ -28472,7 +28478,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace,
                                 return_message,
                                 preparation: Some(preparation),
-                                home: self.classic_datagram_home()
+                                home: self
+                                    .classic_datagram_home()
                                     .expect("original BEAM scope captures its Port home")
                                     .clone(),
                                 runtime,
@@ -51195,7 +51202,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ),
                             ),
                             deliveries,
-                            home: self.classic_datagram_home()
+                            home: self
+                                .classic_datagram_home()
                                 .expect("a production UDP command retains its original Port home")
                                 .clone(),
                             runtime,
@@ -111103,6 +111111,11 @@ impl PendingSelectedRevokedSpawn {
 #[path = "process_kernel_alias_perf.rs"]
 pub(crate) mod alias_lookup_perf;
 
-#[cfg(all(feature = "host-op-capture-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[cfg(all(
+    feature = "host-op-capture-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
 #[path = "process_kernel_host_op_capture_perf.rs"]
 pub(crate) mod host_op_capture_perf;
