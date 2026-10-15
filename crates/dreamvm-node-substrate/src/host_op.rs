@@ -1218,7 +1218,7 @@ impl HostOpSender {
         recipient: Pid,
         source: SelectedHostSendSource,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             return Err(source);
         };
         if directory.directory_generation(&recipient).is_none() {
@@ -1261,7 +1261,7 @@ impl HostOpSender {
         dest: SendDest,
         source: SelectedHostSendSource,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             return Err(source);
         };
         let Some(generation) = directory.directory_generation(&subject) else {
@@ -1305,7 +1305,7 @@ impl HostOpSender {
         deferred: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
             }
@@ -1356,7 +1356,7 @@ impl HostOpSender {
         subject: Pid,
         ref_: Ref,
     ) -> Result<(), HostOpSendError> {
-        let directory = self.pid_directory_handle().ok_or(HostOpSendError)?;
+        let directory = self.pid_directory.as_ref().ok_or(HostOpSendError)?;
         let generation = directory
             .directory_generation(&subject)
             .ok_or(HostOpSendError)?;
@@ -1387,7 +1387,7 @@ impl HostOpSender {
         cancel: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), HostOpSendError> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
             }
@@ -1444,7 +1444,7 @@ impl HostOpSender {
         subject: Pid,
         source: SelectedNativeExitSource,
     ) -> Result<(), SelectedNativeExitSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             return Err(source);
         };
         let Some(generation) = directory.directory_generation(&subject) else {
@@ -1486,7 +1486,7 @@ impl HostOpSender {
         target: ReplyTarget,
         source: SelectedNodeReplySource,
     ) -> Result<(), (ReplyTarget, SelectedNodeReplySource)> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             return Err((target, source));
         };
         let Some(generation) = directory.directory_generation(&subject) else {
@@ -1525,7 +1525,7 @@ impl HostOpSender {
         source: SelectedHostSendSource,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
             }
@@ -1571,7 +1571,7 @@ impl HostOpSender {
         source: SelectedHostedExitSource,
         ack: Option<SelectedHostedExitAck>,
     ) -> Result<(), SelectedHostedExitSource> {
-        let Some(directory) = self.pid_directory_handle() else {
+        let Some(directory) = self.pid_directory.as_ref() else {
             if let Some(ack) = &ack {
                 ack.complete(SelectedHostedExitBuildOutcome::Rejected);
             }
