@@ -24422,12 +24422,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let route = route_slot.take().ok_or(ResidentEtsFailure::StaleRequest)?;
-        let mut objects = Vec::new();
-        if objects.try_reserve_exact(1).is_err() {
-            *route_slot = Some(route);
-            return Err(ResidentEtsFailure::Allocation);
-        }
-        objects.push(object.clone());
         let next = match route {
             ResidentEtsInsertRoute::HashSelected {
                 table,
@@ -24446,6 +24440,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     existing.push(object.clone());
                     existing
                 } else {
+                    let mut objects = Vec::new();
+                    if objects.try_reserve_exact(1).is_err() {
+                        *route_slot = Some(ResidentEtsInsertRoute::HashSelected {
+                            table, selected, objects: None,
+                        });
+                        return Err(ResidentEtsFailure::Allocation);
+                    }
+                    objects.push(object.clone());
                     objects
                 };
                 match selected.prepare_replace(key.clone(), objects) {
@@ -24468,23 +24470,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 table,
                 route: hash_route,
                 collision_insertion,
-            } => match hash_route.prepare_missing_insert(key.clone(), objects, collision_insertion)
-            {
-                Ok(mutation) => ResidentEtsInsertRoute::HashPrepared { table, mutation },
-                Err(failure) => {
-                    let allocation = matches!(
-                        failure.rejection(),
-                        dreamvm_term::ResidentEtsSetStoreRejection::Allocation
-                    );
-                    *route_slot = Some(ResidentEtsInsertRoute::HashRetry { table, failure });
-                    return Err(if allocation {
-                        ResidentEtsFailure::Allocation
-                    } else {
-                        ResidentEtsFailure::Table
+            } => {
+                let mut objects = Vec::new();
+                if objects.try_reserve_exact(1).is_err() {
+                    *route_slot = Some(ResidentEtsInsertRoute::HashMissing {
+                        table, route: hash_route, collision_insertion,
                     });
+                    return Err(ResidentEtsFailure::Allocation);
+                }
+                objects.push(object.clone());
+                match hash_route.prepare_missing_insert(key.clone(), objects, collision_insertion) {
+                    Ok(mutation) => ResidentEtsInsertRoute::HashPrepared { table, mutation },
+                    Err(failure) => {
+                        let allocation = matches!(
+                            failure.rejection(),
+                            dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                        );
+                        *route_slot = Some(ResidentEtsInsertRoute::HashRetry { table, failure });
+                        return Err(if allocation {
+                            ResidentEtsFailure::Allocation
+                        } else {
+                            ResidentEtsFailure::Table
+                        });
+                    }
                 }
             },
             ResidentEtsInsertRoute::Ordered { table, step } => {
+                let mut objects = Vec::new();
+                if objects.try_reserve_exact(1).is_err() {
+                    *route_slot = Some(ResidentEtsInsertRoute::Ordered { table, step });
+                    return Err(ResidentEtsFailure::Allocation);
+                }
+                objects.push(object.clone());
                 match step.prepare_put(key.clone(), objects) {
                     Ok(mutation) => ResidentEtsInsertRoute::OrderedPrepared { table, mutation },
                     Err(failure) => {
