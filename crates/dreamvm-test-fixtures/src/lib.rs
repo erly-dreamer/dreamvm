@@ -442,6 +442,8 @@ static FAIRNESS_SPAWN_BURST_BEAM: &[u8] = include_bytes!("../fixtures/fairness_s
 // ---------------------------------------------------------------------------
 
 static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
+static NATIVE_GEN_SERVER_TRANSACTION_BEAM: &[u8] =
+    include_bytes!("../fixtures/native_gen_server_transaction.beam");
 static G1_CRASHER_BEAM: &[u8] = include_bytes!("../fixtures/g1_crasher.beam");
 static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.beam");
 static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
@@ -2349,6 +2351,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fairness_spawn_burst" => FAIRNESS_SPAWN_BURST_BEAM,
         // User-written OTP callback modules.
         "g1_counter" => G1_COUNTER_BEAM,
+        "native_gen_server_transaction" => NATIVE_GEN_SERVER_TRANSACTION_BEAM,
         "g1_crasher" => G1_CRASHER_BEAM,
         "g1_supervisor" => G1_SUPERVISOR_BEAM,
         "g1_app" => G1_APP_BEAM,
@@ -3159,6 +3162,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "named_boot_probe",
         "native_app_env_facade_probe",
         "native_boundary_mixed",
+        "native_gen_server_transaction",
         "native_get_state_probe",
         "native_ho_native_callback",
         "native_ho_native_target",

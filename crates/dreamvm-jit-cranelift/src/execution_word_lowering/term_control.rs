@@ -782,6 +782,32 @@ mod tests {
     }
 
     #[test]
+    fn actual_gen_server_transaction_retains_its_complete_source_plan() {
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "native_gen_server_transaction",
+        ))
+        .expect("committed pinned gen_server fixture");
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lower(&representation, &bifs).expect("real transaction lowering");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "handle_call")
+            })
+            .expect("actual gen_server callback");
+        let draft = lower_term_control(&module, function)
+            .expect("complete callback CFG, including original send and receive edges");
+        draft
+            .verify_operation_receipts(&module)
+            .expect("original source, debit and poll obligations");
+    }
+
+    #[test]
     fn actual_term_control_fixture_emits_source_bound_helper_calls_and_branches() {
         let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
             .expect("committed pinned BEAM fixture");
