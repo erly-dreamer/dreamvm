@@ -2311,6 +2311,14 @@ committed writes or lost roots fail the actual consumer. Remaining admission
 boundaries, resource-bound qualification and measured complete-consumer
 performance remain required before product activation.
 
+The original constant-size append loop releases an actual native-entered
+quantum before completion, then allows an independently admitted sibling to
+finish first. Its final list remains unchanged. Helper completions and charged
+calls replayed by ordinary dispatch have separate receipts; together they
+account for every original call and debit. An exact callsite probe independently
+counts all append executions across both paths. No helper-only count stands in
+for the complete effect count.
+
 The ordinary-factory control submits repeated transactions through the public
 runtime factory and its original cold worker. It requires actual source-bound
 native returns and matching operation receipts, rather than treating a prebuilt

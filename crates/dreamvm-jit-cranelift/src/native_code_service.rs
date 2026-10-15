@@ -4609,7 +4609,9 @@ mod tests {
                     module.metadata.source_identity,
                     NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::Entry),
                 ),
-                NativeSourceLocation::BeamInstruction { offset: offset as u64 },
+                NativeSourceLocation::BeamInstruction {
+                    offset: offset as u64,
+                },
                 "erlang",
                 "++",
                 2,
@@ -4723,8 +4725,8 @@ mod tests {
             .try_spawn_activated_boot_driver(Arc::clone(&activated), long_entry)
             .expect("original long loop owner");
         #[cfg(feature = "test-observability")]
-        let append_probe = NativeBoundaryProbe::install(append_boundary)
-            .expect("exact original append observer");
+        let append_probe =
+            NativeBoundaryProbe::install(append_boundary).expect("exact original append observer");
         execution_word_invocation::observation::begin_term(source, entry_ip, 2);
         crate::execution_word_lowering::term_invocation::test_observation::begin();
         let mut yielded = false;
@@ -4798,7 +4800,10 @@ mod tests {
         assert!(long_finished, "original native loop resumes to completion");
         let operations =
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
-        assert!(operations.call_ext_paid_yields > 0, "actual charged CallExt budget cut");
+        assert!(
+            operations.call_ext_paid_yields > 0,
+            "actual charged CallExt budget cut"
+        );
         assert_eq!(
             operations.call_ext_completed + operations.call_ext_paid_yields,
             iterations as u64,
@@ -4812,7 +4817,10 @@ mod tests {
         assert_eq!(operations.call_ext_handoffs, 0);
         #[cfg(feature = "test-observability")]
         {
-            assert_eq!(append_probe.snapshot().interpreter_callsite_hits, iterations as u64);
+            assert_eq!(
+                append_probe.snapshot().interpreter_callsite_hits,
+                iterations as u64
+            );
             drop(append_probe);
         }
 
@@ -5187,9 +5195,12 @@ mod tests {
                 .expect("actual original entry");
             let (result, did_refuse) = match refused_source {
                 Some(source) => {
-                    dreamvm_interp::with_native_scoped_caller_admission_refusal(source, || {
-                        scheduler.run_entry(&pid)
-                    })
+                    #[expect(
+                        clippy::result_large_err,
+                        reason = "preserve the original move-only interpreter outcome through the fault scope"
+                    )]
+                    let run = || scheduler.run_entry(&pid);
+                    dreamvm_interp::with_native_scoped_caller_admission_refusal(source, run)
                 }
                 None => (scheduler.run_entry(&pid), false),
             };

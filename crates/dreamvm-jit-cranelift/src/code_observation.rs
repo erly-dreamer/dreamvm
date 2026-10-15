@@ -460,6 +460,10 @@ impl CurrentNativeLoweringObservation {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "capture original definition, source and machine-frame coordinates independently"
+)]
 pub(crate) fn capture_current_native_definition(
     function: &Function,
     definition: NativeFunctionIdentity,
