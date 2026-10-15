@@ -2806,6 +2806,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_fun_gen_v2" => CONVERGENCE_FUN_GEN_V2_BEAM,
         "convergence_fun_dist" => CONVERGENCE_FUN_DIST_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
+        "native_boundary_mixed" => include_bytes!("../fixtures/native_boundary_mixed.beam"),
         "convergence_priority_messages" => CONVERGENCE_PRIORITY_MESSAGES_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
@@ -3153,6 +3154,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "memory_query_parity",
         "named_boot_probe",
         "native_app_env_facade_probe",
+        "native_boundary_mixed",
         "native_get_state_probe",
         "native_ho_native_callback",
         "native_ho_native_target",

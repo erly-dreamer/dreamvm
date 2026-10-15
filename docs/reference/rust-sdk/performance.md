@@ -187,6 +187,31 @@ operation samples. Other groups keep their empty-code configuration.
 codec shape, service lifecycle, call path, and same-pid observations. It does
 not use those debug-build smoke timings as measurements.
 
+## Mixed-language progress and scheduler counts
+
+`native_boundary_mixed_c4` runs four independent callers against Async,
+Thread, Fiber, and typed service homes, with one operation outstanding per
+caller. Each complete incoming host call queues a compound self-message,
+applies BEAM work under the original pid, runs a separate BEAM sibling,
+retains the consumed payload across a forced collection, and checks the
+sequence, checksum and both work results before replying. Thread and Fiber
+also check that Rust resumes on the original OS thread.
+
+Rows configure one or four schedulers. Untimed warm operations print the
+actual caller and sibling scheduler IDs; the configured count alone does not
+prove placement or balanced work. The timed interval includes public call
+encoding, delivery, handler work, same-pid apply, result checks, reply decoding,
+and creation and joining of the four caller tasks per sample. Each caller
+waits for its reply before issuing another request. Fixture admission, process
+and sibling startup, warm placement probes, post-sample empty-mailbox probes,
+and monitored sibling and original-process teardown remain outside timing.
+
+These are complete-operation mean and throughput observations with bounded
+load. They do not qualify latency tails, fairness under saturation, larger
+scheduler counts, or universal home rankings. The committed companion fixture
+has an independent pinned-OTP control; it leaves the retained workload fixture
+bytes unchanged.
+
 ## Idle native population states
 
 The private `native_population` example exercises a bounded receiving
