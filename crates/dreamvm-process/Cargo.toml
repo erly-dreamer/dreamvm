@@ -9,6 +9,8 @@ description = "BEAM process lifecycle, links, monitors, signals, and process tab
 [features]
 # Private matched owner-exit indexing experiment; no facade forwarding.
 process-owner-alias-index = []
+# Private marker-terminal search experiment, owned by the inbox candidate.
+signal-fold-floor = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]
