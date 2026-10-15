@@ -47,7 +47,7 @@ impl Fixture {
     fn new(population: usize) -> Self {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let live_set = table.live_set_handle();
-        let live = (0..population).map(|_| (publish(&mut table), true)).collect();
+        let live: Vec<Query> = (0..population).map(|_| (publish(&mut table), true)).collect();
         let dead = (0..population).map(|_| {
             let pid = publish(&mut table);
             table.remove_process_halted(&pid);
@@ -59,11 +59,15 @@ impl Fixture {
         // attempts another term-domain claim in the original VM.
         let mut foreign_table = ProcessTable::new(Arc::new(AtomTable::default()));
         assert!(!table.identity_domain().same_vm(foreign_table.identity_domain()));
-        let foreign = (0..population).map(|_| {
+        let foreign: Vec<Query> = (0..population).map(|_| {
             let pid = publish(&mut foreign_table);
             assert!(!live_set.contains(&pid));
             (pid, false)
         }).collect();
+        for ((local, _), (other, _)) in live.iter().zip(&foreign) {
+            assert_eq!((local.id(), local.serial()), (other.id(), other.serial()),
+                "foreign controls deliberately collide with live numeric PID shells");
+        }
         Self { table, foreign_table, live_set, live, dead, foreign }
     }
 
