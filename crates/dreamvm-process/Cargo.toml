@@ -15,6 +15,8 @@ alias-owner-bench = ["dep:core_affinity"]
 signal-fold-floor = []
 # Private exact inbound name-monitor target-cohort experiment.
 inbound-name-monitor-index = []
+# Private exact 0/1/2 selected owner-exit root reservation experiment.
+exact-owner-exit-root-reserve = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]

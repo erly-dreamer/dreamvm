@@ -6072,8 +6072,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
             }
 
             let mut roots = Vec::new();
+            #[cfg(feature = "exact-owner-exit-root-reserve")]
+            let root_count = usize::from(abnormal_reason.is_some())
+                + usize::from(trace_parts.is_some());
+            #[cfg(not(feature = "exact-owner-exit-root-reserve"))]
+            let root_count = 2;
             roots
-                .try_reserve_exact(2)
+                .try_reserve_exact(root_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             if let Some(reason) = abnormal_reason {
                 roots.push(reason);
