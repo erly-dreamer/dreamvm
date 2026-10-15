@@ -186,6 +186,24 @@ fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
         dreamvm_test_fixtures::fixture_bytes("compressed_loader"),
     )
     .expect("write original compiler gzip bytes");
+    let original = dreamvm_test_fixtures::fixture_bytes("compressed_loader");
+    let mut bad_crc = original.to_vec();
+    bad_crc[original.len() - 8] ^= 1;
+    let mut bad_later_member = original.to_vec();
+    bad_later_member.extend_from_slice(&bad_crc);
+    let mut raw_suffix = original.to_vec();
+    raw_suffix.extend_from_slice(b"not gzip");
+    for (name, bytes) in [
+        ("bad_crc", bad_crc),
+        ("truncated_trailer", original[..original.len() - 1].to_vec()),
+        ("bad_later_member", bad_later_member),
+        ("raw_suffix", raw_suffix),
+    ] {
+        let directory = scratch.path().join(name);
+        std::fs::create_dir(&directory).expect("create rejected gzip candidate directory");
+        std::fs::write(directory.join("compressed_loader.beam"), bytes)
+            .expect("write rejected gzip candidate");
+    }
     let paths = [scratch.path().to_path_buf(), scratch.path().to_path_buf()];
     let eval = r#"
         {ok,B}=file:read_file("compressed_loader.beam"),
@@ -194,7 +212,15 @@ fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
         code:purge(compressed_loader), code:delete(compressed_loader),
         {module,compressed_loader}=code:load_abs("compressed_loader"),
         120=compressed_loader:run(),
-        io:format("COMPRESSED|120,120~n"),halt().
+        Old=compressed_loader:module_info(md5),
+        lists:foreach(fun(Name) ->
+            File=Name++"/compressed_loader.beam", {ok,Bad}=file:read_file(File),
+            {error,badfile}=code:load_binary(compressed_loader,File,Bad),
+            120=compressed_loader:run(), Old=compressed_loader:module_info(md5),
+            {error,badfile}=code:load_abs(Name++"/compressed_loader"),
+            120=compressed_loader:run(), Old=compressed_loader:module_info(md5)
+        end,["bad_crc","truncated_trailer","bad_later_member","raw_suffix"]),
+        io:format("COMPRESSED|120,120,rejected_preserves_module~n"),halt().
     "#;
     for (binary, dream) in [
         (otp.executable("erl").expect("pinned erl"), false),
@@ -210,7 +236,9 @@ fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
             eval,
         );
         assert!(
-            output.lines().any(|line| line == "COMPRESSED|120,120"),
+            output
+                .lines()
+                .any(|line| line == "COMPRESSED|120,120,rejected_preserves_module"),
             "{output}"
         );
     }
