@@ -1530,14 +1530,20 @@ impl NodeSubstrate for DreamSubstrateTx {
         msg: EtfTerm,
         wrapped: bool,
     ) -> Result<Ref, TimerError<Self::Error>> {
-        if !self.is_local_pid(&owner) {
-            return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
-        }
-        if !self.is_local_pid(&dest) {
-            return Err(TimerError::Substrate(
-                SubstrateError::InvalidTimerDestination,
-            ));
-        }
+        let owner = match self.identity_domain.classify_pid(owner, None) {
+            Ok(owner) if owner.local_parts(&self.identity_domain).is_some() => owner,
+            Ok(_) | Err(_) => {
+                return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
+            }
+        };
+        let dest = match self.identity_domain.classify_pid(dest, None) {
+            Ok(dest) if dest.local_parts(&self.identity_domain).is_some() => dest,
+            Ok(_) | Err(_) => {
+                return Err(TimerError::Substrate(
+                    SubstrateError::InvalidTimerDestination,
+                ));
+            }
+        };
 
         let msg = match &msg {
             EtfTerm::Atom(atom) => dreamvm_term::OwnedTerm::portable_atom(atom.clone()),
@@ -1548,8 +1554,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         };
         let (ack, reply) = SubstrateTimerAck::channel();
         self.push(HostOp::ArmSubstrateTimer {
-            owner: self.import_source_erased_pid(owner),
-            dest: self.import_source_erased_pid(dest),
+            owner,
+            dest,
             after_ms,
             msg,
             wrapped,
@@ -1572,12 +1578,15 @@ impl NodeSubstrate for DreamSubstrateTx {
         owner: Pid,
         r: &Ref,
     ) -> Result<Option<u64>, TimerError<Self::Error>> {
-        if !self.is_local_pid(&owner) {
-            return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
-        }
+        let owner = match self.identity_domain.classify_pid(owner, None) {
+            Ok(owner) if owner.local_parts(&self.identity_domain).is_some() => owner,
+            Ok(_) | Err(_) => {
+                return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
+            }
+        };
         let (ack, reply) = SubstrateTimerAck::channel();
         self.push(HostOp::CancelSubstrateTimer {
-            owner: self.import_source_erased_pid(owner),
+            owner,
             ref_: self.import_source_erased_ref(r.clone()),
             ack,
         })
