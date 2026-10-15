@@ -450,51 +450,39 @@ recognise it and user code rescuing `BadFunctionError` does not catch it.
 
 `lib/elixir/test/elixir/registry/duplicate_test.exs`
 
-- **`test links and unlinks on register/unregister`** — ADDRESS. `unlink/1` does not remove the CALLER's own half of the link before it
-returns. Measured on both engines:
+- **`test links and unlinks on register/unregister`** — ADDRESS. The caller marks its link inactive before `unlink/1` returns. Its
+`process_info(_, links)` answer now excludes that unlinking node while the
+internal relationship and exact acknowledgement identity remain retained,
+matching OTP's `unlink_1` and `collect_one_link` authorities.
 
-    P = spawn(fun() -> receive stop -> ok end end),
-    link(P), unlink(P),
-    process_info(self(), links)
+The focused real-BEAM differential covers immediate caller visibility on the
+same and sibling scheduler homes, ordered target observations, duplicate
+unlink, relinking and final cleanup. The existing relink unit also observes
+an explicitly pending acknowledgement and rejects the stale acknowledgement
+after relinking.
 
-is `{links,[<0.0.0>]}` on OTP 29.0.5 (P already gone) and `{links,[P]}` here;
-reading it again 100 ms later answers `{links,[]}`. So the link IS torn down,
-and DREAM updates the caller's own set asynchronously. OTP's documented
-asynchrony covers the REMOTE half only: the local half is removed by the time
-`unlink/1` returns, which is what makes the call usable as a fence.
-
-That is exactly what both Registry cases assert. They register a process,
-unregister it, and immediately `refute pid in links` for the registry
-partition process; DREAM still lists it at that moment.
-
-ADDRESS, and wider than `Registry`: unlinking and then reading
-`process_info(_, links)` to prove the link is gone is the standard idiom, and
-it silently reports the opposite here.
+The historical Registry failure and classification remain recorded here.
+The complete upstream Registry case has not been rerun against this
+correction, so this focused boundary does not establish its full result.
 
 ### `unique_test.exs`
 
 `lib/elixir/test/elixir/registry/unique_test.exs`
 
-- **`test links and unlinks on register/unregister`** — ADDRESS. `unlink/1` does not remove the CALLER's own half of the link before it
-returns. Measured on both engines:
+- **`test links and unlinks on register/unregister`** — ADDRESS. The caller marks its link inactive before `unlink/1` returns. Its
+`process_info(_, links)` answer now excludes that unlinking node while the
+internal relationship and exact acknowledgement identity remain retained,
+matching OTP's `unlink_1` and `collect_one_link` authorities.
 
-    P = spawn(fun() -> receive stop -> ok end end),
-    link(P), unlink(P),
-    process_info(self(), links)
+The focused real-BEAM differential covers immediate caller visibility on the
+same and sibling scheduler homes, ordered target observations, duplicate
+unlink, relinking and final cleanup. The existing relink unit also observes
+an explicitly pending acknowledgement and rejects the stale acknowledgement
+after relinking.
 
-is `{links,[<0.0.0>]}` on OTP 29.0.5 (P already gone) and `{links,[P]}` here;
-reading it again 100 ms later answers `{links,[]}`. So the link IS torn down,
-and DREAM updates the caller's own set asynchronously. OTP's documented
-asynchrony covers the REMOTE half only: the local half is removed by the time
-`unlink/1` returns, which is what makes the call usable as a fence.
-
-That is exactly what both Registry cases assert. They register a process,
-unregister it, and immediately `refute pid in links` for the registry
-partition process; DREAM still lists it at that moment.
-
-ADDRESS, and wider than `Registry`: unlinking and then reading
-`process_info(_, links)` to prove the link is gone is the standard idiom, and
-it silently reports the opposite here.
+The historical Registry failure and classification remain recorded here.
+The complete upstream Registry case has not been rerun against this
+correction, so this focused boundary does not establish its full result.
 
 ### `chars_test.exs`
 
