@@ -60,6 +60,14 @@ fn compute(scheduler: &mut crate::Scheduler, count: usize, service_polls: &mut u
 }
 
 pub(crate) fn run_from_env() {
+    println!("ordinary_library=true test=false observers=false lazy={} scope_bytes={} eager_sender_bytes={}",
+        cfg!(feature = "host-op-capture-lazy"),
+        std::mem::size_of::<ActiveBeamKernelResidentScope<'static>>(),
+        std::mem::size_of::<dreamvm_node_substrate::HostOpSender>());
+    #[cfg(feature = "host-op-capture-lazy")]
+    println!("capture_bytes={} lazy_capture_and_cell_bytes={}",
+        std::mem::size_of::<HostOpSenderCapture<'static>>(),
+        std::mem::size_of::<LazyHostOpSender<'static>>());
     let read = |key: &str| std::env::var(key).unwrap();
     let work = match read("DREAM_HOST_CAPTURE_WORK").as_str() {
         "empty" => Work::Empty, "compute" => Work::Compute,
