@@ -452,6 +452,81 @@ fn actual_cohorts_preserve_indexes_order_and_reservations() {
 }
 
 #[test]
+fn cohort_exit_racing_final_release_retires_every_reservation() {
+    for round in 0..64 {
+        let vm = VmIdentityDomain::new();
+        let domain = Arc::new(NativeResourceDomain::new());
+        domain.bind_identity_domain(&vm);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let _scheduler = domain.attach_scheduler(true, Arc::clone(&notify));
+        let live = Arc::new(LiveSet {
+            pid_domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(vm.clone()),
+            alive: Mutex::new(HashSet::new()),
+            domain: Mutex::new(None),
+        });
+        domain.bind_process_liveness(live.pid_domain.clone(), Arc::clone(&live));
+        let mut transaction = NativeResourceTransaction::new("cohort_race", "resources");
+        transaction
+            .register(NativeResourceRegistration::new::<Value>().with_down_callback(Some(down)))
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "cohort_race"),
+        );
+        set.open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let resource = NativeResourceArc::new(
+            Value {
+                allocation: round,
+                events: Arc::clone(&events),
+            },
+            set.lease_for::<Value>().unwrap(),
+            vm.mint_ref([0, 0, round + 1]).unwrap(),
+        )
+        .unwrap();
+        let pid = vm.mint_pid(round + 1, 1).unwrap();
+        live.add(&pid);
+        let monitors: Vec<_> = (0..256)
+            .map(|_| resource.monitor_process(&pid).unwrap())
+            .collect();
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let gate = &barrier;
+            scope.spawn(move || {
+                gate.wait();
+                drop(resource);
+            });
+            barrier.wait();
+            live.exit(&pid);
+        });
+        let mut env = crate::native_resource::callback_env_for_tests();
+        while domain.drain_finalizers(&mut env, 4096) > 0 {}
+        index_law(&domain, 0);
+        let state = domain.finalizers.lock().unwrap();
+        assert!(
+            state.monitors.is_empty()
+                && state.by_target.is_empty()
+                && state.by_allocation.is_empty()
+        );
+        assert_eq!(state.reservations, 0);
+        drop(state);
+        assert_eq!(Arc::strong_count(&events), 1);
+        let events = events.lock().unwrap();
+        // No drainer runs during the race. The first successful upgrade pins
+        // the allocation for all remaining jobs; otherwise all upgrades fail.
+        assert!(events.is_empty() || events.len() == monitors.len());
+        for (event, monitor) in events.iter().zip(&monitors) {
+            assert_eq!(event.monitor, *monitor);
+            assert_eq!(event.allocation, round);
+            assert_eq!(event.target, pid);
+        }
+        assert_eq!(Arc::strong_count(&notify), 1);
+    }
+}
+
+#[test]
 #[ignore = "fixed-work monitor cohort release qualification"]
 fn fixed_work() {
     let action = match std::env::var("DREAM_COHORT_ACTION").unwrap().as_str() {

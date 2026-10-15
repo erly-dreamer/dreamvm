@@ -754,6 +754,10 @@ impl NativeResourceDomain {
     }
 
     pub(crate) fn cancel_allocation_monitors(&self, allocation: NativeResourceAllocationKey) {
+        #[cfg(test)]
+        if option_env!("DREAM_MONITOR_COHORT").is_some() {
+            return self.cancel_allocation_monitors_cohort(allocation);
+        }
         let mut state = self
             .finalizers
             .lock()
@@ -770,6 +774,33 @@ impl NativeResourceDomain {
             .store(!state.monitors.is_empty(), Ordering::Release);
     }
 
+    #[cfg(test)]
+    fn cancel_allocation_monitors_cohort(&self, allocation: NativeResourceAllocationKey) {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let monitors = state.by_allocation.remove(&allocation).unwrap_or_default();
+        for &monitor in &monitors {
+            let Some(entry) = state.monitors.remove(&monitor) else {
+                continue;
+            };
+            if monitors.len() <= 1 {
+                remove_monitor_from_target_locked(&mut state, entry.target_key, monitor);
+            } else {
+                remove_monitor_cohort_from_index(
+                    &mut state.by_target,
+                    entry.target_key,
+                    monitor,
+                    &monitors,
+                );
+            }
+            release_reservation_locked(&mut state);
+        }
+        self.monitors_active
+            .store(!state.monitors.is_empty(), Ordering::Release);
+    }
+
     /// Notify resource monitors that a local target has left the VM live set.
     ///
     /// The live-set hook calls this only after a successful removal. A weak
@@ -778,6 +809,10 @@ impl NativeResourceDomain {
     /// removed, matching ERTS's destructor-vs-exit race.
     #[doc(hidden)]
     pub fn process_exited(&self, pid: &dreamvm_term::Pid) {
+        #[cfg(test)]
+        if option_env!("DREAM_MONITOR_COHORT").is_some() {
+            return self.process_exited_cohort(pid);
+        }
         if !self.monitors_active.load(Ordering::Acquire) {
             return;
         }
@@ -799,6 +834,62 @@ impl NativeResourceDomain {
                 continue;
             };
             remove_monitor_from_allocation_locked(&mut state, entry.allocation_key, monitor);
+            if state.lifecycle == NativeResourceDomainLifecycle::Running
+                && let Some(allocation) = entry.allocation.upgrade()
+            {
+                state
+                    .queue
+                    .push_back(NativeResourceAuxJob::Down(NativeResourceDownJob::new(
+                        allocation,
+                        entry.target,
+                        entry.pid_domain,
+                        monitor,
+                    )));
+                queued = true;
+            } else {
+                release_reservation_locked(&mut state);
+            }
+        }
+        if queued {
+            self.finalizers_pending.store(true, Ordering::Release);
+            notify_one(&mut state);
+        }
+        self.monitors_active
+            .store(!state.monitors.is_empty(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn process_exited_cohort(&self, pid: &dreamvm_term::Pid) {
+        if !self.monitors_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(target_key) = state
+            .pid_domain
+            .as_ref()
+            .and_then(|domain| LocalNativeResourcePid::from_pid(pid, domain))
+        else {
+            return;
+        };
+        let monitors = state.by_target.remove(&target_key).unwrap_or_default();
+        let mut queued = false;
+        for &monitor in &monitors {
+            let Some(entry) = state.monitors.remove(&monitor) else {
+                continue;
+            };
+            if monitors.len() <= 1 {
+                remove_monitor_from_allocation_locked(&mut state, entry.allocation_key, monitor);
+            } else {
+                remove_monitor_cohort_from_index(
+                    &mut state.by_allocation,
+                    entry.allocation_key,
+                    monitor,
+                    &monitors,
+                );
+            }
             if state.lifecycle == NativeResourceDomainLifecycle::Running
                 && let Some(allocation) = entry.allocation.upgrade()
             {
@@ -1013,6 +1104,41 @@ fn remove_monitor_from_allocation_locked(
     };
     if remove_key {
         state.by_allocation.remove(&allocation);
+    }
+}
+
+// Both indexes append the same checked, monotone serial under the domain
+// mutex. Retain/remove preserve that order, including rollback and demonitor
+// gaps. Filter each opposite bucket only on its first still-present cohort
+// member; later members skip a bucket already reduced to unrelated survivors.
+#[cfg(test)]
+fn remove_monitor_cohort_from_index<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, Vec<NativeResourceMonitor>>,
+    key: K,
+    member: NativeResourceMonitor,
+    cohort: &[NativeResourceMonitor],
+) {
+    let remove_key = if let Some(monitors) = index.get_mut(&key) {
+        if monitors.len() <= 1 {
+            // Fan-in/out has singleton opposite buckets: avoid searching the
+            // entire cohort for a removal the original predicate handles once.
+            monitors.retain(|candidate| *candidate != member);
+        } else if monitors
+            .binary_search_by_key(&member.serial, |id| id.serial)
+            .is_ok()
+        {
+            monitors.retain(|candidate| {
+                cohort
+                    .binary_search_by_key(&candidate.serial, |id| id.serial)
+                    .is_err()
+            });
+        }
+        monitors.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        index.remove(&key);
     }
 }
 

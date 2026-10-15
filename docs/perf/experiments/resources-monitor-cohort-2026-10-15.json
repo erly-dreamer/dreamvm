@@ -1,0 +1,330 @@
+{
+  "question": "Remove repeated opposite-index compaction during actual supported monitor cohort exit/final release without changing registration-order callbacks, reservations or layout.",
+  "selection": "Test-only compile-time DREAM_MONITOR_COHORT=1 selects the private batch peer; unset is original production source.",
+  "build": "cargo test -p dreamvm-resources --release --lib --no-run --message-format=json",
+  "features": "default",
+  "allocator": "System",
+  "runner": "scripts/perf-fixed-compare.py",
+  "repetitions": 7,
+  "task_cpu": "wait4-total",
+  "test_arguments": [
+    "--ignored",
+    "--exact",
+    "native_registration::cohort_perf::fixed_work",
+    "--nocapture"
+  ],
+  "runtime_env_mapping": {
+    "action": "DREAM_COHORT_ACTION",
+    "shape": "DREAM_COHORT_SHAPE",
+    "cohort": "DREAM_COHORT_N",
+    "total": "DREAM_COHORT_TOTAL",
+    "cpus": "DREAM_COHORT_CPUS"
+  },
+  "rows": [
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 16,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 16,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "dense",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "crossed",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "crossed",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "fan",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "fan",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "exit",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "exit",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 1,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 16,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 16,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "dense",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "mixed",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "crossed",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "crossed",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "fan",
+      "cohort": 256,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "fan",
+      "cohort": 256,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "drop",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "drop",
+      "shape": "fan",
+      "cohort": 4096,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "action": "demonitor",
+      "shape": "crossed",
+      "cohort": 16,
+      "owners": 1,
+      "total": 65536,
+      "cpus": "2"
+    },
+    {
+      "action": "demonitor",
+      "shape": "crossed",
+      "cohort": 16,
+      "owners": 4,
+      "total": 65536,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "stop_condition": "Retain the simpler no-layout cohort filter if large cohorts improve and single/fan/demonitor controls justify its cost; otherwise remove the private peer and record measured rejection. Do not add slot metadata or another representation without a separate named decision."
+}
