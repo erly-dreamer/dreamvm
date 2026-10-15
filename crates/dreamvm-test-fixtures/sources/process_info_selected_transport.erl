@@ -44,7 +44,7 @@
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
          sensitive_target/1, gc_requester/1, await_one/0,
-         snapshot_target/2, snapshot_peer/1, snapshot_mark/1, snapshot_queries/3]).
+         snapshot_target/2, snapshot_peer/1, snapshot_mark/1, snapshot_queries/4]).
 
 target(ReadyTo) ->
     ReadyTo ! {target_ready, self()},
@@ -227,12 +227,14 @@ snapshot_await_peer_exits(Pairs) ->
             snapshot_await_peer_exits(Rest)
     end.
 
-snapshot_queries(ReadyTo, Items, Total) ->
+snapshot_queries(ReadyTo, WorkDoneTo, Items, Total) ->
     receive
         {snapshot_ready, Target, Peers} ->
             ReadyTo ! {snapshot_queries_ready, self(), Target, Peers},
             receive snapshot_go -> ok end,
             Last = snapshot_query_loop(Target, Peers, Items, Total, undefined),
+            WorkDoneTo ! {snapshot_work_done, self(), Target, Total},
+            receive snapshot_finish -> ok end,
             Target ! {snapshot_stop, self()},
             receive {snapshot_stopped, Target} -> ok end,
             {snapshot_done, Target, Total, Peers, Last}
