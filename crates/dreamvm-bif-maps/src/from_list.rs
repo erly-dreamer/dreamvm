@@ -289,9 +289,6 @@ impl YieldingBifContinuation for Construction {
                     }
                 }
                 Phase::Read => {
-                    self.rows
-                        .try_reserve(1)
-                        .map_err(|_| YieldingResumeFailure::Allocation)?;
                     if self.item.is_none() {
                         match context.pop_list_root(self.list)? {
                             YieldingListCell::Nil => {
@@ -311,6 +308,9 @@ impl YieldingBifContinuation for Construction {
                             }
                         }
                     }
+                    self.rows
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
                     let item = self.item.unwrap();
                     // OTP erl_map.c validates the full list before constructing
                     // either result. from_keys retains each authored key directly.
