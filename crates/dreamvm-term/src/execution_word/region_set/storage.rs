@@ -67176,6 +67176,17 @@ mod tests {
                 .is_none()
         );
         assert_eq!(source.bit_position(), 3);
+        assert!(source.set_bit_position(72));
+        assert!(matches!(
+            source.get_integer(0, ResidentBinaryMatchFlags::default()),
+            Some(PreparedResidentBinaryMatchValue::Small(0))
+        ));
+        assert!(
+            source
+                .get_integer(8, ResidentBinaryMatchFlags::default())
+                .is_none()
+        );
+        assert_eq!(source.bit_position(), 72);
     }
 
     #[test]
