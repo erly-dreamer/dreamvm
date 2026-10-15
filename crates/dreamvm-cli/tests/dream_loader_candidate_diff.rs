@@ -385,7 +385,12 @@ fn executable_chunk_admission_matches_pinned_otp() {
             {{ok,B}}=file:read_file(Name++".beam"),
             Result=case code:load_binary(factorial,Name++".beam",B) of
                 {{module,factorial}} ->
-                    R={{factorial:fact(5),factorial:module_info(compile),factorial:module_info(md5)}},
+                    Location=try factorial:fact(-1) of _ -> unexpected
+                        catch error:function_clause:Stack ->
+                            {{factorial,fact,_,Info}}=hd(Stack),
+                            proplists:get_value(file,Info)
+                        end,
+                    R={{factorial:fact(5),factorial:module_info(compile),factorial:module_info(md5),Location}},
                     code:purge(factorial), code:delete(factorial), R;
                 {{error,badfile}} -> badfile
             end,
@@ -421,6 +426,20 @@ fn executable_chunk_admission_matches_pinned_otp() {
                 matches!(&expected_case, erly_etf::Term::Tuple(fields) if matches!(fields.first(), Some(erly_etf::Term::SmallInteger(120)))),
                 "OTP rejected {name}: {expected_case:?}"
             );
+            let erly_etf::Term::Tuple(fields) = &expected_case else {
+                unreachable!()
+            };
+            let location = fields.last().expect("runtime source location observation");
+            if name == "empty_Line" {
+                assert!(
+                    matches!(location, erly_etf::Term::Atom(atom) if atom.as_str() == "undefined")
+                );
+            } else {
+                assert_eq!(
+                    erly_etf::decode_string(location).expect("runtime default source file"),
+                    "factorial.erl"
+                );
+            }
         } else {
             assert!(
                 matches!(&expected_case, erly_etf::Term::Atom(atom) if atom.as_str() == "badfile"),
