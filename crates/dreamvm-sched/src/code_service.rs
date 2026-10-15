@@ -93,11 +93,22 @@ struct ActiveClaim {
     cancelled: bool,
 }
 
+enum QueuedCodeOperation {
+    New(QueuedOperation),
+    ResumeOnLoad(ActiveClaim),
+}
+
+enum ClaimedCodeOperation {
+    New(QueuedOperation),
+    ResumeOnLoad(OperationId),
+}
+
 /// One serialized explicit-code-operation lane per VM.
 pub(crate) struct CodeOperationQueue {
     next_id: OperationId,
-    waiting: VecDeque<QueuedOperation>,
+    waiting: VecDeque<QueuedCodeOperation>,
     active: Option<ActiveClaim>,
+    on_load: Vec<ActiveClaim>,
     #[cfg(feature = "test-observability")]
     observation: Arc<CodeServiceObservation>,
 }
@@ -110,6 +121,7 @@ impl CodeOperationQueue {
             next_id: 1,
             waiting: VecDeque::new(),
             active: None,
+            on_load: Vec::new(),
             #[cfg(feature = "test-observability")]
             observation,
         }
@@ -133,25 +145,25 @@ impl CodeOperationQueue {
             .next_id
             .checked_add(1)
             .expect("code-operation identity space exhausted");
-        self.waiting.push_back(QueuedOperation {
-            id,
-            caller,
-            origin,
-            operation,
-            load_binary_purge,
-            reply,
-            origin_notify,
-            #[cfg(feature = "test-observability")]
-            observation,
-        });
+        self.waiting
+            .push_back(QueuedCodeOperation::New(QueuedOperation {
+                id,
+                caller,
+                origin,
+                operation,
+                load_binary_purge,
+                reply,
+                origin_notify,
+                #[cfg(feature = "test-observability")]
+                observation,
+            }));
     }
 
     /// Pull every read-only query this scheduler submitted, regardless of
     /// whether a mutating operation currently holds the lane.
     ///
-    /// The lane exists to order code-server *mutations*. A load that is running
-    /// its `on_load` hook still occupies the lane while executing arbitrary
-    /// BEAM code, and that code may legitimately query the code path -- OTP's
+    /// The lane exists to order code-server *mutations*. A hook or mutation
+    /// can legitimately query the code path before its client completes. OTP's
     /// `crypto:on_load/0` reaches `code:where_is_file/1` through
     /// `application:load/1`. Holding those queries behind the load deadlocks:
     /// the load cannot finish until the hook returns, and the hook cannot
@@ -161,14 +173,13 @@ impl CodeOperationQueue {
         let mut claimed = Vec::new();
         let mut index = 0;
         while index < self.waiting.len() {
-            let take = self.waiting[index].origin == owner
-                && !self.waiting[index].reply.is_closed()
-                && is_concurrent_query(&self.waiting[index].operation);
+            let take = matches!(&self.waiting[index], QueuedCodeOperation::New(operation)
+                if operation.origin == owner && !operation.reply.is_closed()
+                    && is_concurrent_query(&operation.operation));
             if take {
-                let operation = self
-                    .waiting
-                    .remove(index)
-                    .expect("index checked against len while the queue was locked");
+                let Some(QueuedCodeOperation::New(operation)) = self.waiting.remove(index) else {
+                    unreachable!("the checked query remains queued under the lock")
+                };
                 #[cfg(feature = "test-observability")]
                 self.observation
                     .record_concurrent_query_claim(operation.observation);
@@ -184,93 +195,165 @@ impl CodeOperationQueue {
         &mut self,
         owner: SchedulerId,
         owner_notify: Arc<tokio::sync::Notify>,
-    ) -> Option<QueuedOperation> {
+    ) -> Option<ClaimedCodeOperation> {
         if self.active.is_some() {
             return None;
         }
-        while self
-            .waiting
-            .front()
-            .is_some_and(|operation| operation.reply.is_closed())
+        while matches!(self.waiting.front(), Some(QueuedCodeOperation::New(operation))
+            if operation.reply.is_closed())
         {
+            let Some(QueuedCodeOperation::New(cancelled)) = self.waiting.pop_front() else {
+                unreachable!("the checked cancelled operation remains queued")
+            };
             #[cfg(feature = "test-observability")]
-            {
-                let cancelled = self.waiting.pop_front().expect("front checked");
-                self.observation.record_terminal(
-                    cancelled.observation,
-                    CodeServiceTerminal::CancelledQueued,
-                    None,
-                );
-            }
+            self.observation.record_terminal(
+                cancelled.observation,
+                CodeServiceTerminal::CancelledQueued,
+                None,
+            );
             #[cfg(not(feature = "test-observability"))]
-            let _ = self.waiting.pop_front();
+            drop(cancelled);
         }
-        let operation = self.waiting.front()?;
-        if operation.origin != owner {
+        let origin = match self.waiting.front()? {
+            QueuedCodeOperation::New(operation) => operation.origin,
+            QueuedCodeOperation::ResumeOnLoad(claim) => claim.owner,
+        };
+        if origin != owner {
             return None;
         }
-        let operation = self
+        match self
             .waiting
             .pop_front()
-            .expect("front operation disappeared while queue was locked");
-        #[cfg(feature = "test-observability")]
-        self.observation
-            .record_serialized_claim(operation.observation);
-        self.active = Some(ActiveClaim {
-            id: operation.id,
-            caller: operation.caller.clone(),
-            owner,
-            owner_notify: Arc::clone(&owner_notify),
-            cancelled: false,
-        });
-        Some(operation)
+            .expect("front checked under the queue lock")
+        {
+            QueuedCodeOperation::New(operation) => {
+                #[cfg(feature = "test-observability")]
+                self.observation
+                    .record_serialized_claim(operation.observation);
+                self.active = Some(ActiveClaim {
+                    id: operation.id,
+                    caller: operation.caller.clone(),
+                    owner,
+                    owner_notify,
+                    cancelled: false,
+                });
+                Some(ClaimedCodeOperation::New(operation))
+            }
+            QueuedCodeOperation::ResumeOnLoad(claim) => {
+                let id = claim.id;
+                self.active = Some(claim);
+                Some(ClaimedCodeOperation::ResumeOnLoad(id))
+            }
+        }
     }
 
     fn is_idle(&self) -> bool {
-        self.active.is_none() && self.waiting.is_empty()
+        self.active.is_none() && self.waiting.is_empty() && self.on_load.is_empty()
+    }
+
+    fn retained_claim(&self, owner: SchedulerId, id: OperationId) -> Option<&ActiveClaim> {
+        self.active
+            .iter()
+            .chain(self.on_load.iter())
+            .chain(self.waiting.iter().filter_map(|entry| match entry {
+                QueuedCodeOperation::ResumeOnLoad(claim) => Some(claim),
+                QueuedCodeOperation::New(_) => None,
+            }))
+            .find(|claim| claim.owner == owner && claim.id == id)
     }
 
     fn is_cancelled(&self, owner: SchedulerId, id: OperationId) -> bool {
-        self.active
-            .as_ref()
-            .is_none_or(|active| active.owner != owner || active.id != id || active.cancelled)
+        self.retained_claim(owner, id)
+            .is_none_or(|claim| claim.cancelled)
+    }
+
+    fn notify_front(&self) {
+        match self.waiting.front() {
+            Some(QueuedCodeOperation::New(operation)) => operation.origin_notify.notify_one(),
+            Some(QueuedCodeOperation::ResumeOnLoad(claim)) => claim.owner_notify.notify_one(),
+            None => {}
+        }
     }
 
     fn complete(&mut self, owner: SchedulerId, id: OperationId) {
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.owner == owner && active.id == id)
+            .is_some_and(|claim| claim.owner == owner && claim.id == id)
         {
             self.active = None;
+            self.notify_front();
         }
     }
 
+    /// Both the scheduler operation and this claim reserve their parking seats
+    /// before either leaves the active lane, under one exclusive owner turn.
+    fn park_on_load(&mut self, owner: SchedulerId, id: OperationId) {
+        let claim = self
+            .active
+            .take()
+            .expect("hook wait retains its original active claim");
+        assert!(claim.owner == owner && claim.id == id);
+        self.on_load.push(claim);
+        self.notify_front();
+    }
+
+    fn queue_on_load_resume(&mut self, owner: SchedulerId, id: OperationId) -> bool {
+        let Some(index) = self
+            .on_load
+            .iter()
+            .position(|claim| claim.owner == owner && claim.id == id)
+        else {
+            assert!(
+                self.retained_claim(owner, id).is_some(),
+                "a queued hook resume retains its claim"
+            );
+            return true;
+        };
+        if self.waiting.try_reserve(1).is_err() {
+            return false;
+        }
+        let claim = self.on_load.swap_remove(index);
+        self.waiting
+            .push_back(QueuedCodeOperation::ResumeOnLoad(claim));
+        self.notify_front();
+        true
+    }
+
     pub(crate) fn cancel_caller(&mut self, caller: &DreamPid) {
-        #[cfg(feature = "test-observability")]
-        {
-            let mut retained = VecDeque::with_capacity(self.waiting.len());
-            while let Some(queued) = self.waiting.pop_front() {
-                if &queued.caller == caller {
+        let mut index = 0;
+        while index < self.waiting.len() {
+            match &mut self.waiting[index] {
+                QueuedCodeOperation::New(operation) if &operation.caller == caller => {
+                    let Some(QueuedCodeOperation::New(cancelled)) = self.waiting.remove(index)
+                    else {
+                        unreachable!("checked queued caller")
+                    };
+                    #[cfg(feature = "test-observability")]
                     self.observation.record_terminal(
-                        queued.observation,
+                        cancelled.observation,
                         CodeServiceTerminal::CancelledQueued,
                         None,
                     );
-                } else {
-                    retained.push_back(queued);
+                    #[cfg(not(feature = "test-observability"))]
+                    drop(cancelled);
+                    continue;
                 }
+                QueuedCodeOperation::ResumeOnLoad(claim) if &claim.caller == caller => {
+                    claim.cancelled = true;
+                    claim.owner_notify.notify_one();
+                }
+                _ => {}
             }
-            self.waiting = retained;
+            index += 1;
         }
-        #[cfg(not(feature = "test-observability"))]
-        self.waiting.retain(|queued| &queued.caller != caller);
-        if let Some(active) = self.active.as_mut()
-            && &active.caller == caller
-        {
-            active.cancelled = true;
-            active.owner_notify.notify_one();
+        for claim in self.active.iter_mut().chain(self.on_load.iter_mut()) {
+            if &claim.caller == caller {
+                claim.cancelled = true;
+                claim.owner_notify.notify_one();
+            }
         }
+        self.notify_front();
     }
 }
 
@@ -578,6 +661,7 @@ enum ActivePhase {
         module: Atom,
         continuation: OnLoadContinuation,
         reductions: u32,
+        terminal: Option<dreamvm_interp::OnLoadCoordinatorPhase>,
     },
 }
 
@@ -2046,15 +2130,33 @@ fn prepare_finish_loading_handles(
 
 pub(crate) struct CodeOperationState {
     active: Option<ActiveOperation>,
+    on_load: Vec<ActiveOperation>,
 }
 
 impl CodeOperationState {
     pub(crate) fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            on_load: Vec::new(),
+        }
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    fn operation(&self, id: OperationId) -> Option<&ActiveOperation> {
+        self.active
+            .iter()
+            .chain(self.on_load.iter())
+            .find(|operation| operation.id == id)
+    }
+
+    fn operation_mut(&mut self, id: OperationId) -> Option<&mut ActiveOperation> {
+        self.active
+            .iter_mut()
+            .chain(self.on_load.iter_mut())
+            .find(|operation| operation.id == id)
     }
 }
 
@@ -2718,6 +2820,8 @@ impl Scheduler {
         self.advance_awaiting_module_activation();
         self.advance_awaiting_load_binary_purge();
         self.advance_awaiting_on_load_coordinator();
+        self.park_waiting_on_load_operation();
+        self.queue_ready_on_load_operations();
         // Answer read-only queries before the lane gate below, so a load that
         // is running its `on_load` hook cannot starve them. See
         // `claim_concurrent_queries` for why that ordering is a deadlock.
@@ -2742,8 +2846,42 @@ impl Scheduler {
             }
             queued
         };
-        let Some(queued) = queued else {
-            return;
+        let queued = match queued {
+            Some(ClaimedCodeOperation::New(queued)) => queued,
+            Some(ClaimedCodeOperation::ResumeOnLoad(operation)) => {
+                let index = self
+                    .code_operations
+                    .on_load
+                    .iter()
+                    .position(|retained| retained.id == operation)
+                    .expect("a resumed claim retains its original operation");
+                let retained = self.code_operations.on_load.remove(index);
+                assert!(self.code_operations.active.replace(retained).is_none());
+                let (module, phase) = match &mut self
+                    .code_operations
+                    .active
+                    .as_mut()
+                    .expect("resumed original operation")
+                    .phase
+                {
+                    ActivePhase::AwaitingOnLoadCoordinator {
+                        module, terminal, ..
+                    } => (
+                        module.clone(),
+                        terminal
+                            .take()
+                            .expect("only terminal hooks rejoin the lane"),
+                    ),
+                    _ => unreachable!("only a hook wait can resume from the queue"),
+                };
+                self.finish_on_load_coordinator(
+                    crate::task::OnLoadCoordinatorDestination::CodeService { operation },
+                    module,
+                    phase,
+                );
+                return;
+            }
+            None => return,
         };
         if !self.kernel.resident_is_alive(&queued.caller) || queued.reply.is_closed() {
             #[cfg(feature = "test-observability")]
@@ -2950,6 +3088,7 @@ impl Scheduler {
                     module: module.clone(),
                     continuation,
                     reductions,
+                    terminal: None,
                 };
                 self.finish_on_load_coordinator(
                     crate::task::OnLoadCoordinatorDestination::CodeService { operation },
@@ -4449,8 +4588,10 @@ impl Scheduler {
             module,
             continuation,
             reductions,
+            terminal: None,
         };
         self.advance_awaiting_on_load_coordinator();
+        self.park_waiting_on_load_operation();
     }
 
     /// Admit one hidden coordinator from the VM's exact activated owner.
@@ -4506,9 +4647,7 @@ impl Scheduler {
             match &destination {
                 crate::task::OnLoadCoordinatorDestination::CodeService { operation } => self
                     .code_operations
-                    .active
-                    .as_ref()
-                    .filter(|active| active.id == *operation)
+                    .operation(*operation)
                     .and_then(|active| match &active.phase {
                         ActivePhase::AwaitingOnLoadCoordinator { candidate, .. } => {
                             Some(Arc::clone(candidate))
@@ -4552,7 +4691,21 @@ impl Scheduler {
         {
             return None;
         }
-        let active = self.code_operations.active.as_ref()?;
+        let queue = self
+            .env
+            .code_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = self
+            .code_operations
+            .active
+            .iter()
+            .chain(self.code_operations.on_load.iter())
+            .find(|operation| {
+                queue
+                    .retained_claim(self.id, operation.id)
+                    .is_some_and(|claim| &claim.caller == caller)
+            })?;
         active.load_binary_purge.as_ref()?;
         let ActivePhase::AwaitingOnLoadCoordinator {
             module,
@@ -4562,19 +4715,7 @@ impl Scheduler {
         else {
             return None;
         };
-        let claim_matches = self
-            .env
-            .code_operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .as_ref()
-            .is_some_and(|claim| {
-                claim.id == active.id && claim.owner == self.id && &claim.caller == caller
-            });
-        if !claim_matches {
-            return None;
-        }
+        drop(queue);
         let runner_matches = self
             .kernel
             .with_beam_task(runner, |task| {
@@ -4591,40 +4732,106 @@ impl Scheduler {
         runner_matches.then(|| (module.clone(), runner.clone()))
     }
 
-    fn advance_awaiting_on_load_coordinator(&mut self) {
-        let Some((operation, module)) =
-            self.code_operations
-                .active
-                .as_ref()
-                .and_then(|active| match &active.phase {
-                    ActivePhase::AwaitingOnLoadCoordinator {
-                        runner: None,
-                        module,
-                        ..
-                    } => Some((active.id, module.clone())),
-                    _ => None,
-                })
-        else {
+    fn park_waiting_on_load_operation(&mut self) {
+        let Some(active) = self.code_operations.active.as_ref() else {
             return;
         };
-        let Ok(runner) = self.try_spawn_on_load_coordinator(
-            module,
-            crate::task::OnLoadCoordinatorDestination::CodeService { operation },
-        ) else {
-            // Exact admission stays retryable while the staged candidate
-            // remains owned by CodeServer. No compatibility runner may consume
-            // or abort it after a transient `+P` capacity refusal.
+        if !matches!(
+            active.phase,
+            ActivePhase::AwaitingOnLoadCoordinator { terminal: None, .. }
+        ) {
             return;
-        };
-        let active = self
+        }
+        if self.code_operations.on_load.try_reserve(1).is_err() {
+            return;
+        }
+        let mut queue = self
+            .env
+            .code_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.on_load.try_reserve(1).is_err() {
+            return;
+        }
+        let operation = self
             .code_operations
             .active
-            .as_mut()
-            .expect("coordinator admission retains its active operation");
-        let ActivePhase::AwaitingOnLoadCoordinator { runner: slot, .. } = &mut active.phase else {
-            unreachable!("coordinator admission cannot overtake its operation")
-        };
-        *slot = Some(runner);
+            .take()
+            .expect("checked hook wait");
+        assert!(
+            operation.permission.is_none(),
+            "hook execution holds no mutation permission"
+        );
+        queue.park_on_load(self.id, operation.id);
+        self.code_operations.on_load.push(operation);
+    }
+
+    fn queue_ready_on_load_operations(&mut self) {
+        let mut queue = self
+            .env
+            .code_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for operation in &mut self.code_operations.on_load {
+            if operation
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.is_closed())
+                || queue.is_cancelled(self.id, operation.id)
+            {
+                // Like an active hook, a parked hook keeps its exact candidate
+                // and continuation until the original coordinator terminal.
+                operation.reply.take();
+            }
+            if matches!(
+                operation.phase,
+                ActivePhase::AwaitingOnLoadCoordinator {
+                    terminal: Some(_),
+                    ..
+                }
+            ) {
+                queue.queue_on_load_resume(self.id, operation.id);
+            }
+        }
+    }
+
+    fn advance_awaiting_on_load_coordinator(&mut self) {
+        // Admission does not remove operations, so index the retained owners
+        // directly instead of allocating another list of operation identities.
+        for index in 0..=self.code_operations.on_load.len() {
+            let active = if index == 0 {
+                self.code_operations.active.as_ref()
+            } else {
+                self.code_operations.on_load.get(index - 1)
+            };
+            let Some((operation, module)) = active.and_then(|active| match &active.phase {
+                ActivePhase::AwaitingOnLoadCoordinator {
+                    runner: None,
+                    module,
+                    ..
+                } => Some((active.id, module.clone())),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Ok(runner) = self.try_spawn_on_load_coordinator(
+                module,
+                crate::task::OnLoadCoordinatorDestination::CodeService { operation },
+            ) else {
+                // Capacity refusal keeps this exact staged operation parked;
+                // unrelated code work still uses the original queue lane.
+                continue;
+            };
+            let active = self
+                .code_operations
+                .operation_mut(operation)
+                .expect("coordinator admission retains its original operation");
+            let ActivePhase::AwaitingOnLoadCoordinator { runner: slot, .. } = &mut active.phase
+            else {
+                unreachable!("coordinator admission cannot overtake its operation")
+            };
+            *slot = Some(runner);
+        }
     }
 
     pub(super) fn finish_on_load_coordinator(
@@ -4640,6 +4847,21 @@ impl Scheduler {
             }
         };
         if phase == dreamvm_interp::OnLoadCoordinatorPhase::CallingHook {
+            return;
+        }
+        if let Some(parked) = self
+            .code_operations
+            .on_load
+            .iter_mut()
+            .find(|parked| parked.id == operation)
+        {
+            if let ActivePhase::AwaitingOnLoadCoordinator {
+                module, terminal, ..
+            } = &mut parked.phase
+                && *module == terminal_module
+            {
+                *terminal = Some(phase);
+            }
             return;
         }
         let Some(active) = self.code_operations.active.as_ref() else {
@@ -4676,6 +4898,7 @@ impl Scheduler {
                 module,
                 continuation,
                 reductions,
+                terminal: _,
             } = retained
             else {
                 unreachable!("validated on-load coordinator")
@@ -4703,6 +4926,7 @@ impl Scheduler {
                 .as_mut()
                 .expect("admitted operation")
                 .phase = ActivePhase::AwaitingOnLoadCoordinator {
+                terminal: None,
                 candidate,
                 runner,
                 module: module.clone(),
@@ -4728,6 +4952,7 @@ impl Scheduler {
             module,
             continuation,
             reductions,
+            terminal: _,
         } = active_phase
         else {
             unreachable!("coordinator phase was validated before publication")
@@ -4926,10 +5151,17 @@ impl Scheduler {
             // claim before cancellation releases the VM loading lane.
             return;
         }
-        if matches!(active.phase, ActivePhase::AwaitingOnLoadCoordinator { .. }) {
-            // The caller's reply closes independently. The serialized owner
-            // and hidden ordinary process remain live until the exact pending
-            // candidate reaches publication or failed-purge terminal.
+        if matches!(
+            &active.phase,
+            ActivePhase::AwaitingOnLoadCoordinator { .. }
+                | ActivePhase::AwaitingModuleActivation {
+                    pending: PendingActivation::OnLoadTerminal { .. },
+                    ..
+                }
+        ) {
+            // The caller's reply closes independently. The original candidate
+            // reaches its coordinator terminal even if publication must wait
+            // for mutation admission after the hook has returned.
             self.code_operations
                 .active
                 .as_mut()
@@ -5426,6 +5658,9 @@ mod tests {
                     .waiting
                     .pop_front()
                     .expect("submitted operation is queued");
+                let QueuedCodeOperation::New(queued) = queued else {
+                    panic!("submitted query is a new operation")
+                };
                 assert!(
                     queued.reply.send(code_reply(Ok(atom("ok")), 0)).is_ok(),
                     "trap receiver remains live"

@@ -2309,7 +2309,13 @@ Explicit filesystem-backed `code:*` calls use a second VM-wide coordination
 lane with the same ownership rule. The interpreter submits a normalized
 request and traps the caller. A blocking worker performs reads, directory
 scans, parsing, and lowering; the owning scheduler applies staging, batch
-publication, sequential `on_load`, and cancellation. Only one explicit
+publication, sequential `on_load`, and cancellation. While a coordinator
+executes a hook, its exact operation and claim park in the existing service
+owner and queue. Both parking capacities are reserved before the active lane
+is released. Distinct-module code operations can then proceed. Coordinator
+completion queues the original claim on the same FIFO for serialized
+publication and any remaining ensure-many hooks. A closed client reply does
+not replace or discard that pending candidate's terminal. Only one explicit
 operation finalizes at a time across siblings. The queued request stays with
 its submitting scheduler, and an internal `on_load` runner stays on that owner
 while its transaction state is scheduler-local. Worker replies use detached
