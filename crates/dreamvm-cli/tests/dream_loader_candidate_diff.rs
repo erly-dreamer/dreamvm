@@ -572,6 +572,39 @@ fn module_digest_query_matches_otp_structural_validation() {
     let mut chunks = original.clone();
     chunks.retain(|(id, _)| id != b"StrT");
     inputs.push(("unused_strings_absent", fixture_form(&chunks), true, true));
+    // This committed compiler output uses +beam_debug_info, whose DbgB is
+    // structurally decoded by beamfile_read even for a digest-only query.
+    let debug = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("debug_line_compiled"));
+    inputs.push(("compiler_debug", fixture_form(&debug), true, true));
+    let debug_payload = debug
+        .iter()
+        .find(|(id, _)| id == b"DbgB")
+        .expect("compiler DbgB")
+        .1
+        .clone();
+    assert!(debug_payload.len() > 12);
+    assert_eq!(&debug_payload[..4], &1_u32.to_be_bytes());
+    let mut invalid_opcode = debug_payload;
+    invalid_opcode[12] = 0;
+    for (name, payload, succeeds) in [
+        ("short_debug_version", vec![0; 3], false),
+        ("short_debug_data", 1_u32.to_be_bytes().to_vec(), false),
+        ("invalid_debug_opcode", invalid_opcode, false),
+        (
+            "empty_debug_data",
+            [1_u32, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect(),
+            true,
+        ),
+        ("ignored_debug_version", 2_u32.to_be_bytes().to_vec(), true),
+    ] {
+        let mut chunks = debug.clone();
+        chunks.retain(|(id, _)| id != b"DbgB");
+        chunks.push((*b"DbgB", payload));
+        inputs.push((name, fixture_form(&chunks), succeeds, succeeds));
+    }
     let compressed = dreamvm_test_fixtures::fixture_bytes("compressed_loader").to_vec();
     inputs.push(("compiler_gzip", compressed.clone(), true, false));
     let mut corrupt = compressed;
