@@ -1745,6 +1745,22 @@ impl ReplyRouter {
     }
 }
 
+impl dreamvm_nif::imports::PrepareProcessImportHost for Context<'_> {
+    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
+        &mut self,
+        registration: &dreamvm_nif::imports::BeamImportRegistration,
+        arguments: A,
+    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+        crate::process_tier::prepare_original_process_arguments(
+            self.host_op_tx,
+            self.mailbox,
+            self.service_pid,
+            arguments,
+        )
+        .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
+    }
+}
+
 #[cfg(test)]
 mod context_tests {
     use super::*;
@@ -1933,21 +1949,5 @@ mod context_tests {
             rx.recv().expect("demonitor"),
             HostOp::Demonitor { ref_, ack: None, .. } if ref_ == foreign
         ));
-    }
-}
-
-impl dreamvm_nif::imports::PrepareProcessImportHost for Context<'_> {
-    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
-        &mut self,
-        registration: &dreamvm_nif::imports::BeamImportRegistration,
-        arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
-        crate::process_tier::prepare_original_process_arguments(
-            self.host_op_tx,
-            self.mailbox,
-            self.service_pid,
-            arguments,
-        )
-        .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
     }
 }
