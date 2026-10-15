@@ -48,6 +48,10 @@ The separate shared controls accept only `direct` and `large`, with four real
 `SchedulerSet` homes sharing one original resource. Every home is first driven
 on its final pinned thread. The leader activates the fixture there and lends
 its actual activated owner to the other homes before all workers become ready.
+Before readiness, each worker checks its actual scheduler ID, original VM
+identity domain and original Environment Arc. The receipt contains observed
+home IDs. Shared directory/live-set wiring follows `SchedulerSet::build`'s
+constructor contract; the driver introduces no alternate lookup or getter.
 They construct their own same-VM input roots and run the same registered write
 provider. They never discard the shared buffer while writing. After every
 worker reports completion, the parent verifies the entire all-7-byte FIFO,

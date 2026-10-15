@@ -214,7 +214,10 @@ mod linux {
         let expected_calls = rounds * REPEAT;
         let expected_bytes = expected_calls.checked_mul(len).expect("shared FIFO byte extent");
         assert!(expected_bytes <= 64 * 1024 * 1024, "shared FIFO retention cap");
-        let schedulers = dreamvm_sched::SchedulerSet::build(new_scheduler(), cpus.len()).into_schedulers();
+        let primary = new_scheduler();
+        let root_environment = primary.arc_environment();
+        let root_domain = primary.vm_identity_domain().clone();
+        let schedulers = dreamvm_sched::SchedulerSet::build(primary, cpus.len()).into_schedulers();
         let buffer = PrimBufferResource::new();
         let (events, phases) = mpsc::channel();
         let (results, fingerprint) = std::thread::scope(|scope| {
@@ -234,6 +237,8 @@ mod linux {
                 let publishers = if index == 0 { publishers.take() } else { None };
                 let events = events.clone();
                 let buffer = Arc::clone(&buffer);
+                let environment = Arc::clone(&root_environment);
+                let domain = root_domain.clone();
                 let owner_rounds = rounds / cpus.len();
                 workers.push(std::thread::Builder::new()
                     .name(format!("shared-buffer-write-{cpu}"))
@@ -242,10 +247,14 @@ mod linux {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut scheduler = scheduler;
                             pin(cpu);
+                            let home_id = scheduler.scheduler_id().0;
+                            assert_eq!(home_id, u32::try_from(index + 1).unwrap());
+                            assert!(scheduler.vm_identity_domain().same_vm(&domain));
+                            assert!(Arc::ptr_eq(&scheduler.arc_environment(), &environment));
                             // Claim this real home only after the scheduler reaches its final
                             // thread. Fixture activation also occurs on that claimed leader home.
                             let initial = scheduler.run_one();
-                            assert!(!matches!(initial, dreamvm_sched::RunResult::Exception(..)), "{initial:?}");
+                            assert!(matches!(initial, dreamvm_sched::RunResult::Drained), "unexpected initial work: {initial:?}");
                             if let Some(publishers) = publishers {
                                 let activated = activate_fixture(&mut scheduler);
                                 for publisher in publishers { publisher.send(Arc::clone(&activated)).unwrap(); }
@@ -265,7 +274,7 @@ mod linux {
                             // Retain original input and activated owners until the parent has
                             // verified the complete shared FIFO with every writer stopped.
                             control.recv_timeout(DEADLINE).unwrap();
-                            (owner_rounds * REPEAT, owner_rounds * REPEAT * len)
+                            (home_id, owner_rounds * REPEAT, owner_rounds * REPEAT * len)
                         }));
                         match result { Ok(value) => value, Err(error) => { let _ = events.send(false); std::panic::resume_unwind(error) } }
                     }).unwrap());
@@ -299,10 +308,13 @@ mod linux {
             let results = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
             (results, fingerprint)
         });
-        let calls: usize = results.iter().map(|result| result.0).sum();
-        let bytes: usize = results.iter().map(|result| result.1).sum();
+        let home_ids: Vec<_> = results.iter().map(|result| result.0).collect();
+        assert_eq!(home_ids, [1, 2, 3, 4]);
+        let home_ids = home_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(":");
+        let calls: usize = results.iter().map(|result| result.1).sum();
+        let bytes: usize = results.iter().map(|result| result.2).sum();
         assert_eq!((calls, bytes), (expected_calls, expected_bytes));
-        println!("topology=shared vm_count=1 home_count=4 case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
+        println!("topology=shared vm_count=1 home_count=4 home_ids={home_ids} same_vm=true shared_environment=true case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
             cfg!(feature = "prim-buffer-owned-chunks"), dreamvm_sched::BEAM_INTERP_STACK_SIZE);
     }
 
