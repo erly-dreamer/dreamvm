@@ -76,3 +76,5 @@ in [`../experiments/`](../experiments/README.md).
 - [Bulk HAMT evidence gating: module activation control, 2026-10-14](bulk-hamt-evidence-gating-2026-10-14.md)
 
 - [Alias reply unconditional keyed lookup, 2026-10-15](sched-alias-reply-keyed-2026-10-15.md)
+
+- [Alias reply first-entry-preserving keyed lookup, 2026-10-15](sched-alias-reply-first-entry-2026-10-15.md)
