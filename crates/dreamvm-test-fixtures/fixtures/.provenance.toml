@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T14:27:05Z"
-git_commit       = "6bdc6797ec1cbd8b5ed7965135f467c9fb602149"
+generated_at     = "2026-10-15T14:44:01Z"
+git_commit       = "aa766cf7d8e53158b72720b04456e1f25d1326de"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -327,7 +327,7 @@ proc_lib_ext_gs = "5871ce480c415e36e37ce89753826607840ed1b2fdbfafd8b914caa111ab1
 process_bifs_selected = "109b184fa4b7dfabb5aada359c03b4cdf7eaf9ca632fbf7f9e288712c3f5a5b1"
 process_edge_parity_probe = "110b97685008457930a3c24c4a8d22b96a7e5b06e7c42daa2bc4c8d9ec2d722b"
 process_flag_heap_policy = "55dd9ece821100c8bc682fa94f611a942b24f671e6a1981a776f7618a1181992"
-process_flag_selected = "c6b8990de0102bd3b44c74fb6cc8b640dac15f86a6a3ba7ccc38c4437bbfb395"
+process_flag_selected = "54f2d07f44dc9038b93c8033fd319f0b269c0f443249de870ba2ef140d6a7d60"
 process_info_blocked_states = "c0d2cb2b43509496e5856c30835f7a0216eccc3d5dc05e65b9bcfbe4367d2eb7"
 process_info_cross_list = "c17399b8557ca7b5382211ce2b0dc7d3199240faf8db8e04f1768d7cba44e818"
 process_info_cross_o4b = "006cdd8892ac5c62dc1ab87a4213a97f099f3bcdf3a93f8c9eb75812a3f9e183"

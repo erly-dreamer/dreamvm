@@ -498,12 +498,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
-- **Implement selected remote `process_flag/3` through the signal owner.** OTP
-  limits this surface to flags handled by `process_flag_aux` (currently
-  `save_calls`) and executes the mutation in the target process through an RPC
-  signal, returning `badtype` for a non-local-pid shape and `badarg` when the
-  target is exiting. Preserve that target-ordering and reply lifecycle rather
-  than routing it through the current-process `process_flag/2` settlement.
 - **Audit the other slot drains for the trap-poll ordering defect, which a
   poke audit cannot see.** A scheduler slot polls trap completions
   (`resume_completed_traps`) and only then runs its inbound drains. Any drain
