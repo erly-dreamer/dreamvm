@@ -967,13 +967,13 @@ impl SelectedUnicodeContinuation {
                 // 64 cells. Keep each publication within that existing bound.
                 let from = self.build_index.saturating_sub(64);
                 let chunk_len = self.build_index - from;
-                let chunk = self.codepoints[from..self.build_index].to_vec();
+                let chunk = &self.codepoints[from..self.build_index];
                 context.replace_root(self.output, &[self.output], move |builder, roots| {
                     let mut tail =
                         builder.existing(roots.get(0).ok_or(
                             dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                         )?)?;
-                    for cp in chunk.into_iter().rev() {
+                    for &cp in chunk.iter().rev() {
                         let head = builder.small(cp)?;
                         tail = builder.cons(head, tail)?;
                     }
