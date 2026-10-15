@@ -6740,6 +6740,15 @@ mod tests {
         let (child, _) = finish_linked_child(&mut scheduler, &spawner);
         assert!(
             scheduler
+                .test_with_resident(&child, |process| {
+                    process.group_leader.as_ref() == Some(&parent)
+                        && process.native_process_dictionary().is_empty()
+                })
+                .unwrap_or(false),
+            "plain linked startup inherits group leader without proc_lib metadata"
+        );
+        assert!(
+            scheduler
                 .test_with_resident(&parent, |process| {
                     process
                         .rare_opt()
