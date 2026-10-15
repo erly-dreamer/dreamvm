@@ -91222,6 +91222,13 @@ impl ProcessKernel {
                     Ok(Ok(true))
                 })();
                 let mut incident = None;
+                let progress = match progress {
+                    Ok(Err(original)) => {
+                        incident = Some(original);
+                        Ok(Ok(false))
+                    }
+                    other => other,
+                };
                 retain_first_panic(operation.retire(), &mut incident);
                 if let Some(incident) = incident {
                     return Ok(Err(incident));
