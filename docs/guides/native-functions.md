@@ -13,7 +13,9 @@ see [Process homes](process-homes.md). Synchronous native functions run on a
 scheduler thread and must remain bounded. A process-aware declaration can
 select an owned BEAM call and finish through a one-shot Rust continuation.
 The runtime preserves the caller pid, mailbox, dictionary, and original BEAM
-frames while the child runs. Heap borrows stay inside the lexical callback.
+frames while the child runs. Those parked frames keep their executing module
+generation live until the call returns or the process exits. Heap borrows stay
+inside the lexical callback.
 
 The external linked-Rustler consumer loads a committed wrapper through the
 public VM builder and checks exceptions, dirty CPU/I/O resource identity,

@@ -2095,3 +2095,169 @@ fn vm_close_retires_callback_captures_without_a_native_parent() {
         assert_nested_wait_retired();
     }
 }
+
+#[test]
+fn old_parent_code_remains_live_while_nested_child_runs_another_module() {
+    reset_nested_wait(false);
+    let runtime = runtime_with_loaded_modules(
+        &[
+            "convergence_apply_identity",
+            "convergence_apply_mailbox",
+            "convergence_mixed_target",
+        ],
+        &["lists", "erlang", "erts_internal"],
+        None,
+    );
+    let (finished, finished_rx) = std::sync::mpsc::channel();
+    let parent = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let result = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("nested_wait_outer"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Pid(context.self_pid().to_erly()),
+                    erly_etf::Term::SmallInteger(42),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(atom("waiting_parent")),
+                        erly_etf::Term::List {
+                            elements: vec![
+                                erly_etf::Term::Integer(300),
+                                erly_etf::Term::Integer(301),
+                                erly_etf::Term::Integer(302)
+                            ],
+                            tail: Box::new(erly_etf::Term::Nil)
+                        }
+                    ]),
+                ])
+            );
+            finished.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    wait_until_applied_fun_receives(&parent);
+    let target = parent.pid().clone();
+    let (checked, checked_rx) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context
+                .send(
+                    context.self_pid(),
+                    dreamvm_nif::Bytes::copy_from_slice(dreamvm_test_fixtures::fixture_bytes(
+                        "convergence_mixed_target",
+                    )),
+                )
+                .unwrap();
+            let binary = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("binary_from_mail"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_load_binary"),
+                    vec![binary],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(atom("module")),
+                    erly_etf::Term::Atom(atom("convergence_mixed_target"))
+                ])
+            );
+            context.send(context.self_pid(), target.clone()).unwrap();
+            let active = context
+                .apply_caught(
+                    atom("convergence_apply_identity"),
+                    atom("nested_check_process_code"),
+                    vec![],
+                )
+                .await
+                .unwrap_or_else(|error| match error {
+                    dreamvm_host_runtime::ProcessApplyError::Exception {
+                        class,
+                        reason,
+                        stacktrace,
+                    } => panic!(
+                        "old parent code query: {class:?} {:?} {:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace)
+                    ),
+                    error => panic!("old parent code query: {error:?}"),
+                });
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(active).unwrap(),
+                erly_etf::Term::Atom(atom("true"))
+            );
+            let purged = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_soft_purge"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(purged).unwrap(),
+                erly_etf::Term::Atom(atom("false"))
+            );
+            context
+                .send(target, (atom("nested_release"), 42_u64))
+                .unwrap();
+            checked.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    checked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("old parked caller prevents purge while current child belongs to another module");
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("old caller returns after nested child release");
+    assert_eq!(
+        NESTED_WAIT_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        NESTED_WAIT_RESUMES.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(!NESTED_WAIT_WRONG_THREAD.load(std::sync::atomic::Ordering::Relaxed));
+    let (purged, purged_rx) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("nested_soft_purge"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Atom(atom("true"))
+            );
+            purged.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    purged_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("returned callback retains no completed code binding");
+}

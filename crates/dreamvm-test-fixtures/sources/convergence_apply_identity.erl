@@ -21,7 +21,8 @@
 -export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_gl/0,
     echo_self/1, captured_fun/1, external_fun/0, bif_fun/0, error_fun/0, unloaded_external_fun/0,
     receiving_fun/0, mixed_fun/0, binary_from_mail/0, load_fun_generation/1,
-    soft_purge_fun_generation/0, purge_fun_generation/0, delete_fun_generation/0]).
+    soft_purge_fun_generation/0, purge_fun_generation/0, delete_fun_generation/0,
+    nested_load_binary/1, nested_check_process_code/0, nested_soft_purge/0]).
 
 %% Native callers retain these actual closures outside an interpreter bank,
 %% then import and invoke them as the original process after collection.
@@ -146,3 +147,12 @@ spawned_self() ->
     after 5000 ->
         timeout
     end.
+
+%% Observe a parked mixed-language caller through ordinary code authority.
+nested_load_binary(Bin) ->
+    code:load_binary(convergence_mixed_target, "convergence_mixed_target.beam", Bin).
+nested_check_process_code() ->
+    receive Pid when is_pid(Pid) ->
+        erlang:check_process_code(Pid, convergence_mixed_target)
+    end.
+nested_soft_purge() -> code:soft_purge(convergence_mixed_target).
