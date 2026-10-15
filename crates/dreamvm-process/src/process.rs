@@ -3173,7 +3173,6 @@ impl<V> RefRegistryMap<V> {
     }
 
     /// Look up the retained reference and value by their VM-qualified identity.
-    #[cfg(feature = "alias-entry-experiment")]
     pub fn get_key_value(&self, reference: &DreamRef) -> Option<(&DreamRef, &V)> {
         let key = RefRegistryKey::for_domain(reference, self.domain())?;
         self.entries
@@ -12064,7 +12063,7 @@ mod migration_tests {
     }
 }
 
-#[cfg(all(test, feature = "alias-entry-experiment"))]
+#[cfg(test)]
 mod alias_entry_tests {
     use super::*;
 

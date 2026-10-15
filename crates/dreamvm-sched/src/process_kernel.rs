@@ -89150,15 +89150,8 @@ impl ProcessKernel {
         let Some((reference, target)) = self
             .with_resident(owner, |process| {
                 let rare = process.rare_opt()?;
-                #[cfg(not(all(
-                    feature = "alias-lookup-bench",
-                    feature = "alias-lookup-experiment"
-                )))]
-                let (reference, _) = rare.alias_monitors_out.iter().find(|(reference, mode)| {
-                    *reference == alias
-                        && matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
-                })?;
-                #[cfg(all(feature = "alias-lookup-bench", feature = "alias-lookup-experiment"))]
+                // Keep first-entry hits cheap before constructing a key. Unique
+                // registry identities make an exact non-reply match final too.
                 let (reference, _) = {
                     let first = rare.alias_monitors_out.iter().next()?;
                     let (reference, mode) = if first.0 == alias {
