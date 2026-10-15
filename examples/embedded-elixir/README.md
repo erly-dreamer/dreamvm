@@ -81,9 +81,8 @@ The function uses this pattern:
 
 ```elixir
 pid = Process.whereis(:price_engine)
-:ok = :sys.suspend(pid, 2_000)
-
 try do
+  :ok = :sys.suspend(pid, 2_000)
   {:status, ^pid, {:module, :dreamvm_native_service},
    [dictionary, :suspended, :undefined, [], :"$opaque"]} =
     :sys.get_status(pid, 2_000)

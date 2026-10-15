@@ -59,9 +59,8 @@ const FIRST_PRICING_MODULE: &str = r#"
 defmodule EmbeddedElixir.Pricing do
   def inspect_service do
     pid = Process.whereis(:price_engine)
-    :ok = :sys.suspend(pid, 2_000)
-
     try do
+      :ok = :sys.suspend(pid, 2_000)
       {:status, ^pid, {:module, :dreamvm_native_service},
        [[_ | _], :suspended, :undefined, [], :"$opaque"]} =
         :sys.get_status(pid, 2_000)

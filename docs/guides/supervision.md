@@ -201,8 +201,8 @@ Typed and raw services started through `ServiceSpec` accept OTP system
 requests. From another process in the same VM:
 
 ```erlang
-ok = sys:suspend(ServicePid, 2000),
 try
+    ok = sys:suspend(ServicePid, 2000),
     sys:get_status(ServicePid, 2000)
 after
     sys:resume(ServicePid, 2000)

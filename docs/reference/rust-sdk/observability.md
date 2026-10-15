@@ -218,11 +218,14 @@ request retain their mailbox order across the wait.
 Typed and raw `ServiceSpec` services support ordinary OTP system requests:
 
 ```erlang
-ok = sys:suspend(ServicePid, 2000),
-{status, ServicePid, {module, dreamvm_native_service},
- [Dictionary, suspended, Parent, [], State]} =
-    sys:get_status(ServicePid, 2000),
-ok = sys:resume(ServicePid, 2000).
+try
+    ok = sys:suspend(ServicePid, 2000),
+    {status, ServicePid, {module, dreamvm_native_service},
+     [Dictionary, suspended, Parent, [], State]} =
+        sys:get_status(ServicePid, 2000)
+after
+    sys:resume(ServicePid, 2000)
+end.
 ```
 
 `Dictionary` is the actual process dictionary. `Parent` is the original
