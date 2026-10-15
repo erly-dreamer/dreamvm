@@ -78302,12 +78302,20 @@ impl ProcessKernel {
                     force_immediate,
                 )
                 .expect("the original host retains its terminal authority");
+            // The restored native terminal retains its original BEAM completion.
+            // Scheduler cleanup must settle that completion after physical close,
+            // including its already prepared logger event. Kernel-only close
+            // would retire the completion without publishing its post-effect.
             match selected {
                 ResidentTerminalStart::Ready(selected) => {
-                    self.finish_selected_resident_terminal(selected)
+                    self.park_selected_owner_exit_retry(selected, 0, dreamvm_timer::now_ms());
                 }
                 ResidentTerminalStart::Prepared(prepared) => {
-                    self.finish_prepared_selected_resident_terminal(prepared)
+                    self.park_prepared_selected_owner_exit_retry(
+                        prepared,
+                        0,
+                        dreamvm_timer::now_ms(),
+                    );
                 }
                 ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
             }
