@@ -11,14 +11,12 @@ enum Command { Go(Instant, Arc<Vec<DreamPid>>), BeginTeardown(Instant), Release 
 enum Event { Born(usize, DreamPid), WorkComplete(usize), Done(usize), Failed(usize) }
 
 fn integer(value: i64) -> Term {
-    if let Ok(value) = u8::try_from(value) { return Term::SmallInteger(value) }
-    if let Ok(value) = i32::try_from(value) { return Term::Integer(value) }
-    let mut digits = value.unsigned_abs().to_le_bytes().to_vec();
-    while digits.last() == Some(&0) { digits.pop(); }
-    Term::BigInt(erly_etf::BigInt {
-        sign: if value < 0 { erly_etf::Sign::Negative } else { erly_etf::Sign::Positive }, digits,
-    })
+    u8::try_from(value).map_or_else(
+        |_| Term::Integer(i32::try_from(value).expect("authored count and list integers fit i32")),
+        Term::SmallInteger,
+    )
 }
+
 fn list(elements: Vec<Term>) -> Term {
     if elements.is_empty() { Term::Nil }
     else { Term::List { elements, tail: Box::new(Term::Nil) } }
