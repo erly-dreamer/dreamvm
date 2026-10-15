@@ -1,14 +1,14 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "37e303032ce9c37bce7df61a8bc0b43acc57315b",
+  "base_source": "e94e0984b706f35fb6b312999a62bb1e0b16e2a5",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 483,
+  "pending_findings": 482,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "c95da81c4afa6d117445ed217c35f368086a211e96da9b68f340bf5fd2d3b06c",
+      "input_sha256": "7be56ddb3c7bea5d4c66d813dcd5e869b1816203061785efd942fea4f579ae8c",
       "findings": [
         {
           "id": "F-0293",
@@ -25,10 +25,6 @@
         {
           "id": "F-0236",
           "title": "A relationship-trace Boolean query withdraws and restores the resident"
-        },
-        {
-          "id": "F-0264",
-          "title": "Arrival-claim commit discards its prepared exact address and looks up the PID again"
         },
         {
           "id": "F-0291",
@@ -1143,7 +1139,6 @@
             "F-0275",
             "F-0274",
             "F-0236",
-            "F-0264",
             "F-0291",
             "F-0248",
             "F-0292",
@@ -2615,6 +2610,6 @@
     }
   ],
   "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign.",
-  "previous_snapshot_sha256": "9e6632ecf6cf881f087590c8d8251e30d7bf5f0c0c5af9457011c43813dec450",
+  "previous_snapshot_sha256": "d7fecfb9039c34ca36172de82ac2d7c4649761d7cf0e108b7237f39cd2fc8be8",
   "input_snapshot_captured_utc": "2026-10-15T09:16:27.806985+00:00"
 }

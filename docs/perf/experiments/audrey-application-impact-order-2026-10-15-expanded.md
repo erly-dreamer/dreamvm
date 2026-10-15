@@ -1,7 +1,7 @@
 # Application-impact execution order
 
-The frozen input snapshot contains 483 unresolved findings across
-23 reports: 281 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
+The frozen input snapshot contains 482 unresolved findings across
+23 reports: 280 scheduler findings through F0313 (F0312 absent), 83 interpreter findings
 through F0085, eighteen xtask findings through F0018, and six new Rustler
 shim findings through F0006. The complete IDs,
 titles, report hashes and within-report order live in the
@@ -62,8 +62,7 @@ These larger hypotheses require measured positive-path and refusal controls.
 Relationship-trace existence
 F0236 follows: the Boolean withdraws/restores a resident, including queue,
 depth and generation work on false results. Preserve every structural/refusal
-check in any shared-read replacement. Routed arrival F0264 then reuses an
-already prepared exact address on the message path. Empty child-request sender
+check in any shared-read replacement. Empty child-request sender
 retention F0248 follows; this drain runs every 64th busy outer-loop slot and
 always on idle/one-shot entries. These are independent hypotheses, not gains
 inferred from a neighboring fix.
@@ -120,7 +119,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 49/58/60/37/77 entries in this snapshot.
+The five scheduler bands contain 48/58/60/37/77 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -162,7 +161,7 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0293, F0275, F0274, F0236 and F0264.
+The next scheduler findings are F0293, F0275, F0274, F0236 and F0291.
 Per-message split-table borrowing F0291 and native Build/Owned metric capture
 F0292 follow their actual producers. Native await reference projection F0273,
 ETF admission Boolean F0290 and limited-host PID lending F0303 remain shared
