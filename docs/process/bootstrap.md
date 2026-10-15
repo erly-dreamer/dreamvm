@@ -44,10 +44,12 @@ resolver before their committed send transaction.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.
-Process-aware callbacks can select an owned same-pid MFA call and finish in a
-one-shot Rust continuation after the caller is restored. Parked caller frames
-retain roots and executing code generations; cancellation and close retire
-user-owned outcomes outside the heap lease.
+Process-aware callbacks can select an owned same-pid MFA call or an owned
+local or external fun call, then finish in a one-shot Rust continuation after
+the caller is restored. Parked caller frames retain roots and executing code
+generations; cancellation and close retire user-owned outcomes outside the heap
+lease. The [native-function guide](../guides/native-functions.md#call-beam-from-a-process-aware-function)
+explains this owned call boundary.
 
 `Node::with_process` supplies a reusable real caller to external async Rust.
 Its body, call inputs and result may borrow non-Send local state on the

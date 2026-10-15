@@ -46,9 +46,10 @@ Linked application-authored Rust functions and normal/dirty Rustler callbacks
 execute through selected provider and module-load owners. Existing consumers
 cover wrapper activation, exceptions, resource identity, generation changes,
 VM isolation, GC and original-home terminals. Process-aware callbacks now
-select an owned same-pid MFA child and resume a one-shot Rust continuation
-after restoring the caller. Parked frames retain complete roots and executing
-code generations; close retires captures without invoking the continuation.
+select an owned same-pid MFA child or an owned local or external fun child,
+then resume a one-shot Rust continuation after restoring the caller. Parked
+frames retain complete roots and executing code generations; close retires
+captures without invoking the continuation.
 `Node::with_process` lends one real Async caller context to a borrowed external
 Rust body, preserving its pid, dictionary, unread mail and resource owner.
 Borrowed non-Send source encoding and body/result retirement stay on the

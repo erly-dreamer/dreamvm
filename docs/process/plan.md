@@ -41,9 +41,10 @@ then its existing monitored request path. Its borrowed input and infinity
 contracts remain; sends share that name resolver before their existing
 committed message-publication transaction.
 
-Process-aware callbacks select an owned same-pid MFA call through the existing
-handoff. The restored caller supplies the result to a one-shot Rust continuation;
-parked roots and executing generations survive the child.
+Process-aware callbacks select an owned same-pid MFA call or an owned local or
+external fun call through the existing handoff. The restored caller supplies
+the result to a one-shot Rust continuation; parked roots and executing
+generations survive the child.
 `Node::with_process` lends an actual Async caller context to borrowed external
 Rust bodies on their caller executor. Repeated calls share its pid, dictionary,
 mailbox and resource owner; return, panic, future drop and VM stop use the same
