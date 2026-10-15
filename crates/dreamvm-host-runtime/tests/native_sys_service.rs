@@ -136,6 +136,9 @@ impl TypedGenServer for State {
         dreamvm_host_runtime::calls![Inspect, PushCall, Hold, ArmTimeout, Defer, ReleaseDeferred];
     type Cast = Atom;
     type Info = Atom;
+    fn trap_exit() -> bool {
+        true
+    }
     fn handle_cast(&mut self, msg: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
         assert_eq!(msg.as_str(), "cast");
         self.trace = self.trace * 10 + 2;

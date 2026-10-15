@@ -16,7 +16,9 @@ stop(_) -> ok.
 init(supervisor) ->
     {ok, {{one_for_one, 3, 10},
           [{policy, {?MODULE, start_worker, []}, permanent, 5000, worker, [?MODULE]}]}};
-init([]) -> {ok, 0}.
+init([]) ->
+    process_flag(trap_exit, true),
+    {ok, 0}.
 start_worker() ->
     Kind = application:get_env(native_sys_probe, kind, typed),
     try dreamvm:spawn_native(native_sys_factory, [Kind], native_sys_policy)
@@ -129,7 +131,12 @@ prepare_close(Pid) ->
 
 stop_suspended(Pid) ->
     Monitor = monitor(process, Pid),
+    {trap_exit, true} = process_info(Pid, trap_exit),
     {true, true, true} = prepare_close(Pid),
+    true = exit(Pid, unrelated_exit),
+    {messages, [info, {'EXIT', Controller, unrelated_exit}]} =
+        process_info(Pid, messages),
+    Controller = self(),
     ok = application:stop(native_sys_probe),
     receive {'DOWN', Monitor, process, Pid, shutdown} -> ok
     after 2000 -> error(parent_shutdown_not_delivered) end,
