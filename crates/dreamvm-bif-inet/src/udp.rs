@@ -489,15 +489,14 @@ impl UdpInner {
         &self,
         (peer, ancillary, data): ReceivedDatagram,
     ) -> socket_delivery::SocketMessage {
-        let port_peer_prefix = encode_udp_port_peer(&peer);
-        let from = match peer {
-            Endpoint::Inet(addr) => DatagramFrom::Inet(addr),
-            Endpoint::Unix(path) => DatagramFrom::Unix(path),
-        };
         // Read the live `{mode, _}` flag so a `setopts({mode, _})` mid-stream
         // is honoured on the next datagram.
         let list_mode = self.binary_mode.load(std::sync::atomic::Ordering::Relaxed) == 0;
         if self.deliver_term.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let from = match peer {
+                Endpoint::Inet(addr) => DatagramFrom::Inet(addr),
+                Endpoint::Unix(path) => DatagramFrom::Unix(path),
+            };
             socket_delivery::SocketMessage::Datagram {
                 from,
                 data,
@@ -505,7 +504,7 @@ impl UdpInner {
                 list: list_mode,
             }
         } else {
-            let mut raw = port_peer_prefix;
+            let mut raw = encode_udp_port_peer(&peer);
             dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
                 raw.extend_from_slice(&data)
             });
