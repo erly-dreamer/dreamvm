@@ -264,7 +264,7 @@ fn owned_source(counter: Arc<std::sync::atomic::AtomicUsize>) -> HostOp {
     let from = domain.mint_pid(1, 0).unwrap();
     HostOp::OffVmSendSource {
         from: from.clone(),
-        dest: super::SendDest::Pid(from),
+        dest: super::SendDest::LocalPid(from),
         source: super::SelectedHostSendSource::from_typed(SourceDrop(counter)),
     }
 }
