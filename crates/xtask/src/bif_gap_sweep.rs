@@ -512,10 +512,10 @@ mod tests {
             known.contains("erlang", "self", 0),
             "erlang:self/0 (BIF_REGISTRY) must be known"
         );
-        // lists:reverse/1 from dreamvm-bif-lists.
+        // The canonical lists:reverse/2 primitive from dreamvm-bif-lists.
         assert!(
-            known.contains("lists", "reverse", 1),
-            "lists:reverse/1 must be known"
+            known.contains("lists", "reverse", 2),
+            "lists:reverse/2 must be known"
         );
         // maps:get/2 from dreamvm-bif-maps.
         assert!(known.contains("maps", "get", 2), "maps:get/2 must be known");
