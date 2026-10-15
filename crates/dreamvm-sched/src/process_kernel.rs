@@ -6631,8 +6631,15 @@ impl ResidentCallbackContext<'_, '_> {
         if !wake_target {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);
         }
+        // A native host has no BEAM run-lane entry while its Rust body waits.
+        // Its Runnable status therefore still needs owner Service after direct
+        // publication; it is not evidence of an already queued interpreter.
         let eligible = process.wake_eligible()
-            || ((process.flags.is_fiber || kind == ResidentExecutionKind::Fiber)
+            || ((process.flags.is_fiber
+                || matches!(
+                    kind,
+                    ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost
+                ))
                 && process.status == ProcessStatus::Runnable);
         if !eligible {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);
@@ -97739,18 +97746,18 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn collect_drained_rust_host_heap(&mut self, pid: &DreamPid) {
         let accounting = Arc::clone(&self.gc_accounting);
-        let Some((directory, key)) = self.host_attachments.active_identity(&pid) else {
+        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
             return;
         };
         let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
-            &pid,
+            pid,
             directory,
             crate::host_attachment::RustHostEffectPurpose::Live,
         ) else {
             return;
         };
         let Some(mut lease) = residents
-            .lease_pid(&pid)
+            .lease_pid(pid)
             .expect("an active host has coherent resident authority")
         else {
             return;
@@ -97893,7 +97900,7 @@ impl ProcessKernel {
                     );
                 }
                 if kill {
-                    self.exit_process(&pid, ExitReason::Killed);
+                    self.exit_process(pid, ExitReason::Killed);
                 }
             }
         }
@@ -97910,7 +97917,7 @@ impl ProcessKernel {
     /// complete native process-word and zero-root holder admission.
     #[cfg(not(feature = "beam"))]
     fn collect_drained_rust_host_heap(&mut self, pid: &DreamPid) {
-        let Some((directory, _)) = self.host_attachments.active_identity(&pid) else {
+        let Some((directory, _)) = self.host_attachments.active_identity(pid) else {
             return;
         };
         let Self {
@@ -97922,7 +97929,7 @@ impl ProcessKernel {
         } = self;
         let Some(holder) = native_selected_holder_root_authority(
             ResidentExecutionKind::RustHost,
-            &pid,
+            pid,
             directory,
             host_attachments,
             fibers,
@@ -97930,7 +97937,7 @@ impl ProcessKernel {
             return;
         };
         let Some(mut lease) = residents
-            .lease_pid(&pid)
+            .lease_pid(pid)
             .expect("an active native host has coherent resident authority")
         else {
             return;
@@ -98071,7 +98078,7 @@ impl ProcessKernel {
                     );
                 }
                 if kill {
-                    self.exit_process(&pid, ExitReason::Killed);
+                    self.exit_process(pid, ExitReason::Killed);
                 }
             }
         }

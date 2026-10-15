@@ -1127,6 +1127,84 @@ mod async_effect_cancellation_tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn resident_service_polls_initial_and_arrival_work_but_not_idle_hosts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Host {
+            polls: Arc<AtomicUsize>,
+            messages: Arc<AtomicUsize>,
+        }
+        impl RustProcess for Host {
+            fn take_message_owned(
+                &mut self,
+                residents: &mut dreamvm_process::ResidentOps<'_>,
+                pid: &DreamPid,
+            ) -> Result<
+                Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+                dreamvm_process::ResidentNativeMailboxTakeFailure,
+            > {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+            }
+            fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+                assert_eq!(message.as_portable_small(), Some(19));
+                self.messages.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+        std::thread::Builder::new()
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut scheduler = dreamvm_sched::Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    dreamvm_bif_erlang::BifTable::new(),
+                )
+                .unwrap();
+                let polls = Arc::new(AtomicUsize::new(0));
+                let messages = Arc::new(AtomicUsize::new(0));
+                let pid = scheduler
+                    .admit_root_rust_host(
+                        Host {
+                            polls: Arc::clone(&polls),
+                            messages: Arc::clone(&messages),
+                        },
+                        dreamvm_sched::RootRustHostConfig::new(
+                            SpawnOpts::default(),
+                            "owner-service",
+                        ),
+                    )
+                    .unwrap();
+                scheduler.run_one();
+                assert_eq!(polls.load(Ordering::SeqCst), 1);
+                for _ in 0..32 {
+                    scheduler.run_one();
+                }
+                assert_eq!(polls.load(Ordering::SeqCst), 1);
+                assert!(
+                    scheduler
+                        .test_deliver_owned_message(&pid, OwnedTerm::portable_small(19).unwrap())
+                );
+                for _ in 0..32 {
+                    scheduler.run_one();
+                }
+                assert_eq!(messages.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                    Some(0)
+                );
+                let settled = polls.load(Ordering::SeqCst);
+                assert!(settled > 1);
+                for _ in 0..32 {
+                    scheduler.run_one();
+                }
+                assert_eq!(polls.load(Ordering::SeqCst), settled);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
         std::thread::Builder::new()
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)

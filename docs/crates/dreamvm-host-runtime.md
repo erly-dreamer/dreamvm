@@ -10,7 +10,10 @@ through normal completion and propagated error; ordinary supervisor restart
 creates the replacement and runs its initializer before readiness.
 
 Async and admitted thread homes share one receive intent/completion endpoint.
-Unread mail stays under the resident inbox authority. Thread receive registers
+Unread mail stays under the resident inbox authority. Receive, cancellation and
+deadline changes prompt the exact resident's existing service membership. One
+unacknowledged prompt is retained until actual owner entry, so canceled intent
+does not require idle polling or duplicate wake packets. Thread receive registers
 the original thread waker and parks; deadlines prompt the owner without
 selecting timeout or draining a value channel. Loaded interpreted apply parks
 the same thread while the original resident executes BEAM, then returns there.

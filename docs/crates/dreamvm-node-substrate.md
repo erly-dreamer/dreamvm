@@ -68,6 +68,12 @@ projection use the original process heap and its complete root inventory.
 The source packet is available in native-only compositions, which report
 unavailable interpreted execution without allocating a BEAM task.
 
+Resident native service prompts retain their original PID and directory
+generation through the existing HostOp lane. The scheduler joins them to the
+resident's existing General Service membership; the prompt owns no work queue
+or process state. Demand-driven receive endpoints coalesce prompts with one
+existing effect receipt until actual owner entry.
+
 Selected host send and reply sources require a registered native host subject.
 Their enqueue receipt does not acknowledge destination delivery. Runtime-authored
 ETS ownership notifications instead use recipient-qualified system publication
