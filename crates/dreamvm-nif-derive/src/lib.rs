@@ -86,7 +86,7 @@
 //! inventory registrations that resolve against the consumer's chosen crate
 //! set, and contributes no runtime code of its own.
 
-use heck::ToSnakeCase;
+use heck::{ToSnakeCase, ToUpperCamelCase};
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -2026,11 +2026,12 @@ fn is_valid_module(s: &str) -> bool {
 }
 
 /// Parse `#[import]` / `#[import(inline)]` and reject conflicting options.
-fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
+fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<(bool, bool)> {
     let mut inline = false;
     let mut eval = false;
+    let mut process = false;
     if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok(false); // bare #[import] uses isolated evaluation
+        return Ok((false, false)); // bare #[import] uses isolated evaluation
     }
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("inline") {
@@ -2039,10 +2040,13 @@ fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
         } else if meta.path.is_ident("eval") {
             eval = true;
             Ok(())
+        } else if meta.path.is_ident("process") {
+            process = true;
+            Ok(())
         } else {
             Err(meta.error(
-                "unknown `#[import]` option; expected `inline` (apply on the \
-                 calling BEAM process) or no option (isolated evaluation)",
+                "unknown `#[import]` option; expected `process` (the exclusive \
+                 process context), `eval`, or no option (isolated evaluation)",
             ))
         }
     })?;
@@ -2054,7 +2058,13 @@ fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
              crash-isolated helper",
         ));
     }
-    Ok(inline)
+    if process && (inline || eval) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`process` is an exclusive call mode; use it without `inline` or `eval`",
+        ));
+    }
+    Ok((inline, process))
 }
 
 fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
@@ -2126,8 +2136,10 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
 /// the declared name, a `<name>_blocking` function, and a `<name>_fiber`
 /// function. All three take a timeout and run on an isolated BEAM process
 /// through their respective host context.
-/// An `#[import(inline)]` declaration generates only the declared function and
-/// requires an `EnvImportHost`, so it can run on the calling BEAM process.
+/// `#[import(process)]` generates an async function for an exclusive Async or
+/// service initialization context and a `_blocking` function for Thread. It
+/// seals arguments before returning a future and runs under the original PID,
+/// without a timeout argument. `#[import(inline)]` is unavailable.
 /// Every generated function returns `Result<DeclaredType, ImportError>`.
 ///
 /// The macro also registers every declared MFA for boot and reload validation.
@@ -2149,6 +2161,96 @@ pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_beam_module(lit, module, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
+}
+
+// Generated sources retire before the returned future captures only the sealed
+// recipe. This preserves borrowed non-Send inputs and a Send execution future.
+fn process_import_wrapper(
+    function: &ForeignItemFn,
+    registration: &Ident,
+    result: &TokenStream2,
+    blocking_name: &Ident,
+) -> TokenStream2 {
+    let name = &function.sig.ident;
+    let visibility = &function.vis;
+    let docs: Vec<_> = function.attrs.iter().filter(|attr| attr.path().is_ident("doc")).collect();
+    let arguments: Vec<_> = function.sig.inputs.iter().filter_map(|arg| {
+        if let syn::FnArg::Typed(arg) = arg { Some(arg) } else { None }
+    }).collect();
+    let declarations: Vec<_> = arguments.iter().map(|arg| quote!(#arg)).collect();
+    let patterns: Vec<_> = arguments.iter().map(|arg| &arg.pat).collect();
+    let types: Vec<_> = (0..arguments.len()).map(|index| format_ident!("__A{index}")).collect();
+    let fields: Vec<_> = (0..arguments.len()).map(|index| format_ident!("argument_{index}")).collect();
+    let count = arguments.len();
+    let owner = format_ident!("__ProcessArguments{}", name.unraw().to_string().to_upper_camel_case());
+    let generics = if types.is_empty() { quote!() } else { quote!(<#(#types),*>) };
+    let encode_generics = if types.is_empty() { quote!() } else {
+        quote!(<#(#types: dreamvm_nif::Encode),*>)
+    };
+    let construct = quote!(#owner { #(#fields: Some(#patterns)),* });
+    quote! {
+        struct #owner #generics { #(#fields: Option<#types>),* }
+
+        impl #encode_generics dreamvm_nif::Encode for #owner #generics {
+            fn selected_owned_role_count(&self) -> usize {
+                0usize #(.saturating_add(dreamvm_nif::Encode::selected_owned_role_count(
+                    self.#fields.as_ref().expect("one original import argument")
+                )))*
+            }
+            fn encode_selected<'__build>(
+                &self,
+                context: &mut dreamvm_nif::SelectedEncodeContext<'__build, '_>,
+            ) -> Result<dreamvm_nif::__private::BuiltTerm<'__build>, dreamvm_nif::__private::RegionSetTermBuildRejection> {
+                let values: [dreamvm_nif::__private::BuiltTerm<'__build>; #count] = [#(dreamvm_nif::Encode::encode_selected(
+                    self.#fields.as_ref().expect("one original import argument"), context
+                )?),*];
+                let mut tail = context.nil()?;
+                for value in values.into_iter().rev() { tail = context.cons(value, tail)?; }
+                Ok(tail)
+            }
+        }
+        impl #encode_generics dreamvm_nif::imports::ProcessImportArguments for #owner #generics {
+            fn retire(mut self) -> ::std::thread::Result<()> {
+                let retirements: [::std::thread::Result<()>; #count] = [#(
+                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| drop(self.#fields.take())))
+                ),*];
+                let mut incident = None;
+                for retirement in retirements {
+                    if let Err(later) = retirement {
+                        if incident.is_none() { incident = Some(later); }
+                        else { dreamvm_nif::imports::retire_process_import_value(later); }
+                    }
+                }
+                match incident { Some(incident) => Err(incident), None => Ok(()) }
+            }
+        }
+        impl #generics Drop for #owner #generics {
+            fn drop(&mut self) {
+                #(dreamvm_nif::imports::retire_process_import_value(self.#fields.take());)*
+            }
+        }
+
+        #(#docs)*
+        #[doc = "Run under the exclusive process context. Arguments encode and retire before the returned future is polled. Dropping an active call cancels its original process."]
+        #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
+            host: &'__process mut __H, #(#declarations),*
+        ) -> impl ::core::future::Future<Output = Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
+            let prepared = dreamvm_nif::imports::AsyncProcessImportHost::prepare_process_import(host, &#registration, #construct);
+            async move {
+                let value = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(host, &#registration, prepared?).await?;
+                dreamvm_nif::imports::decode_process_import(value)
+            }
+        }
+
+        #[doc = "Run under the exclusive thread context, retaining its original OS thread. There is no isolated helper or per-import timeout."]
+        #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
+            host: &mut __H, #(#declarations),*
+        ) -> Result<#result, dreamvm_nif::ImportError> {
+            let arguments = dreamvm_nif::imports::BlockingProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
+            let value = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
+            dreamvm_nif::imports::decode_process_import(value)
+        }
+    }
 }
 
 fn expand_beam_module(
@@ -2191,7 +2293,7 @@ fn expand_beam_module(
             syn::Error::new_spanned(
                 &f.sig.ident,
                 "every function inside `#[beam_module]` must carry `#[import]` \
-                     or `#[import(inline)]`",
+                     or `#[import(process)]`",
             )
         })?;
         if let Some(duplicate) = import_attrs.next() {
@@ -2200,11 +2302,11 @@ fn expand_beam_module(
                 "duplicate `#[import]` attribute on one function",
             ));
         }
-        let inline = parse_import_attr(import_attr)?;
+        let (inline, process) = parse_import_attr(import_attr)?;
         if inline {
             return Err(syn::Error::new_spanned(
                 import_attr,
-                "inline imports are unavailable; use #[import] with the isolated async, blocking, or fiber wrapper",
+                "inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation",
             ));
         }
         check_import_signature(f)?;
@@ -2214,7 +2316,9 @@ fn expand_beam_module(
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         if !inline {
-            for generated_name in [&blocking_fn_name, &fiber_fn_name] {
+            for generated_name in [&blocking_fn_name].into_iter().chain(
+                (!process).then_some(&fiber_fn_name),
+            ) {
                 if declared_names.contains(&generated_name.to_string()) {
                     return Err(syn::Error::new_spanned(
                         fn_name,
@@ -2292,7 +2396,9 @@ fn expand_beam_module(
             }
         };
 
-        let wrapper = {
+        let wrapper = if process {
+            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name)
+        } else {
             let blocking_arg_decls = arg_decls.clone();
             let fiber_arg_decls = arg_decls.clone();
             quote! {

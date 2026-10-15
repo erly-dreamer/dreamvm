@@ -2,8 +2,8 @@
 //!
 //! `#[beam_module]` turns body-less Rust declarations into typed calls to BEAM
 //! module/function/arity targets. Plain imports generate blocking and async
-//! isolated calls. Every
-//! wrapper returns `Result<T, ImportError>` because the boundary can fail even
+//! isolated calls. `#[import(process)]` uses an exclusive Async, Thread, or
+//! service initialization context and keeps the original PID. Every wrapper returns `Result<T, ImportError>` because the boundary can fail even
 //! when the target's success value is otherwise infallible.
 //!
 //! This module is the runtime the generated code lands on:
@@ -14,8 +14,9 @@
 //!   or an init call.
 //! - [`BlockingImportHost`], [`AsyncImportHost`], and [`FiberImportHost`] are
 //!   the execution-specific seams used by generated
-//!   wrappers. Applications pass a public host such as `Node`, `Fiber`, or
-//!   `EnvImportHost`; they do not implement these term-level traits.
+//!   wrappers. Applications pass a public host such as `Node` or `Fiber`;
+//!   process imports take an exclusive native process context. Applications
+//!   do not implement these term-level traits.
 //! - [`NativeImportState`]: one VM's boot/reload diagnostics and strict-mode
 //!   posture. The link-time registration inventory remains process-wide and
 //!   immutable; mutable validation results never do.
@@ -154,6 +155,66 @@ pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistrat
 // ---------------------------------------------------------------------------
 // Import hosts -- execution-mode-specific invoke seams
 // ---------------------------------------------------------------------------
+
+/// Generated argument owner for a process import.
+///
+/// Encoding borrows every field before its independent retirement. An unused
+/// owner also contains field destructors without submitting a process effect.
+#[doc(hidden)]
+pub trait ProcessImportArguments: crate::Encode {
+    /// Retire all original fields, retaining the first destructor incident.
+    fn retire(self) -> std::thread::Result<()>;
+}
+
+/// Retire an unused generated field or a later destructor incident.
+#[doc(hidden)]
+pub fn retire_process_import_value<T>(value: T) {
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        crate::selected::contain_selected_encode_panic(incident);
+    }
+}
+
+/// Exclusive asynchronous process endpoint used by generated process imports.
+#[doc(hidden)]
+pub trait AsyncProcessImportHost: Send {
+    /// Seal and retire borrowed arguments on the caller before suspension.
+    fn prepare_process_import<A: ProcessImportArguments>(
+        &mut self,
+        reg: &BeamImportRegistration,
+        arguments: A,
+    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
+
+    /// Invoke the original process with its already sealed argument list.
+    fn invoke_process_import(
+        &mut self,
+        reg: &'static BeamImportRegistration,
+        arguments: crate::SelectedEncodeRecipeTransfer,
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
+}
+
+/// Exclusive thread endpoint used by generated process imports.
+#[doc(hidden)]
+pub trait BlockingProcessImportHost {
+    /// Seal and retire borrowed arguments before entering the owner wait.
+    fn prepare_process_import<A: ProcessImportArguments>(
+        &mut self,
+        reg: &BeamImportRegistration,
+        arguments: A,
+    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
+
+    /// Invoke the original process on its original OS thread.
+    fn invoke_process_import(
+        &mut self,
+        reg: &BeamImportRegistration,
+        arguments: crate::SelectedEncodeRecipeTransfer,
+    ) -> Result<OwnedTerm, ImportError>;
+}
+
+/// Decode an original-process import result using the existing owned decoder.
+#[doc(hidden)]
+pub fn decode_process_import<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
+    decode_owned(source)
+}
 
 /// The blocking, isolated-eval seam used by generated plain imports.
 ///

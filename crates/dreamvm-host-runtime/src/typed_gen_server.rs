@@ -2686,3 +2686,27 @@ mod context_tests {
         ));
     }
 }
+
+impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
+    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
+        &mut self,
+        registration: &dreamvm_nif::imports::BeamImportRegistration,
+        arguments: A,
+    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+        crate::process_tier::prepare_original_process_arguments(
+            &self.router.host_op_tx, &self.mailbox, self.router.pid(), arguments,
+        ).map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
+    }
+
+    async fn invoke_process_import(
+        &mut self,
+        registration: &'static dreamvm_nif::imports::BeamImportRegistration,
+        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
+    ) -> Result<OwnedTerm, dreamvm_nif::ImportError> {
+        self.mailbox.apply(
+            &self.router.host_op_tx, self.router.pid(),
+            crate::process_tier::process_import_target(registration),
+            crate::process_tier::process_import_arguments(registration, arguments), true,
+        ).await.map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
+    }
+}

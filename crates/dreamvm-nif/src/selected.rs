@@ -1787,7 +1787,7 @@ fn retire_selected_encode_roles_contained(mut roles: Vec<OwnedTerm>) {
     }
 }
 
-fn contain_selected_encode_panic(incident: SelectedEncodePanic) {
+pub(crate) fn contain_selected_encode_panic(incident: SelectedEncodePanic) {
     if let Err(replacement) = catch_unwind(AssertUnwindSafe(|| drop(incident))) {
         std::mem::forget(replacement);
     }

@@ -707,6 +707,45 @@ pub mod beam {
     pub fn abs(value: i64) -> i64;
 }
 
+/// A borrowed non-Send argument is consumed before process execution begins.
+pub struct BorrowedImportValue<'a>(pub &'a std::rc::Rc<i64>);
+
+impl Encode for BorrowedImportValue<'_> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.0.as_ref().encode_selected(context)
+    }
+}
+
+/// Generated calls retain the original native process instead of using Node.
+#[beam_module("erlang")]
+pub mod beam_process {
+    /// Return the absolute value under the exclusive process context.
+    #[import(process)]
+    pub fn abs(value: BorrowedImportValue<'_>) -> i64;
+
+    /// Return the original caller PID.
+    #[import(process)]
+    pub fn self_() -> Pid;
+}
+
+/// Neither the local Rc nor its borrowed argument follows the Send future.
+pub fn beam_process_abs(
+    context: &mut AsyncCtx,
+) -> impl std::future::Future<Output = Result<i64, ImportError>> + Send + '_ {
+    let value = std::rc::Rc::new(-7);
+    let pending = beam_process::abs(context, BorrowedImportValue(&value));
+    drop(value);
+    pending
+}
+
+/// The blocking generated call uses the original Thread process endpoint.
+pub fn beam_process_pid(context: &mut ThreadCtx) -> Result<Pid, ImportError> {
+    beam_process::self__blocking(context)
+}
+
 /// Await a generated typed import without blocking a Tokio worker.
 pub async fn beam_length(
     node: &Node,

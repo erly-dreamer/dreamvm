@@ -151,11 +151,9 @@ fn async_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>>
                 .map_err(process_failure)?;
             ctx.send(pid.clone(), (atom("quote_request"), 120_u64, 20_u64))
                 .map_err(process_failure)?;
-            let result = ctx
-                .apply(atom("order_rules"), atom("quote_in_process"), vec![])
+            let ProcessQuote { caller, quote } = process_rules::quote_in_process(&mut ctx)
                 .await
                 .map_err(process_failure)?;
-            let ProcessQuote { caller, quote } = decode_owned(result).map_err(process_failure)?;
             let failure = ctx
                 .apply_caught(
                     atom("order_rules"),
@@ -168,12 +166,9 @@ fn async_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>>
                 .await
                 .unwrap_err();
             check_caught(failure).map_err(process_failure)?;
-            let dictionary = decode_owned::<Quote>(
-                ctx.apply(atom("order_rules"), atom("last_quote"), vec![])
-                    .await
-                    .map_err(process_failure)?,
-            )
-            .map_err(process_failure)?;
+            let dictionary = process_rules::last_quote(&mut ctx)
+                .await
+                .map_err(process_failure)?;
             let (tag, unread) =
                 checked_mail(ctx.recv::<(Atom, u64)>().await).map_err(process_failure)?;
             let (ready, sent_quote) =
@@ -202,10 +197,8 @@ fn thread_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>
             .map_err(process_failure)?;
         ctx.send(pid.clone(), (atom("quote_request"), 120_u64, 20_u64))
             .map_err(process_failure)?;
-        let result = ctx
-            .apply(atom("order_rules"), atom("quote_in_process"), vec![])
-            .map_err(process_failure)?;
-        let ProcessQuote { caller, quote } = decode_owned(result).map_err(process_failure)?;
+        let ProcessQuote { caller, quote } =
+            process_rules::quote_in_process_blocking(&mut ctx).map_err(process_failure)?;
         let failure = ctx
             .apply_caught(
                 atom("order_rules"),
@@ -217,11 +210,7 @@ fn thread_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>
             )
             .unwrap_err();
         check_caught(failure).map_err(process_failure)?;
-        let dictionary = decode_owned::<Quote>(
-            ctx.apply(atom("order_rules"), atom("last_quote"), vec![])
-                .map_err(process_failure)?,
-        )
-        .map_err(process_failure)?;
+        let dictionary = process_rules::last_quote_blocking(&mut ctx).map_err(process_failure)?;
         let (tag, unread) = checked_mail(ctx.recv::<(Atom, u64)>()).map_err(process_failure)?;
         let (ready, sent_quote) =
             checked_mail(ctx.recv::<(Atom, Quote)>()).map_err(process_failure)?;
@@ -253,6 +242,21 @@ mod order_rules {
     /// Read a process's last quote, or `undefined` before it has made one.
     #[import]
     pub fn last_quote() -> Atom;
+}
+
+#[beam_module("order_rules")]
+mod process_rules {
+    /// Compute a quote using this process's queued request.
+    #[import(process)]
+    pub fn quote_in_process() -> ProcessQuote;
+
+    /// Read the quote retained in this process's dictionary.
+    #[import(process)]
+    pub fn last_quote() -> Quote;
+
+    /// Initialize the Rust service under its original process identity.
+    #[import(process)]
+    pub fn initialize_discount() -> ServiceDiscount;
 }
 
 #[derive(Decode)]
@@ -315,8 +319,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
-    // An ordinary typed import loads the bundled module. Same-pid init calls
-    // require the target to be loaded and do not perform initial autoload.
+    // An isolated import reads the module without sharing the service's
+    // dictionary. The process import below initializes the service itself.
     assert_eq!(
         order_rules::last_quote_blocking(node, Duration::from_secs(2))?,
         atom("undefined")
@@ -325,12 +329,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _rules = node.spawn_service_blocking(
         ServiceSpec::typed_async(|context| {
             Box::pin(async move {
-                let initialized = context
-                    .apply_caught(atom("order_rules"), atom("initialize_discount"), vec![])
+                let discount = process_rules::initialize_discount(context)
                     .await
                     .map_err(|error| error.to_string())?;
-                let discount: ServiceDiscount =
-                    decode_owned(initialized).map_err(|error| error.to_string())?;
                 if discount.caller != *context.self_pid() || discount.net != 0 {
                     return Err("discount initialization returned a different process".to_owned());
                 }

@@ -70,8 +70,8 @@ name is converted to canonical snake case for the BEAM function name, and the
 number of arguments determines the arity. For example, `HTTPStatus` targets
 `http_status`, while a raw Rust identifier such as `r#type` targets `type`.
 
-Every item inside the module needs `#[import]`. The body-less declarations
-cannot be async, take `self`, or be generic. Imports generate the async `quote`
+Every item inside the module needs `#[import]` or `#[import(process)]`. The body-less declarations
+cannot be async, take `self`, or be generic. Plain imports generate the async `quote`
 function plus `quote_blocking` and `quote_fiber`. The declaration remains an
 ordinary function signature because the macro owns all three implementations.
 Visibility and rustdoc comments on the module and functions are preserved.
@@ -110,6 +110,44 @@ does not assign one universal meaning to tagged result tuples, so the protocol
 type must describe the actual returned term.
 
 ## Choose a call mode
+
+### Call under the original process identity
+
+Use `#[import(process)]` when BEAM code must use the caller's PID, mailbox,
+process dictionary, or links:
+
+```rust
+#[beam_module("erlang")]
+mod process_beam {
+    #[import(process)]
+    pub fn self_() -> Pid;
+}
+
+let original = process_beam::self_(&mut context).await?;
+```
+
+Pass an exclusive `&mut AsyncCtx` or `&mut ServiceInitContext` to the generated
+async function. Pass `&mut ThreadCtx` to `self__blocking`. These calls share the
+original resident mailbox and run ordinary BEAM loading and error-handler
+semantics. An init call runs before service readiness; only the state factory
+can finish initialization.
+
+Arguments encode and their original Rust owners retire when the generated
+function is called, before its returned future is polled. Borrowed values and
+non-Send input owners therefore do not have to survive a suspension. The
+returned future retains the exclusive process borrow and the sealed argument
+recipe. Successful results decode into the declared Rust type. BEAM exceptions
+return `ImportError::Raised` or `ImportError::Undef`, leaving the context usable.
+
+Process imports have no per-import timeout. Dropping an active call cancels its
+original process, so retain and await the future when the process must continue.
+Dropping an unpolled future retires its prepared arguments without submitting a
+BEAM call. Native-only runtimes return `ImportError::Unavailable`.
+
+Generated process wrappers currently support Async, Thread, and borrowed service
+initialization contexts. Fiber and serialized service callbacks use their
+existing process-owned apply or action APIs; `#[import(process)]` does not
+generate a Fiber wrapper or retain a borrowed callback context.
 
 ### Await an isolated call with `Node::eval`
 
@@ -306,15 +344,16 @@ The variants are:
   stacktrace;
 - `Timeout`: the host's timeout elapsed;
 - `Unavailable`: the selected process context has no BEAM engine;
+- `EncodingUnavailable`: arguments could not be sealed for the destination;
 - `Decode`: the success term did not decode as the declared Rust type;
 - `Dispatch`: the call could not be submitted to the VM;
 - `VmStopped`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope and the
   variant retains that complete reply as an `OwnedTerm`.
 
-`Timeout` is returned by the async, `_blocking`, and `_fiber` wrappers when
-their supplied deadline elapses. Inline wrappers have no timeout because they
-must finish in the current scheduler turn or return `InlineSuspended`.
+`Timeout` is returned by isolated async, `_blocking`, and `_fiber` wrappers
+when their supplied deadline elapses. Process imports have no timeout argument.
+`#[import(inline)]` is unavailable.
 
 An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
 DREAM checks that the first stack frame names the declared target before using
