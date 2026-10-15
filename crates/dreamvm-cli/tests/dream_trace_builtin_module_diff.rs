@@ -566,3 +566,130 @@ fn session_process_domains_apply_across_homes_and_keep_future_defaults_distinct(
         );
     }
 }
+
+const EXACT_PORT_ALL_MASK_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! +S 2:2 -noshell
+main(_) ->
+    Parent = self(),
+    {Runner, Ref} = spawn_opt(fun() ->
+        put(original_caller, self()),
+        Self = self(),
+        {Owner, OwnerRef} = spawn_opt(fun() ->
+            put(original_owner, self()),
+            Port = open_port({spawn_executable, "/bin/cat"}, [binary, {packet, 4}]),
+            Self ! {port, self(), Port},
+            owner_loop(Port, Self)
+        end, [monitor, {scheduler, 2}]),
+        receive {port, Owner, Port} ->
+            true = exact_mask(legacy, Port, Owner),
+            Session = trace:session_create(exact_port_all_mask, undefined, []),
+            true = exact_mask(Session, Port, Owner),
+            true = trace:session_destroy(Session),
+            true = get(original_caller) =:= self(),
+            Owner ! stop,
+            receive {'DOWN', OwnerRef, process, Owner, normal} -> ok
+            after 2000 -> error(owner_stop_timeout)
+            end,
+            Parent ! {done, self(), {true, true, true}}
+        after 2000 -> error(port_start_timeout)
+        end
+    end, [monitor, {scheduler, 1}]),
+    receive {done, Runner, Result} -> io:format("process=~0p~n", [Result])
+    after 10000 -> error(mask_timeout)
+    end,
+    receive {'DOWN', Ref, process, Runner, normal} -> ok
+    after 2000 -> error(runner_stop_timeout)
+    end.
+
+owner_loop(Port, Parent) ->
+    receive
+        {Port, {data, Data}} ->
+            Parent ! {echo, self(), Data, get(original_owner) =:= self()},
+            owner_loop(Port, Parent);
+        stop -> true = port_close(Port)
+    end.
+
+set(legacy, Port, How, Flags) -> erlang:trace(Port, How, Flags);
+set(Session, Port, How, Flags) -> trace:port(Session, Port, How, Flags).
+
+info(legacy, Port, Item) -> erlang:trace_info(Port, Item);
+info(Session, Port, Item) -> trace:info(Session, Port, Item).
+
+exact_mask(Session, Port, Owner) ->
+    1 = set(Session, Port, true, [send, ports, {tracer, self()}]),
+    {tracer, Self} = info(Session, Port, tracer),
+    Self = self(),
+    {flags, Initial} = info(Session, Port, flags),
+    [ports, send] = lists:sort(Initial),
+    true = echo(Port, Owner, <<"before">>),
+    receive {trace, Port, send, {Port, {data, <<"before">>}}, Owner} -> ok
+    after 2000 -> error(trace_timeout)
+    end,
+    badarg = try set(Session, Port, false, [all | invalid]) of
+        _ -> unexpected_success
+    catch error:Reason -> Reason
+    end,
+    {flags, Initial} = info(Session, Port, flags),
+    badarg = try set(Session, Port, false, [all, cpu_timestamp]) of
+        _ -> unexpected_success
+    catch error:CpuReason -> CpuReason
+    end,
+    {flags, Initial} = info(Session, Port, flags),
+    1 = set(Session, Port, false, [all]),
+    {flags, []} = info(Session, Port, flags),
+    {tracer, []} = info(Session, Port, tracer),
+    1 = set(Session, Port, false, [all]),
+    true = echo(Port, Owner, <<"after">>),
+    receive {trace, Port, _, _, _} -> error(trace_after_disable);
+            {trace, Port, _, _} -> error(trace_after_disable)
+    after 0 -> ok
+    end,
+    true.
+
+echo(Port, Owner, Data) ->
+    true = port_command(Port, Data),
+    receive {echo, Owner, Data, true} -> true
+    after 2000 -> error(echo_timeout)
+    end.
+"#;
+
+#[test]
+fn exact_port_all_flag_removal_matches_otp_without_enabling_new_events() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile(
+        "trace-exact-port-all-mask",
+        ".escript",
+        EXACT_PORT_ALL_MASK_DRIVER,
+    );
+    for dream in [false, true] {
+        let binary = if dream {
+            support::dream_bin()
+        } else {
+            support::tool_bin(&otp_root, "escript")
+        };
+        let mut command = assert_cmd::Command::new(binary);
+        if dream {
+            command.arg("escript");
+        }
+        let output = command
+            .arg(&script)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .expect("run exact Port mask oracle");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "dream={dream}: {text}");
+        assert_eq!(
+            probe_lines(&text),
+            ["process={true,true,true}"],
+            "dream={dream}: {text}"
+        );
+    }
+}
