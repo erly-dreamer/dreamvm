@@ -13445,6 +13445,10 @@ impl Scheduler {
         };
 
         if self.io.pending_selected_os_signal.is_none() {
+            #[cfg(feature = "os-signal-pending-gate")]
+            if !self.env.vm_registries.os_signal_inbox.has_pending() {
+                return;
+            }
             let signal_server = self
                 .env
                 .atom_table
@@ -18995,3 +18999,7 @@ mod resident_locality_tests {
         );
     }
 }
+
+#[cfg(all(feature = "os-signal-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[path = "os_signal_perf.rs"]
+pub(crate) mod signal_perf;

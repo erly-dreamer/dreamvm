@@ -1,0 +1,314 @@
+{
+  "purpose": "F0254: skip recurring signal-server lookup and queue lock only when there is no retained holder and the existing queue readiness count is zero",
+  "baseline_features": [
+    "os-signal-bench"
+  ],
+  "candidate_features": [
+    "os-signal-bench",
+    "os-signal-pending-gate"
+  ],
+  "library_class": "ordinary release optimization3, test=false, no optional observers, System allocator",
+  "repetitions": 7,
+  "runner": "scripts/perf-fixed-compare.py",
+  "task_cpu": "wait4-total",
+  "peak_rss": true,
+  "interpretation": [
+    "Empty and claimed cases use a fixed poll count; compute executes committed jit_tailchain.beam with a checked result.",
+    "Queued/stream rows have fixed occurrence and recipient counts, variable actual poll counts retained in stdout; these are concurrent busy-poll stress controls, not equal-poll timing or parked-owner/application throughput.",
+    "Native/server recipients are constructed taskless residents. The actual VM queue, registration, subscription, fanout, publication and resident-staging consumers execute; every expected mailbox count is asserted before scheduler destruction.",
+    "Concurrent producer uses the actual watcher inbox.push boundary on CPU6 and yields without notification; scheduler threads stay on CPU2 or CPUs2\u20135. This does not benchmark OS signal syscalls or change production polling bounds.",
+    "Peer-claimed queue retains a real claim until Done, then releases and delivers during explicit Finish cleanup. This isolates the positive readiness probe when another owner holds the front; cleanup is included in whole-command metrics.",
+    "No new production owner, queue, cache or layout. Preserve watcher-arm prefix, retained fanout and all existing wake/park behavior.",
+    "Whole-command counters include setup, assertions, bounded worker protocol and destruction. Peak RSS is separate; no allocation/memory saving is assumed from fewer locks."
+  ],
+  "rows": [
+    {
+      "name": "helper-empty-server0-subs0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-empty-server1-subs0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-empty-server1-subs8-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "8",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-empty-server0-subs0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "65536",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-empty-server1-subs0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "65536",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "compute-empty-server1-subs0-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "compute",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "1048576",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-claimed-server0-subs1-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "claimed",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-queued-server1-subs1-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-queued-server1-subs8-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "8",
+        "DREAM_SIGNAL_TOTAL": "256",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-queued-server1-subs1-owners1",
+      "cpu": "2",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-stream-server1-subs1-owners1",
+      "cpu": "2,6",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "stream",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "slot-stream-server1-subs1-owners1",
+      "cpu": "2,6",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "stream",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2"
+      }
+    },
+    {
+      "name": "helper-empty-server0-subs0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-empty-server1-subs0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-empty-server1-subs8-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "8",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-empty-server0-subs0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "65536",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-empty-server1-subs0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "65536",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "compute-empty-server1-subs0-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "compute",
+        "DREAM_SIGNAL_OCCUPANCY": "empty",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "0",
+        "DREAM_SIGNAL_TOTAL": "1048576",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-claimed-server0-subs1-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "claimed",
+        "DREAM_SIGNAL_SERVER": "0",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "2097152",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-queued-server1-subs1-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-queued-server1-subs8-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "8",
+        "DREAM_SIGNAL_TOTAL": "256",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-queued-server1-subs1-owners4",
+      "cpu": "2,3,4,5",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "queued",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "helper-stream-server1-subs1-owners4",
+      "cpu": "2,3,4,5,6",
+      "env": {
+        "DREAM_SIGNAL_WORK": "helper",
+        "DREAM_SIGNAL_OCCUPANCY": "stream",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "slot-stream-server1-subs1-owners4",
+      "cpu": "2,3,4,5,6",
+      "env": {
+        "DREAM_SIGNAL_WORK": "slot",
+        "DREAM_SIGNAL_OCCUPANCY": "stream",
+        "DREAM_SIGNAL_SERVER": "1",
+        "DREAM_SIGNAL_SUBSCRIBERS": "1",
+        "DREAM_SIGNAL_TOTAL": "1024",
+        "DREAM_SIGNAL_CPUS": "2,3,4,5"
+      }
+    }
+  ]
+}

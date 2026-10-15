@@ -14623,6 +14623,63 @@ mod tests {
     /// The OS-signal drain fans `{notify, SigAtom}` out to native
     /// `Env::trap_signal` subscribers and services the watcher-arm request.
     #[test]
+    fn empty_signal_poll_preserves_watcher_arms_and_concurrent_publication_order() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let subscriber = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(subscriber.clone(), "sigterm");
+            residents.subscribe_signal(subscriber.clone(), "sigcont");
+        });
+        let inbox = Arc::clone(&scheduler.vm_registries().os_signal_inbox);
+        assert!(inbox.has_pending_arms());
+        scheduler.deliver_async_io_messages();
+        assert!(!inbox.has_pending_arms(), "empty events do not skip watcher arms");
+        assert!(!inbox.has_pending());
+        assert!(scheduler.io.pending_selected_os_signal.is_none());
+
+        let published = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let inbox = &inbox;
+            let published = &published;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for index in 0..32 {
+                    inbox.push(if index % 2 == 0 { "sigterm" } else { "sigcont" });
+                    std::thread::yield_now();
+                }
+                published.store(true, Ordering::Release);
+            });
+            start.wait();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !published.load(Ordering::Acquire)
+                || inbox.has_pending()
+                || scheduler.io.pending_selected_os_signal.is_some()
+            {
+                assert!(Instant::now() < deadline, "periodic OS-signal drain deadline");
+                scheduler.deliver_async_io_messages();
+                std::thread::yield_now();
+            }
+        });
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { retirement_incident: false }
+        ));
+        for index in 0..32 {
+            let message = scheduler.test_take_mailbox_message(&subscriber).unwrap().unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known(if index % 2 == 0 { "sigterm" } else { "sigcont" })),
+            ]));
+        }
+        assert!(scheduler.test_take_mailbox_message(&subscriber).unwrap().is_none());
+    }
+
+    #[test]
     fn signal_drain_fans_out_to_native_trap_signal_subscribers() {
         use dreamvm_process::SpawnOpts;
         let atom_table = AtomTable::default();
