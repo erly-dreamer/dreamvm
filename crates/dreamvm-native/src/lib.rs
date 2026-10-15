@@ -647,13 +647,13 @@ pub mod process {
         EvalError, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
         NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit, ProcessLimitError,
-        ProcessMonitor, ProcessSpec, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
-        ResolveError, RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec,
-        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TryRecvError, TypedAction, TypedActionApply, TypedCallApply, TypedCallReply,
-        TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
+        ProcessMonitor, ProcessScopeError, ProcessSpec, RecvTimeout, ReferenceMintError,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceContext,
+        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
+        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedActionApply, TypedCallApply,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.

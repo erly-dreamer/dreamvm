@@ -874,8 +874,8 @@ pub use node::{
 // Async and bounded-thread process homes.
 pub use dreamvm_messaging::ProcessApplyError;
 pub use process_tier::{
-    AsyncCtx, DEFAULT_THREAD_CEILING, ProcessSpec, RecvTimeout, ThreadCtx, ThreadTierPool,
-    TryRecvError,
+    AsyncCtx, DEFAULT_THREAD_CEILING, ProcessScopeError, ProcessSpec, RecvTimeout, ThreadCtx,
+    ThreadTierPool, TryRecvError,
 };
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.

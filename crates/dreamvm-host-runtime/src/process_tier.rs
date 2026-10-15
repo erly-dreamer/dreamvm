@@ -443,6 +443,7 @@ struct NativeMailboxState {
     generation: u64,
     request: Option<NativeReceiveRequest>,
     closed: bool,
+    scope_waker: Option<std::task::Waker>,
 }
 
 struct NativeReceiveRequest {
@@ -710,16 +711,30 @@ impl NativeMailbox {
         Ok((receive, cancellation))
     }
 
+    async fn scope_closed(&self) {
+        std::future::poll_fn(|context| {
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
+            if state.closed {
+                std::task::Poll::Ready(())
+            } else {
+                state.scope_waker = Some(context.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
     pub(crate) fn close(&self) {
-        let waker = {
+        let (receive, scope) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
-            state
+            let receive = state
                 .request
                 .as_mut()
-                .and_then(|request| request.waker.take())
+                .and_then(|request| request.waker.take());
+            (receive, state.scope_waker.take())
         };
-        if let Some(waker) = waker {
+        for waker in [receive, scope].into_iter().flatten() {
             waker.wake();
         }
     }
@@ -1873,6 +1888,108 @@ where
 // ---------------------------------------------------------------------------
 // The async ctx
 // ---------------------------------------------------------------------------
+
+/// A failure to admit or complete an external Rust process scope.
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessScopeError {
+    /// The original process could not start.
+    #[error("process scope admission failed: {0}")]
+    Spawn(#[from] SpawnError),
+    /// The original process exited or its VM stopped before the body returned.
+    #[error("process scope closed before its body returned")]
+    Closed,
+    /// The external body panicked; the same process exits with `rust_panic`.
+    #[error("process scope body panicked: {0}")]
+    Panicked(String),
+}
+
+struct ExternalScopeCompletion {
+    mailbox: Arc<NativeMailbox>,
+    sender: Option<tokio::sync::oneshot::Sender<Result<(), SelectedNativeExitSource>>>,
+}
+
+impl ExternalScopeCompletion {
+    fn finish(&mut self, outcome: Result<(), SelectedNativeExitSource>) {
+        if let Some(sender) = self.sender.take()
+            && let Err(outcome) = sender.send(outcome)
+        {
+            retire_native_home_value(outcome);
+        }
+    }
+}
+
+impl Drop for ExternalScopeCompletion {
+    fn drop(&mut self) {
+        self.mailbox
+            .state
+            .lock()
+            .expect("native receive endpoint poisoned")
+            .scope_waker
+            .take();
+        self.finish(Err(SelectedNativeExitSource::kill()));
+    }
+}
+
+pub(crate) async fn with_external_process<R, F>(
+    node: &crate::Node,
+    body: F,
+) -> Result<R, ProcessScopeError>
+where
+    F: AsyncFnOnce(&mut AsyncCtx) -> R,
+{
+    use futures_util::FutureExt as _;
+    let (context_sender, context_receiver) = tokio::sync::oneshot::channel();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let _process = node
+        .spawn_process(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            if let Err(context) = context_sender.send(context) {
+                retire_native_home_value(context);
+                return Err(SelectedNativeExitSource::kill());
+            }
+            receiver
+                .await
+                .unwrap_or_else(|_| Err(SelectedNativeExitSource::kill()))
+        }))
+        .await?;
+    let mut context = context_receiver
+        .await
+        .map_err(|_| ProcessScopeError::Closed)?;
+    let mailbox = Arc::clone(&context.mailbox);
+    let mut completion = ExternalScopeCompletion {
+        mailbox: Arc::clone(&mailbox),
+        sender: Some(sender),
+    };
+    let accounting = context
+        .ack
+        .runtime
+        .get()
+        .and_then(|runtime| runtime.allocation_context())
+        .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Processes));
+    let future = AssertUnwindSafe(async { body(&mut context).await }).catch_unwind();
+    let mut future = crate::supervise::AccountedFuture::new(future, accounting);
+    let outcome = tokio::select! {
+        biased;
+        () = mailbox.scope_closed() => Err(ProcessScopeError::Closed),
+        outcome = &mut future => outcome.map_err(|payload| ProcessScopeError::Panicked(payload_string(payload))),
+    };
+    retire_native_home_value(future);
+    let outcome = if context.ensure_live().is_err() && outcome.is_ok() {
+        Err(ProcessScopeError::Closed)
+    } else {
+        outcome
+    };
+    match &outcome {
+        Ok(_) => completion.finish(Ok(())),
+        Err(ProcessScopeError::Panicked(message)) => {
+            completion.finish(Err(SelectedNativeExitSource::rust_panic(message)))
+        }
+        Err(_) => completion.finish(Err(SelectedNativeExitSource::kill())),
+    }
+    retire_native_home_value(context);
+    mailbox.scope_closed().await;
+    outcome
+}
 
 /// The pid, mailbox, messaging, and lifecycle effects available to an async
 /// process body.

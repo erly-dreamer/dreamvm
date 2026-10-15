@@ -3606,6 +3606,34 @@ impl Node {
         ))
     }
 
+    /// Run an external Rust body as one real VM process.
+    ///
+    /// The body borrows one exclusive context and runs on the caller's executor.
+    /// Local input and its future need not be `Send` or `'static`. Repeated
+    /// calls share the same pid, mailbox, dictionary and resource owner. Normal
+    /// return closes that process before returning the body result.
+    ///
+    /// This creates an executing caller; importing a pid with
+    /// [`Self::try_assume_pid_scope`] supplies only a sending address. Isolated
+    /// evaluation creates a separate caller for each invocation.
+    ///
+    /// # Errors
+    ///
+    /// Reports admission failure, process or VM closure, and contained Rust
+    /// panic. Caught BEAM exceptions remain ordinary body results. An uncaught
+    /// BEAM exception terminates the scope and returns `Closed`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future closes the original process and suppresses its
+    /// pending child and body continuation.
+    pub async fn with_process<R, F>(&self, body: F) -> Result<R, crate::ProcessScopeError>
+    where
+        F: AsyncFnOnce(&mut crate::AsyncCtx) -> R,
+    {
+        crate::process_tier::with_external_process(self, body).await
+    }
+
     /// Spawn a typed native process spec in its selected home.
     ///
     /// The constructor chooses the home at compile time: [`ProcessSpec::fiber`]
