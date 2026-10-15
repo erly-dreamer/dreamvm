@@ -20006,17 +20006,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         old.matches_direct_module(direct_fallback)
     }
 
-    /// Seed a fresh process with its direct entry-module owner.
+    /// Fill missing direct-entry owners from the borrowed task module.
     ///
-    /// Callable entry and resume paths install their move-only owner inside
-    /// the interpreter and never call this scheduler-only direct boundary.
+    /// Existing home-module and callable/resume dispatch owners remain
+    /// authoritative; each missing owner is retained independently.
     #[doc(hidden)]
-    pub fn seed_activated_dispatch_module(&mut self, module: Arc<ActivatedExecutionModule>) {
+    pub fn seed_activated_dispatch_module(&mut self, module: &Arc<ActivatedExecutionModule>) {
         if self.module.is_none() {
-            self.module = Some(Arc::clone(&module));
+            self.module = Some(Arc::clone(module));
         }
         if self.dispatch_module.is_none() {
-            self.dispatch_module = Some(ExecutionModuleOwner::activated(module));
+            self.dispatch_module = Some(ExecutionModuleOwner::activated(Arc::clone(module)));
         }
     }
 
@@ -87317,7 +87317,7 @@ mod tests {
         proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<ProcessWord, InterpError> {
         if process.dispatch_module.is_none() {
-            process.seed_activated_dispatch_module(Arc::clone(module));
+            process.seed_activated_dispatch_module(module);
         }
         super::run(process, module.as_ref(), bif_table, proc_ctx)
     }
@@ -87329,7 +87329,7 @@ mod tests {
         proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     ) -> super::Dispatcher<'a, 'ctx, P> {
         if process.dispatch_module.is_none() {
-            process.seed_activated_dispatch_module(Arc::clone(module));
+            process.seed_activated_dispatch_module(module);
         }
         super::Dispatcher::new(process, module.as_ref(), bif_table, proc_ctx)
     }
@@ -87344,7 +87344,7 @@ mod tests {
         preemptible: bool,
     ) -> Result<ProcessWord, InterpError> {
         if process.dispatch_module.is_none() {
-            process.seed_activated_dispatch_module(Arc::clone(module));
+            process.seed_activated_dispatch_module(module);
         }
         super::dispatch_loop(process, module.as_ref(), bif_table, proc_ctx, preemptible)
     }
@@ -87466,7 +87466,7 @@ mod tests {
 
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
         let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
         process
             .begin_ets_settlement(owner, ResidentEtsOperation::RawNext, Arc::clone(&registry))
@@ -87730,7 +87730,7 @@ mod tests {
         let pid = domain.mint_pid(1, 0).unwrap();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
         let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         let original = process.x_regs[0];
         let ip = process.ip;
         let request = match process.reserve_resident_stateless_bif(
@@ -88798,7 +88798,7 @@ mod tests {
         });
 
         let mut process = test_process(domain.mint_pid(0, 0).unwrap());
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         let wrapper_generation = NonZeroU64::new(9).unwrap();
         let slot_generation = NonZeroU64::MIN;
         let roots = ResidentYieldingRootSlab::from_slots(
@@ -92578,7 +92578,7 @@ mod tests {
                 .module()
                 .resolve_function(&erly_symbols::Atom::known("add"), 2)
                 .unwrap();
-            process.seed_activated_dispatch_module(Arc::clone(&module));
+            process.seed_activated_dispatch_module(&module);
             let pending = heap.with_term_scope(|mut scope| {
                 let mut prior = scope.nil();
                 if fitting {
@@ -92774,7 +92774,7 @@ mod tests {
             .module()
             .resolve_function(&erly_symbols::Atom::known("append"), 2)
             .unwrap();
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         process.fcalls = 100;
         let proof = dreamvm_term::execution_word_proof();
         let right = proof
@@ -92919,7 +92919,7 @@ mod tests {
             .module()
             .resolve_function(&erly_symbols::Atom::known("convert"), 1)
             .unwrap();
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         process.fcalls = 100;
         struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
         impl Drop for RegistryRestore {
@@ -93198,7 +93198,7 @@ mod tests {
                     2,
                 )
                 .unwrap();
-            process.seed_activated_dispatch_module(Arc::clone(&module));
+            process.seed_activated_dispatch_module(&module);
             heap.with_term_scope(|scope| {
                 process.x_regs[0] = scope.small(left).unwrap();
                 process.x_regs[1] = scope.small(right).unwrap();
@@ -93300,7 +93300,7 @@ mod tests {
                     .module()
                     .resolve_function(&erly_symbols::Atom::known("mix"), 2)
                     .unwrap();
-                replay.seed_activated_dispatch_module(Arc::clone(&module));
+                replay.seed_activated_dispatch_module(&module);
                 heap.with_term_scope(|mut scope| {
                     replay.x_regs[0] = scope.small(left).unwrap();
                     replay.x_regs[1] = scope.small(right).unwrap();
@@ -93636,7 +93636,7 @@ mod tests {
             .unwrap();
         let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(lease, 0).unwrap();
         let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
-        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.seed_activated_dispatch_module(&module);
         process.fcalls = 10000;
 
         // A real unreachable descriptor precedes the map, so full collection
@@ -94008,7 +94008,7 @@ mod tests {
                 .module()
                 .resolve_function(&erly_symbols::Atom::known("bif_ne"), 2)
                 .unwrap();
-            process.seed_activated_dispatch_module(Arc::clone(&module));
+            process.seed_activated_dispatch_module(&module);
             for argument in 0..2 {
                 heap.with_term_scope(|mut scope| {
                     let plan = PreparedTermBuildPlan::build(0, |builder, _| {

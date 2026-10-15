@@ -94305,7 +94305,7 @@ impl ProcessKernel {
                     // first dispatch. Use the same exact Task owner seeding as
                     // slot entry; an existing callable/resume owner wins.
                     task.interp
-                        .seed_activated_dispatch_module(Arc::clone(&task.module));
+                        .seed_activated_dispatch_module(&task.module);
                     let mut execution = task
                         .interp
                         .selected_introspect_execution_snapshot(

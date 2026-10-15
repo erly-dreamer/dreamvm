@@ -7484,9 +7484,7 @@ impl Scheduler {
                                             current_pid.clone(),
                                         );
                                         resource_registry::set_current_process(current_pid);
-                                        interp.seed_activated_dispatch_module(Arc::clone(
-                                            home_module,
-                                        ));
+                                        interp.seed_activated_dispatch_module(home_module);
                                         if interp.bif_table.is_none() {
                                             interp.bif_table =
                                                 Some(Arc::clone(&slot.env.bifs.bif_table));
