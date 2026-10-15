@@ -40372,7 +40372,6 @@ impl RegionSetOwner {
         if !has_exact_capacity(&origin_children, replacement_pair_count) {
             return Err(RegionSetMapUpdatePointRejection::Allocation);
         }
-        origin_children.resize(replacement_pair_count, [ExecutionWord::nil(); 2]);
         let store = Arc::new(PersistentMapStore::new_hamt_dynamic(
             lease.vm_identity_domain(),
         ));
@@ -40447,16 +40446,15 @@ impl RegionSetOwner {
                 // Resolve and validate every child before constructing the
                 // immutable origin records or publishing any descriptor slot.
                 for output_pair in 0..replacement_pair_count {
-                    let children = origin_children
-                        .get_mut(output_pair)
-                        .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                    if output_pair == insertion {
-                        children[0] = *existing_roots
-                            .get(receipt.key_role)
-                            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-                        children[1] = *existing_roots
-                            .get(receipt.value_role)
-                            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+                    let children = if output_pair == insertion {
+                        [
+                            *existing_roots
+                                .get(receipt.key_role)
+                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                            *existing_roots
+                                .get(receipt.value_role)
+                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                        ]
                     } else {
                         let pair = if output_pair > insertion {
                             output_pair - 1
@@ -40466,22 +40464,25 @@ impl RegionSetOwner {
                         let key = pair
                             .checked_mul(2)
                             .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-                        children[0] = *descriptor
-                            .children
-                            .slots
-                            .get(key)
-                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                        children[1] = *descriptor
-                            .children
-                            .slots
-                            .get(key + 1)
-                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                    }
+                        [
+                            *descriptor
+                                .children
+                                .slots
+                                .get(key)
+                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                            *descriptor
+                                .children
+                                .slots
+                                .get(key + 1)
+                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                        ]
+                    };
                     for word in children.iter().copied() {
                         admission
                             .admit(&identity, word)
                             .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
                     }
+                    origin_children.push(children);
                 }
                 drop(admission);
                 for (ordinal, plan) in plans.into_iter().enumerate() {
@@ -90056,6 +90057,32 @@ mod tests {
         let stale_source = source;
         let stale_resident_root = resident_root;
         let mut collected_roots = vec![source, resident_root];
+        // The real overlay names private origin slot three. Refuse after
+        // either child rewrite, then retry the same complete heap collection.
+        for completed in 1..=2 {
+            let before = owner_projection_state(&owner);
+            let fault = RelocationFaultPoint::AfterDescriptorChildRewrite {
+                one_based_slot: 3,
+                completed,
+            };
+            let failure = owner
+                .collect_stopped_inner(
+                    Some(&domain.lease),
+                    collected_roots.clone().into_boxed_slice(),
+                    B5CollectionMode::Full,
+                    None,
+                    RelocationFaultSelector::selected(fault),
+                )
+                .err()
+                .expect("each private origin child has its original refusal boundary");
+            assert!(matches!(failure.rejection,
+                B5RelocationRejection::Injected(observed) if observed == fault));
+            assert_eq!(owner_projection_state(&failure.owner), before);
+            assert_eq!(failure.roots.as_ref(), collected_roots);
+            assert_eq!(workspace.semantic.pair_tasks, tasks_before);
+            assert_eq!(workspace.semantic.scalar_cursor, cursor_before);
+            owner = failure.owner;
+        }
         owner
             .compact_stopped_roots(
                 &domain.lease,
