@@ -2833,3 +2833,15 @@ write guards before its terminal link snapshot. The callback performs no
 allocation, trace publication, user destruction or directory reentry; rejected
 reservations retire after the guards are released. PendingSpawn is not an
 executing caller and is not admitted by this loan.
+
+Caller priority options for Port links live in the original process cold
+state, keyed by the canonical Port identity. They are reception options, not
+another Port relationship graph. Preparation reserves storage before the
+original request can escape. The caller authors or resets the option once
+before installing its retained Home purpose; trace callbacks are
+process-independent, and the existing caller trace prefix still gates target
+link publication. Retries and completion never recreate a consumed option.
+The matching Port exit consumes its option only after successful signal
+folding or normal-exit discard; unlink and plain linking reset it. Process
+introspection reads these live options alongside PID links, monitors and the
+canonical alias owner query, independently of unread priority messages.

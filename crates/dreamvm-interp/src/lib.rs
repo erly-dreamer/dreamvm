@@ -9098,9 +9098,10 @@ pub enum ResidentPortCallRecipe {
         target: ResidentPortTarget,
         source_argument: usize,
     },
-    /// `link(Port)`, retaining the original identity through Home admission.
+    /// `link(Port[, Options])`, retaining identity and validated caller options.
     Link {
         port: dreamvm_term::Port,
+        priority: bool,
     },
     /// `unlink(Port)`, carrying only the validated port identity.
     Unlink {
@@ -72671,7 +72672,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erlang"
             || !matches!(
                 (func_name, arity),
-                ("link", 1) | ("unlink", 1) | ("exit", 2) | ("exit_signal", 2)
+                ("link", 1 | 2) | ("unlink", 1) | ("exit", 2) | ("exit_signal", 2)
             )
         {
             return None;
@@ -72683,6 +72684,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let backend = DirectProcessBifTermBackend { arguments, context };
             let brand = NativeCallBrand::new();
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+            let priority = if func_name == "link" && arity == 2 {
+                dreamvm_process::process_bif::selected_link_priority(args).ok()?
+            } else {
+                false
+            };
             let port = selected_port_arg_port(args, 0).ok()?;
             // The Port Home owns only this VM's current local identities.
             // External exit targets retain the selected exit producer's OTP
@@ -72695,7 +72701,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return None;
             }
             Some(if func_name == "link" {
-                ResidentPortCallRecipe::Link { port }
+                ResidentPortCallRecipe::Link { port, priority }
             } else if func_name == "unlink" {
                 ResidentPortCallRecipe::Unlink { port }
             } else {

@@ -3444,3 +3444,64 @@ mod selected_atom_intern_tests {
         assert!(process.take_effect().is_none());
     }
 }
+
+/// Decode the canonical `link/2` options for PID and Port producers.
+/// Invalid options retain OTP's precedence over target classification.
+#[doc(hidden)]
+pub fn selected_link_priority(
+    args: BifArgs<'_>,
+) -> Result<bool, dreamvm_bif_traits::ExceptionSpec> {
+    use dreamvm_bif_traits::{BifArgAccessRejection, TermRefListItem, TermRefListVisit};
+    use dreamvm_term::RegionSetTermProjectionRejection as Projection;
+    fn projection_exception(error: Projection) -> dreamvm_bif_traits::ExceptionSpec {
+        match error {
+            Projection::Allocation => dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+            Projection::OwnerStorageMalformed
+            | Projection::TupleIndexOutOfBounds { .. }
+            | Projection::TraversalControlMismatch => dreamvm_bif_traits::ExceptionSpec::RustPanic,
+        }
+    }
+    fn access_exception(error: BifArgAccessRejection) -> dreamvm_bif_traits::ExceptionSpec {
+        match error {
+            BifArgAccessRejection::Projection(error) => projection_exception(error),
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::BackendInvariant => {
+                dreamvm_bif_traits::ExceptionSpec::RustPanic
+            }
+        }
+    }
+    use dreamvm_bif_traits::ExceptionSpec;
+    let mut priority = false;
+    let mut failure = None;
+    let end = args
+        .with_term_ref(1, |options| {
+            options.visit_list(usize::MAX, |item| {
+                let TermRefListItem::Element(option) = item else {
+                    failure = Some(ExceptionSpec::BadOption);
+                    return false;
+                };
+                match option.as_atom() {
+                    Ok(Some(atom)) if atom.as_str() == "priority" => priority = true,
+                    Ok(_) => {
+                        failure = Some(ExceptionSpec::BadOption);
+                        return false;
+                    }
+                    Err(error) => {
+                        failure = Some(projection_exception(error));
+                        return false;
+                    }
+                }
+                true
+            })
+        })
+        .map_err(access_exception)?
+        .map_err(projection_exception)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::BadOption);
+    }
+    Ok(priority)
+}

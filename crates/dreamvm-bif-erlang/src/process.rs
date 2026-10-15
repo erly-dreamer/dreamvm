@@ -1834,41 +1834,6 @@ fn bif_is_process_alive_selected<'call>(
 // erlang:link/1
 // ---------------------------------------------------------------------------
 
-fn selected_link_priority(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
-    let mut priority = false;
-    let mut failure = None;
-    let end = args
-        .with_term_ref(1, |options| {
-            options.visit_list(usize::MAX, |item| {
-                let TermRefListItem::Element(option) = item else {
-                    failure = Some(ExceptionSpec::BadOption);
-                    return false;
-                };
-                match option.as_atom() {
-                    Ok(Some(atom)) if atom.as_str() == "priority" => priority = true,
-                    Ok(_) => {
-                        failure = Some(ExceptionSpec::BadOption);
-                        return false;
-                    }
-                    Err(error) => {
-                        failure = Some(crate::arith::selected_projection_exception(error));
-                        return false;
-                    }
-                }
-                true
-            })
-        })
-        .map_err(crate::arith::selected_access_exception)?
-        .map_err(crate::arith::selected_projection_exception)?;
-    if let Some(failure) = failure {
-        return Err(failure);
-    }
-    if !matches!(end, TermRefListVisit::Proper { .. }) {
-        return Err(ExceptionSpec::BadOption);
-    }
-    Ok(priority)
-}
-
 fn selected_relationship<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1877,7 +1842,7 @@ fn selected_relationship<'call>(
     unlink: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let priority = if options {
-        selected_link_priority(args)
+        dreamvm_process::process_bif::selected_link_priority(args)
     } else {
         Ok(false)
     };

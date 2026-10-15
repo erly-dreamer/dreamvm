@@ -3620,3 +3620,9 @@ Exclusive progress. Terminal cleanup revokes that control before transferring
 its strong input into the existing postlease trace-source retirement seat;
 no module-state finalizer runs through a resident heap loan. Completed results
 use the existing preadmitted return root and never replay a committed visit.
+
+Port `link/2` interception uses the process layer's shared lexical link-options
+parser before target projection. It carries only the validated priority choice
+beside the original Port identity into the existing Home purpose; malformed
+options retain the ordinary selected provider's error precedence. Caller options
+remain process-owned and are not added to the Home graph or wire protocol.

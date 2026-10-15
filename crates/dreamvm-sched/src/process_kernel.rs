@@ -50595,7 +50595,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             None => match &recipe {
-                ResidentPortCallRecipe::Link { port }
+                ResidentPortCallRecipe::Link { port, .. }
                 | ResidentPortCallRecipe::Unlink { port }
                 | ResidentPortCallRecipe::Exit { port, .. } => Some(port.clone()),
                 ResidentPortCallRecipe::Demonitor { reference, .. } => self
@@ -50725,6 +50725,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
+        // Reserve caller options before the trace and Home sources can escape.
+        if let ResidentPortCallRecipe::Link { port, priority } = &recipe
+            && (original_home.is_some()
+                || (self.context.state.is_local_node(&port.node_atom())
+                    && self.process().flags.trap_exit))
+        {
+            self.process_mut()
+                .try_reserve_selected_port_link_priority(port, *priority)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
         let link_trace = if matches!(&recipe, ResidentPortCallRecipe::Link { .. }) {
             let source = task
                 .interp
@@ -50770,7 +50780,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 exit_consumed: false,
             });
         if original_home.is_none()
-            && let ResidentPortCallRecipe::Link { port } = &recipe
+            && let ResidentPortCallRecipe::Link { port, .. } = &recipe
         {
             use dreamvm_node_substrate::selected_port_home::{
                 SelectedPortHomeCompletion, SelectedPortHomeResult,
@@ -50783,6 +50793,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.pending_resident_materialization
                 .try_admit()
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            if matches!(error, ResidentPortCallError::NoProc) && self.process().flags.trap_exit {
+                let ResidentPortCallRecipe::Link { priority, .. } = &recipe else {
+                    unreachable!("the missing target retains its original link recipe");
+                };
+                self.process_mut()
+                    .commit_selected_port_link_priority(port.clone(), *priority);
+            }
             return Ok(RunningSelectedPortSettlement::PortHome(
                 crate::port_home_operation::PendingResidentPortHome {
                     port: port.clone(),
@@ -50806,6 +50823,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some((port, home)) = original_home {
             use dreamvm_node_substrate::selected_port_home::{
                 SelectedPortHomeCall, SelectedPortHomeRequest,
+            };
+            let caller_option = match &recipe {
+                ResidentPortCallRecipe::Link { priority, .. } => Some(*priority),
+                ResidentPortCallRecipe::Unlink { .. } => Some(false),
+                _ => None,
             };
             let call = match recipe {
                 ResidentPortCallRecipe::BoundCommand { policy, .. } => {
@@ -50923,6 +50945,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 call,
                 completion: completion.into(),
             };
+            // All fallible sources and the task seat are prepared. Custom
+            // trace callbacks are process-independent; external observations
+            // cannot inspect the OTP caller until link_opt releases MAIN after
+            // its option write. Author once before any retained-prefix yield
+            // so an early EXIT sees the option. The prefix gates target commit.
+            if let Some(priority) = caller_option {
+                self.process_mut()
+                    .commit_selected_port_link_priority(port.clone(), priority);
+            }
             return Ok(RunningSelectedPortSettlement::PortHome(
                 crate::port_home_operation::PendingResidentPortHome {
                     port,
@@ -53382,6 +53413,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 task.interp.finish_direct_port_return_word(armed, word);
+                self.process_mut()
+                    .commit_selected_port_link_priority(port.clone(), false);
                 let profiled = prepared.commit();
                 return Ok(if profiled {
                     RunningSelectedPortSettlement::ProfiledContinue {
@@ -90667,13 +90700,14 @@ impl ProcessKernel {
                 }
             }
             ResidentSignalFoldSnapshot::PortExit { from, reason } => {
-                #[cfg(not(feature = "beam"))]
-                let _ = &from;
                 let trapping = self
                     .with_resident(pid, |process| process.flags.trap_exit)
                     .unwrap_or(false);
+                let priority = self
+                    .with_resident(pid, |process| process.selected_port_link_priority(&from))
+                    .unwrap_or(false);
                 if trapping {
-                    match self.drive_selected_signal_fold_message(pid, request, false, None) {
+                    match self.drive_selected_signal_fold_message(pid, request, priority, None) {
                         ResidentSignalFoldSliceOutcome::Absent
                         | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                         ResidentSignalFoldSliceOutcome::Installed {
@@ -90683,6 +90717,9 @@ impl ProcessKernel {
                                 self.exit_process(resident_pid, ExitReason::SystemLimit);
                                 SelectedSignalFoldService::Exited
                             } else {
+                                self.with_resident_mut(pid, |process| {
+                                    process.commit_selected_port_link_priority(from.clone(), false)
+                                });
                                 #[cfg(feature = "beam")]
                                 self.record_consumed_port_link_exit(pid, &from);
                                 SelectedSignalFoldService::Progressed
@@ -90694,6 +90731,9 @@ impl ProcessKernel {
                         process.take_discarded_resident_signal_fold(request)
                     });
                     if matches!(consumed, Some(Ok(_))) {
+                        self.with_resident_mut(pid, |process| {
+                            process.commit_selected_port_link_priority(from.clone(), false)
+                        });
                         #[cfg(feature = "beam")]
                         self.record_consumed_port_link_exit(pid, &from);
                     }

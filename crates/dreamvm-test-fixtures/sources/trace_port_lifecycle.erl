@@ -1,7 +1,8 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0, start_probe/2, early_link_close/0, early_unlinked_close/0]).
+-export([run/0, start_probe/2, early_link_close/0, early_unlinked_close/0,
+         early_priority_close/0]).
 
 run() ->
     Me = self(),
@@ -74,4 +75,26 @@ early_link_close(Trap) ->
             after 0 -> none
             end,
             {Outcome, Exit, Extra}
+    end.
+
+%% A priority link's original exit must overtake mail already in the caller.
+%% The Home test closes after request admission and before callback execution.
+early_priority_close() ->
+    process_flag(trap_exit, true),
+    receive
+        {link, Port} ->
+            self() ! ordinary,
+            true = link(Port, [priority]),
+            {priority_messages, false} = process_info(self(), priority_messages),
+            ExitReason = receive
+                First ->
+                    {'EXIT', Port, Reason} = First,
+                    Reason
+            end,
+            receive ordinary -> ok end,
+            Extra = receive
+                {'EXIT', Port, _} = Duplicate -> Duplicate
+            after 0 -> none
+            end,
+            {true, ExitReason, Extra}
     end.

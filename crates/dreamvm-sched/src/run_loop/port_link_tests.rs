@@ -14,11 +14,12 @@ fn published_port_link_consumes_original_early_close_once() {
 
 fn run_early_close() {
     for trapping in [true, false] {
-        run_link_close(trapping);
+        run_link_close(trapping, false);
     }
+    run_link_close(true, true);
 }
 
-fn run_link_close(trapping: bool) {
+fn run_link_close(trapping: bool, priority: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -37,7 +38,9 @@ fn run_link_close(trapping: bool) {
         .unwrap();
     let function = scheduler
         .atom_table()
-        .intern(if trapping {
+        .intern(if priority {
+            "early_priority_close"
+        } else if trapping {
             "early_link_close"
         } else {
             "early_unlinked_close"
@@ -131,6 +134,11 @@ fn run_link_close(trapping: bool) {
     assert!(
         published,
         "real link enters its original Home before callback execution"
+    );
+    assert_eq!(
+        scheduler.kernel.with_resident(&caller, |process| process.selected_port_link_priority(&port)),
+        Some(priority),
+        "caller options are authored before the request reaches its Home"
     );
     let (_, incident, trace) = scheduler
         .settle_original_home_port_exit(

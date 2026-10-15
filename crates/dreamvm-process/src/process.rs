@@ -3899,6 +3899,9 @@ pub struct ProcessRareState {
     /// the former inline `priority_links`.
     pub priority_links: PidRegistrySet,
 
+    /// Caller-owned priority reception options for canonical Port identities.
+    pub priority_port_links: PortRegistrySet,
+
     /// Monitors this process placed on other processes. Keyed by the monitor
     /// [`DreamRef`]; each value retains one typed pid-or-name target. A name
     /// target carries its visible object and any resolved local pid together,
@@ -4126,6 +4129,7 @@ impl ProcessRareState {
             node_monitors,
             links,
             priority_links,
+            priority_port_links,
             monitors_out,
 
             selected_monitor_tags,
@@ -4205,6 +4209,7 @@ impl ProcessRareState {
         let _: &Vec<erly_symbols::Atom> = node_monitors;
         let _: &PidRegistrySet = links;
         let _: &PidRegistrySet = priority_links;
+        let _: &PortRegistrySet = priority_port_links;
         let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
 
         let _: &RefRegistryMap<OwnedTerm> = selected_monitor_tags;
@@ -4311,6 +4316,7 @@ impl ProcessRareState {
             node_monitors: Vec::new(),
             links: PidRegistrySet::new(identity_domain.clone()),
             priority_links: PidRegistrySet::new(identity_domain.clone()),
+            priority_port_links: PortRegistrySet::new(identity_domain.clone()),
             monitors_out: RefRegistryMap::new(identity_domain.clone()),
 
             selected_monitor_tags: RefRegistryMap::new(identity_domain.clone()),
@@ -5197,7 +5203,9 @@ impl Process {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
             priority_messages: rare.is_some_and(|rare| {
-                !rare.priority_links.is_empty() || !rare.priority_monitors_out.is_empty()
+                !rare.priority_links.is_empty()
+                    || !rare.priority_port_links.is_empty()
+                    || !rare.priority_monitors_out.is_empty()
             }),
             links: rare
                 .map(|rare| {
@@ -8611,6 +8619,52 @@ impl Process {
         rare.links_unlinking.remove(&target);
     }
 
+    /// Reserve the cold caller option without publishing a Port relationship.
+    #[doc(hidden)]
+    pub fn try_reserve_selected_port_link_priority(
+        &mut self,
+        port: &DreamPort,
+        priority: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !priority || self.selected_port_link_priority(port) {
+            return Ok(());
+        }
+        let rare_was_absent = self.rare.is_none();
+        if rare_was_absent {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        let result = self
+            .rare
+            .as_deref_mut()
+            .expect("reserved cold state")
+            .priority_port_links
+            .try_reserve(1);
+        if result.is_err() && rare_was_absent {
+            self.rare = None;
+        }
+        result
+    }
+
+    /// Author one reserved caller option, or reset it for plain link/unlink.
+    #[doc(hidden)]
+    pub fn commit_selected_port_link_priority(&mut self, port: DreamPort, priority: bool) {
+        if priority {
+            self.rare_opt_mut()
+                .expect("reserved priority Port storage")
+                .priority_port_links
+                .insert(port);
+        } else if let Some(rare) = self.rare_opt_mut() {
+            rare.priority_port_links.remove(&port);
+        }
+    }
+
+    /// Observe the original caller's option without opening cold storage.
+    #[doc(hidden)]
+    pub fn selected_port_link_priority(&self, port: &DreamPort) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| rare.priority_port_links.contains(port))
+    }
+
     /// Reserve an ordinary link and its optional caller-owned priority overlay.
     /// Capacity changes alone do not establish or change a relationship.
     #[doc(hidden)]
@@ -10116,6 +10170,7 @@ struct ProcessRareOwnerFlight {
     node_monitors: Vec<erly_symbols::Atom>,
     links: PidRegistrySet,
     priority_links: PidRegistrySet,
+    priority_port_links: PortRegistrySet,
     monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
     selected_monitor_tags: RefRegistryMap<OwnedTerm>,
     priority_monitors_out: RefRegistrySet,
@@ -10230,6 +10285,7 @@ impl ProcessRareStateBox {
             node_monitors,
             links,
             priority_links,
+            priority_port_links,
             monitors_out,
             selected_monitor_tags,
             priority_monitors_out,
@@ -10296,6 +10352,7 @@ impl ProcessRareStateBox {
             node_monitors,
             links,
             priority_links,
+            priority_port_links,
             monitors_out,
             selected_monitor_tags,
             priority_monitors_out,
@@ -10393,6 +10450,7 @@ impl ProcessRareOwnerFlight {
             node_monitors,
             links,
             priority_links,
+            priority_port_links,
             monitors_out,
             selected_monitor_tags,
             priority_monitors_out,
@@ -10463,6 +10521,7 @@ impl ProcessRareOwnerFlight {
             node_monitors,
             links,
             priority_links,
+            priority_port_links,
             monitors_out,
             selected_monitor_tags,
             priority_monitors_out,

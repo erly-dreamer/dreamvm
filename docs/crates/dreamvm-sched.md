@@ -7015,4 +7015,12 @@ an admitted operation's late failure follows linked-signal semantics. Home
 close publishes its complete link cohort before serving later callbacks, and
 slot arrival/signal service precedes pending BIF settlement. Neither the reply
 nor a retry recreates a consumed terminal.
-This boundary concerns `link/1`, not the priority option of `link/2`.
+`link/2` uses the same options parser as PID linking. Its priority reception
+option is reserved and authored in the original caller before the Home purpose
+can park, after every fallible source and task-seat preparation. Process-independent
+trace callbacks cannot inspect the caller state; the caller trace prefix still
+precedes target graph publication. Repeated priority links preserve the option;
+plain link and unlink clear it. Successful Port exit folding consumes the option
+without changing the canonical Port link graph. A failed trace prefix terminates
+the original caller through the existing incident owner, so no abandoned option
+outlives that caller. Completion never republishes options after an early exit.
