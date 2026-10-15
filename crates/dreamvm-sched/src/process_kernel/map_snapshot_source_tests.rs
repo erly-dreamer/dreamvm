@@ -6,20 +6,28 @@ use std::time::{Duration, Instant};
 fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
     let (state, residents, _absence) = kernel.split_resident_gc_owner(pid).unwrap();
     let mut lease = residents.lease_pid(pid).unwrap().unwrap();
-    let observation = lease.with_active_beam(|scope| {
-        let (task, mut heap, _store, _resident) = scope.into_parts();
-        let dictionary = task.interp.process_dictionary_for_home();
-        if dictionary.is_empty() { return None; }
-        // proof/3 is a plain BEAM entry. It inserts these two entries in order;
-        // later updates preserve their existing seats. No word leaves the loan.
-        assert_eq!(dictionary.len(), 2);
-        let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
-        let kind = terms.map_update_source_kind(state.term_domain_lease(), dictionary[0].1).unwrap();
-        let dreamvm_term::DecodedExecutionWord::Small(stage) = dictionary[1].1.decode().unwrap() else {
-            panic!("the real fixture stage is a small integer")
-        };
-        Some((kind, stage))
-    }).unwrap();
+    let observation = lease
+        .with_active_beam(|scope| {
+            let (task, mut heap, _store, _resident) = scope.into_parts();
+            let dictionary = task.interp.process_dictionary_for_home();
+            if dictionary.is_empty() {
+                return None;
+            }
+            // proof/3 is a plain BEAM entry. It inserts these two entries in order;
+            // later updates preserve their existing seats. No word leaves the loan.
+            assert_eq!(dictionary.len(), 2);
+            let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
+            let kind = terms
+                .map_update_source_kind(state.term_domain_lease(), dictionary[0].1)
+                .unwrap();
+            let dreamvm_term::DecodedExecutionWord::Small(stage) =
+                dictionary[1].1.decode().unwrap()
+            else {
+                panic!("the real fixture stage is a small integer")
+            };
+            Some((kind, stage))
+        })
+        .unwrap();
     lease.restore_origin().unwrap();
     observation
 }
@@ -27,91 +35,177 @@ fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
 fn send(scheduler: &mut crate::Scheduler, pid: &DreamPid, name: &str) {
     let value = erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
     let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
-        &value, scheduler.vm_identity_domain(),
+        &value,
+        scheduler.vm_identity_domain(),
         dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
-    ).unwrap();
+    )
+    .unwrap();
     let envelope = dreamvm_resources::OwnedMessageEnvelope::from_etf_recipe(
-        recipe, dreamvm_resources::StagedToken::Reset, false,
+        recipe,
+        dreamvm_resources::StagedToken::Reset,
+        false,
         dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
     );
-    assert!(scheduler.kernel.publish_selected_message_envelope(pid, envelope, true).unwrap().is_some());
+    assert!(
+        scheduler
+            .kernel
+            .publish_selected_message_envelope(pid, envelope, true)
+            .unwrap()
+            .is_some()
+    );
 }
 
-fn wait_stage(scheduler: &mut crate::Scheduler, pid: &DreamPid, stage: i64, kind: Kind, deadline: Instant) {
+fn wait_stage(
+    scheduler: &mut crate::Scheduler,
+    pid: &DreamPid,
+    stage: i64,
+    kind: Kind,
+    deadline: Instant,
+) {
     loop {
-        assert!(Instant::now() < deadline, "exact BEAM map proof stage {stage}");
+        assert!(
+            Instant::now() < deadline,
+            "exact BEAM map proof stage {stage}"
+        );
         let result = scheduler.run_one();
-        assert!(!matches!(result, crate::RunResult::Exception(..) | crate::RunResult::Exited(..)
-            | crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_)));
-        let waiting = scheduler.kernel.with_resident(pid, |process| {
-            process.status == dreamvm_process::ProcessStatus::Waiting
-        }).unwrap_or(false);
+        assert!(!matches!(
+            result,
+            crate::RunResult::Exception(..)
+                | crate::RunResult::Exited(..)
+                | crate::RunResult::NodeTerminated(_)
+                | crate::RunResult::HaltRequested(_)
+        ));
+        let waiting = scheduler
+            .kernel
+            .with_resident(pid, |process| {
+                process.status == dreamvm_process::ProcessStatus::Waiting
+            })
+            .unwrap_or(false);
         if waiting && let Some((actual_kind, actual_stage)) = classify(&mut scheduler.kernel, pid) {
             assert_eq!(actual_kind, kind, "original live map source kind");
-            if actual_stage == stage { return; }
+            if actual_stage == stage {
+                return;
+            }
         }
     }
 }
 
 fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
-    std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let _entered = runtime.enter();
-        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
-        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
-        let mut bifs = dreamvm_bif_erlang::BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let mut scheduler = crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
-        let mut fixture = None;
-        for name in ["otp/erlang", "otp/lists", "otp/maps", "map_snapshot_perf"] {
-            let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
-            let module = dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
-            let module = scheduler.activate_portable_module(Arc::new(module)).unwrap();
-            if name == "map_snapshot_perf" { fixture = Some(module); }
-        }
-        let args = [erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(builder.as_bytes()).unwrap()),
-            erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(keys.as_bytes()).unwrap()),
-            erly_etf::Term::Integer(size as i32)];
-        let fixture = fixture.unwrap();
-        let entry = scheduler.prepare_selected_direct_entry(scheduler.atom_table().intern("proof").unwrap(), &args).unwrap();
-        let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
-        wait_stage(&mut scheduler, &pid, 0, kind, deadline);
-        let collections = scheduler.vm_registries().gc_accounting.totals().0;
-        send(&mut scheduler, &pid, "collect");
-        wait_stage(&mut scheduler, &pid, 1, kind, deadline);
-        // totals().0 counts all completed collections. The fixture's explicit
-        // major request and returned stage establish the collection kind.
-        assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections);
-        // Reacquire the rewritten dictionary word after collection. Neither
-        // the old word nor an exported/reimported equivalent is a witness.
-        assert_eq!(classify(&mut scheduler.kernel, &pid), Some((kind, 1)));
-        send(&mut scheduler, &pid, "traverse");
-        wait_stage(&mut scheduler, &pid, 2, kind, deadline);
-        send(&mut scheduler, &pid, "stop");
-        loop {
-            assert!(Instant::now() < deadline, "proof process physical retirement");
-            match scheduler.run_one() {
-                crate::RunResult::Exited(done, SchedulerExitReason::Normal, value) if done == pid => {
-                    assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), erly_etf::Term::Atom(erly_symbols::Atom::known("ok")));
-                    break;
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler =
+                crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
+            let mut fixture = None;
+            for name in ["otp/erlang", "otp/lists", "otp/maps", "map_snapshot_perf"] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let module =
+                    dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
+                        .unwrap();
+                let module = scheduler
+                    .activate_portable_module(Arc::new(module))
+                    .unwrap();
+                if name == "map_snapshot_perf" {
+                    fixture = Some(module);
                 }
-                crate::RunResult::Exception(..) | crate::RunResult::Exited(..)
-                | crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("map proof terminal"),
-                _ => {}
             }
-        }
-        assert!(!scheduler.kernel.state().live_set_handle().contains(&pid));
-        assert!(scheduler.kernel.resident_pid(&pid).is_none());
-    }).unwrap().join().unwrap();
+            let args = [
+                erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(builder.as_bytes()).unwrap()),
+                erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(keys.as_bytes()).unwrap()),
+                erly_etf::Term::Integer(size as i32),
+            ];
+            let fixture = fixture.unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("proof").unwrap(),
+                    &args,
+                )
+                .unwrap();
+            let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
+            wait_stage(&mut scheduler, &pid, 0, kind, deadline);
+            let collections = scheduler.vm_registries().gc_accounting.totals().0;
+            send(&mut scheduler, &pid, "collect");
+            wait_stage(&mut scheduler, &pid, 1, kind, deadline);
+            // totals().0 counts all completed collections. The fixture's explicit
+            // major request and returned stage establish the collection kind.
+            assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections);
+            // Reacquire the rewritten dictionary word after collection. Neither
+            // the old word nor an exported/reimported equivalent is a witness.
+            assert_eq!(classify(&mut scheduler.kernel, &pid), Some((kind, 1)));
+            send(&mut scheduler, &pid, "traverse");
+            wait_stage(&mut scheduler, &pid, 2, kind, deadline);
+            send(&mut scheduler, &pid, "stop");
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "proof process physical retirement"
+                );
+                match scheduler.run_one() {
+                    crate::RunResult::Exited(done, SchedulerExitReason::Normal, value)
+                        if done == pid =>
+                    {
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).unwrap(),
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("ok"))
+                        );
+                        break;
+                    }
+                    crate::RunResult::Exception(..)
+                    | crate::RunResult::Exited(..)
+                    | crate::RunResult::NodeTerminated(_)
+                    | crate::RunResult::HaltRequested(_) => panic!("map proof terminal"),
+                    _ => {}
+                }
+            }
+            assert!(!scheduler.kernel.state().live_set_handle().contains(&pid));
+            assert!(scheduler.kernel.resident_pid(&pid).is_none());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
-#[test] fn exact_builder_bulk_empty_stays_flat() { proof("bulk", "scalar", 0, Kind::Flat); }
-#[test] fn exact_builder_bulk32_stays_flat() { proof("bulk", "scalar", 32, Kind::Flat); }
-#[test] fn exact_builder_bulk1024_stays_flat() { proof("bulk", "scalar", 1024, Kind::Flat); }
-#[test] fn exact_builder_bulk_compound1024_stays_flat() { proof("bulk", "compound", 1024, Kind::Flat); }
-#[test] fn exact_builder_mutated33_stays_hamt() { proof("mutated", "scalar", 33, Kind::Hamt); }
-#[test] fn exact_builder_mutated1024_stays_hamt() { proof("mutated", "scalar", 1024, Kind::Hamt); }
-#[test] fn exact_builder_mutated10000_stays_hamt() { proof("mutated", "scalar", 10000, Kind::Hamt); }
-#[test] fn exact_builder_mutated_compound1024_stays_hamt() { proof("mutated", "compound", 1024, Kind::Hamt); }
+#[test]
+fn exact_builder_bulk_empty_stays_flat() {
+    proof("bulk", "scalar", 0, Kind::Flat);
+}
+#[test]
+fn exact_builder_bulk32_stays_flat() {
+    proof("bulk", "scalar", 32, Kind::Flat);
+}
+#[test]
+fn exact_builder_bulk1024_stays_flat() {
+    proof("bulk", "scalar", 1024, Kind::Flat);
+}
+#[test]
+fn exact_builder_bulk_compound1024_stays_flat() {
+    proof("bulk", "compound", 1024, Kind::Flat);
+}
+#[test]
+fn exact_builder_mutated33_stays_hamt() {
+    proof("mutated", "scalar", 33, Kind::Hamt);
+}
+#[test]
+fn exact_builder_mutated1024_stays_hamt() {
+    proof("mutated", "scalar", 1024, Kind::Hamt);
+}
+#[test]
+fn exact_builder_mutated10000_stays_hamt() {
+    proof("mutated", "scalar", 10000, Kind::Hamt);
+}
+#[test]
+fn exact_builder_mutated_compound1024_stays_hamt() {
+    proof("mutated", "compound", 1024, Kind::Hamt);
+}
