@@ -977,7 +977,186 @@ fn vm_close_retires_active_init_child_without_publishing_ready() {
     initializing_child_terminal(true);
 }
 
+static SUPERVISED_RESOURCE_LIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SUPERVISED_NESTED_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SUPERVISED_NESTED_RETURNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct SupervisedResource {
+    down: std::sync::mpsc::Sender<Pid>,
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl dreamvm_resources::NifResource for SupervisedResource {
+    const RESOURCE_NAME: &'static str = "supervised_nested_policy";
+    fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+        &SUPERVISED_RESOURCE_LIVE
+    }
+}
+impl dreamvm_resources::OnOwnerDown for SupervisedResource {
+    fn on_owner_down(&self, pid: &Pid) {
+        self.down.send(pid.clone()).unwrap();
+    }
+}
+impl Drop for SupervisedResource {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+struct SupervisedCapture(std::thread::ThreadId);
+impl Drop for SupervisedCapture {
+    fn drop(&mut self) {
+        assert_eq!(self.0, std::thread::current().id());
+        SUPERVISED_NESTED_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn supervised_nested_bridge<'call>(
+    _: &Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = SupervisedCapture(std::thread::current().id());
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_mixed_target"),
+            atom("nested_inner"),
+            vec![],
+            move |result| {
+                drop(capture);
+                SUPERVISED_NESTED_RETURNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                dreamvm_error::resume::return_owned(result.unwrap())
+            },
+        )
+        .unwrap()
+}
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "nested_error_bridge",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn supervised_nested_error_bridge<'call>(
+    _: &Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let capture = SupervisedCapture(std::thread::current().id());
+    process
+        .apply(
+            call,
+            args,
+            atom("convergence_mixed_target"),
+            atom("nested_error_inner"),
+            vec![],
+            move |result| {
+                drop(capture);
+                let Err(dreamvm_host_runtime::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                }) = result
+                else {
+                    panic!("actual nested child raises its BEAM error")
+                };
+                assert_eq!(class, atom("error"));
+                let layout = dreamvm_error::OwnedExceptionTermLayout::new(
+                    false, false, false, false, false, true,
+                )
+                .unwrap();
+                let exception = dreamvm_error::OwnedException::from_term_cohort(
+                    dreamvm_error::Class::Error,
+                    dreamvm_error::ExceptionFlags::new(),
+                    dreamvm_error::StackTrace::empty(),
+                    true,
+                    layout,
+                    dreamvm_term::OwnedTermCohort::new(vec![reason, stacktrace]).unwrap(),
+                )
+                .unwrap();
+                dreamvm_error::resume::raise_owned(exception)
+            },
+        )
+        .unwrap()
+}
+struct SupervisedPolicy {
+    _resource: dreamvm_resources::Resource<SupervisedResource>,
+    terminated: std::sync::mpsc::Sender<(Pid, Term)>,
+    continuation_drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl HandleCall<ApplySelf> for SupervisedPolicy {
+    fn handle_call(
+        &mut self,
+        _: ApplySelf,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        let pid = context.self_pid().clone();
+        assert_eq!(context.resource_owner().pid(), pid);
+        TypedCallReply::apply(
+            atom("convergence_mixed_target"),
+            atom("nested_outer"),
+            vec![],
+            move |_, result, context| {
+                assert_eq!(context.self_pid(), &pid);
+                let Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(result.unwrap()).unwrap()
+                else {
+                    panic!("nested result")
+                };
+                assert_eq!(fields[0], Term::Pid(pid.to_erly()));
+                assert_eq!(
+                    fields[1],
+                    Term::Tuple(vec![
+                        Term::Pid(pid.to_erly()),
+                        Term::Atom(atom("undefined"))
+                    ])
+                );
+                assert_eq!(fields[2], Term::Atom(atom("after_inner")));
+                TypedCallReply::Reply(pid)
+            },
+        )
+    }
+}
+impl HandleCall<Calls> for SupervisedPolicy {
+    fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
+        let capture = DropWitness(self.continuation_drops.clone());
+        TypedCallReply::apply(
+            atom("convergence_mixed_target"),
+            atom("nested_error_outer"),
+            vec![],
+            move |_, _, _| {
+                drop(capture);
+                panic!("uncaught supervised child cannot resume the service continuation")
+            },
+        )
+    }
+}
+impl TypedGenServer for SupervisedPolicy {
+    type Calls = dreamvm_host_runtime::calls![ApplySelf, Calls];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+    fn terminate(self, reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        self.terminated
+            .send((
+                context.self_pid().clone(),
+                dreamvm_etf::owned_to_etf(reason).unwrap(),
+            ))
+            .unwrap();
+    }
+}
+
 struct SupervisedStartupMetadata {
+    resource: dreamvm_resources::Resource<SupervisedResource>,
     pid: Pid,
     group_leader: Pid,
     ancestors: Term,
@@ -987,15 +1166,37 @@ struct SupervisedStartupMetadata {
 
 #[test]
 fn supervised_service_inherits_startup_metadata_before_nested_execution() {
-    let runtime = runtime_with_modules(&["convergence_apply_identity"], &["erlang"]);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    SUPERVISED_NESTED_DROPS.store(0, Ordering::SeqCst);
+    SUPERVISED_NESTED_RETURNS.store(0, Ordering::SeqCst);
+    let runtime = runtime_with_modules(
+        &["convergence_apply_identity", "convergence_mixed_target"],
+        &["erlang", "lists"],
+    );
     let node = runtime.node().clone();
+    let (down, owner_down) = std::sync::mpsc::channel();
+    let (terminated, termination) = std::sync::mpsc::channel();
+    let resource_drops = Arc::new(AtomicUsize::new(0));
+    let drops = resource_drops.clone();
+    let continuation_drops = Arc::new(AtomicUsize::new(0));
+    let continuations = continuation_drops.clone();
     let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let gate = Arc::new(std::sync::Mutex::new(Some(released)));
     let service = ServiceSpec::typed_async(move |context| {
         let observed = observed.clone();
         let released = gate.lock().unwrap().take();
+        let down = down.clone();
+        let drops = drops.clone();
+        let terminated = terminated.clone();
+        let continuation_drops = continuations.clone();
         Box::pin(async move {
+            assert_eq!(context.resource_owner().pid(), *context.self_pid());
+            let resource = dreamvm_resources::Resource::new_owned(
+                SupervisedResource { down, drops },
+                context.resource_owner(),
+            )
+            .unwrap();
             let pid = context.self_pid().clone();
             let group_leader = decode_owned(
                 context
@@ -1050,6 +1251,7 @@ fn supervised_service_inherits_startup_metadata_before_nested_execution() {
             .unwrap();
             observed
                 .send(SupervisedStartupMetadata {
+                    resource: resource.clone(),
                     pid,
                     group_leader,
                     ancestors,
@@ -1060,7 +1262,11 @@ fn supervised_service_inherits_startup_metadata_before_nested_execution() {
             if let Some(released) = released {
                 released.await.unwrap();
             }
-            TypedService { calls: 0 }
+            SupervisedPolicy {
+                _resource: resource,
+                terminated,
+                continuation_drops,
+            }
         })
     })
     .registered(atom("supervised_policy"));
@@ -1122,4 +1328,49 @@ fn supervised_service_inherits_startup_metadata_before_nested_execution() {
             .unwrap(),
         metadata.pid
     );
+    assert_eq!(SUPERVISED_NESTED_RETURNS.load(Ordering::SeqCst), 1);
+    assert_eq!(SUPERVISED_NESTED_DROPS.load(Ordering::SeqCst), 1);
+    assert!(
+        node.call_blocking(atom("supervised_policy"), Calls, TIMEOUT)
+            .is_err()
+    );
+    let (terminated_pid, reason) = termination.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(terminated_pid, metadata.pid);
+    assert!(
+        matches!(reason, Term::Tuple(ref fields) if fields.first() == Some(&Term::Atom(atom("nested_error")))),
+        "actual original termination: {reason:?}"
+    );
+    assert_eq!(owner_down.recv_timeout(TIMEOUT).unwrap(), metadata.pid);
+    assert_eq!(
+        resource_drops.load(Ordering::SeqCst),
+        0,
+        "external resource reference remains valid after owner-down"
+    );
+    drop(metadata.resource);
+    let replacement = executor.block_on(async {
+        tokio::time::timeout(TIMEOUT, observations.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_ne!(replacement.pid, metadata.pid);
+    assert_eq!(replacement.group_leader, metadata.group_leader);
+    assert_eq!(replacement.ancestors, metadata.ancestors);
+    assert_eq!(replacement.initial_call, metadata.initial_call);
+    assert_eq!(
+        node.call_blocking(atom("supervised_policy"), ApplySelf, TIMEOUT)
+            .unwrap(),
+        replacement.pid
+    );
+    assert_eq!(SUPERVISED_NESTED_RETURNS.load(Ordering::SeqCst), 2);
+    assert_eq!(SUPERVISED_NESTED_DROPS.load(Ordering::SeqCst), 3);
+    assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert!(owner_down.try_recv().is_err());
+    assert!(termination.try_recv().is_err());
+    drop(runtime);
+    assert_eq!(owner_down.recv_timeout(TIMEOUT).unwrap(), replacement.pid);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    drop(replacement.resource);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 2);
 }

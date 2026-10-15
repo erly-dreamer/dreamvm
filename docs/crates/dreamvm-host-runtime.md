@@ -1,5 +1,14 @@
 # dreamvm-host-runtime
 
+Typed service routers retain the original admitted resource capability.
+Asynchronous initialization owns that same router until it transfers into
+service state; initializer and callback contexts borrow its capability.
+Legacy direct typed startup binds its captured capability through the existing
+drive owner before any callback. No second resource registry or owner seat is
+introduced. Nested linked Rust/BEAM execution retains this service identity
+through normal completion and propagated error; ordinary supervisor restart
+creates the replacement and runs its initializer before readiness.
+
 Async and admitted thread homes share one receive intent/completion endpoint.
 Unread mail stays under the resident inbox authority. Thread receive registers
 the original thread waker and parks; deadlines prompt the owner without

@@ -140,6 +140,27 @@ diagnostics; it does not name a callable BEAM export. Initialization completes
 when the factory returns its service state. Starting the tree waits for that
 acknowledgement, including any BEAM calls awaited by an asynchronous factory.
 
+## Keep resources with the service
+
+`ServiceInitContext::resource_owner()` and `ServiceContext::resource_owner()`
+borrow the original service's revocable capability. Use it when creating a
+resource during initialization or a callback:
+
+```rust
+let resource = Resource::new_owned(policy_file, ctx.resource_owner())?;
+```
+
+The resource receives `OnOwnerDown` for that service's PID when it exits.
+Existing Rust references can keep the resource value alive after notification;
+its destructor runs when the last reference is dropped. A restarted service
+has a new PID and capability, even when callers continue using the same name.
+
+An applied BEAM function and its linked Rust callbacks execute under the
+original service's PID and dictionary. A caught error can become a reply;
+an error propagated out of the service's apply terminates that service with
+its ordinary reason. The supervisor then applies its configured restart rule.
+The replacement initializes afresh before the registered service is ready.
+
 ## Manage children at runtime
 
 Children can be stopped and removed by their identifier:

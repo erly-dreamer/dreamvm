@@ -68,35 +68,35 @@ use crate::hibernate::Hibernate;
 /// as [`crate::AsyncCtx::apply`]. Dropping an active apply, including on an init
 /// timeout, cancels the original process. Receiving uses its ordinary mailbox.
 pub struct ServiceInitContext {
-    pid: DreamPid,
+    router: TypedReplyRouter,
     mailbox: Arc<crate::process_tier::NativeMailbox>,
-    effects: RuntimeHostEffects,
 }
 
 impl std::fmt::Debug for ServiceInitContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceInitContext")
-            .field("self_pid", &self.pid)
+            .field("self_pid", &self.router.pid())
             .finish_non_exhaustive()
     }
 }
 
 impl ServiceInitContext {
-    fn new(
-        resident: &dreamvm_sched::ResidentRuntime,
-        mailbox: Arc<crate::process_tier::NativeMailbox>,
-    ) -> Self {
-        let effects = resident.resident_effects();
-        Self {
-            pid: effects.pid().clone(),
-            mailbox,
-            effects: RuntimeHostEffects::resident(effects),
-        }
+    fn new(router: TypedReplyRouter, mailbox: Arc<crate::process_tier::NativeMailbox>) -> Self {
+        Self { router, mailbox }
     }
 
     /// This initializing service's BEAM pid.
     pub fn self_pid(&self) -> &DreamPid {
-        &self.pid
+        self.router.pid()
+    }
+
+    /// Borrow this service's revocable resource ownership capability.
+    ///
+    /// Resources created with `Resource::new_owned(value, ctx.resource_owner())`
+    /// receive owner-down notification when this original process exits,
+    /// including initialization failure, cancellation and supervisor restart.
+    pub fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
+        self.router.resource_owner()
     }
 
     /// Queue a typed message to this service's ordinary mailbox.
@@ -110,10 +110,11 @@ impl ServiceInitContext {
         message: impl Encode + Send + 'static,
     ) -> Result<(), ProcessEffectError> {
         self.mailbox.ensure_live()?;
-        self.effects
+        self.router
+            .host_op_tx
             .send_selected_host_source(
-                self.pid.clone(),
-                SendDest::LocalPid(self.pid.clone()),
+                self.router.pid().clone(),
+                SendDest::LocalPid(self.router.pid().clone()),
                 SelectedHostSendSource::from_typed(message),
             )
             .map_err(|source| {
@@ -129,12 +130,12 @@ impl ServiceInitContext {
     pub async fn recv<T: Decode>(&mut self) -> Option<dreamvm_messaging::Delivery<T>> {
         let source = self
             .mailbox
-            .receive(&self.effects, None, false)
+            .receive(&self.router.host_op_tx, None, false)
             .await
             .ok()?;
         Some(crate::process_tier::decode_service_init_delivery(
             source,
-            self.effects.reply_scope(),
+            self.router.host_op_tx.reply_scope(),
         ))
     }
 
@@ -158,8 +159,8 @@ impl ServiceInitContext {
     ) -> dreamvm_messaging::ProcessApplyResult {
         self.mailbox
             .apply(
-                &self.effects,
-                &self.pid,
+                &self.router.host_op_tx,
+                &self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
@@ -182,8 +183,8 @@ impl ServiceInitContext {
     ) -> dreamvm_messaging::ProcessApplyResult {
         self.mailbox
             .apply(
-                &self.effects,
-                &self.pid,
+                &self.router.host_op_tx,
+                &self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
@@ -211,8 +212,8 @@ impl ServiceInitContext {
     ) -> dreamvm_messaging::ProcessApplyResult {
         self.mailbox
             .apply(
-                &self.effects,
-                &self.pid,
+                &self.router.host_op_tx,
+                &self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
@@ -234,8 +235,8 @@ impl ServiceInitContext {
     ) -> dreamvm_messaging::ProcessApplyResult {
         self.mailbox
             .apply(
-                &self.effects,
-                &self.pid,
+                &self.router.host_op_tx,
+                &self.router.pid(),
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
                 dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
@@ -266,8 +267,8 @@ impl ServiceInitContext {
     {
         self.mailbox
             .apply(
-                &self.effects,
-                &self.pid,
+                &self.router.host_op_tx,
+                &self.router.pid(),
                 crate::process_tier::process_call_target(),
                 crate::process_tier::process_call_arguments(destination, request, timeout),
                 true,
@@ -306,6 +307,7 @@ impl ServiceInitContext {
 /// ```
 pub struct ServiceContext<'a> {
     host_op_tx: &'a RuntimeHostEffects,
+    resource_owner: &'a dreamvm_resources::ResourceOwner,
     service_pid: &'a dreamvm_term::Pid,
     terminal_effects: Option<&'a dreamvm_node_substrate::ResidentHostEffects>,
     _callback_scope: PhantomData<Rc<()>>,
@@ -323,6 +325,7 @@ impl<'a> ServiceContext<'a> {
     fn new(router: &'a TypedReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
+            resource_owner: router.resource_owner(),
             terminal_effects: None,
             service_pid: router
                 .service_pid
@@ -341,6 +344,15 @@ impl<'a> ServiceContext<'a> {
     /// This service's BEAM pid.
     pub fn self_pid(&self) -> &dreamvm_term::Pid {
         self.service_pid
+    }
+
+    /// Borrow this service's revocable resource ownership capability.
+    ///
+    /// Resources created with `Resource::new_owned(value, ctx.resource_owner())`
+    /// receive owner-down notification when this original process exits,
+    /// including cancellation and supervisor restart.
+    pub fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
+        self.resource_owner
     }
 
     /// Queue an owned typed message without constructing a resident term
@@ -1139,6 +1151,7 @@ struct TypedReplyRouter {
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<dreamvm_term::Pid>,
+    resource_owner: Option<dreamvm_resources::ResourceOwner>,
     native_mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
     terminal_effects: Option<dreamvm_node_substrate::ResidentHostEffects>,
     /// Kept by the service state and its short-lived reply contexts. Deferred
@@ -1148,6 +1161,18 @@ struct TypedReplyRouter {
 }
 
 impl TypedReplyRouter {
+    fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
+        self.resource_owner
+            .as_ref()
+            .expect("admitted service retains its resource owner")
+    }
+
+    fn pid(&self) -> &DreamPid {
+        self.service_pid
+            .as_ref()
+            .expect("typed router is bound before use")
+    }
+
     fn from_scheduler(sched: &Scheduler, runtime: &Handle) -> Self {
         let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
@@ -1156,6 +1181,7 @@ impl TypedReplyRouter {
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            resource_owner: None,
             native_mailbox: None,
             terminal_effects: None,
             lifetime,
@@ -1169,7 +1195,12 @@ impl TypedReplyRouter {
             host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
-            service_pid: None,
+            service_pid: Some(resident.resident_effects().pid().clone()),
+            resource_owner: Some(
+                resident
+                    .take_resource_owner()
+                    .expect("accepted service owns its original resource capability"),
+            ),
             native_mailbox: None,
             terminal_effects: None,
             lifetime,
@@ -1704,6 +1735,11 @@ struct TypedDriver<T>(PhantomData<T>);
 impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     type State = TypedState<T>;
 
+    fn bind_resource_owner(state: &mut Self::State, owner: dreamvm_resources::ResourceOwner) {
+        debug_assert!(state.reply_router.resource_owner.is_none());
+        state.reply_router.resource_owner = Some(owner);
+    }
+
     fn bind_mailbox(state: &mut Self::State, mailbox: Arc<crate::process_tier::NativeMailbox>) {
         state.reply_router.native_mailbox = Some(mailbox);
     }
@@ -1894,11 +1930,11 @@ where
         init_timeout,
         move |resident, mailbox| {
             let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
-            let mut context = ServiceInitContext::new(resident, mailbox);
+            let mut context = ServiceInitContext::new(reply_router, mailbox);
             async move {
                 init(&mut context).await.map(|service| TypedState {
                     service,
-                    reply_router,
+                    reply_router: context.router,
                 })
             }
         },
@@ -1977,11 +2013,11 @@ where
         init_timeout,
         move |resident, mailbox| {
             let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
-            let mut context = ServiceInitContext::new(resident, mailbox);
+            let mut context = ServiceInitContext::new(reply_router, mailbox);
             async move {
                 init(&mut context).await.map(|service| TypedState {
                     service,
-                    reply_router,
+                    reply_router: context.router,
                 })
             }
         },

@@ -469,7 +469,12 @@ where
         }
     };
 
+    let Some(resource_owner) = sched.capture_resource_owner(&supervisor_pid) else {
+        sched.reap_failed_hosted_service_start(&supervisor_pid);
+        return Err(GenServerBootError::ProcessLimitReached);
+    };
     let wiring = GenServerWiring {
+        resource_owner: Some(resource_owner),
         #[cfg(feature = "beam")]
         accounting: Some(
             sched
@@ -584,6 +589,7 @@ struct GenServerWiring {
     effects: ResidentHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    resource_owner: Option<dreamvm_resources::ResourceOwner>,
 }
 
 impl GenServerWiring {
@@ -593,6 +599,7 @@ impl GenServerWiring {
             effects: runtime.resident_effects(),
             pid_gen: runtime.pid_generator(),
             atom_table: runtime.atom_table(),
+            resource_owner: None,
         }
     }
 
@@ -622,6 +629,8 @@ pub(crate) trait HostedDriver: Send + 'static {
     type State: Send + 'static;
 
     fn bind_pid(_state: &mut Self::State, _pid: &DreamPid) {}
+
+    fn bind_resource_owner(_state: &mut Self::State, _owner: dreamvm_resources::ResourceOwner) {}
 
     fn bind_mailbox(state: &mut Self::State, mailbox: Arc<NativeMailbox>);
 
@@ -1700,7 +1709,7 @@ pub(crate) enum ContinueControl<S> {
 async fn drive<D: HostedDriver>(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     inbound: GenServerInbound,
-    wiring: GenServerWiring,
+    mut wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
     init_timeout: Timeout,
@@ -1708,6 +1717,9 @@ async fn drive<D: HostedDriver>(
 ) {
     D::bind_cancellation(&mut state, cancel_rx.clone());
     D::bind_mailbox(&mut state, Arc::clone(&inbound.mailbox));
+    if let Some(owner) = wiring.resource_owner.take() {
+        D::bind_resource_owner(&mut state, owner);
+    }
     until_untrappable_kill(
         cancel_rx,
         drive_inner::<D>(inbound, wiring, pid, state, init_timeout, init_continue),
@@ -1719,7 +1731,7 @@ async fn drive<D: HostedDriver>(
 async fn drive_hibernating<D: HostedHibernateDriver>(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     inbound: GenServerInbound,
-    wiring: GenServerWiring,
+    mut wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
     init_timeout: Timeout,
@@ -1728,6 +1740,9 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
 ) {
     D::bind_cancellation(&mut state, cancel_rx.clone());
     D::bind_mailbox(&mut state, Arc::clone(&inbound.mailbox));
+    if let Some(owner) = wiring.resource_owner.take() {
+        D::bind_resource_owner(&mut state, owner);
+    }
     until_untrappable_kill(
         cancel_rx,
         drive_hibernating_inner::<D>(
