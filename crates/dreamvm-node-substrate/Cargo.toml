@@ -10,8 +10,17 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 default = []
 # Private measured alternative for pressured synchronous external ingress.
 blocking-ingress-parking = []
+# Owning ordinary-library ingress component; no facade forwarding.
+blocking-ingress-bench = []
 # Classic Port transport is consumed only by the BEAM scheduler.
 beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet"]
+
+[[bin]]
+name = "blocking_ingress_consumer"
+path = "benches/blocking_ingress.rs"
+required-features = ["blocking-ingress-bench"]
+test = false
+bench = false
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }

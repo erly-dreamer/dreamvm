@@ -1,0 +1,146 @@
+{
+  "crate": "dreamvm-node-substrate",
+  "target": "blocking_ingress_consumer",
+  "baseline_features": [
+    "blocking-ingress-bench"
+  ],
+  "candidate_features": [
+    "blocking-ingress-bench",
+    "blocking-ingress-parking"
+  ],
+  "scope": "owning bounded-ingress component; no VM execution or SDK/application-throughput claim",
+  "rows": [
+    {
+      "name": "blocking-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "blocking",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2",
+      "expected_digest": "blocking:1:4096:0"
+    },
+    {
+      "name": "blocking-4",
+      "env": {
+        "DREAM_INGRESS_WORK": "blocking",
+        "DREAM_INGRESS_OWNERS": "4",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2,3,4,5",
+      "expected_digest": "blocking:4:4096:0"
+    },
+    {
+      "name": "populated-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "populated",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2",
+      "expected_digest": "populated:1:4096:0"
+    },
+    {
+      "name": "populated-4",
+      "env": {
+        "DREAM_INGRESS_WORK": "populated",
+        "DREAM_INGRESS_OWNERS": "4",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2,3,4,5",
+      "expected_digest": "populated:4:4096:0"
+    },
+    {
+      "name": "async-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "async",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2",
+      "expected_digest": "async:1:4096:0"
+    },
+    {
+      "name": "try-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "try",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "4096",
+        "DREAM_INGRESS_HOLD_MS": "0"
+      },
+      "cpu": "2",
+      "expected_digest": "try:1:4096:0"
+    },
+    {
+      "name": "release-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "release",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "1",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2",
+      "expected_digest": "release:1:1:200"
+    },
+    {
+      "name": "release-4",
+      "env": {
+        "DREAM_INGRESS_WORK": "release",
+        "DREAM_INGRESS_OWNERS": "4",
+        "DREAM_INGRESS_TOTAL": "4",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2,3,4,5",
+      "expected_digest": "release:4:4:200"
+    },
+    {
+      "name": "physical-close-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "physical-close",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "1",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2",
+      "expected_digest": "physical-close:1:1:200"
+    },
+    {
+      "name": "physical-close-4",
+      "env": {
+        "DREAM_INGRESS_WORK": "physical-close",
+        "DREAM_INGRESS_OWNERS": "4",
+        "DREAM_INGRESS_TOTAL": "4",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2,3,4,5",
+      "expected_digest": "physical-close:4:4:200"
+    },
+    {
+      "name": "gate-close-1",
+      "env": {
+        "DREAM_INGRESS_WORK": "gate-close",
+        "DREAM_INGRESS_OWNERS": "1",
+        "DREAM_INGRESS_TOTAL": "1",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2",
+      "expected_digest": "gate-close:1:1:200"
+    },
+    {
+      "name": "gate-close-4",
+      "env": {
+        "DREAM_INGRESS_WORK": "gate-close",
+        "DREAM_INGRESS_OWNERS": "4",
+        "DREAM_INGRESS_TOTAL": "4",
+        "DREAM_INGRESS_HOLD_MS": "200"
+      },
+      "cpu": "2,3,4,5",
+      "expected_digest": "gate-close:4:4:200"
+    }
+  ]
+}

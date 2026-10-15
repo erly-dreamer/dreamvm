@@ -4296,3 +4296,6 @@ mod tests {
 #[cfg(all(test, feature = "blocking-ingress-parking"))]
 #[path = "blocking_ingress_parking_tests.rs"]
 mod blocking_ingress_parking_tests;
+
+#[cfg(all(feature = "blocking-ingress-bench", not(test)))]
+pub(crate) mod blocking_ingress_perf;

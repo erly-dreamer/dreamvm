@@ -1587,3 +1587,10 @@ pub use query::SchedulerBindingControlResult;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub mod selected_port_trace_mutation;
+
+/// Run the private owning bounded-ingress component workload.
+#[cfg(all(feature = "blocking-ingress-bench", not(test)))]
+#[doc(hidden)]
+pub fn blocking_ingress_benchmark() {
+    host_op::blocking_ingress_perf::run_from_env();
+}
