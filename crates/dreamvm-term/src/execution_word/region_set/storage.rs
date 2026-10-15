@@ -3500,14 +3500,12 @@ impl ResidentBinaryMatchSource<'_> {
         // original arbitrary-width and endian conversion below.
         let small_bits = u64::from((super::super::SMALL_MAX as u64).ilog2() + 1);
         if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
-            let absolute = self
-                .backing_bit_start()
-                .checked_add(self.bit_position)
-                .expect("validated resident binary offsets remain representable");
+            let absolute = self.backing_bit_start().checked_add(self.bit_position)?;
             let magnitude = if absolute.is_multiple_of(8) && bit_len.is_multiple_of(8) {
-                let start = usize::try_from(absolute / 8).expect("binary limit fits usize");
-                let len = usize::try_from(bit_len / 8).expect("small field fits usize");
-                self.bytes()[start..start + len]
+                let start = usize::try_from(absolute / 8).ok()?;
+                let len = usize::try_from(bit_len / 8).ok()?;
+                self.bytes()
+                    .get(start..start.checked_add(len)?)?
                     .iter()
                     .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte))
             } else {
