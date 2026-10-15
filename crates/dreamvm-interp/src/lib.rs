@@ -89718,6 +89718,53 @@ mod tests {
         }
     }
 
+    /// Unit-level process-slot qualification. An invalid destination stops the
+    /// valid routes before a provider can run; an invalid cached slot must be
+    /// refused even earlier. Real scheduled self/node behavior is separate.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
+        let bifs = BifTable::new();
+        let providers = ProcessBifTable::new();
+        assert!(bifs.lookup("erlang", "self", 0).is_none());
+        let self_slot = providers.lookup("erlang", "self", 0).unwrap();
+        assert!(providers.selected_index(self_slot).is_some());
+        assert!(providers.selected_index(1_000_000).is_none());
+        let atoms = Arc::new(make_atom_table());
+        let module = activated_portable_test_module(
+            [erly_symbols::Atom::known("bif0_process_hint_test"),
+                erly_symbols::Atom::known("erlang"), erly_symbols::Atom::known("self")],
+            0, &[], |_| vec![Instruction::Return], dreamvm_ir::LabelOffsets::new(),
+        );
+        let erlang = module.module().atom_image.locus_of(&erly_symbols::Atom::known("erlang")).unwrap();
+        let self_name = module.module().atom_image.locus_of(&erly_symbols::Atom::known("self")).unwrap();
+        for mode in 0..3 {
+            if mode == 2 && !cfg!(feature = "bif0-dispatch-hints") { continue; }
+            let mut process = make_process();
+            let original = (process.ip, process.fcalls, process.x_regs.clone());
+            let mut table = ProcessTable::new(Arc::clone(&atoms));
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let mut target = dreamvm_ir::ExtFunc::new(erlang, self_name, 0);
+            if mode == 1 { target.set_process_bif(u32::try_from(self_slot).unwrap()); }
+            if mode == 2 { target.set_process_bif(1_000_000); }
+            let failure = {
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+                dispatcher.op_bif0(&target, &Register::Y(0), &test_dispatch_borrow(&module))
+                    .expect_err("Y0 is unavailable and no provider may execute")
+            };
+            if mode == 2 {
+                assert!(matches!(failure, InterpError::StatelessBifDispatchFailed(ResidentStatelessBifFailure::Dispatch)));
+            } else {
+                assert!(matches!(failure, InterpError::ProcessBifPrepublicationFailed {
+                    failure: ResidentStatelessBifFailure::DestinationReservation,
+                }));
+            }
+            assert_eq!((process.ip, process.fcalls, process.x_regs.clone()), original);
+            assert!(process.resident_stateless_bif.is_none());
+            assert!(process.y_stack.is_empty());
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     fn arm_test_pdict_return(process: &mut Process, result: ProcessWord) {
         let holder = process
