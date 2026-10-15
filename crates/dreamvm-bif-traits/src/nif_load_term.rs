@@ -1023,7 +1023,7 @@ impl NifCallTermDocument {
     ) -> Option<impl ExactSizeIterator<Item = Option<(Arc<Self>, Arc<Self>)>> + '_> {
         #[cfg(not(feature = "bounded-sibling-cursors"))]
         {
-            Some(NifCallMapPairs { source: self, next: 0, count: self.map_pair_count()? })
+            Some((0..self.map_pair_count()?).map(|index| self.map_pair(index)))
         }
         #[cfg(feature = "bounded-sibling-cursors")]
         {
@@ -1059,13 +1059,6 @@ impl NifCallTermDocument {
     }
 }
 
-#[cfg(not(feature = "bounded-sibling-cursors"))]
-struct NifCallMapPairs<'a> {
-    source: &'a NifCallTermDocument,
-    next: usize,
-    count: usize,
-}
-
 #[cfg(feature = "bounded-sibling-cursors")]
 enum NifCallMapPairs<'a> {
     Constructed(std::slice::Iter<'a, (Arc<NifCallTermDocument>, Arc<NifCallTermDocument>)>),
@@ -1076,13 +1069,11 @@ enum NifCallMapPairs<'a> {
     },
 }
 
+#[cfg(feature = "bounded-sibling-cursors")]
 impl Iterator for NifCallMapPairs<'_> {
     type Item = Option<(Arc<NifCallTermDocument>, Arc<NifCallTermDocument>)>;
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        #[cfg(not(feature = "bounded-sibling-cursors"))]
-        let remaining = self.count - self.next;
-        #[cfg(feature = "bounded-sibling-cursors")]
         let remaining = match self {
             Self::Constructed(pairs) => pairs.len(),
             Self::Bounded { remaining, .. } => *remaining,
@@ -1090,15 +1081,6 @@ impl Iterator for NifCallMapPairs<'_> {
         (remaining, Some(remaining))
     }
 
-    #[cfg(not(feature = "bounded-sibling-cursors"))]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.next == self.count { return None; }
-        let index = self.next;
-        self.next += 1;
-        Some(self.source.map_pair(index))
-    }
-
-    #[cfg(feature = "bounded-sibling-cursors")]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Constructed(pairs) => pairs.next().cloned().map(Some),
@@ -1117,6 +1099,7 @@ impl Iterator for NifCallMapPairs<'_> {
     }
 }
 
+#[cfg(feature = "bounded-sibling-cursors")]
 impl ExactSizeIterator for NifCallMapPairs<'_> {}
 
 #[derive(Clone, Copy)]
