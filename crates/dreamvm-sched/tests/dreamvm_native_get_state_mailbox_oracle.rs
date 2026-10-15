@@ -634,6 +634,100 @@ fn unrelated_messages_keep_mailbox_order_around_the_await() {
 }
 
 #[test]
+fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_token() {
+    on_beam_scheduler_stack(|| {
+        for count in [0, 1, 256] {
+            let mut scenario = Scenario::new();
+            let (target, target_observer) = scenario.live_target();
+            let result_observer = scenario.resident();
+            let caller = scenario.start_awaiting(
+                "waiting_caller_many",
+                &[
+                    EtfTerm::Pid(target.to_erly()),
+                    atom("infinity"),
+                    EtfTerm::Pid(result_observer.to_erly()),
+                    EtfTerm::SmallInteger(count),
+                ],
+                &target,
+                &target_observer,
+            );
+            let reference = scenario
+                .scheduler
+                .vm_identity_domain()
+                .mint_ref(dreamvm_term::ref_counter_words(
+                    dreamvm_term::next_ref_counter(),
+                ))
+                .unwrap();
+            let reference = EtfTerm::Reference(reference.to_erly());
+            for index in 0..count {
+                scenario.send(
+                    &caller,
+                    &tuple([
+                        reference.clone(),
+                        tuple([
+                            atom("unrelated"),
+                            atom("owner"),
+                            atom("round"),
+                            EtfTerm::SmallInteger(index),
+                        ]),
+                    ]),
+                );
+            }
+            scenario.send(
+                &target,
+                &tuple([
+                    atom("reply_traced"),
+                    tuple([atom("ok"), atom("qualified_state")]),
+                    EtfTerm::SmallInteger(53127),
+                ]),
+            );
+            scenario.drive_until_status(&caller, ProcessStatus::Waiting);
+            scenario.send(
+                &caller,
+                &tuple([
+                    atom("finish"),
+                    atom("token"),
+                    atom("owner"),
+                    atom("round"),
+                    reference,
+                ]),
+            );
+            let EtfTerm::Tuple(fields) = returned(scenario.drive_until_completion(&caller)) else {
+                panic!("the real scan fixture returns its exact receipt")
+            };
+            assert_eq!(
+                &fields[..6],
+                &[
+                    atom("done"),
+                    atom("qualified_state"),
+                    atom("token"),
+                    EtfTerm::SmallInteger(count),
+                    atom("owner"),
+                    atom("round"),
+                ]
+            );
+            let EtfTerm::Tuple(token) = &fields[6] else {
+                panic!("token observation tuple")
+            };
+            assert_eq!(
+                token[0],
+                tuple([atom("label"), EtfTerm::SmallInteger(53127)])
+            );
+            let EtfTerm::Tuple(serial) = &token[1] else {
+                panic!("serial observation tuple")
+            };
+            assert_eq!(serial[0], atom("serial"));
+            let EtfTerm::Tuple(pair) = &serial[1] else {
+                panic!("actual serial pair")
+            };
+            assert!(
+                matches!(pair.as_slice(), [EtfTerm::SmallInteger(previous), EtfTerm::SmallInteger(current)] if current > previous)
+            );
+        }
+    });
+}
+
+#[test]
 fn timeout_syntax_and_zero_timeout_match_across_profiles() {
     for (wrapper, args) in [
         ("tail1", vec![atom("not_a_pid")]),
