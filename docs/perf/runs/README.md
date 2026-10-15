@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Reuse a current-loan semantic stamp, 2026-10-15](lexical-semantic-local-stamp-2026-10-15.md)
+
 - [Stop disproved ETF string projections, 2026-10-15](etf-list-string-projection-2026-10-15.md)
 
 - [Caller/native integration basket screen, 2026-10-15](caller-native-basket-screen-2026-10-15.md)
