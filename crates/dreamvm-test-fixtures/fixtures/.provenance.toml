@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T00:00:54Z"
-git_commit       = "ece3ca7e73be734fa8e9b6344141fd8707b2aed5"
+generated_at     = "2026-10-15T00:03:34Z"
+git_commit       = "56c92d0cac641b370e52cff20d6c73723a0616d1"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -235,6 +235,7 @@ jit_shared_callout_literals = "5905148edda6d7b6808ed87909b6a2c1d68293e330b7a5b77
 jit_slot_callee = "81ffecb8794edd3aa9e86ae52cf7bb82a03ab3e1a4b1c7496b5cdcd21261cec9"
 jit_slot_caller = "c7b229b3db52536613d26a51893804eb939ebe02a938530df068d04202c0832c"
 jit_slot_drv = "4a240fa161e94f9bc1da5a6ceb970b411de56af3a9338685f967f4dc06dc32cc"
+jit_small_multiply = "a5acbc6dfc78baaeb47cff6ed762d0a192252fc7faf977858984daae31b930e2"
 jit_tailchain = "94965868d0a79ec3ae9bc3b8daa027e288a5ce2b91be1f5fa19443237263fbfe"
 jit_ytuple = "5fcf4729f69c0a91cbc9f6b25a68394239f4bbaa3e8c3e732a987a75c94b3a14"
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"

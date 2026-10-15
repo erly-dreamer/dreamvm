@@ -33,6 +33,18 @@ native yield and full collection, then resumes from the relocated canonical
 bank. A one-record parent control deoptimizes without losing that same term;
 an independent interpreter run and pinned OTP preserve the exact result.
 
+Small multiplication uses the existing charged arithmetic boundary. Its
+signed high half must equal the low half's sign extension, and that faithful
+product must fit the canonical Small range. A refused product leaves the
+original operands and destination for exact-source bytecode execution;
+non-Small numeric inputs retain the same handoff. No wider native number or
+allocation path is introduced. The original `lattice_loop:run/2` and
+`factorial:fact/1` consumers cover charged tail execution and recursive
+returns. A separate real numeric-edge fixture checks negative and zero
+products, both Small boundaries and signed machine overflow against the
+independent interpreter and pinned OTP. These laws qualify capability, not
+a performance gain or a change to nomination policy.
+
 The bounded current integer bank includes X0 through X3 and two Y spills.
 Emitter checks, statepoint extents, typed entry storage and interpreter
 reconstruction share that contract. Bank widths remain part of the packet and

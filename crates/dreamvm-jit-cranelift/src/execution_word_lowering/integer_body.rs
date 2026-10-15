@@ -1155,11 +1155,13 @@ pub(crate) fn lower_integer_body(
             | Instruction::Bif2 { bif, a, b, dst, .. } => {
                 use crate::compiler::InspectionIntegerOpcode as Op;
                 let op = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
-                    Some(op @ (Op::Add | Op::Sub | Op::Band | Op::Bor | Op::Bxor)) => op,
+                    Some(op @ (Op::Add | Op::Sub | Op::Mul | Op::Band | Op::Bor | Op::Bxor)) => op,
                     _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
                 };
                 let (check_lower, check_upper) = if matches!(op, Op::Band | Op::Bor | Op::Bxor) {
                     (false, false)
+                } else if matches!(op, Op::Mul) {
+                    (true, true)
                 } else {
                     constant_arithmetic_checks(a, b, matches!(op, Op::Sub))
                 };
@@ -1168,13 +1170,32 @@ pub(crate) fn lower_integer_body(
                 let value = match op {
                     Op::Sub => builder.ins().isub(a, b),
                     Op::Add => builder.ins().iadd(a, b),
+                    Op::Mul => {
+                        // A low-half product is faithful only when the high
+                        // half is its sign extension. Refuse before writing
+                        // the destination; bytecode retains both operands.
+                        let value = builder.ins().imul(a, b);
+                        let high = builder.ins().smulhi(a, b);
+                        let sign = builder.ins().sshr_imm(value, 63);
+                        let fits = builder.ins().icmp(IntCC::Equal, high, sign);
+                        let accepted = builder.create_block();
+                        let deopt = exit_block(
+                            &mut builder,
+                            site,
+                            IntegerBodyExit::Deopt,
+                            &mut pending_exits,
+                        )?;
+                        builder.ins().brif(fits, accepted, &[], deopt, &[]);
+                        builder.switch_to_block(accepted);
+                        value
+                    }
                     Op::Band => builder.ins().band(a, b),
                     Op::Bor => builder.ins().bor(a, b),
                     Op::Bxor => builder.ins().bxor(a, b),
                     _ => unreachable!(),
                 };
-                // Two i61 operands cannot overflow i64 under addition/subtraction;
-                // their mathematical result still must fit the selected i61 tag.
+                // The faithful arithmetic result must also fit the canonical
+                // Small range; a wider product belongs to ordinary bytecode.
                 let fits = match (check_lower, check_upper) {
                     (true, true) => {
                         // Wrapping translation maps exactly [MIN, MAX] to
@@ -1635,6 +1656,7 @@ pub(crate) fn validate_integer_instruction(
                     Some(
                         crate::compiler::InspectionIntegerOpcode::Add
                             | crate::compiler::InspectionIntegerOpcode::Sub
+                            | crate::compiler::InspectionIntegerOpcode::Mul
                             | crate::compiler::InspectionIntegerOpcode::Band
                             | crate::compiler::InspectionIntegerOpcode::Bor
                             | crate::compiler::InspectionIntegerOpcode::Bxor

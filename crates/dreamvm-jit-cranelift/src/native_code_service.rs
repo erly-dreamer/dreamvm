@@ -5250,6 +5250,214 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    fn real_scheduler_multiply(
+        fixture: &str,
+        head: &str,
+        arguments: &[erly_etf::Term],
+        native: bool,
+    ) -> (
+        erly_etf::Term,
+        execution_word_invocation::observation::Counts,
+    ) {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lowered_fixture_module(fixture, &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = if native {
+            let plan = production_plan(&bifs);
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original service owner");
+            let entry = module
+                .resolve_exported_function(&erly_symbols::Atom::known(head), arguments.len() as u32)
+                .expect("actual exported arithmetic head");
+            let waiter = pending(service.request_integer_head(
+                &module,
+                entry,
+                arguments.len() as u32,
+                &bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            drop(service);
+            Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("selected original runtime")
+        } else {
+            Scheduler::with_environment(dreamvm_atom_table::AtomTable::default(), bifs, environment)
+                .expect("independent interpreter runtime")
+        };
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("real exact-generation activation");
+        let function = scheduler.atom_table().intern(head).expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, arguments)
+            .expect("original argument cohort");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original runtime process");
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    return (
+                        dreamvm_etf::owned_to_etf(value).expect("exact arithmetic result"),
+                        execution_word_invocation::observation::snapshot(),
+                    );
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    else {
+                        panic!("{fixture}:{head} {arguments:?} native={native}: {error:?}");
+                    };
+                    let (_, _, reason, trace) = exception.into_parts();
+                    panic!(
+                        "{fixture}:{head} {arguments:?} native={native}: {:?}, {:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(trace)
+                    );
+                }
+                _ => {}
+            }
+        }
+        panic!("real multiplication consumer exceeded its ordinary slot bound");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_small_multiply_loop_yields() {
+        let args = [
+            erly_etf::Term::Integer(20000),
+            erly_etf::Term::SmallInteger(0),
+        ];
+        let (actual, counts) = real_scheduler_multiply("lattice_loop", "run", &args, true);
+        assert_eq!(actual, erly_etf::Term::Integer(600090000));
+        assert!(
+            counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0,
+            "actual charged arithmetic loop: {counts:?}"
+        );
+        assert_eq!(
+            counts.exits[3], 0,
+            "fitting products stay native: {counts:?}"
+        );
+        let (interpreted, counts) = real_scheduler_multiply("lattice_loop", "run", &args, false);
+        assert_eq!(actual, interpreted);
+        assert_eq!(counts.calls, 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_small_multiply_factorial_and_range_deopt() {
+        for n in [12, 19, 20, 21, 40] {
+            let args = [erly_etf::Term::SmallInteger(n)];
+            let (actual, counts) = real_scheduler_multiply("factorial", "fact", &args, true);
+            let (interpreted, control) = real_scheduler_multiply("factorial", "fact", &args, false);
+            assert_eq!(actual, interpreted, "factorial({n})");
+            assert!(
+                counts.calls > 0,
+                "actual multiplication invocation: {counts:?}"
+            );
+            assert_eq!(control.calls, 0);
+            if n == 12 {
+                assert_eq!(actual, erly_etf::Term::Integer(479001600));
+                assert_eq!(counts.exits[3], 0);
+            } else if n == 40 {
+                assert!(
+                    counts.exits[3] > 0,
+                    "factorial({n}) oversized product deopts: {counts:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_small_multiply_signed_boundaries() {
+        use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+        let cases = [
+            ("scale", 1, 0, false),
+            ("scale", 1, 1, false),
+            ("scale", 1, -1, false),
+            ("scale", 1, FIXNUM_MAX / 3, false),
+            ("scale", 1, FIXNUM_MIN / 3, false),
+            ("scale", 1, FIXNUM_MAX / 3 + 1, true),
+            ("scale", 1, FIXNUM_MIN / 3 - 1, true),
+            ("square", 0, 0, false),
+            ("square", 0, -(1 << 29), false),
+            ("square", 0, 1 << 30, true),
+            ("square", 0, 1 << 32, true),
+            ("square", 0, -(1 << 32), true),
+            ("square", 0, FIXNUM_MAX, true),
+            ("square", 0, FIXNUM_MIN, true),
+        ];
+        for (head, n, value, deopt) in cases {
+            let args = [
+                erly_etf::Term::SmallInteger(n),
+                erly_etf::Term::BigInt(erly_etf::BigInt {
+                    sign: if value < 0 {
+                        erly_etf::Sign::Negative
+                    } else {
+                        erly_etf::Sign::Positive
+                    },
+                    digits: value.unsigned_abs().to_le_bytes().to_vec(),
+                }),
+            ];
+            let (interpreted, control) =
+                real_scheduler_multiply("jit_small_multiply", head, &args, false);
+            let (actual, counts) = real_scheduler_multiply("jit_small_multiply", head, &args, true);
+            assert_eq!(actual, interpreted, "{head}({n}, {value})");
+            let expected = if head == "scale" {
+                i128::from(value) * -3
+            } else {
+                i128::from(value) * i128::from(value)
+            };
+            let exact = if (0..=255).contains(&expected) {
+                erly_etf::Term::SmallInteger(expected as u8)
+            } else if let Ok(value) = i32::try_from(expected) {
+                erly_etf::Term::Integer(value)
+            } else {
+                let mut digits = expected.unsigned_abs().to_le_bytes().to_vec();
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                erly_etf::Term::BigInt(erly_etf::BigInt {
+                    sign: if expected < 0 {
+                        erly_etf::Sign::Negative
+                    } else {
+                        erly_etf::Sign::Positive
+                    },
+                    digits,
+                })
+            };
+            assert_eq!(actual, exact, "exact product of {value}");
+            assert!(counts.calls > 0, "actual signed product: {counts:?}");
+            assert_eq!(
+                counts.exits[3] > 0,
+                deopt,
+                "{head}({n}, {value}): {counts:?}"
+            );
+            assert_eq!(control.calls, 0);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     fn real_scheduler_opaque_parent_term(
         native_capacity: Option<usize>,
         collect: bool,

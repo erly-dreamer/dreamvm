@@ -7661,7 +7661,11 @@ fn fused_non_tail_typed_hot_admitted(
                     if !matches!(*dst, Register::X(0) | Register::X(1))
                         || !matches!(
                             inspection_integer_opcode(bif_table, *bif),
-                            Some(InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub)
+                            Some(
+                                InspectionIntegerOpcode::Add
+                                    | InspectionIntegerOpcode::Sub
+                                    | InspectionIntegerOpcode::Mul
+                            )
                         )
                         || !typed_hot_arith_operand(a)
                         || !typed_hot_arith_operand(b)

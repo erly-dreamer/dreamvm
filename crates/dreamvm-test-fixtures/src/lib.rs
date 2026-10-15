@@ -269,6 +269,9 @@ static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 // `is_eq_exact`, so the unboxed type lattice stays
 // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
 // is a constant-addend loop for overflow-deopt testing.
+// Numeric edge controls for the selected native Small multiplication body.
+static JIT_SMALL_MULTIPLY_BEAM: &[u8] = include_bytes!("../fixtures/jit_small_multiply.beam");
+
 static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
 // Real X-register pressure for the RA-6 storage tournament. over8/9 crosses
 // the small inline bank and over16/17 crosses the scheduler dirty cache.
@@ -2283,6 +2286,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "prim_file_list_dir_warning" => PRIM_FILE_LIST_DIR_WARNING_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
+        "jit_small_multiply" => JIT_SMALL_MULTIPLY_BEAM,
         "lattice_loop" => LATTICE_LOOP_BEAM,
         "register_storage_pressure" => REGISTER_STORAGE_PRESSURE_BEAM,
         "subsys_counters" => SUBSYS_COUNTERS_BEAM,
@@ -3117,6 +3121,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "init_get_argument_probe",
         "init_started_gate",
         "jit_bitmatch",
+        "jit_small_multiply",
         "json_decode_unicode",
         "json_differential",
         "json_encode2_decode3",
