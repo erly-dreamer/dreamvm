@@ -3,11 +3,20 @@ defmodule Tokenboard.StockCounterLive do
   use Phoenix.LiveView
 
   def mount(_, _, socket) do
-    {:ok, assign(socket, count: 0, label: "<Rust & Phoenix>", owner: inspect(self()))}
+    {:ok,
+     assign(socket,
+       count: 0,
+       label: "<Rust & Phoenix>",
+       owner: List.to_string(:erlang.pid_to_list(self()))
+     )}
   end
 
   def handle_event("increment", _, socket) do
     {:noreply, update(socket, :count, &(&1 + 1))}
+  end
+
+  def handle_event("rename", %{"label" => label}, socket) do
+    {:noreply, assign(socket, :label, label)}
   end
 
   def handle_event("push", _, socket) do
