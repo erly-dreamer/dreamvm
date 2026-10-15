@@ -306,6 +306,12 @@ mod tests {
     use super::*;
     fn assert_population(mixed: bool) {
         let report = run_population(64, mixed, false);
+        if !mixed {
+            assert_eq!(
+                report.populated.total_heap_words, report.baseline.total_heap_words,
+                "plain receiving Rust homes construct no BEAM dictionary terms"
+            );
+        }
         assert_eq!(
             report.populated.process_count,
             report.baseline.process_count + 64
