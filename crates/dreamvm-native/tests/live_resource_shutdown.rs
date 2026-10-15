@@ -9,9 +9,7 @@ use std::sync::mpsc;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use dreamvm_native::codec::{
-    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-};
+use dreamvm_native::codec::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 use dreamvm_native::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,7 +128,10 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
             assert_eq!(std::thread::current().id(), original_thread);
             assert!(tokio::runtime::Handle::try_current().is_err());
             ready_tx.send((ready, original_thread)).unwrap();
-            assert!(ctx.recv::<Atom>().is_none(), "VM close ends the real receive");
+            assert!(
+                ctx.recv::<Atom>().is_none(),
+                "VM close ends the real receive"
+            );
             Ok(())
         }))
         .expect("admit the original resource owner");
@@ -160,7 +161,11 @@ fn vm_shutdown_releases_live_io_without_an_entered_host_runtime() {
     await_port_marker(&marker);
     peer.set_nonblocking(false).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
-    assert_eq!(peer.read(&mut byte).unwrap(), 0, "the TCP peer sees closure");
+    assert_eq!(
+        peer.read(&mut byte).unwrap(),
+        0,
+        "the TCP peer sees closure"
+    );
     let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)).unwrap();
     let _datagram = UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)).unwrap();
     // Keep the original process handle and Node until after all I/O evidence.

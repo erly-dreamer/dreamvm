@@ -2817,6 +2817,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_hosted_application" => CONVERGENCE_HOSTED_APPLICATION_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
         "native_boundary_mixed" => include_bytes!("../fixtures/native_boundary_mixed.beam"),
+        "native_resource_shutdown" => include_bytes!("../fixtures/native_resource_shutdown.beam"),
         "convergence_mixed_target_v2" => CONVERGENCE_MIXED_TARGET_V2_BEAM,
         "convergence_priority_messages" => CONVERGENCE_PRIORITY_MESSAGES_BEAM,
         other => panic!(
@@ -3172,6 +3173,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "native_ho_native_callback",
         "native_ho_native_target",
         "native_records",
+        "native_resource_shutdown",
         "native_spawn_contract",
         "native_wrapper_call",
         "nested_ho_bif_test",
