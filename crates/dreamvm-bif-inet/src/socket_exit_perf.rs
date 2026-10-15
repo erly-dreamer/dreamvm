@@ -3,6 +3,7 @@
 // PID directory, LiveSet publication and close observer are used throughout.
 use super::*;
 use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_resources::OwnedMessagePayload;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
