@@ -5077,6 +5077,10 @@ mod tests {
                     "ordinary retained callback returns native: {calls:?}"
                 );
                 assert!(calls.term_returns <= 5001);
+                assert!(
+                    calls.term_pending > 0,
+                    "natural heap pressure leaves native through its pending receipt: {calls:?}"
+                );
                 continue;
             }
             if ordinary {

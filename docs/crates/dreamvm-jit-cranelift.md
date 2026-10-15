@@ -2310,18 +2310,17 @@ required before product activation.
 The ordinary-factory control submits repeated transactions through the public
 runtime factory and its original cold worker. It requires actual source-bound
 native returns and matching operation receipts, rather than treating a prebuilt
-artifact as runtime readiness. The owning `native_transaction` example uses
-that same factory and fixture without test instrumentation. Its reported
-interval excludes Rust setup, activation, argument admission and warmup; the
-BEAM repeat entry includes one server start and stop around the requested
-transactions. Outer process counters also include all setup and warmup. The
-unchanged retained counter callback supplies the multi-clause selection
-consumer. Its original Dispatcher chooses the branch once; retained semantic
-actions and source ordinals validate the helper result and emitted target.
+artifact as runtime readiness. The unchanged retained counter callback supplies
+the multi-clause selection consumer. Its original Dispatcher chooses the
+branch once; retained semantic actions and source ordinals validate the helper
+result and emitted target.
 The plan fingerprint brands this expanded result contract independently of
 the unchanged helper signature and runtime ABI. No term comparison or atom
-ordering is reproduced in generated code.
-
+ordering is reproduced in generated code. Its ordinary-factory consumer checks
+the unchanged result after repeated native returns and a natural heap-pending
+handoff. Independent interpreter execution uses the same original fixture.
+This qualifies the retained execution route, not its release cost or default
+activation.
 
 ### Scoped product admission identity
 
