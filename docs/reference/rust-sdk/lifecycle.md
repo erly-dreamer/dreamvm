@@ -500,6 +500,10 @@ the server. Dropping the dispatched call future terminates the caller.
 Generated `#[import(process)]` and apply calls have no per-call deadline;
 dropping an active async call likewise terminates its original process.
 Dropping an unpolled generated import only releases its prepared arguments.
+`ServiceInitContext::call` seals borrowed inputs before returning its future;
+dropping that unpolled future releases the prepared arguments without dispatch.
+An encoding or source-retirement panic selects the original `system_limit`
+during preparation, independently of whether the returned future is polled.
 
 Service action continuations retain the original state and reply capability.
 A client timeout expires that client's reply alias while the service action

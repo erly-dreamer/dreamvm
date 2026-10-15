@@ -239,11 +239,13 @@ fn thread_call_uses_original_pid_registry_and_os_thread() {
         .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
             let original = context.self_pid();
             let thread = std::thread::current().id();
+            let values = vec![20, 22];
             let (caller, sum) = context
                 .call(
                     target_pid.clone(),
-                    Inspect {
-                        values: vec![20, 22],
+                    BorrowedInspect {
+                        values: &values,
+                        local: std::rc::Rc::new(()),
                     },
                     TIMEOUT,
                 )
@@ -260,11 +262,14 @@ fn thread_call_uses_original_pid_registry_and_os_thread() {
                     ],
                 )
                 .unwrap();
+            let destination = registry_destination(target_pid);
+            let values = vec![17, 25];
             let (caller, sum) = context
                 .call(
-                    registry_destination(target_pid),
-                    Inspect {
-                        values: vec![17, 25],
+                    &destination,
+                    BorrowedInspect {
+                        values: &values,
+                        local: std::rc::Rc::new(()),
                     },
                     TIMEOUT,
                 )
@@ -559,21 +564,21 @@ fn initialization_call_uses_reserved_service_pid_before_returning_state() {
         .spawn_service_blocking(ServiceSpec::typed_async(move |context| {
             let target = target.clone();
             let done = done.clone();
+            let original = context.self_pid().clone();
+            let values = vec![40, 2];
+            let destination = target.clone();
+            let call = context.call(
+                &destination,
+                BorrowedInspect {
+                    values: &values,
+                    local: std::rc::Rc::new(()),
+                },
+                TIMEOUT,
+            );
+            drop(values);
+            drop(destination);
             Box::pin(async move {
-                let original = context.self_pid().clone();
-                assert_eq!(
-                    context
-                        .call(
-                            target.clone(),
-                            Inspect {
-                                values: vec![40, 2]
-                            },
-                            TIMEOUT
-                        )
-                        .await
-                        .unwrap(),
-                    (original.clone(), 42)
-                );
+                assert_eq!(call.await.unwrap(), (original.clone(), 42));
                 done.send(original).unwrap();
                 Ok::<_, String>(Relay { target, resumed: 0 })
             })

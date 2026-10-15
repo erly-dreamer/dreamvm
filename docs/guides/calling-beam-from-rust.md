@@ -151,7 +151,10 @@ in `select!`. Admission errors preserve the caller. See
 Use `ctx.call(destination, request, timeout).await` from an Async body when
 registry lookup and the service request must use your process's pid and
 dictionary. The request implements `Request` and `Encode`; its associated
-`Reply` is decoded for you. A Thread body uses the same call without `.await`.
+`Reply` is decoded for you. A Thread body uses the same call without `.await`. Its request and destination
+may borrow non-Send local data; they encode and retire on that thread before
+BEAM runs. `ServiceInitContext::call` seals its inputs synchronously too, so an
+async factory can release local Rc values before awaiting the returned future.
 
 ```rust
 let count = ctx.call(service_pid, GetCount, Duration::from_secs(1)).await?;

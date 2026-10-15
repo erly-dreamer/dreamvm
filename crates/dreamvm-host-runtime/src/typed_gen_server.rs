@@ -250,32 +250,59 @@ impl ServiceInitContext {
     /// timeout bounds BEAM reply waiting. Returning state remains the sole
     /// initialization acknowledgement. Dropping an active call cancels init.
     ///
+    /// Destination and request may borrow non-Send local state. Both encode
+    /// and retire synchronously before this method returns its Send future;
+    /// only the prepared arguments and exclusive context borrow remain.
+    /// Dropping that future before polling releases its arguments without
+    /// dispatch. An encoding or source-retirement panic selects the original
+    /// `system_limit` even if the future is never polled.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::CallError::Apply`] for admission errors and caught BEAM
     /// exceptions, or a codec error when the request's reply cannot be decoded.
     /// Without BEAM execution, returns `Unavailable`.
-    pub async fn call<R, D>(
-        &mut self,
+    pub fn call<'ctx, R, D>(
+        &'ctx mut self,
         destination: D,
         request: R,
         timeout: Duration,
-    ) -> Result<R::Reply, crate::CallError>
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<R::Reply, crate::CallError>> + Send + 'ctx>,
+    >
     where
-        R: Request + Send + 'static,
-        D: Encode + Send + 'static,
+        R: Request,
+        D: Encode,
+        R::Reply: 'ctx,
     {
-        self.mailbox
-            .apply(
-                &self.router.host_op_tx,
-                self.router.pid(),
+        let pending = crate::process_tier::prepare_process_call_arguments(
+            &self.router.host_op_tx,
+            &self.mailbox,
+            self.router.pid(),
+            destination,
+            request,
+            timeout,
+        )
+        .map(|arguments| {
+            crate::process_tier::PendingProcessApply::new(
                 crate::process_tier::process_call_target(),
-                crate::process_tier::process_call_arguments(destination, request, timeout),
-                true,
+                arguments,
             )
-            .await
-            .map_err(crate::CallError::Apply)
-            .and_then(crate::node::decode_process_call_reply)
+        });
+        Box::pin(async move {
+            let (target, arguments) = pending?.into_parts();
+            self.mailbox
+                .apply(
+                    &self.router.host_op_tx,
+                    self.router.pid(),
+                    target,
+                    arguments,
+                    true,
+                )
+                .await
+                .map_err(crate::CallError::Apply)
+                .and_then(crate::node::decode_process_call_reply)
+        })
     }
 }
 

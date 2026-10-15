@@ -409,13 +409,13 @@ pub(crate) fn prepare_original_process_arguments<
 }
 
 // Caller-side custody while the existing readiness receipt is outstanding.
-struct PendingProcessApply {
+pub(crate) struct PendingProcessApply {
     target: Option<dreamvm_messaging::ProcessApplyTarget>,
     arguments: Option<dreamvm_node_substrate::ProcessApplyArguments>,
 }
 
 impl PendingProcessApply {
-    fn new(
+    pub(crate) fn new(
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
     ) -> Self {
@@ -425,7 +425,7 @@ impl PendingProcessApply {
         }
     }
 
-    fn into_parts(
+    pub(crate) fn into_parts(
         mut self,
     ) -> (
         dreamvm_messaging::ProcessApplyTarget,
@@ -465,6 +465,32 @@ pub(crate) fn retire_process_apply_arguments(
             drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
         }
     }
+}
+
+// Borrowed inputs end here; only the original recipe crosses suspension.
+pub(crate) fn prepare_process_call_arguments<D: Encode, R: Encode>(
+    effects: &RuntimeHostEffects,
+    mailbox: &NativeMailbox,
+    pid: &DreamPid,
+    destination: D,
+    request: R,
+    timeout: Duration,
+) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
+    let recipe = prepare_original_process_arguments(
+        effects,
+        Some(mailbox),
+        pid,
+        ProcessCallArguments {
+            destination,
+            request,
+            timeout_millis: timeout.as_millis(),
+        },
+    )
+    .map_err(crate::CallError::Apply)?;
+    Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
+        arity: 3,
+        recipe: Box::new(recipe),
+    })
 }
 
 pub(crate) fn process_import_target(
@@ -2681,21 +2707,14 @@ impl AsyncCtx {
         request: R,
         timeout: Duration,
     ) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
-        let recipe = prepare_original_process_arguments(
+        prepare_process_call_arguments(
             &self.host_op_tx,
-            Some(&self.mailbox),
+            &self.mailbox,
             &self.pid,
-            ProcessCallArguments {
-                destination,
-                request,
-                timeout_millis: timeout.as_millis(),
-            },
+            destination,
+            request,
+            timeout,
         )
-        .map_err(crate::CallError::Apply)?;
-        Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-            arity: 3,
-            recipe: Box::new(recipe),
-        })
     }
 
     /// This process's pid.
@@ -4055,13 +4074,7 @@ impl ThreadCtx {
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
         let pending = PendingProcessApply::new(target, arguments);
-        self.mailbox
-            .ensure_live()
-            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
-        self.ack.fire(InitAck::Ready);
-        if !self.ack.wait_startup_ready_blocking() {
-            return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
-        }
+        self.ensure_apply_ready()?;
         let (target, arguments) = pending.into_parts();
         #[cfg(feature = "beam")]
         {
@@ -4077,6 +4090,18 @@ impl ThreadCtx {
         }
     }
 
+    fn ensure_apply_ready(&self) -> Result<(), dreamvm_messaging::ProcessApplyError> {
+        self.mailbox
+            .ensure_live()
+            .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
+        self.ack.fire(InitAck::Ready);
+        if self.ack.wait_startup_ready_blocking() {
+            Ok(())
+        } else {
+            Err(dreamvm_messaging::ProcessApplyError::Closed)
+        }
+    }
+
     /// Call a typed service request as this process on the original OS thread.
     ///
     /// This uses `gen_server:call/3` with a pid, registered atom or ordinary
@@ -4084,6 +4109,10 @@ impl ThreadCtx {
     /// unrelated resident mail remains unread. The millisecond timeout bounds
     /// ordinary BEAM reply waiting, while registry resolution follows its own
     /// behavior. The admitted thread and permit remain owned through the call.
+    /// Destination and request may borrow local non-Send values. After the
+    /// original startup receipt is accepted, they encode and retire on this
+    /// thread before BEAM runs. An encoding or source-retirement panic closes
+    /// the original process with `system_limit`; capacity refusal stays typed.
     ///
     /// # Errors
     ///
@@ -4097,16 +4126,26 @@ impl ThreadCtx {
         timeout: Duration,
     ) -> Result<R::Reply, crate::CallError>
     where
-        R: dreamvm_messaging::Request + Send + 'static,
-        D: Encode + Send + 'static,
+        R: dreamvm_messaging::Request,
+        D: Encode,
     {
-        self.apply_arguments(
-            process_call_target(),
-            process_call_arguments(destination, request, timeout),
-            true,
-        )
-        .map_err(crate::CallError::Apply)
-        .and_then(crate::node::decode_process_call_reply)
+        let sources = BorrowedCallSources {
+            destination: Some(destination),
+            request: Some(request),
+        };
+        self.ensure_apply_ready().map_err(crate::CallError::Apply)?;
+        let (destination, request) = sources.into_parts();
+        let arguments = prepare_process_call_arguments(
+            &self.host_op_tx,
+            &self.mailbox,
+            &self.pid,
+            destination,
+            request,
+            timeout,
+        )?;
+        self.apply_arguments(process_call_target(), arguments, true)
+            .map_err(crate::CallError::Apply)
+            .and_then(crate::node::decode_process_call_reply)
     }
 }
 

@@ -753,6 +753,61 @@ pub fn prepare_borrowed_service_import(
     prepared
 }
 
+struct BorrowedServiceRequest<'a> {
+    values: &'a Vec<u64>,
+    local: std::rc::Rc<()>,
+}
+impl Encode for BorrowedServiceRequest<'_> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut sdk::codec::SelectedEncodeContext<'build, '_>,
+    ) -> Result<sdk::codec::BuiltTerm<'build>, sdk::codec::RegionSetTermBuildRejection> {
+        assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
+        (atom("inspect"), self.values).encode_selected(context)
+    }
+}
+impl Request for BorrowedServiceRequest<'_> {
+    type Reply = (Pid, u64);
+}
+
+/// A Thread call encodes a borrowed request on its original OS thread.
+pub fn call_from_thread_with_borrowed_input(
+    context: &mut ThreadCtx,
+    target: Pid,
+) -> Result<(Pid, u64), sdk::process::CallError> {
+    let values = vec![20, 22];
+    context.call(
+        target,
+        BorrowedServiceRequest {
+            values: &values,
+            local: std::rc::Rc::new(()),
+        },
+        std::time::Duration::from_secs(2),
+    )
+}
+
+/// An initializer releases its borrowed source before retaining a Send future.
+pub fn call_from_init_with_borrowed_input<'ctx>(
+    context: &'ctx mut sdk::process::ServiceInitContext,
+    target: Pid,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(Pid, u64), sdk::process::CallError>> + Send + 'ctx,
+    >,
+> {
+    let values = vec![20, 22];
+    let call = context.call(
+        target,
+        BorrowedServiceRequest {
+            values: &values,
+            local: std::rc::Rc::new(()),
+        },
+        std::time::Duration::from_secs(2),
+    );
+    drop(values);
+    call
+}
+
 /// Await a generated typed import without blocking a Tokio worker.
 pub async fn beam_length(
     node: &Node,

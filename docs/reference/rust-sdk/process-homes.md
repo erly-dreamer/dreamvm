@@ -277,6 +277,11 @@ its ceiling permit remain owned until its body finishes. An uncaught exception
 closes the process; `apply_caught` returns its class, reason and stacktrace.
 `apply_fun` and `apply_fun_caught` accept an owned BEAM fun and the same owned
 argument vector, with the same thread, mailbox and exception rules.
+`ThreadCtx::call` also accepts borrowed non-Send request and destination
+values. They encode and retire on the admitted thread before the ordinary
+process-owned service call runs. A service initializer can borrow local inputs
+in `ServiceInitContext::call` too; it returns a Send future after sealing them,
+so factory-local Rc values need not remain live across its await.
 A lost apply completion closes the execution context immediately, so later
 sends, timers and lifecycle effects refuse while owner teardown proceeds.
 Blocking `Node` calls and sends run directly on this thread home. From an async
