@@ -1760,6 +1760,14 @@ or `{ac, Ref}` with a VM-local magic reference retaining the compiled program.
 The selected match and matches providers verify both the tag and payload type
 before using that program.
 
+Repeated nonoverlapping searches reuse the same boxed NFA scanner. Only the
+continuing matches and global-split callers request a restart after retaining
+a result. That request stays pending through reserve or source-window refusal
+and resets scalar NFA state inside the next actually lent window. One-shot
+terminal polling keeps its original candidate. The per-window bound, lookahead
+rewind, per-match yields, reduction debit and resident root inventory remain
+unchanged; no source borrow survives a resume.
+
 Selected `binary:split/2,3` uses the same compiled-pattern validation and
 bounded, root-relative search. It parses `global`, `trim`, `trim_all`, and each
 `{scope, {Start, Length}}` in OTP's order, validating a scope before later

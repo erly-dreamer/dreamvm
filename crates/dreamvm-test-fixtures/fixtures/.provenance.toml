@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T07:19:54Z"
-git_commit       = "7c2b7a34e7ecbce32e3059036e5c1901cb214809"
+generated_at     = "2026-10-15T07:36:19Z"
+git_commit       = "41d7de8f889d4c9219dfaca9367131813fddf93f"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -26,6 +26,7 @@ bin_construct = "d4c8ad292862de8afc466ef8a4dd27a60257bd1dbf9b2332cc4a7016a1f967b
 bin_construct_bits = "5b8821ee8c40d8fc4ee0447076319aa489b92ee977ac27f1cdefe0fbe4246f76"
 bin_match = "1a6a231c7d4faf3011d6ddf1ea9272f5880ae3cac12ad744282e64c789836024"
 bin_match_bits = "078001266b312406fa818936fb145385a37c57a5c9e69296702d7a0acbaf8fb3"
+binary_scanner_reuse = "7361af35a97a6b72e6068ea4d0229069d7cd2da49f56f875a818df6b347ba45f"
 bitstring_badarg = "a9f87f45f629069dae73fd9a3febbabdeb61f1b275e0397b3f54850c3f34df60"
 bitstring_predicates = "e847bfe19e98938cda3ca7a9dc269519374403ab0b9b67c81407fac88fe075f6"
 boot_action_native_fiber = "9db065141a8d653239bbcdb46035ff1f49dacf00976363679288110327e8840b"

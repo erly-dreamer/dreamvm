@@ -567,7 +567,6 @@ fn selected_split_options(
 struct SplitSeed {
     size: usize,
     options: SelectedSplitOptions,
-    compiled: Arc<CompiledPattern>,
     scanner: SelectedMatchScanner,
 }
 
@@ -598,7 +597,6 @@ impl YieldingBifSeed for SplitSeed {
         let SplitSeed {
             size,
             options,
-            compiled,
             scanner,
         } = *self;
         Ok(Box::new(SplitContinuation {
@@ -607,8 +605,8 @@ impl YieldingBifSeed for SplitSeed {
             size,
             cursor: options.lo,
             options,
-            compiled,
             scanner,
+            scan_mode: MatchScanMode::Continue,
             found: Vec::new(),
             building: false,
             remaining: 0,
@@ -625,8 +623,8 @@ struct SplitContinuation {
     size: usize,
     cursor: usize,
     options: SelectedSplitOptions,
-    compiled: Arc<CompiledPattern>,
     scanner: SelectedMatchScanner,
+    scan_mode: MatchScanMode,
     found: Vec<(usize, usize)>,
     building: bool,
     remaining: usize,
@@ -731,7 +729,12 @@ impl YieldingBifContinuation for SplitContinuation {
         let final_window = self.cursor + count == self.options.hi;
         let progress = context
             .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(bytes, self.cursor, final_window)
+                (self.scanner)(
+                    bytes,
+                    self.cursor,
+                    final_window,
+                    std::mem::take(&mut self.scan_mode),
+                )
             })?
             .ok_or(YieldingResumeFailure::Projection)?;
         let consumed = match &progress {
@@ -753,8 +756,7 @@ impl YieldingBifContinuation for SplitContinuation {
                     // settling a longest candidate. Search it again after
                     // the nonoverlapping match.
                     self.cursor = position + length;
-                    self.scanner = selected_match_scanner(Arc::clone(&self.compiled))
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                    self.scan_mode = MatchScanMode::Restart;
                     if self.cursor == self.options.hi {
                         self.finish_search();
                     }
@@ -800,11 +802,10 @@ fn selected_split_body<'call>(
         let compiled = args
             .with_term_ref(1, selected_match_pattern)
             .map_err(crate::arith::selected_access_exception)??;
-        let scanner = selected_match_scanner(Arc::clone(&compiled))?;
+        let scanner = selected_match_scanner(compiled)?;
         Ok::<_, ExceptionSpec>(SplitSeed {
             size,
             options,
-            compiled,
             scanner,
         })
     })();
@@ -1061,8 +1062,16 @@ const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
 
 const MATCH_BYTES_PER_SLICE: usize = MATCH_BYTES_PER_REDUCTION * MATCH_REDUCTIONS_PER_SLICE;
 
-type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow + Send>;
+#[derive(Clone, Copy, Default)]
+enum MatchScanMode {
+    #[default]
+    Continue,
+    Restart,
+}
 
+type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool, MatchScanMode) -> MatchWindow + Send>;
+
+#[derive(Debug, PartialEq, Eq)]
 enum MatchWindow {
     Continue {
         consumed: usize,
@@ -1076,15 +1085,22 @@ enum MatchWindow {
 /// The closure captures `StateID`, whose type is public through the
 /// Automaton trait but not nameable from this crate. It owns only the compiled
 /// NFA, state, and scalar offsets; the subject remains in the process root.
+/// Terminal polling preserves its candidate. Repeating callers explicitly
+/// restart only after retaining a match, inside the next lent window callback.
 fn selected_match_scanner(
     compiled: Arc<CompiledPattern>,
 ) -> Result<SelectedMatchScanner, ExceptionSpec> {
     let automaton = Arc::clone(&compiled.automaton);
-    let mut state = automaton
+    let start = automaton
         .start_state(Anchored::No)
         .map_err(|_| ExceptionSpec::RustPanic)?;
+    let mut state = start;
     let mut candidate = None;
-    Ok(Box::new(move |bytes, offset, final_window| {
+    Ok(Box::new(move |bytes, offset, final_window, mode| {
+        if matches!(mode, MatchScanMode::Restart) {
+            state = start;
+            candidate = None;
+        }
         for (index, byte) in bytes.iter().enumerate() {
             state = automaton.next_state(Anchored::No, state, *byte);
             if automaton.is_dead(state) {
@@ -1111,6 +1127,135 @@ fn selected_match_scanner(
             }
         }
     }))
+}
+
+#[cfg(test)]
+mod scanner_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn restart_preserves_longest_candidate_and_terminal_polling() {
+        let pattern = CompiledPattern::build(&[b"a", b"ab"], "ac").unwrap();
+        let mut scan = selected_match_scanner(pattern).unwrap();
+        assert_eq!(
+            scan(b"xa", 0, false, MatchScanMode::Continue),
+            MatchWindow::Continue { consumed: 2 }
+        );
+        assert_eq!(
+            scan(b"b", 2, false, MatchScanMode::Continue),
+            MatchWindow::Continue { consumed: 1 }
+        );
+        assert_eq!(
+            scan(b"z", 3, false, MatchScanMode::Continue),
+            MatchWindow::Done {
+                consumed: 1,
+                found: Some((1, 2))
+            }
+        );
+        // A completed one-shot search keeps its exact candidate. It does not
+        // silently become a fresh search if the caller polls the terminal.
+        assert_eq!(
+            scan(b"tail", 4, true, MatchScanMode::Continue),
+            MatchWindow::Done {
+                consumed: 1,
+                found: Some((1, 2))
+            }
+        );
+        assert_eq!(
+            scan(b"ab", 4, true, MatchScanMode::Restart),
+            MatchWindow::Done {
+                consumed: 2,
+                found: Some((4, 2))
+            }
+        );
+    }
+
+    #[test]
+    fn reused_searches_preserve_fresh_window_progress_and_charges() {
+        fn trace(
+            pattern: &Arc<CompiledPattern>,
+            subject: &[u8],
+            window: usize,
+            reuse: bool,
+        ) -> Vec<(usize, MatchWindow, usize)> {
+            let mut scan = selected_match_scanner(Arc::clone(pattern)).unwrap();
+            let mut cursor = 0;
+            let mut search_start = 0;
+            let mut restart = false;
+            let mut output = Vec::new();
+            loop {
+                let mode = if restart {
+                    if reuse {
+                        MatchScanMode::Restart
+                    } else {
+                        scan = selected_match_scanner(Arc::clone(pattern)).unwrap();
+                        MatchScanMode::Continue
+                    }
+                } else {
+                    MatchScanMode::Continue
+                };
+                let count = (subject.len() - cursor).min(window);
+                let progress = scan(
+                    &subject[cursor..cursor + count],
+                    cursor,
+                    cursor + count == subject.len(),
+                    mode,
+                );
+                let (consumed, next) = match &progress {
+                    MatchWindow::Continue { consumed } => (*consumed, Some(cursor + consumed)),
+                    MatchWindow::Done { consumed, found } => {
+                        (*consumed, found.map(|(position, length)| position + length))
+                    }
+                };
+                restart = matches!(progress, MatchWindow::Done { found: Some(_), .. });
+                output.push((
+                    cursor,
+                    progress,
+                    consumed.div_ceil(MATCH_BYTES_PER_REDUCTION),
+                ));
+                let Some(next) = next.filter(|next| *next < subject.len()) else {
+                    break;
+                };
+                if restart {
+                    assert!(next > search_start, "a nonempty match advances its search");
+                    search_start = next;
+                } else {
+                    assert!(next > cursor, "a continuing window consumes bytes");
+                }
+                cursor = next;
+            }
+            output
+        }
+        for (patterns, subject) in [
+            (vec![b"a".as_slice()], b"aaa".as_slice()),
+            (vec![b"a".as_slice(), b"ab"], b"ababa"),
+            (vec![b"aa".as_slice(), b"aaa"], b"aaaaaa"),
+            (vec![b"a".as_slice(), b"abcd"], b"abcxabcda"),
+            (vec![b"zz".as_slice()], b"abc"),
+            (vec![b"a".as_slice()], b""),
+        ] {
+            let pattern = CompiledPattern::build(&patterns, "ac").unwrap();
+            for window in [1, 2, 3, MATCH_BYTES_PER_SLICE] {
+                assert_eq!(
+                    trace(&pattern, subject, window, true),
+                    trace(&pattern, subject, window, false)
+                );
+            }
+        }
+        let mut subject = vec![b'x'; MATCH_BYTES_PER_SLICE * 2 + 4];
+        for offset in [
+            MATCH_BYTES_PER_SLICE - 1,
+            MATCH_BYTES_PER_SLICE + 1,
+            MATCH_BYTES_PER_SLICE * 2 - 1,
+        ] {
+            subject[offset..offset + 2].copy_from_slice(b"ab");
+        }
+        let pattern = CompiledPattern::build(&[b"a", b"ab"], "ac").unwrap();
+        assert_eq!(
+            trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, true),
+            trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, false)
+        );
+    }
 }
 
 struct MatchSeed {
@@ -1191,7 +1336,7 @@ impl YieldingBifContinuation for MatchContinuation {
         let final_window = self.cursor + count == self.hi;
         let progress = context
             .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(bytes, self.cursor, final_window)
+                (self.scanner)(bytes, self.cursor, final_window, MatchScanMode::Continue)
             })?
             .ok_or(YieldingResumeFailure::Projection)?;
         let consumed = match &progress {
@@ -1267,7 +1412,6 @@ pub fn bif_binary_match_3_selected<'call>(
 struct MatchesSeed {
     lo: usize,
     hi: usize,
-    compiled: Arc<CompiledPattern>,
     scanner: SelectedMatchScanner,
 }
 
@@ -1295,19 +1439,14 @@ impl YieldingBifSeed for MatchesSeed {
         if !map_snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let MatchesSeed {
-            lo,
-            hi,
-            compiled,
-            scanner,
-        } = *self;
+        let MatchesSeed { lo, hi, scanner } = *self;
         Ok(Box::new(MatchesContinuation {
             subject: *subject,
             result: *result,
             cursor: lo,
             hi,
-            compiled,
             scanner,
+            scan_mode: MatchScanMode::Continue,
             found: Vec::new(),
             building: false,
             remaining: 0,
@@ -1320,8 +1459,8 @@ struct MatchesContinuation {
     result: YieldingRootId,
     cursor: usize,
     hi: usize,
-    compiled: Arc<CompiledPattern>,
     scanner: SelectedMatchScanner,
+    scan_mode: MatchScanMode,
     found: Vec<(usize, usize)>,
     building: bool,
     remaining: usize,
@@ -1390,7 +1529,12 @@ impl YieldingBifContinuation for MatchesContinuation {
         let final_window = self.cursor + count == self.hi;
         let progress = context
             .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(bytes, self.cursor, final_window)
+                (self.scanner)(
+                    bytes,
+                    self.cursor,
+                    final_window,
+                    std::mem::take(&mut self.scan_mode),
+                )
             })?
             .ok_or(YieldingResumeFailure::Projection)?;
         let consumed = match progress {
@@ -1409,8 +1553,7 @@ impl YieldingBifContinuation for MatchesContinuation {
                 // candidate. Revisit that byte when scanning after the
                 // nonoverlapping match instead of silently skipping it.
                 self.cursor = position + length;
-                self.scanner = selected_match_scanner(Arc::clone(&self.compiled))
-                    .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                self.scan_mode = MatchScanMode::Restart;
                 if self.cursor == self.hi {
                     self.finish_search();
                 }
@@ -1449,13 +1592,8 @@ fn selected_matches_body<'call>(
         let compiled = args
             .with_term_ref(1, selected_match_pattern)
             .map_err(crate::arith::selected_access_exception)??;
-        let scanner = selected_match_scanner(Arc::clone(&compiled))?;
-        Ok::<_, ExceptionSpec>(MatchesSeed {
-            lo,
-            hi,
-            compiled,
-            scanner,
-        })
+        let scanner = selected_match_scanner(compiled)?;
+        Ok::<_, ExceptionSpec>(MatchesSeed { lo, hi, scanner })
     })();
     match prepared {
         Ok(seed) => {

@@ -3206,6 +3206,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn binary_scanner_reuse_matches_pinned_outcomes() {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("binary_scanner_reuse"))
+            .expect("pinned binary scanner fixture");
+        let result = vm
+            .run_scheduled("binary_scanner_reuse", "run", &[])
+            .expect("complete raw and compiled pattern consumers");
+        assert_eq!(run_value_atom(&result), Some("pass"));
+    }
+
     // -----------------------------------------------------------------------
     // OTP gen_server behavior end to end
     //

@@ -2447,6 +2447,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "on_load_fail_driver" => ON_LOAD_FAIL_DRIVER_BEAM,
         "native_wrapper_call" => NATIVE_WRAPPER_CALL_BEAM,
         // BigInt ETF-literal loader coverage.
+        "binary_scanner_reuse" => include_bytes!("../fixtures/binary_scanner_reuse.beam"),
         "bin_match" => BIN_MATCH_BEAM,
         // Sub-byte BitBinary match tails.
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
@@ -2968,6 +2969,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_construct_bits",
         "bin_match",
         "bin_match_bits",
+        "binary_scanner_reuse",
         "bitstring_badarg",
         "bitstring_predicates",
         "boot_action_native_fiber",
