@@ -72,10 +72,10 @@ struct FiberResumeRecipe {
 }
 
 impl FiberResumeRecipe {
-    fn rust_panic(message: String) -> Self {
+    fn rust_panic(message: &str) -> Self {
         Self {
             result: FiberResumeResult::RaiseRustPanic(
-                dreamvm_resources::native_panic::truncate_panic_message(&message)
+                dreamvm_resources::native_panic::truncate_panic_message(message)
                     .as_bytes()
                     .to_vec(),
             ),
@@ -119,7 +119,7 @@ pub fn selected_normal_completion() -> TrapCompletion {
 #[doc(hidden)]
 pub fn selected_protocol_fault_completion() -> TrapCompletion {
     TrapCompletion::Resume(Box::new(FiberResumeRecipe::rust_panic(
-        "fiber suspended without a park desire".to_owned(),
+        "fiber suspended without a park desire",
     )))
 }
 
@@ -356,9 +356,9 @@ impl Future for FiberFuture {
             Err(payload) => {
                 let msg = payload
                     .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic payload".to_owned());
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
                 // Keep the bounded `{rust_panic, Message}` reason bare so links
                 // and monitors observe the same exit shape as other Rust homes.
 
