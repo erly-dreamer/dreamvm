@@ -841,9 +841,9 @@ pub enum ResidentInboxMsgToken {
 ///
 /// The token carries only the mailbox lane, physical slot, and the inbox's
 /// nonrepeating receive generation. It cannot expose the payload or live trace
-/// label and cannot remove an entry by itself. The active interpreter task is
-/// the sole long-lived owner; every inbox terminal revalidates the complete
-/// coordinate before changing a cursor or entry.
+/// label and cannot remove an entry by itself. An active interpreter task or
+/// bounded native detach retains it; every inbox terminal revalidates the
+/// complete coordinate before changing a cursor or entry.
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentReceiveCandidate {

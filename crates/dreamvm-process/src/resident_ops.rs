@@ -12235,6 +12235,7 @@ mod native_mailbox_tests {
             take_step(&mut process, &mut heap, table.term_domain_lease()),
             Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
         ));
+        let generation = process.inbox.removals();
         let priority = dreamvm_term::execution_word_proof().small(71).unwrap();
         publish_message(
             &mut process,
@@ -12243,6 +12244,7 @@ mod native_mailbox_tests {
             InboxMessageTokenPurpose::Preserve,
             true,
         );
+        assert_eq!(process.inbox.removals(), generation);
         assert!(matches!(
             take_step(&mut process, &mut heap, table.term_domain_lease()),
             Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
