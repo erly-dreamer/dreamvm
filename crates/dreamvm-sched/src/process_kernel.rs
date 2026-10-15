@@ -89159,12 +89159,18 @@ impl ProcessKernel {
                         && matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
                 })?;
                 #[cfg(all(feature = "alias-lookup-bench", feature = "alias-lookup-experiment"))]
-                let (reference, _) =
-                    rare.alias_monitors_out
-                        .get_key_value(alias)
-                        .filter(|(_, mode)| {
-                            matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
-                        })?;
+                let (reference, _) = {
+                    let first = rare.alias_monitors_out.iter().next()?;
+                    let (reference, mode) = if first.0 == alias {
+                        first
+                    } else if rare.alias_monitors_out.len() == 1 {
+                        return None;
+                    } else {
+                        rare.alias_monitors_out.get_key_value(alias)?
+                    };
+                    matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        .then_some((reference, mode))?
+                };
                 let target = rare.monitors_out.get(reference)?.process_pid()?.clone();
                 Some((reference.clone(), target))
             })

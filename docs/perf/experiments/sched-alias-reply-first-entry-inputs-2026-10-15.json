@@ -1,0 +1,291 @@
+{
+  "question": "Preserve empty/first-entry preparation, stop singleton misses, and replace only the remaining alias-monitor scan with the existing VM-qualified keyed lookup. Unique local identity permits mode refusal immediately after an exact match.",
+  "classification": "Prospective first-entry-preserving revision after measured unconditional keyed regressions; no performance decision or application throughput claim.",
+  "source_selection": "Both peers enable alias-lookup-bench, which supplies common borrowed-entry support in dreamvm-process. Candidate additionally enables alias-lookup-experiment for first-entry-preserving keyed fallback. Ordinary runtime consumers retain the original value scan. No facade feature forwarding.",
+  "build": [
+    "cargo",
+    "bench",
+    "-p",
+    "dreamvm-sched",
+    "--bench",
+    "alias_reply_lookup",
+    "--features",
+    "alias-lookup-bench",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "candidate_features": "alias-lookup-bench,alias-lookup-experiment",
+  "arguments": [],
+  "environment_mapping": {
+    "work": "DREAM_ALIAS_WORK",
+    "population": "DREAM_ALIAS_POPULATION",
+    "prefill": "DREAM_ALIAS_PREFILL",
+    "rounds": "DREAM_ALIAS_ROUNDS",
+    "cpus": "DREAM_ALIAS_CPUS"
+  },
+  "interpretation": [
+    "Normal release library, no cfg(test) or optional observers. Each pinned worker constructs, claims and destroys its own kernel on that thread; independent owners, not shared-VM throughput.",
+    "Constructed uniform ordinary three-word local reference fixtures and registry entries. The actual preparation method executes; no alias-message publication, monitor lifecycle or BEAM execution replay is claimed. Existing real alias/monitor fixtures qualify semantics separately.",
+    "Each query is validated as a live local alias outside the preparation loop. Positive cases prepare a same-kernel target and retire the unchanged reference/PID owners each iteration. Miss and non-reply controls return None.",
+    "First/middle/last queries are selected by actual map iteration rank during setup because HashMap seeds vary. IDs are recorded per worker; normalized shape and expected scan rank are fixed. Digests describe results, not a claim of identical randomized hash placement.",
+    "Prefill4096/live64 rows keep historical map backing after removals. Printed prefill is construction history, not measured capacity/RSS. No new persistent storage or allocation path is introduced by the local bounded key lookup.",
+    "Whole-command counters include setup, validation, bounded worker protocol, assertions and destruction. Source/binary/feature/input identities freeze before seven pinned interleaved AA and AB pairs per row; peak RSS is separate.",
+    "Empty/singleton, non-reply/miss, first/middle/last dense hits, sparse historical backing and one/four owners are mandatory controls. Fewer instructions alone do not qualify a change.",
+    "This revision uses the same 36 workload shapes as the unconditional comparison. Both normal release peers are freshly built from the revised source; no old baseline is reused for a new codegen comparison."
+  ],
+  "rows": [
+    {
+      "work": "miss",
+      "population": 0,
+      "prefill": 0,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "miss",
+      "population": 0,
+      "prefill": 0,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "miss",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "miss",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "nonreply",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "nonreply",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "first",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "first",
+      "population": 1,
+      "prefill": 1,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "miss",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "miss",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "nonreply",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "nonreply",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "first",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "first",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "middle",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "middle",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "last",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "last",
+      "population": 64,
+      "prefill": 64,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "miss",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2"
+    },
+    {
+      "work": "miss",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "nonreply",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2"
+    },
+    {
+      "work": "nonreply",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "first",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "first",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "middle",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2"
+    },
+    {
+      "work": "middle",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "last",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2"
+    },
+    {
+      "work": "last",
+      "population": 1024,
+      "prefill": 1024,
+      "rounds": 50000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "miss",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "miss",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "nonreply",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "nonreply",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "first",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 2000000,
+      "cpus": "2"
+    },
+    {
+      "work": "first",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 2000000,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "last",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2"
+    },
+    {
+      "work": "last",
+      "population": 64,
+      "prefill": 4096,
+      "rounds": 500000,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "stop_condition": "Do not promote on instruction counts alone or on large-registry gains with unexplained small-registry regressions. If the measured keyed shape fails the CPU/cycle and semantic controls, remove it and record this exact shape; another revision needs a concrete source or code-generation lead and a fresh matched comparison."
+}
