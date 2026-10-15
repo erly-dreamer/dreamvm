@@ -2,7 +2,8 @@
 
 Status: Selected by the
 [Rust interop plan](../../plans/rust-beam-process-convergence.md).
-General same-pid apply is a target, not current public behavior.
+Same-pid owned MFA and fun application is current public behavior for native
+process homes and serialized services; remaining work follows that plan.
 
 ## Outcome and current boundary
 
@@ -12,11 +13,15 @@ call each other while exact roots, effects, exceptions, and code lifetime remain
 visible to the runtime. The [runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md)
 gives this work and performance equal shipping priority.
 
-Current native imports still create transient BEAM helpers. Async and thread
-homes and hosted services still forward unread values into external channels.
-Those are the implementation boundaries to replace, not the selected endpoint.
-The [ProcessHome mailbox design](process-home-mailbox.md) supplies the receive
-contract and the integrated process-mode consumer.
+Async, Thread, and Fiber homes run owned MFA and fun applications as their
+original process. Typed and raw services serialize the same operations with
+service state and reply ownership retained. Process-context imports use that
+application boundary; Node-level isolated eval remains a separate caller.
+`Node::with_process` supplies one real caller for borrowed external Rust work.
+Unread values stay in the original resident mailbox across Rust and BEAM
+execution. See the current [process-home reference](../../reference/rust-sdk/process-homes.md)
+and [ProcessHome mailbox design](process-home-mailbox.md) for the supported
+public operations and receive contract.
 
 ## Semantic operations
 
