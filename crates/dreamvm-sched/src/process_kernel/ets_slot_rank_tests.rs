@@ -59,7 +59,7 @@ fn send(scheduler: &mut crate::Scheduler, pid: &DreamPid, name: &str) {
     ).unwrap();
     let envelope = dreamvm_resources::OwnedMessageEnvelope::from_etf_recipe(
         recipe, dreamvm_resources::StagedToken::Reset, false,
-        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("ets_slot_test")),
     );
     assert!(scheduler.kernel.publish_selected_message_envelope(pid, envelope, true).unwrap().is_some());
 }
@@ -123,6 +123,7 @@ fn actual_final_slot_retains_charged_incomplete_steps_until_full_result() {
             },
             crate::RunResult::Exception(pid, failure) => panic!("real fixture {pid:?}: {failure:?}"),
             crate::RunResult::Exited(_, reason, _) => panic!("abnormal original exit: {reason:?}"),
+            crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("fixture terminated VM"),
             crate::RunResult::Drained => scheduler.park_for_io_public(1),
             _ => {},
         }
