@@ -692,7 +692,8 @@ fn retained_scan_fixture_drains_exact_unmatched_order_and_observes_real_reply_to
                     reference,
                 ]),
             );
-            let EtfTerm::Tuple(fields) = returned(scenario.drive_until_completion(&caller)) else {
+            let result = returned(scenario.drive_until_completion(&caller));
+            let EtfTerm::Tuple(fields) = &result else {
                 panic!("the real scan fixture returns its exact receipt")
             };
             assert_eq!(
