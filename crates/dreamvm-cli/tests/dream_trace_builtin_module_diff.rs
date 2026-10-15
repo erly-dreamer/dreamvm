@@ -368,3 +368,55 @@ fn file_tracer_at_another_scheduler_home_receives_original_exit() {
         &["file_exit=original_pid_reason_once"],
     );
 }
+
+
+const NAME_OWNER_FILE_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-export([install_names/2, name_frames/2]).
+main([Path]) ->
+    process_flag(scheduler, 1),
+    Owner = self(),
+    put(name_trace_owner, Owner),
+    Installer = spawn_opt(?MODULE, install_names, [Owner, Path], [{scheduler, 2}]),
+    receive {names_armed, Installer} -> ok
+    after 5000 -> error(name_trace_enable_timeout)
+    end,
+    undefined = put(name_trace_body, once),
+    true = register(file_trace_registered_owner, Owner),
+    Owner = whereis(file_trace_registered_owner),
+    true = unregister(file_trace_registered_owner),
+    undefined = whereis(file_trace_registered_owner),
+    once = get(name_trace_body),
+    Owner = get(name_trace_owner),
+    Owner = self(),
+    Installer ! names_stop,
+    receive {names_stopped, Installer} -> ok
+    after 5000 -> error(name_trace_stop_timeout)
+    end,
+    io:format("file_cross_owner_names=register_unregister_once~n"),
+    halt(0).
+install_names(Owner, Path) ->
+    2 = erlang:system_info(scheduler_id),
+    Port = (dbg:trace_port(file, Path))(),
+    1 = erlang:trace(Owner, true, [procs, {tracer, Port}]),
+    Owner ! {names_armed, self()},
+    receive names_stop -> ok after 5000 -> error(name_owner_timeout) end,
+    1 = erlang:trace(Owner, false, [all]),
+    [0] = port_control(Port, $f, []),
+    {ok, Bytes} = file:read_file(Path),
+    [{trace, Owner, register, file_trace_registered_owner},
+     {trace, Owner, unregister, file_trace_registered_owner}] = name_frames(Bytes, []),
+    true = port_close(Port),
+    Owner ! {names_stopped, self()}.
+name_frames(<<>>, Acc) -> lists:reverse(Acc);
+name_frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->
+    name_frames(Rest, [binary_to_term(Event) | Acc]).
+"#;
+
+#[test]
+fn file_tracer_at_another_scheduler_home_preserves_name_events() {
+    check_file_driver(
+        NAME_OWNER_FILE_DRIVER,
+        &["file_cross_owner_names=register_unregister_once"],
+    );
+}
