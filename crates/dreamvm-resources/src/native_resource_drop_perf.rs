@@ -175,6 +175,7 @@ fn fixed_work() {
         }
     }
     let barrier = Barrier::new(cpus.len());
+    let work = iterations / cpus.len();
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = cpus
             .iter()
@@ -185,7 +186,6 @@ fn fixed_work() {
                     pin(cpu);
                     let calls = Arc::new(AtomicUsize::new(0));
                     let owner = u32::try_from(index + 1).unwrap();
-                    let work = iterations / cpus.len();
                     barrier.wait();
                     match case.as_str() {
                         "plain" => churn::<_, false>(|| 17u64, set, vm, &live.pid, owner, work),
