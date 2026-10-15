@@ -6,7 +6,7 @@
 %% observable through `process_info(self(), reductions)`.
 %%
 -module(runtime_intercept_reductions).
--export([compare_binary_to_atom/2, invoke_erlang/2]).
+-export([compare_binary_to_atom/2, invoke_erlang/2, gc_existing_atom/2]).
 
 compare_binary_to_atom(Bin, N) ->
     {reductions, BeforeOne} = process_info(self(), reductions),
@@ -28,3 +28,13 @@ loop_two(N, Bin) ->
     loop_two(N - 1, Bin).
 
 invoke_erlang(Function, Args) -> apply(erlang, Function, Args).
+
+%% OTP lowers a caught conversion to gc_bif2 with a real failure label.
+%% The binary remains in the original argument inventory, alongside utf8.
+gc_existing_atom(Bin, Keep) ->
+    true = erts_internal:garbage_collect(major),
+    try binary_to_existing_atom(Bin, utf8) of
+        Value -> {ok, Value, Keep}
+    catch
+        _:_ -> {missing, Keep}
+    end.

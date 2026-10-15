@@ -79701,6 +79701,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(step);
         }
+        let process_index = self.bif_table.process_bif_index(bif).and_then(|index| {
+            self.proc_ctx.as_deref().and_then(|context| {
+                context.process_bif_table
+                    .entry_view(index)
+                    .filter(|entry| usize::try_from(entry.arity).ok() == Some(operands.len()))
+                    .and_then(|_| context.process_bif_table.selected_index(index))
+            })
+        });
+        if let Some(process_index) = process_index {
+            self.process.prepare_resident_inline_process_bif_operands(
+                process_index,
+                site,
+                destination,
+                fail,
+                self.cur_module.owner().dispatch_borrow(),
+                operands,
+            )?;
+            let call = self.process.materialized_inline_process_bif_call(
+                process_index,
+                site,
+                operands.len(),
+            )?;
+            return self.dispatch_direct_process_bif(call);
+        }
         let terms = self.proc_ctx.as_deref().and_then(|context| {
             self.cur_module
                 .activated_module()
@@ -79768,34 +79792,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
-        let process_index = self.bif_table.process_bif_index(*bif).and_then(|index| {
-            self.proc_ctx.as_deref().and_then(|ctx| {
-                ctx.process_bif_table
-                    .entry_view(index)
-                    .filter(|entry| {
-                        entry.module == "erlang"
-                            && entry.function == "list_to_atom"
-                            && entry.arity == 1
-                    })
-                    .and_then(|_| ctx.process_bif_table.selected_index(index))
-            })
-        });
-        if let Some(process_index) = process_index {
-            self.process.prepare_resident_inline_process_bif_operands(
-                process_index,
-                ResidentStatelessBifSite::GcBif,
-                *dst,
-                *fail,
-                self.cur_module.owner().dispatch_borrow(),
-                core::slice::from_ref(a),
-            )?;
-            let call = self.process.materialized_inline_process_bif_call(
-                process_index,
-                ResidentStatelessBifSite::GcBif,
-                1,
-            )?;
-            return self.dispatch_direct_process_bif(call);
-        }
         self.dispatch_resident_stateless_opcode(
             *bif,
             core::slice::from_ref(a),
@@ -79838,34 +79834,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let process_index = self.bif_table.process_bif_index(*bif).and_then(|index| {
-            self.proc_ctx.as_deref().and_then(|ctx| {
-                ctx.process_bif_table
-                    .entry_view(index)
-                    .filter(|entry| {
-                        entry.module == "erlang"
-                            && entry.function == "process_flag"
-                            && entry.arity == 2
-                    })
-                    .and_then(|_| ctx.process_bif_table.selected_index(index))
-            })
-        });
-        if let Some(process_index) = process_index {
-            self.process.prepare_resident_inline_process_bif_operands(
-                process_index,
-                ResidentStatelessBifSite::Bif,
-                *dst,
-                *fail,
-                self.cur_module.owner().dispatch_borrow(),
-                &[a.clone(), b.clone()],
-            )?;
-            let call = self.process.materialized_inline_process_bif_call(
-                process_index,
-                ResidentStatelessBifSite::Bif,
-                2,
-            )?;
-            return self.dispatch_direct_process_bif(call);
-        }
         if let Some(step) = self.try_dispatch_small_arithmetic(*bif, a, b, *dst)? {
             return Ok(step);
         }
@@ -79887,32 +79855,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let process_index = self.bif_table.process_bif_index(*bif).and_then(|index| {
-            self.proc_ctx.as_deref().and_then(|ctx| {
-                ctx.process_bif_table
-                    .entry_view(index)
-                    .filter(|entry| {
-                        entry.module == "erlang" && entry.function == "node" && entry.arity == 1
-                    })
-                    .and_then(|_| ctx.process_bif_table.selected_index(index))
-            })
-        });
-        if let Some(process_index) = process_index {
-            self.process.prepare_resident_inline_process_bif_operands(
-                process_index,
-                ResidentStatelessBifSite::Bif,
-                *dst,
-                *fail,
-                self.cur_module.owner().dispatch_borrow(),
-                core::slice::from_ref(a),
-            )?;
-            let call = self.process.materialized_inline_process_bif_call(
-                process_index,
-                ResidentStatelessBifSite::Bif,
-                1,
-            )?;
-            return self.dispatch_direct_process_bif(call);
-        }
         self.dispatch_resident_stateless_opcode(
             *bif,
             core::slice::from_ref(a),

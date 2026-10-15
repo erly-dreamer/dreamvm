@@ -180,3 +180,75 @@ fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
     )
     .expect_value(canonical);
 }
+
+#[test]
+fn process_qualified_gc_bif_preserves_roots_and_caught_failure() {
+    let mut vm = Vm::new();
+    vm.load_bytes(FIXTURE).expect("fixture loads");
+    let keep = Term::Tuple(vec![Term::Binary(vec![b'x'; 1024]), integer(37)]);
+    let name = Term::Atom(erly_symbols::Atom::known("utf8"));
+    for (input, expected) in [
+        (
+            Term::Binary(b"utf8".to_vec()),
+            Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("ok")),
+                name,
+                keep.clone(),
+            ]),
+        ),
+        (
+            Term::Binary(b"gc_existing_atom_missing_name_20261015".to_vec()),
+            Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("missing")),
+                keep.clone(),
+            ]),
+        ),
+        (
+            integer(42),
+            Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("missing")),
+                keep.clone(),
+            ]),
+        ),
+    ] {
+        assert_eq!(
+            vm.run_scheduled_etf(
+                "runtime_intercept_reductions",
+                "gc_existing_atom",
+                &[input, keep.clone()]
+            )
+            .map(portable)
+            .unwrap_or_else(|error| {
+                if let dreamvm::VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "gc_bif raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        portable(exception.reason().clone()),
+                        portable(exception.stacktrace().clone())
+                    );
+                }
+                panic!("real gc_bif conversion failed: {error}");
+            }),
+            expected
+        );
+    }
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/runtime_intercept_reductions");
+    let eval = format!(
+        "{{module,runtime_intercept_reductions}}=code:load_abs(\"{}\"), K={{binary:copy(<<$x>>,1024),37}}, {{ok,utf8,K}}=runtime_intercept_reductions:gc_existing_atom(<<\"utf8\">>,K), {{missing,K}}=runtime_intercept_reductions:gc_existing_atom(<<\"gc_existing_atom_missing_name_20261015\">>,K), {{missing,K}}=runtime_intercept_reductions:gc_existing_atom(42,K), halt().",
+        path.display()
+    );
+    let stock = std::process::Command::new(otp.executable("erl").unwrap())
+        .args(["+S", "2", "-noshell", "-eval", &eval])
+        .output()
+        .expect("stock fixture runs");
+    assert!(
+        stock.status.success(),
+        "stock failed: {}",
+        String::from_utf8_lossy(&stock.stderr)
+    );
+}
