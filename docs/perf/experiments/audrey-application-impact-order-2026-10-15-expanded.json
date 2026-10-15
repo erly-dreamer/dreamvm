@@ -1,14 +1,14 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "bea83056ee010c78005e4da51fe2194e62a07af0",
+  "base_source": "ff5e382aa7fbd1756b268a431644359402107316",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 482,
+  "pending_findings": 476,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "7be56ddb3c7bea5d4c66d813dcd5e869b1816203061785efd942fea4f579ae8c",
+      "input_sha256": "d1a1cf209745acdd4bda32831c9c4913cbd34847d2d9a4411c53ba491fb81622",
       "findings": [
         {
           "id": "F-0293",
@@ -19,14 +19,6 @@
           "title": "ETS match binding counts all running roots but never uses the inventory"
         },
         {
-          "id": "F-0236",
-          "title": "A relationship-trace Boolean query withdraws and restores the resident"
-        },
-        {
-          "id": "F-0291",
-          "title": "GC split consumers clone a table that the returned state already owns and can lend"
-        },
-        {
           "id": "F-0248",
           "title": "Empty child-request drains retain a sender and shutdown gate"
         },
@@ -35,24 +27,8 @@
           "title": "Rust-host send preparation retains VM metrics for source phases that never use them"
         },
         {
-          "id": "F-0188",
-          "title": "Native signal-message construction retains an atom table for one synchronous loan"
-        },
-        {
-          "id": "F-0309",
-          "title": "Native Service drive copies a PID already owned by its independent observation"
-        },
-        {
-          "id": "F-0173",
-          "title": "Native arrival draining retains the atom table once per front"
-        },
-        {
           "id": "F-0304",
           "title": "Nested native returns search parked callers from the oldest frame and lock every skipped control"
-        },
-        {
-          "id": "F-0009",
-          "title": "Native host drive clones every active PID before using it only by borrow"
         },
         {
           "id": "F-0256",
@@ -1137,15 +1113,9 @@
           "ids": [
             "F-0293",
             "F-0274",
-            "F-0236",
-            "F-0291",
             "F-0248",
             "F-0292",
-            "F-0188",
-            "F-0309",
-            "F-0173",
             "F-0304",
-            "F-0009",
             "F-0256",
             "F-0273",
             "F-0098",
@@ -2610,6 +2580,6 @@
     }
   ],
   "refresh_rule": "Frozen live-report snapshot through scheduler F0313 (F0312 absent), interpreter F0085, xtask F0018 and rustler F0006. Reconcile later arrivals before changing their blocks. Preserve unresolved relative order within existing bands; new arrivals ranked by current call reach and scaling. Earlier snapshot entries absent from live reports are not claimed as work completed by this campaign.",
-  "previous_snapshot_sha256": "e7e3e2aba77a4bfedc183027f781a6728d2900faff12101ba4076477533373b1",
+  "previous_snapshot_sha256": "bc98cb1926dff20b445a2d6b41f94a0299178d7621cf52064ece5d8c4806884d",
   "input_snapshot_captured_utc": "2026-10-15T09:16:27.806985+00:00"
 }

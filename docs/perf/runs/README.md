@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Relationship-trace read qualification, 2026-10-15](sched-relationship-trace-read-2026-10-15.md)
+
 - [Reuse binary operations, 2026-10-15](binary-operation-reuse-2026-10-15.md)
 
 - [Atom-guard admission rejected, 2026-10-15](native-atom-guard-rejection-2026-10-15.md)

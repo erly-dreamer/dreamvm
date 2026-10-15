@@ -76,6 +76,14 @@ baseline after logical reclamation. Phase intervals include per-process
 introspection and do not establish raw admission or scheduler throughput.
 Physical shrink, other homes and population states remain unqualified.
 
+The [relationship-trace readiness comparison](runs/sched-relationship-trace-read-2026-10-15.md)
+selects an in-place read with the original lease validation. Ordinary-source
+successful query rows use 44.1–53.4% less child CPU; the exhausted-generation
+error control costs 3.5% more. Static sections grow by 24,528 bytes. Peak RSS
+medians vary by −0.8% to +1.3%, including one disjoint parked-row range with a
+280 KiB median increase. These component results establish neither application
+throughput nor a memory saving; the packet retains the error and footprint costs.
+
 The [scheduler finalizer guard comparison](runs/sched-resource-finalizer-production-2026-10-15.md)
 selects the existing pending flag before empty bounded drains. Ordinary-source
 replays reduce empty helper CPU about 94–99% and complete idle-entry CPU about
