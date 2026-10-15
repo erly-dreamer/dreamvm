@@ -248,15 +248,7 @@ pub(crate) enum PendingNativeBuildPurpose {
         remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
-    ResolverName {
-        module: erly_symbols::Atom,
-        built_name: Option<dreamvm_term::OwnedTerm>,
-        operation: PendingResidentFiberResolverOperation,
-    },
-    ResolverPayload {
-        module: erly_symbols::Atom,
-        name: dreamvm_term::OwnedTerm,
-    },
+    ResolverName { module: erly_symbols::Atom },
     Exit {
         destination: PendingResidentFiberExitDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -415,28 +407,8 @@ impl PendingNativeBuildRetirement {
                     || drop((module, function, deadline_ms)),
                 )));
             }
-            PendingNativeBuildPurpose::ResolverName {
-                module,
-                built_name,
-                operation,
-            } => {
-                if let Some(owner) = built_name {
-                    retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                        || drop(owner),
-                    )));
-                }
-                match operation {
-                    PendingResidentFiberResolverOperation::Send { message } => {
-                        Self::retire_source(message, &mut retain)
-                    }
-                    PendingResidentFiberResolverOperation::Call => {}
-                }
-                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || drop(module),
-                )));
-            }
-            PendingNativeBuildPurpose::ResolverPayload { module, name } => retain(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((module, name)))),
+            PendingNativeBuildPurpose::ResolverName { module } => retain(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))),
             ),
             PendingNativeBuildPurpose::Exit {
                 destination,
@@ -627,116 +599,38 @@ pub(crate) struct PreparedResidentFiberEval {
     pub(crate) arguments: Vec<dreamvm_term::OwnedTerm>,
 }
 
-/// One bounded selected native-fiber resolver transaction.
-///
-/// The resolver name and any send payload are built under the source fiber's
-/// complete running inventory. Calls then enter the original process; sends
-/// retain the private resolver child and one-shot result route.
+/// One bounded name preparation for a process-owned registry callback.
 pub(crate) struct PendingResidentFiberResolver {
     module: Option<erly_symbols::Atom>,
     name: Option<PendingNativeResidentSendSource>,
-    built_name: Option<dreamvm_term::OwnedTerm>,
-    operation: Option<PendingResidentFiberResolverOperation>,
-}
-
-/// Selected resolver payload retained before its owner-backed build.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "retain the move-only send recipe inline without adding a per-message allocation"
-)]
-pub(crate) enum PendingResidentFiberResolverOperation {
-    Send {
-        message: PendingNativeResidentSendSource,
-    },
-    Call,
 }
 
 impl PendingResidentFiberResolver {
-    pub(crate) fn send(
-        module: erly_symbols::Atom,
-        name: dreamvm_nif::SelectedEncodeRecipe,
-        message: dreamvm_nif::SelectedEncodeRecipe,
-    ) -> Self {
-        Self {
-            module: Some(module),
-            name: Some(PendingNativeResidentSendSource::Encode(name)),
-            built_name: None,
-            operation: Some(PendingResidentFiberResolverOperation::Send {
-                message: PendingNativeResidentSendSource::Encode(message),
-            }),
-        }
+    pub(crate) fn new(module: erly_symbols::Atom, name: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+        Self::from_parts(module, PendingNativeResidentSendSource::Encode(name))
     }
 
-    pub(crate) fn call(
-        module: erly_symbols::Atom,
-        name: dreamvm_nif::SelectedEncodeRecipe,
-    ) -> Self {
-        Self {
-            module: Some(module),
-            name: Some(PendingNativeResidentSendSource::Encode(name)),
-            built_name: None,
-            operation: Some(PendingResidentFiberResolverOperation::Call),
-        }
+    pub(crate) fn from_parts(module: erly_symbols::Atom, name: PendingNativeResidentSendSource) -> Self {
+        Self { module: Some(module), name: Some(name) }
     }
 
-    pub(crate) fn from_parts(
-        module: erly_symbols::Atom,
-        name: Option<PendingNativeResidentSendSource>,
-        built_name: Option<dreamvm_term::OwnedTerm>,
-        operation: PendingResidentFiberResolverOperation,
-    ) -> Self {
-        Self {
-            module: Some(module),
-            name,
-            built_name,
-            operation: Some(operation),
-        }
-    }
-
-    pub(crate) fn into_parts(
-        mut self,
-    ) -> (
-        erly_symbols::Atom,
-        Option<PendingNativeResidentSendSource>,
-        Option<dreamvm_term::OwnedTerm>,
-        PendingResidentFiberResolverOperation,
-    ) {
-        (
-            self.module
-                .take()
-                .expect("a pending resolver retains its exact module"),
-            self.name.take(),
-            self.built_name.take(),
-            self.operation
-                .take()
-                .expect("a pending resolver retains its exact operation"),
-        )
+    pub(crate) fn into_parts(mut self) -> (erly_symbols::Atom, PendingNativeResidentSendSource) {
+        (self.module.take().expect("one resolver module"), self.name.take().expect("one resolver name"))
     }
 }
 
 impl Drop for PendingResidentFiberResolver {
     fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.name.take());
-            drop(self.built_name.take());
-            drop(self.operation.take());
-        })) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.name.take()))) {
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
 }
 
-/// Rootless postlease handoff for one fully encoded resolver request.
+/// Rootless handoff for a name completed under the original root inventory.
 pub(crate) struct PreparedResidentFiberResolver {
     pub(crate) module: erly_symbols::Atom,
     pub(crate) name: dreamvm_term::OwnedTerm,
-    pub(crate) operation: PreparedResidentFiberResolverOperation,
-}
-
-/// Canonical selected payload retained through one resolver callback.
-pub(crate) enum PreparedResidentFiberResolverOperation {
-    Send { message: dreamvm_term::OwnedTerm },
-    Call,
 }
 
 /// Move-only selected native-fiber `exit/2` transaction.
@@ -7771,42 +7665,6 @@ impl PendingResidentSendFlight {
         }
     }
 }
-// Exact native source progress in whole resident owner-transfer custody.
-#[cfg(feature = "beam")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "retain the move-only send recipe inline without adding a per-message allocation"
-)]
-pub(crate) enum PendingResidentFiberResolverOperationFlight {
-    Send {
-        message: PendingNativeResidentSendSourceFlight,
-    },
-    Call,
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberResolverOperation {
-    fn into_owner_transfer(self) -> PendingResidentFiberResolverOperationFlight {
-        match self {
-            Self::Send { message } => {
-                let message = message.into_owner_transfer();
-                PendingResidentFiberResolverOperationFlight::Send { message }
-            }
-            Self::Call => PendingResidentFiberResolverOperationFlight::Call,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberResolverOperationFlight {
-    fn restore(self) -> PendingResidentFiberResolverOperation {
-        match self {
-            Self::Send { message } => {
-                let message = message.restore();
-                PendingResidentFiberResolverOperation::Send { message }
-            }
-            Self::Call => PendingResidentFiberResolverOperation::Call,
-        }
-    }
-}
 #[cfg(feature = "beam")]
 #[allow(
     clippy::large_enum_variant,
@@ -7959,15 +7817,7 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
         remaining: dreamvm_nif::SelectedEncodeRecipeCohortTransfer,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
-    ResolverName {
-        module: erly_symbols::Atom,
-        built_name: Option<dreamvm_term::OwnedTerm>,
-        operation: PendingResidentFiberResolverOperationFlight,
-    },
-    ResolverPayload {
-        module: erly_symbols::Atom,
-        name: dreamvm_term::OwnedTerm,
-    },
+    ResolverName { module: erly_symbols::Atom },
     Exit {
         destination: PendingResidentFiberExitDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -8033,29 +7883,9 @@ impl PendingNativeBuildPurpose {
                     inverse,
                 )
             }
-            Self::ResolverName {
-                module,
-                built_name,
-                operation,
-            } => {
-                let operation = operation.into_owner_transfer();
-                let inverse = None;
-                (
-                    PendingNativeBuildPurposeFlight::ResolverName {
-                        module,
-                        built_name,
-                        operation,
-                    },
-                    inverse,
-                )
-            }
-            Self::ResolverPayload { module, name } => {
-                let inverse = None;
-                (
-                    PendingNativeBuildPurposeFlight::ResolverPayload { module, name },
-                    inverse,
-                )
-            }
+            Self::ResolverName { module } => (
+                PendingNativeBuildPurposeFlight::ResolverName { module }, None,
+            ),
             Self::Exit {
                 destination,
                 trace_target,
@@ -8166,22 +7996,9 @@ impl PendingNativeBuildPurposeFlight {
                     arguments,
                 }
             }
-            Self::ResolverName {
-                module,
-                built_name,
-                operation,
-            } => {
-                let operation = operation.restore();
+            Self::ResolverName { module } => {
                 assert!(inverse.is_none());
-                PendingNativeBuildPurpose::ResolverName {
-                    module,
-                    built_name,
-                    operation,
-                }
-            }
-            Self::ResolverPayload { module, name } => {
-                assert!(inverse.is_none());
-                PendingNativeBuildPurpose::ResolverPayload { module, name }
+                PendingNativeBuildPurpose::ResolverName { module }
             }
             Self::Exit {
                 destination,
@@ -8340,40 +8157,22 @@ impl PendingResidentFiberEvalFlight {
 pub(crate) struct PendingResidentFiberResolverFlight {
     module: Option<erly_symbols::Atom>,
     name: Option<PendingNativeResidentSendSourceFlight>,
-    built_name: Option<dreamvm_term::OwnedTerm>,
-    operation: Option<PendingResidentFiberResolverOperationFlight>,
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberResolver {
     fn into_owner_transfer(mut self) -> PendingResidentFiberResolverFlight {
-        let module = self.module.take();
-        let name = self.name.take();
-        let built_name = self.built_name.take();
-        let operation = self.operation.take();
-        let name = name.map(PendingNativeResidentSendSource::into_owner_transfer);
-        let operation = operation.map(PendingResidentFiberResolverOperation::into_owner_transfer);
         PendingResidentFiberResolverFlight {
-            module,
-            name,
-            built_name,
-            operation,
+            module: self.module.take(),
+            name: self.name.take().map(PendingNativeResidentSendSource::into_owner_transfer),
         }
     }
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberResolverFlight {
     fn restore(mut self) -> PendingResidentFiberResolver {
-        let module = self.module.take();
-        let name = self.name.take();
-        let built_name = self.built_name.take();
-        let operation = self.operation.take();
-        let name = name.map(PendingNativeResidentSendSourceFlight::restore);
-        let operation = operation.map(PendingResidentFiberResolverOperationFlight::restore);
         PendingResidentFiberResolver {
-            module,
-            name,
-            built_name,
-            operation,
+            module: self.module.take(),
+            name: self.name.take().map(PendingNativeResidentSendSourceFlight::restore),
         }
     }
 }

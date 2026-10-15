@@ -233,18 +233,6 @@ pub enum Desire {
         /// Destination-owned message recipe.
         msg: SelectedEncodeRecipe,
     },
-    /// Resolve `module:whereis_name(name)` inside BEAM, then send `msg` to the
-    /// returned pid. The scheduler parks the fiber until the callback runner
-    /// exits and resumes it with [`Resume::EffectDone`] or
-    /// [`Resume::EffectUnroutable`].
-    ResolveSend {
-        /// `global` or the module from a `{via, Module, Name}` destination.
-        module: Atom,
-        /// Destination-owned name recipe passed to `whereis_name/1`.
-        name: SelectedEncodeRecipe,
-        /// Destination-owned message recipe retained while the callback runs.
-        msg: SelectedEncodeRecipe,
-    },
     /// Establish a bidirectional link to a pid.
     Link {
         /// The peer pid.
@@ -321,9 +309,9 @@ pub enum Desire {
         deadline_ms: Option<u64>,
     },
     /// Resolve `module:whereis_name(name)` as the original process. Return its
-    /// caught apply result so the coroutine can start the monitored gen_call.
-    /// The request and timeout remain on the original parked stack.
-    ResolveGenCall {
+    /// caught apply result so the coroutine can continue its send or call.
+    /// The payload and any timeout remain on the original parked stack.
+    ResolveName {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
         /// Destination-owned name recipe passed to `whereis_name/1`.
