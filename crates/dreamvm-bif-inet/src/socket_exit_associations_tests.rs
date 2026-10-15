@@ -4,9 +4,14 @@ use super::*;
 fn indexed_first_request_and_closing_are_ordered_by_original_admission_locks() {
     use std::sync::{atomic::AtomicBool, mpsc};
 
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _enter = runtime.enter();
-    let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+    let registry = Arc::new(PrimSocketRegistry::new(
+        dreamvm_term::VmIdentityDomain::new(),
+    ));
     let inbox = Arc::new(NativeMessageInbox::new());
     let controller = test_pid(&registry, 61);
     let requestor = test_pid(&registry, 62);
@@ -26,7 +31,11 @@ fn indexed_first_request_and_closing_are_ordered_by_original_admission_locks() {
             if pid == &requestor && pause.swap(false, Ordering::AcqRel) {
                 // Called inside the actual association/queue/pending locks.
                 entered.send(()).unwrap();
-                released.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
             }
             live
         })
@@ -56,11 +65,23 @@ fn indexed_first_request_and_closing_are_ordered_by_original_admission_locks() {
     assert_eq!(cleanup.join().unwrap(), 0);
     assert!(slot.pending_send.lock().unwrap().is_empty());
     assert!(slot.write_queue.lock().unwrap().current.is_none());
-    assert!(matches!(*retained.state.lock().unwrap(), SelectRegistrationState::Cancelled));
+    assert!(matches!(
+        *retained.state.lock().unwrap(),
+        SelectRegistrationState::Cancelled
+    ));
     drop(retained);
-    assert!(registry.exit_associations.try_keys(&requestor).unwrap().is_empty());
+    assert!(
+        registry
+            .exit_associations
+            .try_keys(&requestor)
+            .unwrap()
+            .is_empty()
+    );
     let (handle, key) = selected_test_ref(&registry);
-    assert!(matches!(admit_writer_ref(&slot, key, handle, requestor), QueueAdmission::SystemLimit));
+    assert!(matches!(
+        admit_writer_ref(&slot, key, handle, requestor),
+        QueueAdmission::SystemLimit
+    ));
     assert!(slot.pending_send.lock().unwrap().is_empty());
     assert_eq!(registry.close_owned_by(&controller), 1);
 }
@@ -69,9 +90,14 @@ fn indexed_first_request_and_closing_are_ordered_by_original_admission_locks() {
 fn indexed_controller_transfer_after_early_exit_snapshot_is_seen_by_second_lookup() {
     use std::sync::{atomic::AtomicBool, mpsc};
 
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _enter = runtime.enter();
-    let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+    let registry = Arc::new(PrimSocketRegistry::new(
+        dreamvm_term::VmIdentityDomain::new(),
+    ));
     let inbox = Arc::new(NativeMessageInbox::new());
     let controller = test_pid(&registry, 63);
     let target = test_pid(&registry, 64);
@@ -92,7 +118,11 @@ fn indexed_controller_transfer_after_early_exit_snapshot_is_seen_by_second_looku
                 // selected_set_controller holds the actual slots/state/owner
                 // locks while consulting this original liveness callback.
                 entered.send(()).unwrap();
-                released.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
             }
             live
         })
@@ -112,17 +142,27 @@ fn indexed_controller_transfer_after_early_exit_snapshot_is_seen_by_second_looku
         move || {
             async_bif::set_current_pid(controller);
             set_current_prim_socket_registry(Arc::clone(&registry));
-            let integer = |value| PreparedTermBuildPlan::build(0, move |builder, _| {
-                let value = builder.small(value)?;
-                builder.select_result(value)
-            }).unwrap();
+            let integer = |value| {
+                PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let value = builder.small(value)?;
+                    builder.select_result(value)
+                })
+                .unwrap()
+            };
             let target = PreparedTermBuildPlan::build(0, move |builder, _| {
                 let pid = builder.pid(target)?;
                 builder.select_result(pid)
-            }).unwrap();
+            })
+            .unwrap();
             let result = selected_socket_test_call(
                 &registry,
-                vec![socket_test_plan(socket), socket_test_atom("otp"), integer(1003), target, integer(0)],
+                vec![
+                    socket_test_plan(socket),
+                    socket_test_atom("otp"),
+                    integer(1003),
+                    target,
+                    integer(0),
+                ],
                 bif_ps_nif_setopt_5_selected_shim,
             );
             async_bif::clear_current_pid();
@@ -132,7 +172,13 @@ fn indexed_controller_transfer_after_early_exit_snapshot_is_seen_by_second_looku
     });
     observed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(registry.slots.try_lock().is_err());
-    assert!(registry.exit_associations.try_keys(&target).unwrap().is_empty());
+    assert!(
+        registry
+            .exit_associations
+            .try_keys(&target)
+            .unwrap()
+            .is_empty()
+    );
     alive.store(false, Ordering::Release);
     let cleanup = std::thread::spawn({
         let registry = Arc::clone(&registry);
@@ -140,20 +186,33 @@ fn indexed_controller_transfer_after_early_exit_snapshot_is_seen_by_second_looku
         move || registry.close_owned_by(&target)
     });
     // Force the requestor snapshot to miss the not-yet-published controller.
-    snapshot_observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    snapshot_observed
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
     release.send(()).unwrap();
     transfer.join().unwrap();
     assert_eq!(cleanup.join().unwrap(), 1);
     assert!(registry.get(&key).is_none());
     assert!(registry.closed_info(&key).is_some());
-    assert!(registry.exit_associations.try_keys(&target).unwrap().is_empty());
+    assert!(
+        registry
+            .exit_associations
+            .try_keys(&target)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
 fn indexed_reservation_refusal_preserves_previous_request_and_connect_descriptor() {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _enter = runtime.enter();
-    let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+    let registry = Arc::new(PrimSocketRegistry::new(
+        dreamvm_term::VmIdentityDomain::new(),
+    ));
     registry.bind_process_liveness(Arc::new(|_| true));
     let inbox = Arc::new(NativeMessageInbox::new());
     let owner = test_pid(&registry, 65);
@@ -166,10 +225,19 @@ fn indexed_reservation_refusal_preserves_previous_request_and_connect_descriptor
     };
     registry.exit_associations.fail_next_reservation();
     let (retry, retry_key) = selected_test_ref(&registry);
-    assert!(matches!(admit_writer_ref(&slot, retry_key, retry, owner.clone()), QueueAdmission::SystemLimit));
+    assert!(matches!(
+        admit_writer_ref(&slot, retry_key, retry, owner.clone()),
+        QueueAdmission::SystemLimit
+    ));
     assert_eq!(slot.write_queue.lock().unwrap().current, Some(key));
-    assert!(Arc::ptr_eq(slot.pending_send.lock().unwrap().get(&key).unwrap(), &previous));
-    assert!(matches!(*previous.state.lock().unwrap(), SelectRegistrationState::Armed));
+    assert!(Arc::ptr_eq(
+        slot.pending_send.lock().unwrap().get(&key).unwrap(),
+        &previous
+    ));
+    assert!(matches!(
+        *previous.state.lock().unwrap(),
+        SelectRegistrationState::Armed
+    ));
     assert!(!slot.pending_send.lock().unwrap().contains_key(&retry_key));
 
     set_current_prim_socket_registry(Arc::clone(&registry));
@@ -181,12 +249,23 @@ fn indexed_reservation_refusal_preserves_previous_request_and_connect_descriptor
     let (connect_handle, _) = selected_test_ref(&registry);
     registry.exit_associations.fail_next_reservation();
     assert_eq!(
-        selected_test_connect(&registry, connector, connect_handle, listener.local_addr().unwrap()),
+        selected_test_connect(
+            &registry,
+            connector,
+            connect_handle,
+            listener.local_addr().unwrap()
+        ),
         SocketTestReply::Error("system_limit".into(), None),
     );
-    assert!(matches!(*connector_slot.state.lock().unwrap(), SockState::Raw(_)));
+    assert!(matches!(
+        *connector_slot.state.lock().unwrap(),
+        SockState::Raw(_)
+    ));
     assert!(connector_slot.pending_connect.lock().unwrap().is_empty());
-    assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     assert_eq!(registry.close_owned_by(&owner), 2);
     async_bif::clear_current_pid();
     clear_current_prim_socket_registry();
@@ -194,9 +273,14 @@ fn indexed_reservation_refusal_preserves_previous_request_and_connect_descriptor
 
 #[test]
 fn indexed_snapshot_refusal_runs_complete_operation_and_controller_cleanup() {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _enter = runtime.enter();
-    let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+    let registry = Arc::new(PrimSocketRegistry::new(
+        dreamvm_term::VmIdentityDomain::new(),
+    ));
     registry.bind_process_liveness(Arc::new(|_| true));
     let inbox = Arc::new(NativeMessageInbox::new());
     let controller = test_pid(&registry, 66);
@@ -207,20 +291,42 @@ fn indexed_snapshot_refusal_runs_complete_operation_and_controller_cleanup() {
     let (handle, handle_key) = selected_test_ref(&registry);
     // Deliberately omit the derived ticket: index-only selection would miss
     // this actual pending reader and fail the following cleanup assertions.
-    let retained = match admit_operation_ref(&slot.read_queue, &slot.pending_recv, handle_key, handle, requestor.clone(), None) {
+    let retained = match admit_operation_ref(
+        &slot.read_queue,
+        &slot.pending_recv,
+        handle_key,
+        handle,
+        requestor.clone(),
+        None,
+    ) {
         QueueAdmission::Active(registration) => registration,
         _ => panic!("first reader admission"),
     };
-    assert!(registry.exit_associations.try_keys(&requestor).unwrap().is_empty());
+    assert!(
+        registry
+            .exit_associations
+            .try_keys(&requestor)
+            .unwrap()
+            .is_empty()
+    );
     registry.exit_associations.fail_next_snapshots(1);
     assert_eq!(registry.close_owned_by(&requestor), 0);
     assert!(slot.pending_recv.lock().unwrap().is_empty());
     assert!(slot.read_queue.lock().unwrap().current.is_none());
-    assert!(matches!(*retained.state.lock().unwrap(), SelectRegistrationState::Cancelled));
+    assert!(matches!(
+        *retained.state.lock().unwrap(),
+        SelectRegistrationState::Cancelled
+    ));
     registry.exit_associations.fail_next_snapshots(2);
     assert_eq!(registry.close_owned_by(&controller), 1);
     assert!(registry.get(&key).is_none());
     assert!(registry.closed_info(&key).is_some());
     // Both phase faults were consumed; no injected failure remains here.
-    assert!(registry.exit_associations.try_keys(&controller).unwrap().is_empty());
+    assert!(
+        registry
+            .exit_associations
+            .try_keys(&controller)
+            .unwrap()
+            .is_empty()
+    );
 }
