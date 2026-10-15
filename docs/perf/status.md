@@ -83,6 +83,15 @@ and process creation. First calls, confidence intervals, and raw samples are
 recorded separately; mixed-load latency, other homes, cancellation, footprint,
 and scaling remain open.
 
+The later [native-host signal comparison](runs/native-host-signal-selection-2026-10-15.md)
+measures complete four-call batches through Async, Thread, Fiber and typed
+services with one and four configured schedulers. Every control/candidate
+range overlaps; no gain or busy-host nonregression is qualified. Actual caller
+and sibling placement is reported separately from configuration. The 10K
+Rust-only population reaches empty receiving, but the unchanged controller
+bound expires before live-VM reclamation. Final retirement, shutdown, 100K
+behavior and complete resource scaling remain open.
+
 ## Application compiler workload
 
 The latest adapter control is about 28.27 CPU seconds for rebuild and 2.53 for

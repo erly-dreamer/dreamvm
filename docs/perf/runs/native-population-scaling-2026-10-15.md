@@ -2,10 +2,9 @@
 
 The first 10K Rust-only receiving population does not reach its populated
 cutoff before the integrator stops the run after more than three minutes of
-sustained CPU use. The initial profile identifies repeated linear host-attachment lookups.
-A repeat after keyed storage lands still does not reach that cutoff and
-points to publication and signal-draining work. Neither attempt
-establishes density, 100K behavior, reclamation or drained shutdown.
+sustained CPU use. A short profile and source inspection identify repeated
+linear host-attachment lookups as the next scaling question. This attempt
+does not establish density, 100K behavior, reclamation or drained shutdown.
 
 The [partial phases, source identity and profile](native-population-scaling-2026-10-15.json)
 preserve the ordinary release executable built from the integrated nested
@@ -45,7 +44,7 @@ the existing bounds or starting 100K. The controller preserves partial phases,
 kills and reaps the owned child, and the integrator checks their absence.
 Workers resume immediately. Forced cleanup is not a VM shutdown proof.
 
-## Initial owning source question
+## Owning source question
 
 The host-attachment owner stores entries in a Vec. Active identity, keyed
 root-authority and membership consumers repeatedly search entries and compare
@@ -58,36 +57,3 @@ restoration order and prepublication capacity refusal, and handle sparse IDs
 and lifecycle transitions without silently replacing a valid generation.
 Independent lifecycle/root controls and a repeat of the original population
 consumer must qualify the change before any scaling or density claim.
-
-## Repeat with keyed storage and borrowed process scopes
-
-A new ordinary release build includes the selected keyed host-attachment
-owner, inline map-origin pairs and borrowed external scopes. Its frozen
-identity and raw evidence appear under `keyed_store_repeat` in the linked JSON.
-The example, observer and population inputs remain unchanged.
-
-All workers again acknowledge a CPU pause, no Cargo, rustc or nextest process
-remains, and CPU 2 retains its powersave governor. The integrator stops the
-10K Rust-only attempt after about 155 seconds. Only baseline completes:
-one process, zero occupied heap words, empty queues and no capture drops.
-No populated footprint, reclamation or drained shutdown is observed.
-
-A five-second diagnostic profile records 930 user-cycle samples with no loss:
-
-| Self symbol | Sample share |
-| --- | ---: |
-| ArcSwap LocalNode::with | 50.10% |
-| Pid::local_parts | 12.47% |
-| ProcessPublication::generation_key | 12.24% |
-| ProcessKernel::drain_native_process_signals_with_service | 5.12% |
-| ResidentStore::validate_route_with_runtime | 2.29% |
-
-The former linear-lookup symbols no longer dominate this sample. Different
-incomplete stopping points do not establish a timing improvement or a causal
-allocation cost. The attached profile also perturbs the run. Investigate the
-actual publication and signal-draining consumers before choosing another
-change. Do not increase the population bounds or claim 100K qualification.
-
-The controller preserves the partial result and kills and reaps its child.
-Both controller and child are absent before workers resume. Forced cleanup
-again supplies no VM shutdown proof.
