@@ -8748,7 +8748,7 @@ impl StagedEntry {
             StagedEntry::Signal(signal)
                 if matches!(
                     &signal.0,
-                    StagedSignalKind::GroupLeaderRequest { .. } | StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. } | StagedSignalKind::NativeInfoRequest { .. }
+                    StagedSignalKind::GroupLeaderRequest { .. } | StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ProcessFlagRequest { .. } | StagedSignalKind::ResetSeqTrace { .. } | StagedSignalKind::NativeInfoRequest { .. }
                         | StagedSignalKind::InternalSystemTask { .. }
                 )
         ) {
@@ -8760,6 +8760,7 @@ impl StagedEntry {
         let reply = match signal.0 {
             StagedSignalKind::GroupLeaderRequest { reply, .. }
             | StagedSignalKind::ProcessBooleanQuery { reply, .. }
+            | StagedSignalKind::ProcessFlagRequest { reply, .. }
             | StagedSignalKind::ResetSeqTrace { reply }
             | StagedSignalKind::NativeInfoRequest { reply }
             | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
@@ -8940,6 +8941,14 @@ enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Change save-calls under the original ordered target owner.
+    ProcessFlagRequest {
+        /// Valid depth, or an ordered invalid request that replies badarg.
+        save_calls: Option<usize>,
+        /// Preadmitted ordinary reference-tagged reply, defaulting to badarg.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
     ProcessSuspensionRequest {
         requester: dreamvm_term::Pid,
         control: crate::signal_queue::ProcessSuspensionControl,
@@ -9028,6 +9037,7 @@ impl StagedSignalKind {
             }
             Self::GroupLeaderRequest { reply, .. }
             | Self::ProcessBooleanQuery { reply, query: _ }
+            | Self::ProcessFlagRequest { reply, .. }
             | Self::ResetSeqTrace { reply }
             | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
@@ -9140,6 +9150,9 @@ impl StagedSignal {
             }
             StagedSignalKind::ProcessBooleanQuery { query, reply } => {
                 ResidentStagedSignal::Identity(Signal::ProcessBooleanQuery { query, reply })
+            }
+            StagedSignalKind::ProcessFlagRequest { save_calls, reply } => {
+                ResidentStagedSignal::Identity(Signal::ProcessFlagRequest { save_calls, reply })
             }
             StagedSignalKind::ProcessSuspensionRequest {
                 requester,
@@ -9272,6 +9285,9 @@ impl StagedSignal {
             }
             Signal::ProcessBooleanQuery { query, reply } => {
                 StagedSignalKind::ProcessBooleanQuery { query, reply }
+            }
+            Signal::ProcessFlagRequest { save_calls, reply } => {
+                StagedSignalKind::ProcessFlagRequest { save_calls, reply }
             }
             Signal::ProcessSuspensionRequest {
                 requester,
@@ -14513,6 +14529,7 @@ impl Inbox {
                 count.checked_add(match signal {
                     Signal::SystemTask { .. }
                     | Signal::ProcessBooleanQuery { .. }
+                    | Signal::ProcessFlagRequest { .. }
                     | Signal::ResetSeqTrace { .. }
                     | Signal::NativeInfoRequest { .. }
                     | Signal::InternalSystemTask { .. } => 1,
@@ -14531,6 +14548,7 @@ impl Inbox {
                 Signal::SystemTask { .. } => [Some(SelectedQueuedExitReplyOrder::SystemTask), None],
                 Signal::GroupLeaderRequest { .. }
                 | Signal::ProcessBooleanQuery { .. }
+                | Signal::ProcessFlagRequest { .. }
                 | Signal::ResetSeqTrace { .. }
                 | Signal::NativeInfoRequest { .. }
                 | Signal::InternalSystemTask { .. } => [scalar, None],
@@ -14554,6 +14572,7 @@ impl Inbox {
             .map(|signal| match signal {
                 Signal::GroupLeaderRequest { .. }
                 | Signal::ProcessBooleanQuery { .. }
+                | Signal::ProcessFlagRequest { .. }
                 | Signal::ResetSeqTrace { .. }
                 | Signal::NativeInfoRequest { .. }
                 | Signal::InternalSystemTask { .. } => 1,
@@ -14729,7 +14748,7 @@ impl Inbox {
                 InboxEntry::Signal(signal)
                     if matches!(
                         &**signal,
-                        Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
+                        Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ProcessFlagRequest { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
                     )
             );
             if !is_request {
@@ -14751,6 +14770,7 @@ impl Inbox {
                     reply
                 }
                 Signal::ProcessBooleanQuery { reply, .. }
+                | Signal::ProcessFlagRequest { reply, .. }
                 | Signal::ResetSeqTrace { reply }
                 | Signal::NativeInfoRequest { reply }
                 | Signal::InternalSystemTask { reply, .. } => reply,
@@ -15918,6 +15938,22 @@ impl Inbox {
             .unwrap_or(false)
     }
 
+    /// Inspect only the original front signal before reserving its mutation.
+    #[doc(hidden)]
+    pub fn next_signal_process_flag_depth(&self) -> Option<Option<usize>> {
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(match signal.as_ref() {
+                    Signal::ProcessFlagRequest { save_calls, .. } => Some(*save_calls),
+                    _ => None,
+                }),
+                InboxEntry::Message { .. } => None,
+            })
+            .flatten()
+    }
+
     /// Whether the next serviceable signal requires the actor's MAIN boundary.
     /// The request and its immutable source remain at the original arrival seat.
     #[doc(hidden)]
@@ -16455,6 +16491,7 @@ impl Inbox {
                     signal,
                     Signal::GroupLeaderRequest { .. }
                         | Signal::ProcessBooleanQuery { .. }
+                        | Signal::ProcessFlagRequest { .. }
                         | Signal::ResetSeqTrace { .. }
                         | Signal::NativeInfoRequest { .. }
                 ) || matches!(

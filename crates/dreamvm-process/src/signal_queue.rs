@@ -462,6 +462,14 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Change save-calls under the original ordered target owner.
+    ProcessFlagRequest {
+        /// Valid depth, or an ordered invalid request that replies badarg.
+        save_calls: Option<usize>,
+        /// Preadmitted ordinary reference-tagged reply, defaulting to badarg.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
     /// Reset the owner's sequential token and every already queued token.
     ResetSeqTrace {
         /// Preadmitted caller completion, also settled when the target exits.
@@ -744,6 +752,7 @@ impl Signal {
             }
             Self::GroupLeaderRequest { reply, .. }
             | Self::ProcessBooleanQuery { reply, query: _ }
+            | Self::ProcessFlagRequest { reply, .. }
             | Self::ResetSeqTrace { reply }
             | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
@@ -866,6 +875,7 @@ impl Signal {
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
+            | Self::ProcessFlagRequest { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }
             | Self::NativeInfoReply { .. }
@@ -943,6 +953,7 @@ impl Signal {
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
+            | Self::ProcessFlagRequest { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }
             | Self::NativeInfoReply { .. }

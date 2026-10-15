@@ -828,3 +828,52 @@ fn selected_process_flag_bif2_no_fail_owns_exact_badarg_frame() {
         Value::list([Value::atom("trap_exit"), Value::small(7)]),
     );
 }
+
+#[test]
+fn remote_process_flag_preserves_reference_reply_and_issued_mutation() {
+    let mut scenario = Scenario::new();
+    let erlang = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse actual public process_flag wrapper");
+    let erlang = lower(&erlang, &fixture_bif_table()).expect("lower pinned erlang wrapper");
+    scenario
+        .scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate original public wrapper");
+    let expected = Value::tuple([
+        Value::small(0),
+        Value::small(3),
+        Value::atom("badarg"),
+        Value::small(0),
+        Value::small(4),
+        Value::atom("badarg"),
+        Value::small(2),
+        Value::atom("badarg"),
+        Value::small(5),
+        Value::atom("badtype"),
+        Value::atom("badtype"),
+    ]);
+    assert_eq!(scenario.run("remote_run"), expected);
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), io:format(\"~0p~n\",[{FIXTURE}:remote_run()]), halt().",
+        fixture.display()
+    );
+    let output = Command::new("timeout")
+        .arg("10s")
+        .arg(otp.executable("erl").expect("stock erl"))
+        .args(["+S", "2:2", "-noshell", "-eval", &eval])
+        .output()
+        .expect("run pinned remote flag oracle");
+    assert!(
+        output.status.success(),
+        "stock failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "{0,3,badarg,0,4,badarg,2,badarg,5,badtype,badtype}\n"
+    );
+}

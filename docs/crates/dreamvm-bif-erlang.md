@@ -5,8 +5,8 @@ Selected `erts_internal:process_flag/3` admits only the shared OTP
 settlement. Other local PIDs receive a typed ordered request, and the BIF
 returns its canonical reference before the target posts `{Ref, Result}`.
 Invalid remote flag or value inputs remain ordered target requests with a
-`badarg` outcome. Nonlocal or non-PID inputs return the internal `badtype`
-value. The loaded OTP wrapper owns public error framing and selective reply
+`badarg` outcome. Nonlocal or non-PID inputs, and local targets absent at request admission,
+return the internal `badtype` value. The loaded OTP wrapper owns public error framing and selective reply
 receive; no generic RPC closure or arbitrary argument graph is retained.
 
 

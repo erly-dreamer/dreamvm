@@ -5940,27 +5940,90 @@ fn bif_unalias_selected<'call>(
 // erts_internal:process_flag/3
 // ---------------------------------------------------------------------------
 //
-// Three-argument form: `erts_internal:process_flag(Pid, Flag, Value) -> OldValue | badarg`.
-//
-// This is the cross-process variant of `erlang:process_flag/2`. OTP supports
-// exactly one flag here: `save_calls` (the number of recent-call entries to
-// buffer per process). The /3 form is called by `erlang.erl:process_flag/3`
-// (line 5523 in OTP 29).
-//
-// BEAM semantics (OTP 29, `erts/emulator/beam/bif.c:process_flag_3`):
-//   - If `Pid == self()`, execute synchronously on the calling process (same as /2).
-//   - If `Pid` is a remote pid, return `badtype` (callers escalate to `badarg`).
-//   - Dead or unknown pid: return `badarg` atom.
-//   - Flag other than `save_calls`: return `badarg` atom.
-//   - Success: return the previous value as an integer.
-//
-// DREAM simplification: DREAM is single-node; all pids are "local". The cross-
-// process write is safe inside the BIF body because DREAM's scheduler is
-// single-threaded: the target process is not running while the BIF executes.
-//
-// OTP source: `erts/emulator/beam/bif.c` `erts_internal_process_flag_3` (line 2252);
-//             `bif.c:process_flag_aux` (line 1886, `save_calls` arm);
-//             `erts/preloaded/src/erlang.erl` `process_flag/3` (line 5519).
+/// Set save-calls depth locally or issue an ordered request to another process.
+///
+/// The loaded OTP wrapper owns the public receive and error framing. Self
+/// returns synchronously; another local owner returns a reference followed by
+/// an ordinary `{Ref, OldDepth | badarg}` message. Non-PIDs and external PIDs
+/// return `badtype`. Invalid remote operations retain their signal ordering.
+/// OTP 29.0.5: bif.c::erts_internal_process_flag_3 and process_flag_aux.
+#[bif(
+    module = "erts_internal",
+    name = "process_flag",
+    arity = 3,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_process_flag_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |term| term.with_pid(Clone::clone)) {
+        Ok(Ok(Some(target))) if process.is_local_pid(&target) => target,
+        Ok(Ok(_)) => {
+            return call
+                .return_atom(args, Atom::known("badtype"))
+                .unwrap_or_else(|failure| {
+                    selected_process_observation_install_failure(call, failure)
+                });
+        }
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let depth = match args.with_term_ref_pair(1, 2, |flag, value| {
+        let flag = flag
+            .as_atom()
+            .map_err(selected_process_flag_projection_failure)?;
+        if flag
+            .as_ref()
+            .is_none_or(|flag| flag.as_str() != "save_calls")
+        {
+            return Ok(None);
+        }
+        Ok(value
+            .as_small()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|depth| *depth <= 10_000))
+    }) {
+        Ok(Ok(depth)) => depth,
+        Ok(Err(SelectedProcessFlagParseFailure::SystemLimit)) => {
+            return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
+        }
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    if &target == caller {
+        let Some(depth) = depth else {
+            return call
+                .return_atom(args, Atom::known("badarg"))
+                .unwrap_or_else(|failure| {
+                    selected_process_observation_install_failure(call, failure)
+                });
+        };
+        let outcome = call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure));
+        if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+            process
+                .select_process_flag(SelectedProcessFlag::SaveCalls(depth))
+                .expect("one process BIF selects one effect");
+        }
+        return outcome;
+    }
+    let reference = process.mint_reference();
+    let outcome = call
+        .return_built(args, &[], |builder| {
+            let reference = builder.reference(reference.clone())?;
+            builder.select(reference)
+        })
+        .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure));
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_remote_process_flag(target, reference, depth)
+            .expect("one process BIF selects one effect");
+    }
+    outcome
+}
 
 /// Reduction cost for `erts_internal:process_flag/3`.
 pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;

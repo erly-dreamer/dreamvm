@@ -894,6 +894,17 @@ pub enum SelectedProcessBifEffect {
         /// One-shot reply authority retained until caller-ingress completion.
         ack: dreamvm_resources::ProcessLivenessAck,
     },
+    /// Issue one ordered save-calls request and an ordinary reference reply.
+    ProcessFlagRequest {
+        /// Original local target identity.
+        target: Pid,
+        /// Original caller receiving the ordinary reply.
+        requester: Pid,
+        /// Canonical reference already selected for the BIF return.
+        reference: dreamvm_term::Ref,
+        /// Valid depth or the target-ordered invalid-operation sentinel.
+        save_calls: Option<usize>,
+    },
     /// Queue one ordered process-introspection request or deliver the
     /// immediate `undefined` fallback.
     Introspection {
@@ -2236,6 +2247,28 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Retain one remote flag request until the reference terminal commits.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn select_remote_process_flag(
+        &mut self,
+        target: Pid,
+        reference: dreamvm_term::Ref,
+        save_calls: Option<usize>,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        let requester = self.residents.current_pid().cloned().ok_or(())?;
+        self.effect = Some(SelectedProcessBifEffect::ProcessFlagRequest {
+            target,
+            requester,
+            reference,
+            save_calls,
+        });
+        Ok(())
+    }
+
     /// Retain a validated group-leader operation until terminal settlement.
     #[doc(hidden)]
     // The caller maps opaque admission refusal to its selected terminal.
@@ -2987,6 +3020,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
+                    | SelectedProcessBifEffect::ProcessFlagRequest { .. }
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::NativeInfo(_)

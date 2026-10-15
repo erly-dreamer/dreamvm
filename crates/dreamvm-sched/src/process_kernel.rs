@@ -3908,6 +3908,34 @@ enum PreparedSelectedProcessMonitor {
     },
 }
 
+fn prepare_save_calls_history(
+    process: &mut dreamvm_process::Process,
+    depth: usize,
+) -> Result<std::collections::VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>, ()>
+{
+    if depth != 0 {
+        process.try_prepare_selected_save_calls()?;
+    }
+    let mut calls = std::collections::VecDeque::new();
+    calls.try_reserve_exact(depth).map_err(|_| ())?;
+    Ok(calls)
+}
+
+fn commit_save_calls_history(
+    process: &mut dreamvm_process::Process,
+    depth: usize,
+    calls: std::collections::VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+) {
+    process.flags.save_calls_depth = (depth != 0).then_some(depth);
+    if depth == 0 {
+        if let Some(rare) = process.rare_opt_mut() {
+            rare.last_calls.clear();
+        }
+    } else {
+        process.rare_mut().last_calls = calls;
+    }
+}
+
 #[cfg(feature = "beam")]
 enum PreparedSelectedProcessFlag {
     Scheduler {
@@ -40379,14 +40407,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessFlag::SaveCalls(depth) => {
                 let prior = self.process().flags.save_calls_depth.unwrap_or(0);
                 force_yield = (prior == 0) != (depth == 0);
-                if depth != 0 {
-                    self.process_mut()
-                        .try_prepare_selected_save_calls()
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                }
-                let mut calls = VecDeque::new();
-                calls
-                    .try_reserve_exact(depth)
+                let calls = prepare_save_calls_history(self.process_mut(), depth)
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 (
                     Prior::Unsigned(prior as u64),
@@ -40492,15 +40513,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             PreparedSelectedProcessFlag::SaveCalls { depth, calls } => {
-                let process = self.process_mut();
-                process.flags.save_calls_depth = (depth != 0).then_some(depth);
-                if depth == 0 {
-                    if let Some(rare) = process.rare_opt_mut() {
-                        rare.last_calls.clear();
-                    }
-                } else {
-                    process.rare_mut().last_calls = calls;
-                }
+                commit_save_calls_history(self.process_mut(), depth, calls);
             }
             PreparedSelectedProcessFlag::Plain(flag) => match flag {
                 Flag::TrapExit(value) => self.process_mut().flags.trap_exit = value,
@@ -48255,6 +48268,56 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pair => pair,
         };
 
+        let (invocation, effect, remote_flag_publication) = match effect {
+            Some(dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest {
+                target,
+                requester,
+                reference,
+                save_calls,
+            }) => {
+                let route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                match route {
+                    None => (
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(
+                                erly_symbols::Atom::known("badtype"),
+                            ),
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                        None,
+                    ),
+                    Some(route) => {
+                        let reply_route = self
+                            .context
+                            .state
+                            .prepare_transferable_resident_delivery_route(&requester)
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let reply = reply_route
+                            .prepare_process_flag_reply(reference)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let request = route
+                            .prepare_process_flag_request(save_calls, reply)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let effect = PreparedSelectedProcessBifEffect {
+                            request: Some(request),
+                            failure_reply: None,
+                            pg_request: None,
+                            trace_delivered: None,
+                            relationship: None,
+                        };
+                        (invocation, None, Some(effect))
+                    }
+                }
+            }
+            effect => (invocation, effect, None),
+        };
+
         let (invocation, effect, process_flag, process_flag_yield) = match effect {
             Some(dreamvm_process::SelectedProcessBifEffect::ProcessFlag(flag)) => {
                 let ResidentStatelessBifInvocation::Synchronous {
@@ -48363,16 +48426,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
         }
-        let prepared_publication = match effect {
-            Some(effect) => {
-                let effect = self
-                    .prepare_running_selected_process_bif_effect(task, heap_scope, &call, effect)?;
-                let containment = self.prepare_running_process_bif_postpublication_containment()?;
-                Some(PreparedSelectedProcessBifPublication {
-                    effect,
-                    containment,
-                })
-            }
+        let prepared_effect = match effect {
+            Some(effect) => Some(
+                self.prepare_running_selected_process_bif_effect(task, heap_scope, &call, effect)?,
+            ),
+            None => remote_flag_publication,
+        };
+        let prepared_publication = match prepared_effect {
+            Some(effect) => Some(PreparedSelectedProcessBifPublication {
+                effect,
+                containment: self.prepare_running_process_bif_postpublication_containment()?,
+            }),
             None => None,
         };
 
@@ -54684,6 +54748,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessBifEffect::Yield
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
+            | dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest { .. }
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::NativeInfo(_)
@@ -92195,6 +92260,21 @@ impl ProcessKernel {
                 }
                 break;
             }
+            let prepared_save_calls = match self.with_resident_mut(pid, |process| {
+                let Some(Some(depth)) = process.inbox.next_signal_process_flag_depth() else {
+                    return Ok(None);
+                };
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) {
+                    return Ok(None);
+                }
+                prepare_save_calls_history(process, depth).map(|calls| Some((depth, calls)))
+            }) {
+                Some(Ok(prepared)) => prepared,
+                Some(Err(())) | None => break,
+            };
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                 .flatten();
@@ -92483,6 +92563,38 @@ impl ProcessKernel {
                         .unwrap_or(false);
                     if changed {
                         reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
+                    }
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        std::panic::resume_unwind(incident);
+                    }
+                }
+
+                Signal::ProcessFlagRequest {
+                    save_calls,
+                    mut reply,
+                } => {
+                    if let Some(depth) = save_calls {
+                        let previous = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                if matches!(
+                                    process.status,
+                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                ) {
+                                    return None;
+                                }
+                                let (prepared_depth, calls) = prepared_save_calls
+                                    .expect("the exact front request reserves before removal");
+                                assert_eq!(prepared_depth, depth);
+                                let previous = process.flags.save_calls_depth.unwrap_or(0);
+                                commit_save_calls_history(process, depth, calls);
+                                Some(previous)
+                            })
+                            .flatten();
+                        if let Some(previous) = previous {
+                            reply.select_process_flag_previous(previous);
+                        }
                     }
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)

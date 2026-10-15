@@ -4279,6 +4279,24 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one save-calls mutation to its preadmitted ordered reply.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_process_flag_request(
+        self,
+        save_calls: Option<usize>,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::ProcessFlagRequest { save_calls, reply },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one VM-private canonical system task to this stable target route.
     #[doc(hidden)]
     #[allow(

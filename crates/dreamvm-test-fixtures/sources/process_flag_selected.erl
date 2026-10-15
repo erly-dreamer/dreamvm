@@ -7,7 +7,8 @@
          priority_consumer/0, priority_peer/0,
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
-         async_dist_consumer/0, async_dist_plain/0]).
+         async_dist_consumer/0, async_dist_plain/0,
+         remote_run/0, remote_target/1]).
 
 run() ->
     Trap0 = process_flag(trap_exit, true),
@@ -265,3 +266,45 @@ min_bin_limits() ->
 gc_info_entry(Key, [{Key, Value} | _]) -> {Key, Value};
 gc_info_entry(Key, [_ | Rest]) -> gc_info_entry(Key, Rest);
 gc_info_entry(Key, []) -> erlang:error({missing_gc_info, Key}).
+
+%% The internal form returns a real reference and sends an ordinary reply.
+%% Subsequent messages from the same requester cannot pass that mutation.
+remote_run() ->
+    Self0 = erts_internal:process_flag(self(), save_calls, 3),
+    Self3 = erts_internal:process_flag(self(), save_calls, 0),
+    BadSelf = erts_internal:process_flag(self(), trap_exit, true),
+    Target = spawn(?MODULE, remote_target, [self()]),
+    Ref = erts_internal:process_flag(Target, save_calls, 4),
+    true = is_reference(Ref),
+    receive {Ref, Prior0} -> ok end,
+    Prior4 = process_flag(Target, save_calls, 2),
+    BadRef = erts_internal:process_flag(Target, save_calls, 10001),
+    true = is_reference(BadRef),
+    receive {BadRef, BadRemote} -> ok end,
+    Prior2 = process_flag(Target, save_calls, 0),
+    PublicBad = try process_flag(Target, trap_exit, true) of
+                    _ -> unexpected
+                catch error:badarg -> badarg end,
+    Parent = self(),
+    {Requester, Monitor} = spawn_monitor(fun() ->
+        Issued = erts_internal:process_flag(Target, save_calls, 5),
+        true = is_reference(Issued),
+        Target ! {verify, Parent}
+    end),
+    receive {'DOWN', Monitor, process, Requester, normal} -> ok end,
+    receive {Target, Verified5} -> ok end,
+    Death = monitor(process, Target),
+    Target ! stop,
+    receive {'DOWN', Death, process, Target, normal} -> ok end,
+    Dead = erts_internal:process_flag(Target, save_calls, 1),
+    BadType = erts_internal:process_flag(not_a_pid, save_calls, 1),
+    {Self0, Self3, BadSelf, Prior0, Prior4, BadRemote, Prior2,
+     PublicBad, Verified5, Dead, BadType}.
+
+remote_target(Parent) ->
+    receive
+        {verify, Parent} ->
+            Parent ! {self(), process_flag(save_calls, 0)},
+            remote_target(Parent);
+        stop -> ok
+    end.
