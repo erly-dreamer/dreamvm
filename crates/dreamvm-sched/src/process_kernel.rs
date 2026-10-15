@@ -23752,15 +23752,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 operation,
                 Operation::SetFlag(..) | Operation::SetLabel { .. } | Operation::SetSerial { .. }
             ) {
-                let default = self
-                    .process_mut()
-                    .prepare_selected_seq_trace_default()
-                    .map_err(|_| Failure::Publication)?;
-                Some(
-                    snapshot
-                        .as_ref()
-                        .map_or(default, |(_, metadata)| metadata.clone()),
-                )
+                Some(match snapshot.as_ref() {
+                    Some((_, metadata)) => metadata.clone(),
+                    None => self
+                        .process_mut()
+                        .prepare_selected_seq_trace_default()
+                        .map_err(|_| Failure::Publication)?,
+                })
             } else {
                 None
             };
@@ -44897,32 +44895,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Operation::SetFlag(..) | Operation::SetLabel { .. } | Operation::SetSerial { .. }
         );
         let replacement = if writes_token {
-            let default = match self.process_mut().prepare_selected_seq_trace_default() {
-                Ok(default) => default,
-                Err(()) => {
-                    return self.settle_running_direct_process_bif(
-                        task,
-                        heap_scope,
-                        process_table,
-                        port_table,
-                        call,
-                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                            terminal:
-                                dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                    spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
-                                    value: None,
-                                },
-                            retained_pins: Vec::new(),
-                        },
-                        None,
-                    );
-                }
-            };
-            Some(
-                snapshot
-                    .as_ref()
-                    .map_or(default, |(_, metadata)| metadata.clone()),
-            )
+            Some(match snapshot.as_ref() {
+                Some((_, metadata)) => metadata.clone(),
+                None => match self.process_mut().prepare_selected_seq_trace_default() {
+                    Ok(default) => default,
+                    Err(()) => {
+                        return self.settle_running_direct_process_bif(
+                            task,
+                            heap_scope,
+                            process_table,
+                            port_table,
+                            call,
+                            dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                                terminal:
+                                    dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                        value: None,
+                                    },
+                                retained_pins: Vec::new(),
+                            },
+                            None,
+                        );
+                    }
+                },
+            })
         } else {
             None
         };
