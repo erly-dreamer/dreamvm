@@ -20253,7 +20253,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             crate::task::PendingNativeBuildPurpose::ResolverPayload {
                                 module,
                                 name,
-                                call_deadline: None,
                             },
                         );
                         RunningResidentFiberResolverSettlement::Fatal
@@ -20275,69 +20274,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             crate::task::PendingNativeBuildPurpose::ResolverPayload {
                                 module,
                                 name,
-                                call_deadline: None,
                             },
                         );
                         RunningResidentFiberResolverSettlement::Fatal
                     }
                 }
             }
-            PendingResidentFiberResolverOperation::Call {
-                request,
-                deadline_ms,
-            } => match self.build_running_native_send_source(task, heap_scope, request) {
-                RunningNativeEncodeBuild::Ready {
-                    source,
-                    retirement_incident: false,
-                } => RunningResidentFiberResolverSettlement::Ready(PreparedResidentFiberResolver {
+            PendingResidentFiberResolverOperation::Call => {
+                RunningResidentFiberResolverSettlement::Ready(PreparedResidentFiberResolver {
                     module,
                     name,
-                    operation: PreparedResidentFiberResolverOperation::Call {
-                        request: source,
-                        deadline_ms,
-                    },
-                }),
-                RunningNativeEncodeBuild::Ready {
-                    source,
-                    retirement_incident: true,
-                } => {
-                    Self::retain_failed_native_build(
-                        task,
-                        Some(crate::task::PendingNativeResidentSendSource::Owned(source)),
-                        crate::task::PendingNativeBuildPurpose::ResolverPayload {
-                            module,
-                            name,
-                            call_deadline: Some(deadline_ms),
-                        },
-                    );
-                    RunningResidentFiberResolverSettlement::Fatal
-                }
-                RunningNativeEncodeBuild::Retry(request) => {
-                    RunningResidentFiberResolverSettlement::Retry(
-                        PendingResidentFiberResolver::from_parts(
-                            module,
-                            None,
-                            Some(name),
-                            PendingResidentFiberResolverOperation::Call {
-                                request,
-                                deadline_ms,
-                            },
-                        ),
-                    )
-                }
-                RunningNativeEncodeBuild::Fatal(source) => {
-                    Self::retain_failed_native_build(
-                        task,
-                        source,
-                        crate::task::PendingNativeBuildPurpose::ResolverPayload {
-                            module,
-                            name,
-                            call_deadline: Some(deadline_ms),
-                        },
-                    );
-                    RunningResidentFiberResolverSettlement::Fatal
-                }
-            },
+                    operation: PreparedResidentFiberResolverOperation::Call,
+                })
+            }
         }
     }
 

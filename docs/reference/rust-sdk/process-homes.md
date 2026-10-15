@@ -269,6 +269,13 @@ coroutine so the scheduler can run another process. Ordinary blocking I/O,
 scheduler thread. Put blocking work in a thread process and async work in an
 async process.
 
+`fiber.call` sends a typed monitored request from the original process.
+`global` and `via` resolve with that same pid, dictionary and mailbox. The
+request may borrow local Rust values; it is sealed before parking. Use
+`Timeout::infinity()` for an unbounded reply wait. Direct destinations work in
+native-only VMs too. Registry-based `fiber.send` currently runs its resolver
+in a separate process.
+
 Use `fiber.apply(module, function, owned_arguments)` to enter an exported
 BEAM function under the fiber's pid, mailbox, dictionary and group leader.
 `apply_fun` accepts an owned local or external fun through the same operation.

@@ -191,21 +191,22 @@ the BEAM reason as an `OwnedTerm`; a deadline returns `CallError::Timeout`. A na
 runtime returns `CallError::Unroutable` for remote destinations because it has
 no distribution driver.
 
-`global` and `via` run their documented `whereis_name/1` callbacks in a
-transient BEAM process. The fiber stays parked while the callback runs, then
-continues the ordinary send or monitored gen_call path against the returned
-pid. A native-only runtime reports those destinations as unroutable because it
-has no BEAM engine.
+For `call`, `global` and `via` run `whereis_name/1` under the original fiber
+pid, mailbox and dictionary through the ordinary same-pid apply consumer.
+Only the name recipe is installed for resolution; the request recipe remains
+on the parked original coroutine. A pid result starts the existing monitored
+gen_call. Its reply timeout begins after resolution, including `infinity`.
+Resolver exceptions retain their BEAM details in `CallError::Resolve`; a
+non-pid result is the existing `noproc` failure. Direct calls retain their
+native-only route and borrowed, thread-affine Encode inputs. Native-only
+registry resolution remains unroutable because it has no BEAM engine.
 
-In the ordinary runtime, the source fiber builds the resolver name and
-message or request under its complete running root inventory, one source per
-scheduler pass. A fresh private child imports only the canonical name owner
-into `X0`; the payload remains in the scheduler's one-shot result route. A pid
-return continues through the ordinary trace-aware send or monitored call
-transaction. A non-pid return, raised callback, missing module, or missing
-function settles the purpose-specific unroutable result without publishing a
-message. Exiting the fiber retires the route and resolver child together, so a
-late callback cannot replay the retained payload or resume the body.
+For `send`, registry resolution still runs in a transient BEAM process. The
+source fiber builds the name and message under its complete root inventory.
+The child imports the canonical name while the one-shot route retains the
+message. Exiting the fiber retires that route and child; a late callback
+cannot publish the retained message or resume the body. Reconciling this send
+boundary with the original process is separate from the call consumer.
 
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,

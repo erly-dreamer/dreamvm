@@ -144,6 +144,8 @@ pub enum CallError {
     Unroutable(UnroutableDest),
     /// The selected request could not be sealed as a destination-owned recipe.
     EncodingUnavailable,
+    /// The process-owned destination resolver raises or cannot be admitted.
+    Resolve(dreamvm_messaging::ProcessApplyError),
     /// The server could not be monitored (`noproc` or `noconnection`), or it
     /// exited mid-call carrying `reason` (the gen_call `DOWN`).
     ServerDown(OwnedTerm),
@@ -161,6 +163,7 @@ impl std::fmt::Display for CallError {
         match self {
             Self::Unroutable(error) => write!(f, "call destination is not routable: {error}"),
 
+            Self::Resolve(error) => write!(f, "call destination resolver failed: {error}"),
             Self::EncodingUnavailable => f.write_str("call request encoding could not be prepared"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
@@ -175,6 +178,7 @@ impl std::error::Error for CallError {
         match self {
             Self::Unroutable(error) => Some(error),
             Self::Decode(error) => Some(error),
+            Self::Resolve(error) => Some(error),
             _ => None,
         }
     }
@@ -1046,12 +1050,18 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Issue one selected typed gen-call through the common send transaction.
+    /// Call a typed service from this process.
+    ///
+    /// `global` and `via` resolve under this pid, mailbox and dictionary before
+    /// the monitored request begins. Inputs may borrow local values and need
+    /// not implement `Send`. Direct destinations also work without BEAM.
+    /// The reply timeout begins after resolution; [`Timeout::infinity`] keeps
+    /// the existing unbounded reply wait.
     ///
     /// # Errors
     ///
     /// Returns an encoding refusal, unroutable destination, server-down reason,
-    /// timeout, or reply decoding error.
+    /// timeout, resolver exception or admission refusal, or reply decoding error.
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -1082,14 +1092,24 @@ impl<'y> Fiber<'y> {
         req: SelectedEncodeRecipe,
         timeout: Timeout,
     ) -> Result<OwnedTerm, CallError> {
-        channel::record_desire(Desire::ResolveGenCall {
-            module,
-            name,
-            req,
-            deadline_ms: timeout.as_relative_ms(),
-        });
+        // The request remains on this coroutine while the resolver borrows
+        // the original process. Its reply timeout starts after resolution.
+        channel::record_desire(Desire::ResolveGenCall { module, name });
         self.yielder.suspend(());
-        self.gen_call_resume_owned()
+        let result = match channel::take_resume() {
+            Resume::ApplyResult(result) => result.map_err(CallError::Resolve)?,
+            Resume::CallUnroutable => return Err(CallError::Unroutable(UnroutableDest)),
+            other => unreachable!("selected resolver resumed with {other:?}"),
+        };
+        let target = self
+            .decode_owned::<Pid>(result)
+            .map_err(|error| match error {
+                CallError::Decode(_) => {
+                    CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
+                }
+                error => error,
+            })?;
+        self.gen_call_owned(Dest::Pid(target), req, timeout)
     }
 
     fn gen_call_owned(
@@ -1220,7 +1240,7 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Enter a loaded exported BEAM function as this process.
+    /// Enter an exported BEAM function as this process.
     ///
     /// The call shares this pid, mailbox, dictionary and group leader. The
     /// fiber parks cooperatively while BEAM runs and resumes on its original
@@ -1230,7 +1250,8 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Reports unavailable loaded targets or runtime, argument or storage
+    /// Uses ordinary code loading and the process error handler. Reports an
+    /// unavailable runtime, argument or storage
     /// refusal, or a closed process. Admission errors preserve the caller.
     pub fn apply(
         &mut self,
@@ -1245,7 +1266,7 @@ impl<'y> Fiber<'y> {
         )
     }
 
-    /// Enter a loaded BEAM function and return exceptions to this fiber.
+    /// Enter a BEAM function and return exceptions to this fiber.
     ///
     /// Exceptions preserve their exact class, reason and BEAM stacktrace.
     /// The original mailbox and dictionary survive return or exception.
@@ -1268,7 +1289,8 @@ impl<'y> Fiber<'y> {
 
     /// Invoke an owned BEAM fun under this process's original identity.
     ///
-    /// The callable target must already be loaded. This parks the fiber and
+    /// External targets use ordinary loading and error handling. This parks
+    /// the fiber and
     /// resumes on its original scheduler thread with the same process state.
     /// An uncaught exception terminates the process and destroys the original
     /// parked coroutine on that thread, as does process or VM shutdown.

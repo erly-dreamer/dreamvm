@@ -8494,8 +8494,11 @@ impl Scheduler {
             Arguments::Encoded { arity, .. } => *arity,
         };
         if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Fun(_))
-            && matches!(&arguments, Arguments::Encoded { .. }) {
-            if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
+            && matches!(&arguments, Arguments::Encoded { .. })
+        {
+            if let Some(incident) =
+                crate::process_kernel::retire_selected_send_values((target, arguments))
+            {
                 return Err(Failure::Incident(Some(incident)));
             }
             return Err(Failure::Arguments);
@@ -8516,12 +8519,18 @@ impl Scheduler {
                 let arity = u32::try_from(arity).expect("original MFA arity is admitted");
                 // The canonical native entry re-enters ordinary dispatch;
                 // loaded OTP wrappers contain stubs, not BIF implementations.
-                let direct = self.env.native_entry(module.atom(), &function, arity).or_else(|| {
-                    self.acquire_current_dispatch_module(&module).and_then(|activated| {
-                        let entry = activated.module().resolve_exported_function(&function, arity)?;
-                        Some((activated, entry))
-                    })
-                });
+                let direct = self
+                    .env
+                    .native_entry(module.atom(), &function, arity)
+                    .or_else(|| {
+                        self.acquire_current_dispatch_module(&module)
+                            .and_then(|activated| {
+                                let entry = activated
+                                    .module()
+                                    .resolve_exported_function(&function, arity)?;
+                                Some((activated, entry))
+                            })
+                    });
                 let target = if direct.is_none() {
                     Some(dreamvm_messaging::ProcessApplyTarget::Mfa {
                         module: module.atom().clone(),
@@ -8573,16 +8582,23 @@ impl Scheduler {
                 .map(dreamvm_alloc::AccountingContext::enter);
             let mut interp = match arguments {
                 Arguments::Owned(arguments) => match bridge_target {
-                    Some(target) => self.kernel.prepare_process_bridge_apply_interp(pid, target, arguments),
+                    Some(target) => self
+                        .kernel
+                        .prepare_process_bridge_apply_interp(pid, target, arguments),
                     None => self.kernel.prepare_process_apply_interp(pid, arguments),
                 },
                 Arguments::Encoded { arity, source } => {
                     let bridge = match bridge_target {
-                        Some(dreamvm_messaging::ProcessApplyTarget::Mfa { module, function }) => Some((module, function)),
+                        Some(dreamvm_messaging::ProcessApplyTarget::Mfa { module, function }) => {
+                            Some((module, function))
+                        }
                         None => None,
-                        Some(dreamvm_messaging::ProcessApplyTarget::Fun(_)) => unreachable!("encoded arguments enter MFA calls only"),
+                        Some(dreamvm_messaging::ProcessApplyTarget::Fun(_)) => {
+                            unreachable!("encoded arguments enter MFA calls only")
+                        }
                     };
-                    self.kernel.prepare_process_encoded_apply_interp(pid, arity, source, bridge)
+                    self.kernel
+                        .prepare_process_encoded_apply_interp(pid, arity, source, bridge)
                 }
             }?;
             interp.ip = entry;
@@ -10252,8 +10268,8 @@ impl Scheduler {
             });
     }
 
-    /// Cross one selected resolver request into a private `whereis_name/1`
-    /// child after the source fiber's running owner and inventory have ended.
+    /// Enter call resolution under the original process, or hand a send
+    /// resolver to its private child, after the source inventory has ended.
     pub(super) fn start_selected_fiber_resolver(
         &mut self,
         fiber: DreamPid,
@@ -10269,6 +10285,24 @@ impl Scheduler {
             drop(request);
             return;
         }
+        if matches!(
+            request.operation,
+            crate::task::PreparedResidentFiberResolverOperation::Call
+        ) {
+            if self.apply_selected_fiber_as_process(
+                &fiber,
+                dreamvm_messaging::ProcessApplyTarget::Mfa {
+                    module: request.module,
+                    function: erly_symbols::Atom::known("whereis_name"),
+                },
+                vec![request.name],
+                true,
+            ) {
+                self.kernel
+                    .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
+            }
+            return;
+        }
         if self.io.apply_result_routes.try_reserve(1).is_err() {
             self.restore_selected_fiber_resolver_request(fiber, request);
             return;
@@ -10280,13 +10314,9 @@ impl Scheduler {
                     crate::task::PreparedResidentFiberResolverOperation::Send { message } => {
                         crate::io::FiberResolvedOperation::Send { msg: message }
                     }
-                    crate::task::PreparedResidentFiberResolverOperation::Call {
-                        request,
-                        deadline_ms,
-                    } => crate::io::FiberResolvedOperation::Call {
-                        req: request,
-                        deadline_ms,
-                    },
+                    crate::task::PreparedResidentFiberResolverOperation::Call => {
+                        unreachable!("call resolver enters the original process")
+                    }
                 };
                 let route = crate::io::ApplyResultRoute::FiberResolver(Box::new(
                     crate::io::FiberResolverPayload {
@@ -10308,13 +10338,9 @@ impl Scheduler {
                     crate::task::PreparedResidentFiberResolverOperation::Send { message } => {
                         crate::io::FiberResolvedOperation::Send { msg: message }
                     }
-                    crate::task::PreparedResidentFiberResolverOperation::Call {
-                        request,
-                        deadline_ms,
-                    } => crate::io::FiberResolvedOperation::Call {
-                        req: request,
-                        deadline_ms,
-                    },
+                    crate::task::PreparedResidentFiberResolverOperation::Call => {
+                        unreachable!("call resolver enters the original process")
+                    }
                 };
                 let payload = crate::io::FiberResolverPayload { fiber, operation };
                 self.fail_selected_fiber_resolver(payload);
@@ -10341,13 +10367,9 @@ impl Scheduler {
                     message: crate::task::PendingNativeResidentSendSource::Owned(message),
                 }
             }
-            crate::task::PreparedResidentFiberResolverOperation::Call {
-                request,
-                deadline_ms,
-            } => crate::task::PendingResidentFiberResolverOperation::Call {
-                request: crate::task::PendingNativeResidentSendSource::Owned(request),
-                deadline_ms,
-            },
+            crate::task::PreparedResidentFiberResolverOperation::Call => {
+                crate::task::PendingResidentFiberResolverOperation::Call
+            }
         };
         let pending = crate::task::PendingResidentFiberResolver::from_parts(
             module,
@@ -10378,7 +10400,6 @@ impl Scheduler {
         let crate::io::FiberResolverPayload { fiber, operation } = payload;
         let delivery = match &operation {
             crate::io::FiberResolvedOperation::Send { .. } => FiberDeliver::EffectUnroutable,
-            crate::io::FiberResolvedOperation::Call { .. } => FiberDeliver::CallUnroutable,
         };
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation)))
@@ -10490,7 +10511,6 @@ impl Scheduler {
                     crate::io::FiberResolvedOperation::Send { .. } => {
                         FiberDeliver::EffectUnroutable
                     }
-                    crate::io::FiberResolvedOperation::Call { .. } => FiberDeliver::CallNoProc,
                 };
                 retire(operation);
                 self.kernel.with_resident_mut(&fiber, |process| {
@@ -10508,23 +10528,6 @@ impl Scheduler {
                     crate::task::PendingResidentSend::native_owned(
                         dreamvm_messaging::runtime::ReplyTarget::Pid(target),
                         msg,
-                    ),
-                )
-            }
-            crate::io::FiberResolvedOperation::Call { req, deadline_ms } => {
-                let reply_ref = self.kernel.state().mint_ref();
-                let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
-                if let Some(delay_ms) = deadline_ms {
-                    self.schedule_timer_wake(delay_ms);
-                }
-                crate::task::PendingResidentMaterialization::FiberGenCall(
-                    crate::task::PendingResidentFiberGenCall::from_parts(
-                        crate::task::PendingResidentFiberGenCallTarget::Pid(target),
-                        crate::task::PendingResidentFiberGenCallSource::Request(
-                            crate::task::PendingNativeResidentSendSource::Owned(req),
-                        ),
-                        reply_ref,
-                        deadline_abs,
                     ),
                 )
             }
@@ -15525,31 +15528,9 @@ impl Scheduler {
                 arguments,
                 caught,
             } => {
-                let entered = match self.prepare_same_pid_apply_task(pid, target, dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments)) {
-                    Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
-                    Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
-                        if let Some(incident) = incident {
-                            self.terminate_process_immediately_with_incident(
-                                pid, ExitReason::SystemLimit, incident,
-                            );
-                        } else {
-                            self.terminate_process_immediately(pid, ExitReason::SystemLimit);
-                        }
-                        return false;
-                    }
-                    Err(failure) => Err(failure.into_public_error()),
-                };
-                match entered {
-                    Ok(()) => return false,
-                    Err(error) => {
-                        self.kernel.with_resident_mut(pid, |process| {
-                            process.set_fiber_park(FiberPark::Deliver(FiberDeliver::ApplyResult(
-                                Err(error),
-                            )))
-                        });
-                    }
-                }
+                return self.apply_selected_fiber_as_process(pid, target, arguments, caught);
             }
+
             Desire::Eval {
                 module,
                 function,
@@ -15862,14 +15843,8 @@ impl Scheduler {
                 return false;
             }
 
-            Desire::ResolveGenCall {
-                module,
-                name,
-                req,
-                deadline_ms,
-            } => {
-                let pending =
-                    crate::task::PendingResidentFiberResolver::call(module, name, req, deadline_ms);
+            Desire::ResolveGenCall { module, name } => {
+                let pending = crate::task::PendingResidentFiberResolver::call(module, name);
                 let installed = self.kernel.with_beam_task_mut(pid, |task| {
                     assert!(
                         task.pending_resident_materialization
@@ -15897,6 +15872,45 @@ impl Scheduler {
             } => {
                 self.apply_selected_fiber_multi_call(pid, servers, req, deadline_ms);
                 return false;
+            }
+        }
+        true
+    }
+
+    fn apply_selected_fiber_as_process(
+        &mut self,
+        pid: &DreamPid,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> bool {
+        let entered = match self.prepare_same_pid_apply_task(
+            pid,
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+        ) {
+            Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
+            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
+                if let Some(incident) = incident {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                } else {
+                    self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                }
+                return false;
+            }
+            Err(failure) => Err(failure.into_public_error()),
+        };
+        match entered {
+            Ok(()) => return false,
+            Err(error) => {
+                self.kernel.with_resident_mut(pid, |process| {
+                    process
+                        .set_fiber_park(FiberPark::Deliver(FiberDeliver::ApplyResult(Err(error))))
+                });
             }
         }
         true
@@ -18229,23 +18243,11 @@ mod selected_apply_route_fail_close_tests {
     }
 
     #[test]
-    fn selected_fiber_resolver_reports_each_unroutable_operation() {
-        let cases = [
-            (
-                crate::io::FiberResolvedOperation::Send {
-                    msg: OwnedTerm::portable_nil(),
-                },
-                false,
-            ),
-            (
-                crate::io::FiberResolvedOperation::Call {
-                    req: OwnedTerm::portable_nil(),
-                    deadline_ms: Some(100),
-                },
-                true,
-            ),
-        ];
-        for (operation, is_call) in cases {
+    fn selected_fiber_send_resolver_reports_unroutable_operation() {
+        let operation = crate::io::FiberResolvedOperation::Send {
+            msg: OwnedTerm::portable_nil(),
+        };
+        {
             let mut scheduler = scheduler();
             let fiber = scheduler.test_admit_resident(SpawnOpts::default());
             let transient = scheduler.test_admit_resident(SpawnOpts::default());
@@ -18267,8 +18269,7 @@ mod selected_apply_route_fail_close_tests {
                 )),
             );
 
-            // An unavailable resolver is a routing failure. A successful
-            // resolver returning nil instead means no monitorable call target.
+            // An unavailable send resolver is a routing failure.
             let key = scheduler
                 .apply_result_route_key(&transient)
                 .expect("the original resolver retains its exact route key");
@@ -18281,8 +18282,7 @@ mod selected_apply_route_fail_close_tests {
 
             scheduler
                 .test_with_resident(&fiber, |process| match process.fiber_park() {
-                    Some(FiberPark::Deliver(FiberDeliver::CallUnroutable)) if is_call => {}
-                    Some(FiberPark::Deliver(FiberDeliver::EffectUnroutable)) if !is_call => {}
+                    Some(FiberPark::Deliver(FiberDeliver::EffectUnroutable)) => {}
                     other => panic!("unexpected resolver terminal: {other:?}"),
                 })
                 .expect("the selected fiber remains resident");

@@ -255,7 +255,6 @@ pub(crate) enum PendingNativeBuildPurpose {
     ResolverPayload {
         module: erly_symbols::Atom,
         name: dreamvm_term::OwnedTerm,
-        call_deadline: Option<Option<u64>>,
     },
     Exit {
         destination: PendingResidentFiberExitDestination,
@@ -429,25 +428,15 @@ impl PendingNativeBuildRetirement {
                     PendingResidentFiberResolverOperation::Send { message } => {
                         Self::retire_source(message, &mut retain)
                     }
-                    PendingResidentFiberResolverOperation::Call {
-                        request,
-                        deadline_ms,
-                    } => {
-                        Self::retire_source(request, &mut retain);
-                        let _ = deadline_ms;
-                    }
+                    PendingResidentFiberResolverOperation::Call => {}
                 }
                 retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || drop(module),
                 )));
             }
-            PendingNativeBuildPurpose::ResolverPayload {
-                module,
-                name,
-                call_deadline,
-            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop((module, name, call_deadline)),
-            ))),
+            PendingNativeBuildPurpose::ResolverPayload { module, name } => retain(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((module, name)))),
+            ),
             PendingNativeBuildPurpose::Exit {
                 destination,
                 trace_target,
@@ -639,10 +628,9 @@ pub(crate) struct PreparedResidentFiberEval {
 
 /// One bounded selected native-fiber resolver transaction.
 ///
-/// The resolver name and retained send or call payload are built under the
-/// source fiber's complete running inventory. Only canonical owners cross the
-/// postlease gate into the private `whereis_name/1` child and its one-shot
-/// result route.
+/// The resolver name and any send payload are built under the source fiber's
+/// complete running inventory. Calls then enter the original process; sends
+/// retain the private resolver child and one-shot result route.
 pub(crate) struct PendingResidentFiberResolver {
     module: Option<erly_symbols::Atom>,
     name: Option<PendingNativeResidentSendSource>,
@@ -655,10 +643,7 @@ pub(crate) enum PendingResidentFiberResolverOperation {
     Send {
         message: PendingNativeResidentSendSource,
     },
-    Call {
-        request: PendingNativeResidentSendSource,
-        deadline_ms: Option<u64>,
-    },
+    Call,
 }
 
 impl PendingResidentFiberResolver {
@@ -680,17 +665,12 @@ impl PendingResidentFiberResolver {
     pub(crate) fn call(
         module: erly_symbols::Atom,
         name: dreamvm_nif::SelectedEncodeRecipe,
-        request: dreamvm_nif::SelectedEncodeRecipe,
-        deadline_ms: Option<u64>,
     ) -> Self {
         Self {
             module: Some(module),
             name: Some(PendingNativeResidentSendSource::Encode(name)),
             built_name: None,
-            operation: Some(PendingResidentFiberResolverOperation::Call {
-                request: PendingNativeResidentSendSource::Encode(request),
-                deadline_ms,
-            }),
+            operation: Some(PendingResidentFiberResolverOperation::Call),
         }
     }
 
@@ -750,13 +730,8 @@ pub(crate) struct PreparedResidentFiberResolver {
 
 /// Canonical selected payload retained through one resolver callback.
 pub(crate) enum PreparedResidentFiberResolverOperation {
-    Send {
-        message: dreamvm_term::OwnedTerm,
-    },
-    Call {
-        request: dreamvm_term::OwnedTerm,
-        deadline_ms: Option<u64>,
-    },
+    Send { message: dreamvm_term::OwnedTerm },
+    Call,
 }
 
 /// Move-only selected native-fiber `exit/2` transaction.
@@ -7701,10 +7676,7 @@ pub(crate) enum PendingResidentFiberResolverOperationFlight {
     Send {
         message: PendingNativeResidentSendSourceFlight,
     },
-    Call {
-        request: PendingNativeResidentSendSourceFlight,
-        deadline_ms: Option<u64>,
-    },
+    Call,
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberResolverOperation {
@@ -7714,16 +7686,7 @@ impl PendingResidentFiberResolverOperation {
                 let message = message.into_owner_transfer();
                 PendingResidentFiberResolverOperationFlight::Send { message }
             }
-            Self::Call {
-                request,
-                deadline_ms,
-            } => {
-                let request = request.into_owner_transfer();
-                PendingResidentFiberResolverOperationFlight::Call {
-                    request,
-                    deadline_ms,
-                }
-            }
+            Self::Call => PendingResidentFiberResolverOperationFlight::Call,
         }
     }
 }
@@ -7735,16 +7698,7 @@ impl PendingResidentFiberResolverOperationFlight {
                 let message = message.restore();
                 PendingResidentFiberResolverOperation::Send { message }
             }
-            Self::Call {
-                request,
-                deadline_ms,
-            } => {
-                let request = request.restore();
-                PendingResidentFiberResolverOperation::Call {
-                    request,
-                    deadline_ms,
-                }
-            }
+            Self::Call => PendingResidentFiberResolverOperation::Call,
         }
     }
 }
@@ -7908,7 +7862,6 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
     ResolverPayload {
         module: erly_symbols::Atom,
         name: dreamvm_term::OwnedTerm,
-        call_deadline: Option<Option<u64>>,
     },
     Exit {
         destination: PendingResidentFiberExitDestination,
@@ -7991,18 +7944,10 @@ impl PendingNativeBuildPurpose {
                     inverse,
                 )
             }
-            Self::ResolverPayload {
-                module,
-                name,
-                call_deadline,
-            } => {
+            Self::ResolverPayload { module, name } => {
                 let inverse = None;
                 (
-                    PendingNativeBuildPurposeFlight::ResolverPayload {
-                        module,
-                        name,
-                        call_deadline,
-                    },
+                    PendingNativeBuildPurposeFlight::ResolverPayload { module, name },
                     inverse,
                 )
             }
@@ -8129,17 +8074,9 @@ impl PendingNativeBuildPurposeFlight {
                     operation,
                 }
             }
-            Self::ResolverPayload {
-                module,
-                name,
-                call_deadline,
-            } => {
+            Self::ResolverPayload { module, name } => {
                 assert!(inverse.is_none());
-                PendingNativeBuildPurpose::ResolverPayload {
-                    module,
-                    name,
-                    call_deadline,
-                }
+                PendingNativeBuildPurpose::ResolverPayload { module, name }
             }
             Self::Exit {
                 destination,

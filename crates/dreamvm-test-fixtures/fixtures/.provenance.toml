@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T00:13:04Z"
-git_commit       = "b2b521e9c79c0bde7f59d886341f42358bfda616"
+generated_at     = "2026-10-15T00:33:45Z"
+git_commit       = "12a9b9b1dd4afe145851f9455c046321c002b6ac"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -125,7 +125,7 @@ fairness_length = "de093267db0d3dfc3d93b7614ff748f2405d4b9d7a9988110f3e579d4c5ad
 fairness_producer_consumer = "742eaa793f96617d42f35ae2dad7ba7db55e6aae30fbca834aef48e8427abb21"
 fairness_spawn_burst = "1103c5bc068eaf79318415e8c1e03f5670740612eba38e20d1ab8c7d313cf38e"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
-fiber_via_registry = "b00264c1782cea8efb36b2bdf60487644e7ec4bc7e504263b233d500ac18285e"
+fiber_via_registry = "ad23a959cdd99a986ce80beb70bb181e862574eca71a49b24ab6de0795f6272c"
 file_bif_test = "d2752b8ae7b1a02c5bebbfae7c676083caf1074209cd1d25baa31dc062c3e459"
 file_diff_oracle = "bda79046acff649ce8690b5d781ab8c3fafc8afc2a24899e7f75c1daa2d7b7d3"
 float_arith = "0e5412de889568708ccd592fe01e06fce3f1b48afe428cc94eb995df75debada"
@@ -193,7 +193,7 @@ ge_sup_driver = "07d3003c017362392af8eaee37d85289b7cb9aea06eac59543c9ba9e00e092d
 gen_call_error_driver = "8fce0b509b66244fd215ad897c56250978b09995749b535388e99c59956f4483"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 get_map_elements_sequential = "7fb0dcde099025c19d5672077168e9fc7d20067b3d92d6d9b139a2a146d0a364"
-global = "a2ec21b06fbed7b20aed9c213af23c96d0a65af4d32ffcb3da91e5e7348b57ca"
+global = "c33f0b3ec47b56315aa5183d578a8b1d1378fa16d6cc3623aebf4c7af5e5ec6e"
 groups_SUITE = "0f99e4e19bbcc545ab913f469300fe79eb5ca72ac484078979a35abafbc6f286"
 gss_composed_driver = "bc8b15552381265b9c3db767eeb68f521b84a9363e08546c3196cc26613335de"
 gss_fs2_driver = "ec19d89e7f0b47b4d016613e12834c74ba02aafb7fedb4ac09d945f66e15ca7a"

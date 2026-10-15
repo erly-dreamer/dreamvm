@@ -320,18 +320,14 @@ pub enum Desire {
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
-    /// Resolve `module:whereis_name(name)` inside BEAM, then start the ordinary
-    /// monitored gen_call against the returned pid.
+    /// Resolve `module:whereis_name(name)` as the original process. Return its
+    /// caught apply result so the coroutine can start the monitored gen_call.
+    /// The request and timeout remain on the original parked stack.
     ResolveGenCall {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
         /// Destination-owned name recipe passed to `whereis_name/1`.
         name: SelectedEncodeRecipe,
-        /// Destination-owned request recipe retained through resolution.
-        req: SelectedEncodeRecipe,
-        /// Relative reply timeout. It begins after destination resolution,
-        /// matching the existing fiber call contract.
-        deadline_ms: Option<u64>,
     },
     /// `multi_call`: scatter the same `req` to every server (each its own
     /// gen_call wire-out) and gather all replies scheduler-side under one shared

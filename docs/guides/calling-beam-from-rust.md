@@ -128,6 +128,12 @@ and can send to its mailbox. Unrelated queued messages remain unread.
 Configure an ordinary OTP code path or bundle that includes `gen_server` and
 its helpers.
 
+`Fiber::call` uses the original process for `global` and `via` resolution too,
+then sends its monitored request directly. It accepts borrowed request values
+and `Timeout::infinity`; direct calls also work in a native-only VM. Registry
+exceptions return `FiberCallError::Resolve`. Registry-based `Fiber::send`
+currently executes its resolver in a separate process.
+
 The [calling-beam example](../../examples/calling-beam/) includes the complete
 `GetCount` request and service.
 

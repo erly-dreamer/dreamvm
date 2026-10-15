@@ -1113,7 +1113,7 @@ pub(crate) enum PendingHostApply {
 pub struct FiberResolverPayload {
     /// The fiber whose trap must be resumed.
     pub fiber: DreamPid,
-    /// The send or call to continue after resolution.
+    /// The send to continue after resolution.
     pub operation: FiberResolvedOperation,
 }
 
@@ -1123,13 +1123,6 @@ pub enum FiberResolvedOperation {
     Send {
         /// Canonical message owner retained across selected callback slots.
         msg: dreamvm_term::OwnedTerm,
-    },
-    /// Start the existing monitored gen_call path against the resolved pid.
-    Call {
-        /// Canonical request owner retained across selected callback slots.
-        req: dreamvm_term::OwnedTerm,
-        /// Relative reply timeout, started when the resolver completes.
-        deadline_ms: Option<u64>,
     },
 }
 

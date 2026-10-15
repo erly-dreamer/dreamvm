@@ -57,6 +57,7 @@ fn runtime() -> SchedulerRuntime {
     let mut scheduler = common::scheduler_on_node(AtomTable::default(), table.clone(), None);
     for bytes in [
         "fiber_via_registry",
+        "global",
         "convergence_apply_pdict",
         "convergence_mixed_target",
     ]
@@ -615,4 +616,140 @@ fn abandoning_a_waiting_call_closes_the_original_caller_without_stopping_target(
     completed.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(target.call_blocking(Release, TIMEOUT).unwrap(), 1);
     assert_eq!(target.call_blocking(TargetPending, TIMEOUT).unwrap(), 0);
+}
+
+// The borrowed request deliberately carries a thread-affine value. Only its
+// sealed recipe may cross a Fiber suspension.
+struct BorrowedInspect<'a> {
+    values: &'a Vec<u64>,
+    local: std::rc::Rc<()>,
+}
+impl Encode for BorrowedInspect<'_> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
+        (atom("inspect"), self.values).encode_selected(context)
+    }
+}
+impl Request for BorrowedInspect<'_> {
+    type Reply = (Pid, u64);
+}
+
+#[test]
+fn fiber_call_resolves_under_original_identity_with_borrowed_request_and_infinity() {
+    use dreamvm_messaging::Dest;
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let thread = std::thread::current().id();
+        let _ = fiber.try_recv::<u8>();
+        let original = fiber.self_pid();
+        let state = fiber.apply(atom("lists"), atom("seq"), vec![
+            OwnedTerm::portable_small(1).unwrap(), OwnedTerm::portable_small(256).unwrap(),
+        ]).unwrap();
+        let _ = fiber.apply(atom("convergence_apply_pdict"), atom("write"), vec![
+            OwnedTerm::portable_atom(atom("caller_state")), state,
+        ]).unwrap();
+        let values = (1..=512).collect::<Vec<u64>>();
+        for module in ["fiber_via_registry", "global"] {
+            fiber.send(original.clone(), atom("before_call")).unwrap();
+            let name = (target_pid.clone(), (atom("resolver_gc_probe"), atom("caller_state")));
+            let dest = if module == "global" {
+                Dest::global(name).unwrap_or_else(|_| panic!("seal global name"))
+            } else {
+                Dest::via(atom(module), name).unwrap_or_else(|_| panic!("seal via name"))
+            };
+            let (caller, sum) = fiber.call(dest, BorrowedInspect {
+                values: &values, local: std::rc::Rc::new(()),
+            }, dreamvm_host_runtime::Timeout::infinity()).unwrap();
+            assert_eq!(caller, original);
+            assert_eq!(sum, 131328);
+            assert!(matches!(fiber.recv::<Atom>(), Delivery::Info(value) if value == atom("before_call")));
+            let Delivery::Info((tag, caller, retained)) = fiber.recv::<(Atom, Pid, Vec<u64>)>() else {
+                panic!("original resolver mailbox probe");
+            };
+            assert_eq!(tag, atom("resolver_probe"));
+            assert_eq!(caller, original);
+            assert_eq!(retained, (1..=256).collect::<Vec<_>>());
+            assert_eq!(std::thread::current().id(), thread);
+        }
+        let invalid = Dest::via(atom("fiber_via_registry"), atom("invalid_name"))
+            .unwrap_or_else(|_| panic!("seal invalid resolver input"));
+        let error = fiber.call(invalid, Inspect { values: vec![1] }, TIMEOUT).unwrap_err();
+        let dreamvm_fiber::CallError::Resolve(dreamvm_messaging::ProcessApplyError::Exception {
+            class, reason, ..
+        }) = error else { panic!("caught original resolver exception: {error:?}"); };
+        assert_eq!(class, atom("error"));
+        assert_eq!(decode_owned::<Atom>(reason), atom("function_clause"));
+        assert_eq!(std::thread::current().id(), thread);
+        done.send(original).unwrap();
+        Ok(())
+    })).unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+}
+
+#[test]
+fn vm_close_drops_a_fiber_parked_in_its_registry_on_original_thread() {
+    struct Witness(
+        std::thread::ThreadId,
+        std::sync::mpsc::Sender<std::thread::ThreadId>,
+    );
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            assert_eq!(self.0, std::thread::current().id());
+            self.1.send(std::thread::current().id()).unwrap();
+        }
+    }
+    let runtime = runtime();
+    let (dropped, received) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _witness = Witness(std::thread::current().id(), dropped);
+            let _ = fiber.try_recv::<u8>();
+            let values = vec![42];
+            let dest = dreamvm_messaging::Dest::via(
+                atom("fiber_via_registry"),
+                atom("block_with_witness"),
+            )
+            .unwrap_or_else(|_| panic!("seal blocking resolver input"));
+            let _ = fiber.call(
+                dest,
+                BorrowedInspect {
+                    values: &values,
+                    local: std::rc::Rc::new(()),
+                },
+                dreamvm_host_runtime::Timeout::infinity(),
+            );
+            panic!("VM close cannot resume the canceled original coroutine");
+        }))
+        .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original resolver did not reach receive: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+    received.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
 }
