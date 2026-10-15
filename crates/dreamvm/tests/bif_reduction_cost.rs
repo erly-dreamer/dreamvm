@@ -419,6 +419,25 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
     .expect("tail-position suffix check completes");
     assert!(!bool_atom(&result));
 
+    let longer_suffix = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "suffix_tail",
+        &[int_list(&[1, 2]), int_list(&[1])],
+    )
+    .expect("a longer proper suffix is false without selecting a negative tail");
+    assert!(!bool_atom(&longer_suffix));
+
+    let not_list = EtfTerm::Atom(erly_symbols::Atom::known("not_a_list"));
+    for arguments in [
+        [not_list.clone(), int_list(&[1])],
+        [int_list(&[1]), not_list],
+    ] {
+        let result = run_terms(&vm, "bif_reduction_cost", "suffix_catch", &arguments)
+            .expect("either non-list suffix argument raises badarg");
+        assert!(matches!(&result, EtfTerm::Atom(atom) if atom.as_str() == "caught"));
+    }
+
     let improper = repeated_list(64_001, EtfTerm::Integer(1), EtfTerm::Integer(9));
     let result = run_terms(
         &vm,
