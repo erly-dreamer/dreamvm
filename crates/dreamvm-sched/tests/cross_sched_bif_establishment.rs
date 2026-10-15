@@ -8,9 +8,11 @@
 //! at N>1 the target may be owned by a sibling scheduler and absent from the
 //! caller's Store, so the touch silently misses.
 //!
-//! `erlang:group_leader/2` routes `CrossSchedSignal::GroupLeader` so the owning
-//! scheduler applies `Signal::SetGroupLeader` under its exact resident
-//! authority. A real BEAM apply wrapper exercises the selected BIF boundary.
+//! The real OTP `erlang:group_leader/2` wrapper falls back to an ordinary
+//! reference-correlated request when the target owner is unavailable. The
+//! target changes its leader before replying, and the original caller waits
+//! through that acknowledgement. A real BEAM apply wrapper exercises this
+//! selected requester and target boundary.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -118,7 +120,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 /// against scheduler 0's Store, Q is absent, so the BIF raised `badarg` and Q's
 /// group leader was never changed.
 #[test]
-fn group_leader_2_reaches_sibling_scheduler_target() {
+fn group_leader_2_waits_for_sibling_target_owner() {
     std::thread::Builder::new()
         .name("sibling-group-leader".into())
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -151,6 +153,31 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
                 .expect("qualify actual group leader arguments");
             let caller =
                 scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
+            let original = scheds[SCHED_Q]
+                .test_with_resident(&q, |process| process.group_leader.clone())
+                .expect("original target owner");
+            assert_ne!(original.as_ref(), Some(&p));
+            for _ in 0..8 {
+                match scheds[SCHED_P].run_one() {
+                    RunResult::Exited(pid, _, _) if pid == caller => {
+                        panic!("group_leader returned before its target home ran")
+                    }
+                    RunResult::Exception(pid, error) if pid == caller => {
+                        panic!("group_leader caller raised before target service: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            scheds[SCHED_Q]
+                .test_with_resident(&q, |process| {
+                    assert_eq!(process.group_leader, original);
+                    assert!(
+                        process.has_pending_signals(),
+                        "the original request was issued"
+                    );
+                })
+                .expect("the undriven target still owns its original state");
+
             let mut result = None;
             for _ in 0..8 {
                 for sched in &mut scheds {

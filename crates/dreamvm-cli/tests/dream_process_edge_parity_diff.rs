@@ -235,3 +235,50 @@ fn unlink_hides_the_callers_half_before_target_acknowledgement() {
     }
     std::fs::remove_dir_all(directory).expect("remove staged unlink fixture");
 }
+
+#[test]
+fn group_leader_changes_are_acknowledged_across_scheduler_homes() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let directory = support::tempdir("group-leader-cross-home");
+    std::fs::write(
+        directory.join("process_edge_parity_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe"),
+    )
+    .expect("stage committed group-leader visibility probe");
+    let eval = "{Pid,Ref}=spawn_opt(fun()->process_edge_parity_probe:group_leader_visibility() end,[{scheduler,1},monitor]), receive {'DOWN',Ref,process,Pid,normal}->halt(0); {'DOWN',Ref,process,Pid,Reason}->erlang:display({group_leader_probe_failed,Reason}),halt(1) end.";
+    let expected = vec![
+        "group_leader_same_home|{true,true,true,true,badarg,badarg,true}",
+        "group_leader_cross_home|{true,true,true,true,badarg,badarg,true}",
+        "group_leader_self|true",
+    ];
+    for dream in [false, true] {
+        let binary = if dream {
+            support::dream_bin()
+        } else {
+            support::tool_bin(&otp_root, "erl")
+        };
+        let mut command = assert_cmd::Command::new(binary);
+        if dream {
+            command.arg("erl");
+        }
+        let output = command
+            .args(["+S", "2:2", "-noshell", "-pa"])
+            .arg(&directory)
+            .args(["-eval", eval])
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .expect("run committed group-leader visibility probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "dream={dream}: {text}");
+        assert_eq!(result_lines(&text), expected, "dream={dream}: {text}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove staged group-leader fixture");
+}

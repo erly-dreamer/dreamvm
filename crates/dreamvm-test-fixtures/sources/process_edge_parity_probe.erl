@@ -1,5 +1,5 @@
 -module(process_edge_parity_probe).
--export([main/1, unlink_visibility/0]).
+-export([main/1, unlink_visibility/0, group_leader_visibility/0]).
 
 has_monitor_message(Ref, [{_, R, _, _, _} | _]) when R =:= Ref -> true;
 has_monitor_message(Ref, [_ | Rest]) -> has_monitor_message(Ref, Rest);
@@ -680,3 +680,49 @@ unlink_visibility_on(Home) ->
      lists:member(Self, PeerAfter), lists:member(Target, Relinked),
      lists:member(Self, PeerRelinked), lists:member(Target, Final),
      erase(unlink_visibility_marker)}.
+
+%% Exercise the actual OTP wrapper and its ordinary correlated reply under
+%% explicit placement. The scheduler oracle separately holds the target home
+%% undriven to distinguish acknowledgement from mere signal publication.
+group_leader_visibility() ->
+    io:format("group_leader_same_home|~0p~n", [group_leader_visibility_on(1)]),
+    io:format("group_leader_cross_home|~0p~n", [group_leader_visibility_on(2)]),
+    Original = group_leader(),
+    true = group_leader(self(), self()),
+    SelfChanged = group_leader() =:= self(),
+    true = group_leader(Original, self()),
+    io:format("group_leader_self|~0p~n", [SelfChanged]),
+    ok.
+
+group_leader_visibility_on(Home) ->
+    Self = self(),
+    put(group_leader_visibility_marker, kept),
+    Target = spawn_opt(fun() -> receive stop -> ok end end,
+                       [{scheduler, Home}]),
+    Ref = monitor(process, Target),
+    true = group_leader(Self, Target),
+    Changed = process_info(Target, group_leader) =:= {group_leader, Self},
+    true = erlang:suspend_process(Target),
+    {status, suspended} = process_info(Target, status),
+    true = group_leader(Target, Target),
+    SuspendedChanged = process_info(Target, group_leader) =:= {group_leader, Target},
+    true = erlang:resume_process(Target),
+    Self ! {group_leader_unrelated, Target},
+    ReplyRef = make_ref(),
+    ok = erts_internal:group_leader(Self, Target, ReplyRef),
+    Reply = receive {ReplyRef, Status} -> Status
+        after 2000 -> error(group_leader_reply_timeout) end,
+    AckChanged = process_info(Target, group_leader) =:= {group_leader, Self},
+    receive {group_leader_unrelated, Target} -> ok end,
+    Target ! stop,
+    receive {'DOWN', Ref, process, Target, normal} -> ok
+    after 2000 -> error(group_leader_target_timeout) end,
+    DeadPublic = try group_leader(Self, Target) of
+        Value -> {unexpected, Value}
+    catch error:badarg -> badarg end,
+    DeadRef = make_ref(),
+    ok = erts_internal:group_leader(Self, Target, DeadRef),
+    DeadReply = receive {DeadRef, DeadStatus} -> DeadStatus
+        after 2000 -> error(dead_group_leader_reply_timeout) end,
+    {Changed, SuspendedChanged, Reply, AckChanged, DeadPublic, DeadReply,
+     erase(group_leader_visibility_marker) =:= kept}.
