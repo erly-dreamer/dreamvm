@@ -225,14 +225,6 @@ pub mod runtime_observation {
     };
 }
 
-#[cfg(all(
-    feature = "resource-finalizer-bench",
-    target_os = "linux",
-    not(loom),
-    not(any(test, feature = "test-observability"))
-))]
-mod resource_finalizer_perf;
-
 /// Run the private scheduler resource-finalizer workload.
 ///
 /// # Panics
@@ -251,3 +243,11 @@ include!("beam.rs");
 
 #[cfg(not(feature = "beam"))]
 pub use process_kernel::{RunResult, Scheduler, fiber};
+
+#[cfg(all(
+    feature = "resource-finalizer-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+mod resource_finalizer_perf;
