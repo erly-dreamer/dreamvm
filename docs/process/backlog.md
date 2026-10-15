@@ -523,9 +523,15 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds
-  the caller to one physical run queue, validates against the online scheduler
-  set, and returns the prior binding. Implement it with the scheduler-home
-  continuation rather than fabricating a process-local field.
+  the caller to one physical run queue, validates against the configured total
+  scheduler count, and returns the prior binding. Zero clears the binding;
+  a valid offline target retains the binding until that scheduler is online.
+  Pinned OTP's `erts/emulator/beam/bif.c` `process_flag/2` scheduler branch
+  checks `erts_no_schedulers`, not the online count. Implement it with the
+  scheduler-home continuation and existing canonical binding rather than a
+  second process-local field. Qualify inbound distributed spawn placement
+  separately: its selected option parser retains the binding, but its child
+  admission still seats directly on the receiving owner.
 - **Implement selected remote `process_flag/3` through the signal owner.** OTP
   limits this surface to flags handled by `process_flag_aux` (currently
   `save_calls`) and executes the mutation in the target process through an RPC

@@ -520,8 +520,9 @@ of deleting their stored configuration.
 
 The process BIF uses the lexical call and typed post-call effect boundary.
 The process flag row intentionally omits OTP's `scheduler` flag: physical
-run-queue binding and the online-scheduler range belong to scheduler
-ownership, not to `ProcessFlags` or `ProcessHeap`.
+run-queue binding belongs to scheduler ownership, not to `ProcessFlags` or
+`ProcessHeap`. Pinned OTP validates positive bindings against the total
+scheduler count, including offline schedulers; zero clears the binding.
 
 The selected `start_timer/{3,4}` and `send_after/{3,4}` effect retains a
 validated deadline, local destination identity, the lexical message argument

@@ -148,7 +148,7 @@ Panic containment keeps remaining cleanup owners live and consumes each once.
 
 ## Movement and supported scheduler changes
 
-Current residency is fixed. A supported transfer quiesces the original
+A supported transfer quiesces the original
 execution owner, conserves complete resident state and ordered ingress, updates
 route epochs, and admits the destination before it can execute. Placement policy
 cannot steal ownership by looking up a pid. Pinned attachments retain final
@@ -164,6 +164,12 @@ owner before reporting success. Source preparation and target admission must
 have complete failure cleanup without a visible orphan child. Scheduler binding
 and online-set changes follow pinned OTP's bound/unbound rules; do not treat
 all processes as movable or silently discard a validated scheduler id.
+Pinned OTP validates both spawn placement and `process_flag(scheduler, N)`
+against the configured total, not the online count. Zero means unbound. A
+positive offline target is valid, but its bound process cannot execute BEAM
+instructions until that scheduler is online. The pinned source authorities
+are the scheduler branches in `erts/emulator/beam/erl_process.c` spawn-option
+parsing and `erts/emulator/beam/bif.c` `process_flag/2`.
 
 Transfer consumes a quiescent owner grant and restamps the current arrival route
 before destination execution. Refusal leaves the original owner responsible
