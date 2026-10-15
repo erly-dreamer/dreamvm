@@ -1,0 +1,65 @@
+%% Fixed-work consumer for the existing resident snapshot/iteration producer.
+%% Representation is separately qualified against source/3's original live root.
+-module(map_snapshot_perf).
+-export([run/5, source/3, proof/3]).
+
+source(bulk, Kind, Size) ->
+    maps:from_list(pairs(1, Size, Kind));
+source(mutated, Kind, Size) when Size > 32 ->
+    Flat = maps:from_list(pairs(1, 32, Kind)),
+    grow(33, Size, Kind, Flat).
+
+grow(I, Size, _, Map) when I > Size -> Map;
+grow(I, Size, Kind, Map) ->
+    Key = key(I, Kind),
+    grow(I + 1, Size, Kind, Map#{Key => value(I)}).
+
+pairs(I, Size, _) when I > Size -> [];
+pairs(I, Size, Kind) -> [{key(I, Kind), value(I)} | pairs(I + 1, Size, Kind)].
+key(I, scalar) -> I;
+key(I, compound) -> {key, [I, I + 1], <<I:32>>}.
+value(I) -> {value, I, [I, I + 1]}.
+
+run(Builder, Kind, Size, Operation, Rounds) when Rounds > 0 ->
+    Map = source(Builder, Kind, Size),
+    Size = map_size(Map),
+    First = traversal(Map, Operation),
+    true = lists:sort(First) =:= lists:sort(pairs(1, Size, Kind)),
+    repeat(Rounds - 1, Map, Operation, First),
+    Size = map_size(Map),
+    {Size, Rounds, First}.
+
+repeat(0, _, _, _) -> ok;
+repeat(Left, Map, Operation, Expected) ->
+    Expected = traversal(Map, Operation),
+    repeat(Left - 1, Map, Operation, Expected).
+
+traversal(Map, to_list) -> maps:to_list(Map);
+traversal(Map, next) -> consume(maps:iterator(Map), []);
+traversal(Map, ordered) -> maps:to_list(maps:iterator(Map, ordered));
+traversal(Map, keys_values) -> lists:zip(maps:keys(Map), maps:values(Map)).
+
+consume(Iterator, Acc) ->
+    case maps:next(Iterator) of
+        none -> lists:reverse(Acc);
+        {K, V, Next} -> consume(Next, [{K, V} | Acc])
+    end.
+
+%% Companion scheduler law inspects this exact map in its original dictionary
+%% through the existing root/lease query, before and after real major GC.
+%% No map is exported to Rust and imported back into the measured traversal.
+proof(Builder, Kind, Size) ->
+    Map = source(Builder, Kind, Size),
+    put(snapshot_source, Map),
+    proof_wait(Map).
+proof_wait(Map) ->
+    receive
+        collect ->
+            true = erlang:garbage_collect(),
+            proof_wait(Map);
+        traverse ->
+            Pairs = traversal(Map, to_list),
+            true = length(Pairs) =:= map_size(Map),
+            proof_wait(Map);
+        stop -> erase(snapshot_source), ok
+    end.
