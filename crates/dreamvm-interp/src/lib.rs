@@ -79691,16 +79691,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::Bif
         };
-        if let Some(step) =
-            self.try_dispatch_selected_map_update_bif(bif, operands, destination, fail, live, site)?
-        {
-            return Ok(step);
-        }
-        if let Some(step) =
-            self.try_dispatch_selected_map_query_bif(bif, operands, destination, fail, site)?
-        {
-            return Ok(step);
-        }
         let process_index = self.bif_table.process_bif_index(bif).and_then(|index| {
             self.proc_ctx.as_deref().and_then(|context| {
                 context.process_bif_table
@@ -79724,6 +79714,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 operands.len(),
             )?;
             return self.dispatch_direct_process_bif(call);
+        }
+        if let Some(step) =
+            self.try_dispatch_selected_map_update_bif(bif, operands, destination, fail, live, site)?
+        {
+            return Ok(step);
+        }
+        if let Some(step) =
+            self.try_dispatch_selected_map_query_bif(bif, operands, destination, fail, site)?
+        {
+            return Ok(step);
         }
         let terms = self.proc_ctx.as_deref().and_then(|context| {
             self.cur_module

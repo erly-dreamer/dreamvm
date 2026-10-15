@@ -1061,8 +1061,9 @@ The node atom table remains the single authority for atom admission. The
 default interpreter reaches it through the runtime atom intercepts. All
 selected list and binary atom conversions resolve through the process-BIF
 table, where the lexical process capability reads or admits a canonical atom.
-External, dynamic, and fixed BIF calls use that selected route. Fixed `Bif` and `GcBif` forms qualify the original process table entry and
-arity after the dedicated dictionary and map routes. GC-aware forms record
+External, dynamic, and fixed BIF calls use that selected route. Fixed `Bif`
+and `GcBif` forms qualify the original process table entry and arity after
+the dedicated dictionary route, before stateless map consumers. GC-aware forms record
 the compiler-supplied live bound before materializing arguments in the rooted
 inline holder with the original destination and fail label. Synchronous
 process providers use the existing inline completion authority; this does

@@ -242,7 +242,9 @@ fn process_qualified_gc_bif_preserves_roots_and_caught_failure() {
         "{{module,runtime_intercept_reductions}}=code:load_abs(\"{}\"), K={{binary:copy(<<$x>>,1024),37}}, {{ok,utf8,K}}=runtime_intercept_reductions:gc_existing_atom(<<\"utf8\">>,K), {{missing,K}}=runtime_intercept_reductions:gc_existing_atom(<<\"gc_existing_atom_missing_name_20261015\">>,K), {{missing,K}}=runtime_intercept_reductions:gc_existing_atom(42,K), halt().",
         path.display()
     );
-    let stock = std::process::Command::new(otp.executable("erl").unwrap())
+    let stock = std::process::Command::new("timeout")
+        .arg("10s")
+        .arg(otp.executable("erl").unwrap())
         .args(["+S", "2", "-noshell", "-eval", &eval])
         .output()
         .expect("stock fixture runs");
