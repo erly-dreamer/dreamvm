@@ -2819,3 +2819,11 @@ The lexical term context delegates fitting map-point installation to its
 original heap backend. The original holder lends the exact current-result,
 key and value roles; a miss returns the existing prepared point with its
 publication observation and promotion, without another heap authority.
+
+Port link insertion uses the original caller's exact PID-directory generation.
+A narrow publication loan holds that cell Active or Moving while the Port Home
+commits its already reserved endpoint. Closing takes the same shard and state
+write guards before its terminal link snapshot. The callback performs no
+allocation, trace publication, user destruction or directory reentry; rejected
+reservations retire after the guards are released. PendingSpawn is not an
+executing caller and is not admitted by this loan.

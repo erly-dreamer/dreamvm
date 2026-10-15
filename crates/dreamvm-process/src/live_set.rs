@@ -797,6 +797,36 @@ impl ProcessPublication {
         self.generation_key(key)
     }
 
+    fn with_port_link_publication<R>(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        commit: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let key = self.local_key(pid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard.entries.get(&key)?.live()?;
+        if cell.generation != generation {
+            return None;
+        }
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = cell.decode(&state).ok()?;
+        if !matches!(decoded.phase, ArrivalPhase::Active | ArrivalPhase::Moving) {
+            return None;
+        }
+        // begin_close takes the same guards for writing before the scheduler
+        // snapshots Port links. Only the already-reserved endpoint commits here.
+        let result = commit();
+        drop(state);
+        drop(guard);
+        Some(result)
+    }
+
     fn generation_key(&self, key: LocalLivePidKey) -> Option<DirectoryGeneration> {
         let guard = self.shards[shard_of_key(key)]
             .read()
@@ -2159,6 +2189,16 @@ impl LiveSet {
         owner: &dreamvm_term::VmIdentityRuntimeOwner,
     ) -> Option<DirectoryGeneration> {
         self.publication.generation_in_runtime(pid, owner)
+    }
+
+    pub(crate) fn with_port_link_publication<R>(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        commit: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.publication
+            .with_port_link_publication(pid, generation, commit)
     }
 
     pub(crate) fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {

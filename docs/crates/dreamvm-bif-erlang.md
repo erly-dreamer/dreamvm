@@ -513,6 +513,15 @@ an exception. The displaced raw callbacks and their direct tests are deleted.
 Plain relinking removes a previous priority overlay; pending unlinks retain
 an exact acknowledgement identity until the ordered owner fold completes.
 
+`link/1` additionally recognizes a Port through the selected original Home
+call. It retains the caller's authored trace before validating the Port,
+including repeated links and failure. The same canonical Live-row link cohort
+serves process and Port readback and terminal fanout. A missing local Port
+returns a trappable `noproc` exit or a catchable `noproc` error according to
+the caller's flag; a foreign-node Port raises `badarg`. This does not expose
+Port priority-link options through `link/2`.
+
+
 Selected `erlang:spawn/3` and `spawn_link/3` use the same child-admission
 transaction with default options and an ordinary link for `spawn_link`.
 The pinned `spawn/1` and `spawn_link/1` bodies lower closures to

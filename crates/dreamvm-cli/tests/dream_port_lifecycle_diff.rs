@@ -1124,7 +1124,9 @@ main(_) ->
     process_flag(trap_exit, true),
     process_flag(scheduler, 1),
     io:format("cohort=~p~n", [result(fun cohort/0)]),
-    io:format("orphan=~p~n", [result(fun orphan/0)]).
+    io:format("orphan=~p~n", [result(fun orphan/0)]),
+    io:format("missing=~p~n", [result(fun missing/0)]),
+    io:format("traces=~p~n", [result(fun traces/0)]).
 result(F) -> try F() catch Class:Reason -> {Class, Reason} end.
 open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
 cohort() ->
@@ -1187,6 +1189,64 @@ orphan() ->
     receive {'DOWN', Ref, port, P, orphan_cleanup} -> ok after 2000 -> error(cleanup_timeout) end,
     undefined = erlang:port_info(P),
     true.
+missing() ->
+    P = open(),
+    true = unlink(P),
+    true = erlang:port_close(P),
+    noproc = failed_link(P),
+    true = link(P),
+    receive {'EXIT', P, noproc} -> ok after 2000 -> error(missing_exit_timeout) end,
+    Node = atom_to_binary(node(), utf8),
+    Creation = erlang:system_info(creation),
+    Stale = binary_to_term(<<131, 120, 119, (byte_size(Node)):8, Node/binary,
+                             1:64, (Creation bxor 1):32>>),
+    noproc = failed_link(Stale),
+    true = link(Stale),
+    receive {'EXIT', Stale, noproc} -> ok after 2000 -> error(stale_exit_timeout) end,
+    Remote = <<"port_link_foreign@invalid">>,
+    Foreign = binary_to_term(<<131, 120, 119, (byte_size(Remote)):8, Remote/binary,
+                               1:64, Creation:32>>),
+    badarg = failed_link(Foreign),
+    true.
+traces() ->
+    P = open(),
+    true = unlink(P),
+    Dead = open(),
+    true = unlink(Dead),
+    true = erlang:port_close(Dead),
+    Parent = self(),
+    {Collector, CollectorRef} = spawn_monitor(fun() -> collect(Parent, P, Dead, []) end),
+    1 = stage(caller_on, fun() -> erlang:trace(self(), true, [procs, {tracer, Collector}]) end),
+    1 = stage(port_on, fun() -> erlang:trace(P, true, [ports, {tracer, Collector}]) end),
+    true = stage(link, fun() -> link(P) end),
+    true = stage(link, fun() -> link(P) end),
+    noproc = failed_link(Dead),
+    1 = stage(port_off, fun() -> erlang:trace(P, false, [ports]) end),
+    1 = stage(caller_off, fun() -> erlang:trace(self(), false, [all]) end),
+    Barrier = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Barrier} -> ok after 2000 -> error(trace_barrier_timeout) end,
+    Collector ! {events, self()},
+    receive {events, Collector, Events} ->
+        [link, getting_linked, link, failed_link] = Events
+    after 2000 -> error(trace_readback_timeout) end,
+    receive {'DOWN', CollectorRef, process, Collector, normal} -> ok after 2000 -> error(collector_timeout) end,
+    true = unlink(P),
+    true = erlang:port_close(P),
+    true.
+stage(Name, F) -> try F() catch C:R -> error({Name, C, R}) end.
+collect(Owner, P, Dead, Acc) ->
+    receive
+        {trace, Owner, link, P} -> collect(Owner, P, Dead, [link | Acc]);
+        {trace, P, getting_linked, Owner} -> collect(Owner, P, Dead, [getting_linked | Acc]);
+        {trace, Owner, link, Dead} -> collect(Owner, P, Dead, [failed_link | Acc]);
+        {events, From} -> From ! {events, self(), lists:reverse(Acc)};
+        _ -> collect(Owner, P, Dead, Acc)
+    end.
+failed_link(P) ->
+    process_flag(trap_exit, false),
+    try link(P) of _ -> unexpected_success
+    catch error:Reason -> Reason
+    after process_flag(trap_exit, true) end.
 "#,
     );
 }

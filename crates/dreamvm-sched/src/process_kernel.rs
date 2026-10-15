@@ -49627,6 +49627,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             SelectedPortWriteOutcome as Write,
         };
         use dreamvm_resources::native_trap::SelectedTrapAdmission as Admission;
+        if pending.link_trace.is_some() {
+            return RunningResidentMaterialization::Retry(pending);
+        }
         if !pending.validates(&task.interp) {
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::PortHome(pending),
@@ -49648,6 +49651,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Exception(dreamvm_error::ResidentException, bool),
             Trap,
         }
+        let mut missing_link_exit = None;
         let outcome = (|| -> Result<(Terminal, bool), Failure> {
             let request = pending.request.as_ref().ok_or(Failure::StaleRequest)?;
             let atom_table = self.context.state.arc_atom_table();
@@ -49661,6 +49665,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_direct_port_atom_return(scope, &atom)
                     .map(Terminal::Word)
             };
+            if matches!(
+                &completion.result,
+                ResultSource::Call(Err(dreamvm_port::ResidentPortCallError::NoProc))
+            ) && self.process().flags.trap_exit
+            {
+                let caller = self.process().pid.clone();
+                let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"));
+                missing_link_exit = match self.context.state.prepare_resident_port_exit(
+                    &caller,
+                    &caller,
+                    &pending.port,
+                    dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+                ) {
+                    dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+                    dreamvm_process::PreparedResidentPortExit::Retry => {
+                        return Err(Failure::TerminalInstall);
+                    }
+                    dreamvm_process::PreparedResidentPortExit::Missing => {
+                        return Err(Failure::StaleRequest);
+                    }
+                };
+                return Ok((
+                    fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?,
+                    false,
+                ));
+            }
             let failure = match &completion.result {
                 ResultSource::Call(Err(error)) => Some(match error {
                     dreamvm_port::ResidentPortCallError::NoProc => {
@@ -50019,6 +50049,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentMaterialization::Retry(pending);
                 }
                 task.interp.finish_direct_port_trap(armed);
+            }
+        }
+        if let Some(delivery) = missing_link_exit {
+            match dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery) {
+                Ok(commit) if commit.must_drain_self() => {
+                    self.context.residents.request_self_signal_drain()
+                }
+                Ok(_) => {}
+                Err(incident) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    report_running_resident_stateless_build_retirement(true, "port-link-noproc");
+                }
             }
         }
         if charge_info {
@@ -50693,6 +50735,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        if original_home.is_none()
+            && let ResidentPortCallRecipe::Link { port } = &recipe
+        {
+            use dreamvm_node_substrate::selected_port_home::{
+                SelectedPortHomeCompletion, SelectedPortHomeResult,
+            };
+            let error = if self.context.state.is_local_node(&port.node_atom()) {
+                ResidentPortCallError::NoProc
+            } else {
+                ResidentPortCallError::Badarg
+            };
+            task.pending_resident_materialization
+                .try_admit()
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            return Ok(RunningSelectedPortSettlement::PortHome(
+                crate::port_home_operation::PendingResidentPortHome {
+                    port: port.clone(),
+                    home: port_table.original_home(),
+                    phase: crate::port_home_operation::PortHomePhase::Completed(
+                        SelectedPortHomeCompletion {
+                            port: port.clone(),
+                            resume_ip: pending_request.as_ref().resume_ip(),
+                            result: SelectedPortHomeResult::Call(Err(error)),
+                            incident: None,
+                        },
+                    ),
+                    request: Some(pending_request.take()),
+                    bang: None,
+                    demonitor_ack: None,
+                    link_trace,
+                },
+            ));
+        }
         if let Some((port, home)) = original_home {
             use dreamvm_node_substrate::selected_port_home::{
                 SelectedPortHomeCall, SelectedPortHomeRequest,
@@ -87973,17 +88048,6 @@ impl ProcessKernel {
                 .unwrap_or(false);
             return Some(pending.retire_after_lease().map(|()| !trapped));
         }
-        if let Phase::Completed(completion) = &pending.phase {
-            if completion.incident.is_some() {
-                return Some(pending.retire_after_lease().map(|()| false));
-            }
-            self.with_beam_task_mut(pid, |task| {
-                task.pending_resident_materialization
-                    .set(Some(Purpose::PortHome(pending)));
-            })
-            .expect("the failed preparation retains its original completed source");
-            return Some(Ok(true));
-        }
         if let Some(incident) = pending
             .bang
             .as_mut()
@@ -88017,6 +88081,17 @@ impl ProcessKernel {
                     return Some(Err(incident));
                 }
             }
+        }
+        if let Phase::Completed(completion) = &pending.phase {
+            if completion.incident.is_some() {
+                return Some(pending.retire_after_lease().map(|()| false));
+            }
+            self.with_beam_task_mut(pid, |task| {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::PortHome(pending)));
+            })
+            .expect("the failed preparation retains its original completed source");
+            return Some(Ok(true));
         }
         let home = pending.home;
         let phase = std::mem::replace(&mut pending.phase, Phase::Running);

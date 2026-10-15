@@ -3408,6 +3408,14 @@ impl ResidentHostEffects {
         })
     }
 
+    /// Commit the original caller's reserved Port endpoint before its close claim.
+    /// The callback obeys the PID directory's allocation-free publication contract.
+    #[doc(hidden)]
+    pub fn with_port_link_publication<R>(&self, commit: impl FnOnce() -> R) -> Option<R> {
+        self.directory
+            .with_port_link_publication(&self.pid, self.generation, commit)
+    }
+
     /// Borrow the exact resident PID bound into every subject position.
     #[must_use]
     pub fn pid(&self) -> &Pid {

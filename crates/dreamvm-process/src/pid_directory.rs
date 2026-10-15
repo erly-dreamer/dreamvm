@@ -291,6 +291,22 @@ impl PidDirectory {
         Arc::new(InboxDirectory::new(Arc::clone(&self.live_set)))
     }
 
+    /// Commit an already-reserved Port link while this exact caller remains live.
+    ///
+    /// The callback may only install the prepared endpoint. It must not allocate,
+    /// publish traces, destroy user sources, or reenter the PID directory.
+    /// A refused callback is not invoked; its sources remain with its caller.
+    #[doc(hidden)]
+    pub fn with_port_link_publication<R>(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        commit: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.live_set
+            .with_port_link_publication(pid, generation, commit)
+    }
+
     /// Return the exact generation of an already-published local PID.
     #[doc(hidden)]
     pub fn directory_generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {

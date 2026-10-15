@@ -6507,6 +6507,7 @@ impl Scheduler {
         port: &DreamPort,
         actor: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+        completion: &dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination,
     ) -> Result<
         SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
@@ -6532,32 +6533,64 @@ impl Scheduler {
                 Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
             };
             let vm = Arc::clone(&self.env.vm_registries);
-            let sessions = vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut trace = if prepared.inserts_link() {
-                match self.kernel.prepare_port_process_trace(
-                    prepared.table_for_traces(), &sessions, port,
-                    &Atom::known("getting_linked"), actor, self.id.0,
-                ) {
-                    Ok(trace) => Some(trace),
-                    Err(source) => {
-                        drop(sessions); drop(prepared);
-                        if let Some(source) = source {
-                            if let Err(incident) = source.retire() { crate::host_attachment::retire_panic_contained(incident); }
-                        }
-                        return Err(call);
+            let sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Prepare before commit, but use the actual insertion outcome:
+            // another original producer may already hold its own graph credit.
+            let mut trace = match self.kernel.prepare_port_process_trace(
+                prepared.table_for_traces(),
+                &sessions,
+                port,
+                &Atom::known("getting_linked"),
+                actor,
+                self.id.0,
+            ) {
+                Ok(trace) => Some(trace),
+                Err(source) => {
+                    drop(sessions);
+                    drop(prepared);
+                    if let Some(source) = source
+                        && let Err(incident) = source.retire()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
                     }
+                    return Err(call);
                 }
-            } else { None };
-            prepared.commit();
+            };
+            let mut original = Some(prepared);
+            let committed = completion.with_port_link_publication(|| {
+                original
+                    .take()
+                    .expect("the admitted callback owns its reservation")
+                    .commit()
+            });
+            // Closing rejects before endpoint insertion. Retire the unused
+            // reservation and target event only after the PID guards end.
+            drop(original);
             drop(sessions);
+            if committed != Some(true) {
+                let incident = trace.take().and_then(|trace| trace.retire().err());
+                return Ok((terminal(Plan::Bool(true)), incident, None));
+            }
             let mut incident = None;
-            if let Some(trace) = &mut trace { if trace.is_builtin() {
-                retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
-                })).and_then(|result| result), &mut incident);
-            }}
+            if let Some(trace) = &mut trace {
+                if trace.is_builtin() {
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                        }))
+                        .and_then(|result| result),
+                        &mut incident,
+                    );
+                }
+            }
             if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
-                retain_first_panic(trace.take().expect("one builtin link event").retire(), &mut incident);
+                retain_first_panic(
+                    trace.take().expect("one builtin link event").retire(),
+                    &mut incident,
+                );
             }
             return Ok((terminal(Plan::Bool(true)), incident, trace));
         }
@@ -7413,7 +7446,7 @@ impl Scheduler {
                 | dreamvm_port::ResidentPortCall::Link { .. }
                 | dreamvm_port::ResidentPortCall::Unlink { .. },
             )) => {
-                match self.settle_original_home_port_observation(&port, completion.pid(), call) {
+                match self.settle_original_home_port_observation(&port, completion.pid(), call, &completion) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {

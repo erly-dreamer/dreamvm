@@ -506,6 +506,15 @@ impl From<ResidentHostEffects> for SelectedPortHomeDestination {
 }
 
 impl SelectedPortHomeDestination {
+    /// Install only the original live caller's already-reserved link endpoint.
+    #[doc(hidden)]
+    pub fn with_port_link_publication<R>(&self, commit: impl FnOnce() -> R) -> Option<R> {
+        match self {
+            Self::Caller(caller) => caller.with_port_link_publication(commit),
+            Self::OwnerExit { .. } => None,
+        }
+    }
+
     #[must_use]
     pub fn pid(&self) -> &Pid {
         match self {

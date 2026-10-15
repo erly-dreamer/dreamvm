@@ -1222,20 +1222,15 @@ enum PreparedPortOpenSlot {
 pub struct PreparedPortLink<'table> {
     table: &'table mut PortTable,
     link: crate::port_id::PreparedSelectedPortLink,
-    inserts: bool,
 }
 impl PreparedPortLink<'_> {
     /// Borrow the original Home table for trace admission.
     pub fn table_for_traces(&mut self) -> &mut PortTable {
         self.table
     }
-    /// Repeated links do not produce another target event.
-    pub fn inserts_link(&self) -> bool {
-        self.inserts
-    }
     /// Install the reserved endpoint after all fallible preparation.
-    pub fn commit(self) {
-        self.link.commit();
+    pub fn commit(self) -> bool {
+        self.link.commit()
     }
 }
 
@@ -8100,13 +8095,8 @@ impl PortTable {
         if !self.port_exists(id) {
             return Ok(None);
         }
-        let inserts = !self.id_gen.selected_port_linked_to(id, caller);
         let link = self.id_gen.prepare_selected_port_link(id, port, caller)?;
-        Ok(Some(PreparedPortLink {
-            table: self,
-            link,
-            inserts,
-        }))
+        Ok(Some(PreparedPortLink { table: self, link }))
     }
 
     /// Reserve an exact selected owner-link removal before terminal
@@ -11732,6 +11722,83 @@ mod tests {
         assert!(active.sequence < inactive.sequence);
         table.selected_port_profile_pop();
         assert!(table.selected_port_profile_front().is_none());
+    }
+
+    #[test]
+    fn selected_link_publication_joins_caller_close_snapshot() {
+        let domain = VmIdentityDomain::new();
+        let mut processes = dreamvm_process::ProcessTable::new_in_domain(
+            Arc::new(dreamvm_atom_table::AtomTable::new(1024)),
+            domain.clone(),
+        );
+        let mut spawn = || {
+            processes
+                .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+                .expect("original process reservation")
+                .publish(&mut processes)
+        };
+        let owner = spawn();
+        let before_close = spawn();
+        let after_close = spawn();
+        let directory = processes.pid_directory_handle();
+        let before_generation = directory.directory_generation(&before_close).unwrap();
+        let after_generation = directory.directory_generation(&after_close).unwrap();
+        let mut table = PortTable::new(domain);
+        let port = table.register_ram_file(true, owner).unwrap();
+
+        let prepared = table
+            .prepare_port_link(&port, &before_close)
+            .unwrap()
+            .unwrap();
+        assert!(
+            directory
+                .with_port_link_publication(&before_close, before_generation, || prepared.commit())
+                .is_some()
+        );
+        let closing = directory
+            .claim_resident_close(&before_close, before_generation)
+            .unwrap()
+            .expect("original close claim");
+        assert_eq!(
+            table.linked_ports_for_owner(&before_close).unwrap(),
+            vec![port.clone()],
+            "the original close snapshot includes an earlier accepted endpoint"
+        );
+        drop(closing);
+        processes.remove_process_halted(&before_close);
+
+        let mut prepared = Some(
+            table
+                .prepare_port_link(&port, &after_close)
+                .unwrap()
+                .unwrap(),
+        );
+        let closing = directory
+            .claim_resident_close(&after_close, after_generation)
+            .unwrap()
+            .expect("original close precedes endpoint admission");
+        assert!(
+            directory
+                .with_port_link_publication(&after_close, after_generation, || prepared
+                    .take()
+                    .unwrap()
+                    .commit())
+                .is_none()
+        );
+        assert!(
+            prepared.is_some(),
+            "refusal preserves the original reserved source"
+        );
+        drop(prepared);
+        assert!(
+            table
+                .linked_ports_for_owner(&after_close)
+                .unwrap()
+                .is_empty(),
+            "Closing cannot acquire an endpoint after its terminal snapshot"
+        );
+        drop(closing);
+        processes.remove_process_halted(&after_close);
     }
 
     #[test]

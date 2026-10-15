@@ -484,6 +484,12 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
+- **Port trace all-flag removal.** The real Port link lifecycle consumer
+  accepts `trace(Port, false, [ports])`, but the same live Port with `[all]`
+  raises `badarg` where pinned OTP accepts it. Qualify and correct the existing
+  selected Port trace flag validation; the link consumer disables its exact
+  enabled mask. This is independent of link graph admission and terminal fanout.
+
 - **Node-wide enumeration and trace selection.** Complete or qualify
   system_info(procs) using current owners. Session process-domain all/existing
   selection uses the original global exclusion and physical-seat grants;
