@@ -411,7 +411,8 @@ impl AliasRegistry {
 
     /// Record `alias` -> a channel completion route. Off-VM calls, evals, and
     /// waits use these routes instead of a process mailbox. Never a priority
-    /// alias (channel aliases are not BEAM-visible).
+    /// alias (channel aliases are not BEAM-visible). Replacing a process alias
+    /// discards its priority and first-reply options.
     ///
     /// # Panics
     ///
@@ -424,6 +425,8 @@ impl AliasRegistry {
         let key = self
             .alias_key(&alias)
             .expect("a channel alias must belong to the registry VM");
+        self.priority_aliases.remove(&key);
+        self.reply_aliases.remove(&key);
         self.alias_to_target
             .insert(key, (alias, AliasTarget::Channel(sender)));
     }
@@ -447,7 +450,8 @@ impl AliasRegistry {
 
     /// Record a channel alias and bind its terminal lifetime to `target`.
     /// Completion, cancellation, and target exit all consume the same alias
-    /// entry, so exactly one outcome wins.
+    /// entry, so exactly one outcome wins. Replacing a process alias discards
+    /// its priority and first-reply options.
     ///
     /// # Panics
     ///
@@ -468,6 +472,8 @@ impl AliasRegistry {
         let target_key = self
             .pid_key(&target)
             .expect("a monitored channel target must belong to the registry VM");
+        self.priority_aliases.remove(&alias_key);
+        self.reply_aliases.remove(&alias_key);
         sender.monitor_target = Some(target.clone());
         self.alias_to_target
             .insert(alias_key.clone(), (alias, AliasTarget::Channel(sender)));
