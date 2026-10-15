@@ -3485,7 +3485,7 @@ impl<'scope> ProcessTermContext<'scope> {
         )
         .map(|matched| {
             matched.map(|taken| {
-                let NativeMailboxTaken::Message(message, token, selected) = taken else {
+                let NativeMailboxTaken::Message(message, token, selected, _) = taken else {
                     unreachable!("ref selection does not request system metadata");
                 };
                 let (watched_index, kind) =
@@ -4545,11 +4545,22 @@ pub struct ResidentNativeSysMetadata {
     pub dictionary_roles: Vec<OwnedTerm>,
 }
 
+/// Original-owner classification retained with a native service message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentNativeMessageKind {
+    /// Ordinary mailbox input, including exits from unrelated links.
+    Message,
+    /// The exact original parent's trapped exit.
+    ParentExit,
+}
+
 enum NativeMailboxTaken {
     Message(
         OwnedTerm,
         Option<crate::OwnedSeqTraceToken>,
         Option<(usize, ResidentFiberReceiveMatchKind)>,
+        ResidentNativeMessageKind,
     ),
     Metadata(ResidentNativeSysMetadata),
 }
@@ -4558,11 +4569,12 @@ enum ResidentNativeMailboxCandidate {
     Metadata {
         parent: Option<Pid>,
     },
-    Any(ResidentReceiveCandidate),
+    Any(ResidentReceiveCandidate, ResidentNativeMessageKind),
     Refs(
         ResidentMailboxAwaitCandidate,
         usize,
         ResidentFiberReceiveMatchKind,
+        ResidentNativeMessageKind,
     ),
 }
 
@@ -5525,6 +5537,33 @@ fn resident_mailbox_ref_ordinal(
         })?
         .transpose()
         .map(Option::flatten)
+}
+
+fn resident_parent_exit_kind(
+    message: &RegionSetTermRef<'_>,
+    parent: Option<&Pid>,
+) -> Result<ResidentNativeMessageKind, RegionSetTermProjectionRejection> {
+    if parent.is_none() || message.tuple_arity()? != Some(3) {
+        return Ok(ResidentNativeMessageKind::Message);
+    }
+    let exit = message
+        .with_tuple_element(0, |tag| {
+            tag.atom_registry_index()
+                .and_then(dreamvm_term::atom_registry::resolve)
+                .is_some_and(|entry| entry.atom_index().atom().as_str() == "EXIT")
+        })?
+        .unwrap_or(false);
+    let exact = exit
+        && message
+            .with_tuple_element(1, |from| from.with_pid(|pid| Some(pid) == parent))?
+            .transpose()?
+            .flatten()
+            .unwrap_or(false);
+    Ok(if exact {
+        ResidentNativeMessageKind::ParentExit
+    } else {
+        ResidentNativeMessageKind::Message
+    })
 }
 
 fn resident_system_message_match(
@@ -6896,7 +6935,12 @@ impl ProcessTermContext<'_> {
 pub struct ResidentNativeMailboxTermScope<'scope> {
     heap: &'scope dyn ProcessTermLender,
     purpose: NativeMailboxTakeMode<'static>,
-    metadata: Option<&'scope mut Option<ResidentNativeSysMetadata>>,
+    output: NativeMailboxOutput<'scope>,
+}
+
+enum NativeMailboxOutput<'scope> {
+    Message(Option<&'scope mut ResidentNativeMessageKind>),
+    Metadata(&'scope mut Option<ResidentNativeSysMetadata>),
 }
 
 impl ResidentNativeMailboxTermScope<'_> {
@@ -6913,12 +6957,20 @@ impl ResidentNativeMailboxTermScope<'_> {
     > {
         take_native_mailbox_message_owned_from(process, self.heap, lease, self.purpose).map(
             |taken| match taken {
-                Some(NativeMailboxTaken::Message(message, token, _)) => Some((message, token)),
+                Some(NativeMailboxTaken::Message(message, token, _, kind)) => {
+                    let NativeMailboxOutput::Message(output) = self.output else {
+                        unreachable!("message purpose retains its message output")
+                    };
+                    if let Some(output) = output {
+                        *output = kind;
+                    }
+                    Some((message, token))
+                }
                 Some(NativeMailboxTaken::Metadata(metadata)) => {
-                    *self
-                        .metadata
-                        .expect("metadata purpose retains its original response borrow") =
-                        Some(metadata);
+                    let NativeMailboxOutput::Metadata(output) = self.output else {
+                        unreachable!("metadata purpose retains its original response borrow")
+                    };
+                    *output = Some(metadata);
                     None
                 }
                 None => None,
@@ -6930,6 +6982,7 @@ impl ResidentNativeMailboxTermScope<'_> {
 #[derive(Clone, Copy)]
 enum NativeMailboxTakeMode<'refs> {
     Any,
+    Service,
     System,
     Metadata,
     Refs {
@@ -6958,10 +7011,10 @@ fn take_native_mailbox_message_owned_from(
                             ResidentNativeMailboxCandidate::Metadata { .. },
                             NativeMailboxTakeMode::Metadata
                         ) | (
-                            ResidentNativeMailboxCandidate::Any(_),
-                            NativeMailboxTakeMode::Any
+                            ResidentNativeMailboxCandidate::Any(..),
+                            NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service
                         ) | (
-                            ResidentNativeMailboxCandidate::Refs(_, _, _),
+                            ResidentNativeMailboxCandidate::Refs(..),
                             NativeMailboxTakeMode::Refs { .. } | NativeMailboxTakeMode::System
                         )
                     )
@@ -7006,7 +7059,8 @@ fn take_native_mailbox_message_owned_from(
                         false,
                     )
                 }
-                NativeMailboxTakeMode::Any => {
+                NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service => {
+                    let parent = process.parent.as_ref();
                     let candidate = process
                         .inbox
                         .next_resident_receive_candidate()
@@ -7014,23 +7068,32 @@ fn take_native_mailbox_message_owned_from(
                     let Some(candidate) = candidate else {
                         return Ok(None);
                     };
-                    let (detach, live_token) = process
+                    let (detach, live_token, message_kind) = process
                         .inbox
                         .with_resident_fiber_receive_candidate_words(
                             &candidate,
                             |payload, live_trace| {
+                                let mut message_kind = Ok(ResidentNativeMessageKind::Message);
+                                if matches!(mode, NativeMailboxTakeMode::Service) {
+                                    heap.with_term_ref(payload, &mut |message| {
+                                        message_kind = resident_parent_exit_kind(&message, parent);
+                                    })
+                                    .map_err(ResidentNativeMailboxTakeFailure::Term)?;
+                                }
+                                let message_kind = message_kind
+                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
                                 let live_token = live_trace.is_some();
                                 let roots =
                                     [payload, live_trace.map_or(payload, |(label, _)| label)];
                                 let root_count = 1 + usize::from(live_token);
                                 heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
-                                    .map(|detach| (detach, live_token))
+                                    .map(|detach| (detach, live_token, message_kind))
                                     .map_err(ResidentNativeMailboxTakeFailure::Detach)
                             },
                         )
                         .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
                     (
-                        ResidentNativeMailboxCandidate::Any(candidate),
+                        ResidentNativeMailboxCandidate::Any(candidate, message_kind),
                         detach,
                         live_token,
                     )
@@ -7047,7 +7110,11 @@ fn take_native_mailbox_message_owned_from(
                             &candidate,
                             |payload, live_trace| {
                                 let mut matched = None;
+                                let mut message_kind = Ok(ResidentNativeMessageKind::Message);
                                 heap.with_term_ref(payload, &mut |message| {
+                                    if matches!(selection, NativeMailboxTakeMode::System) {
+                                        message_kind = resident_parent_exit_kind(&message, parent);
+                                    }
                                     matched = Some(match selection {
                                         NativeMailboxTakeMode::System => {
                                             resident_system_message_match(message, parent)
@@ -7059,10 +7126,13 @@ fn take_native_mailbox_message_owned_from(
                                             )
                                         }
                                         NativeMailboxTakeMode::Any
+                                        | NativeMailboxTakeMode::Service
                                         | NativeMailboxTakeMode::Metadata => unreachable!(),
                                     });
                                 })
                                 .map_err(ResidentNativeMailboxTakeFailure::Term)?;
+                                let message_kind = message_kind
+                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
                                 let Some((watched_index, kind)) = matched
                                     .expect("one successful native ref lend invokes its reader")
                                     .map_err(ResidentNativeMailboxTakeFailure::Projection)?
@@ -7084,17 +7154,31 @@ fn take_native_mailbox_message_owned_from(
                                     [payload, live_trace.map_or(payload, |(label, _)| label)];
                                 let root_count = 1 + usize::from(live_token);
                                 heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
-                                    .map(|detach| Some((detach, live_token, watched_index, kind)))
+                                    .map(|detach| {
+                                        Some((
+                                            detach,
+                                            live_token,
+                                            watched_index,
+                                            kind,
+                                            message_kind,
+                                        ))
+                                    })
                                     .map_err(ResidentNativeMailboxTakeFailure::Detach)
                             },
                         )
                         .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
-                    let Some((detach, live_token, watched_index, kind)) = prepared else {
+                    let Some((detach, live_token, watched_index, kind, message_kind)) = prepared
+                    else {
                         process.advance_selected_native_ref_candidate(&candidate)?;
                         return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 1 });
                     };
                     (
-                        ResidentNativeMailboxCandidate::Refs(candidate, watched_index, kind),
+                        ResidentNativeMailboxCandidate::Refs(
+                            candidate,
+                            watched_index,
+                            kind,
+                            message_kind,
+                        ),
                         detach,
                         live_token,
                     )
@@ -7118,11 +7202,11 @@ fn take_native_mailbox_message_owned_from(
     let session = process.take_resident_native_mailbox_detach(request)?;
     let current = match &session.candidate {
         ResidentNativeMailboxCandidate::Metadata { .. } => true,
-        ResidentNativeMailboxCandidate::Any(candidate) => process
+        ResidentNativeMailboxCandidate::Any(candidate, _) => process
             .inbox
             .with_resident_fiber_receive_candidate_words(candidate, |_, _| ())
             .is_ok(),
-        ResidentNativeMailboxCandidate::Refs(candidate, _, _) => process
+        ResidentNativeMailboxCandidate::Refs(candidate, ..) => process
             .inbox
             .with_resident_mailbox_await_candidate_words(candidate, |_, _| ())
             .is_ok(),
@@ -7223,21 +7307,27 @@ fn take_native_mailbox_message_owned_from(
                 roles.next().is_none(),
                 "one native-mailbox detach consumes every declared role"
             );
-            let (token, kind) = match candidate {
+            let (token, kind, message_kind) = match candidate {
                 ResidentNativeMailboxCandidate::Metadata { .. } => {
                     unreachable!("metadata returns its original cohort before message removal")
                 }
-                ResidentNativeMailboxCandidate::Any(candidate) => (
+                ResidentNativeMailboxCandidate::Any(candidate, message_kind) => (
                     process.inbox.commit_resident_receive_candidate(candidate),
                     None,
+                    message_kind,
                 ),
-                ResidentNativeMailboxCandidate::Refs(candidate, watched_index, kind) => {
+                ResidentNativeMailboxCandidate::Refs(
+                    candidate,
+                    watched_index,
+                    kind,
+                    message_kind,
+                ) => {
                     let token = process
                         .inbox
                         .commit_resident_native_ref_candidate(candidate)
                         .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
                     process.clear_selected_native_ref_scan();
-                    (token, Some((watched_index, kind)))
+                    (token, Some((watched_index, kind)), message_kind)
                 }
             };
             let token = token.into_seq_trace_token();
@@ -7278,7 +7368,12 @@ fn take_native_mailbox_message_owned_from(
                     unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
                 }
             };
-            Ok(Some(NativeMailboxTaken::Message(payload, trace, kind)))
+            Ok(Some(NativeMailboxTaken::Message(
+                payload,
+                trace,
+                kind,
+                message_kind,
+            )))
         }
     }
 }
@@ -8388,20 +8483,40 @@ impl<'a> ResidentOps<'a> {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
-        self.take_native_mailbox_message_with_selection(pid, NativeMailboxTakeMode::Any, None)
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            NativeMailboxTakeMode::Any,
+            NativeMailboxOutput::Message(None),
+        )
     }
 
-    /// Select a system envelope without withdrawing earlier ordinary mail.
-    /// Uses the same bounded cohort detach, trace settlement and removal owner.
+    /// Detach one service message with its original-parent classification.
+    /// Suspended services select only system envelopes and that exact exit.
     #[doc(hidden)]
-    pub fn take_native_system_message_owned(
+    pub fn take_native_service_message_owned(
         &mut self,
         pid: &Pid,
+        suspended: bool,
     ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        Option<(
+            OwnedTerm,
+            Option<crate::OwnedSeqTraceToken>,
+            ResidentNativeMessageKind,
+        )>,
         ResidentNativeMailboxTakeFailure,
     > {
-        self.take_native_mailbox_message_with_selection(pid, NativeMailboxTakeMode::System, None)
+        let mut kind = ResidentNativeMessageKind::Message;
+        let mode = if suspended {
+            NativeMailboxTakeMode::System
+        } else {
+            NativeMailboxTakeMode::Service
+        };
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            mode,
+            NativeMailboxOutput::Message(Some(&mut kind)),
+        )
+        .map(|message| message.map(|(message, token)| (message, token, kind)))
     }
 
     /// Detach the original native dictionary without withdrawing inbox mail.
@@ -8414,7 +8529,7 @@ impl<'a> ResidentOps<'a> {
         self.take_native_mailbox_message_with_selection(
             pid,
             NativeMailboxTakeMode::Metadata,
-            Some(&mut metadata),
+            NativeMailboxOutput::Metadata(&mut metadata),
         )?;
         Ok(metadata)
     }
@@ -8423,7 +8538,7 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         pid: &Pid,
         purpose: NativeMailboxTakeMode<'static>,
-        metadata: Option<&mut Option<ResidentNativeSysMetadata>>,
+        output: NativeMailboxOutput<'_>,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
@@ -8439,7 +8554,7 @@ impl<'a> ResidentOps<'a> {
             ResidentNativeMailboxTermScope {
                 heap,
                 purpose,
-                metadata,
+                output,
             },
         )
     }
@@ -11561,7 +11676,7 @@ mod native_mailbox_tests {
             )
             .map(|message| {
                 message.map(|taken| match taken {
-                    NativeMailboxTaken::Message(message, token, _) => (message, token),
+                    NativeMailboxTaken::Message(message, token, _, _) => (message, token),
                     NativeMailboxTaken::Metadata(_) => {
                         unreachable!("ordinary take selects a message")
                     }

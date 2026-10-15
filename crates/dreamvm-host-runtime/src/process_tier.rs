@@ -661,19 +661,28 @@ struct NativeOwnerPrompt {
 #[derive(Clone, Copy)]
 enum NativeReceivePurpose {
     Message,
+    Service,
     System,
     SysMetadata,
 }
 
+pub(crate) enum NativeServiceMessage {
+    Message(OwnedTerm),
+    ParentExit(OwnedTerm),
+}
+
 enum NativeReceiveReply {
     Message(OwnedTerm),
+    ParentExit(OwnedTerm),
     SysMetadata(dreamvm_process::ResidentNativeSysMetadata),
 }
 impl NativeReceiveReply {
     fn into_message(self) -> OwnedTerm {
         match self {
             Self::Message(message) => message,
-            Self::SysMetadata(_) => unreachable!("message receive retains its original purpose"),
+            Self::SysMetadata(_) | Self::ParentExit(_) => {
+                unreachable!("message receive retains its original purpose")
+            }
         }
     }
 }
@@ -766,13 +775,30 @@ impl NativeMailbox {
             .map(NativeReceiveReply::into_message)
     }
 
-    pub(crate) async fn receive_system(
+    pub(crate) async fn receive_service(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
-    ) -> Result<OwnedTerm, RecvTimeout> {
-        self.receive_selected(effects, None, false, NativeReceivePurpose::System)
-            .await
-            .map(NativeReceiveReply::into_message)
+        timeout: Option<Duration>,
+        probe: bool,
+        suspended: bool,
+    ) -> Result<NativeServiceMessage, RecvTimeout> {
+        let purpose = if suspended {
+            NativeReceivePurpose::System
+        } else {
+            NativeReceivePurpose::Service
+        };
+        match self
+            .receive_selected(effects, timeout, probe, purpose)
+            .await?
+        {
+            NativeReceiveReply::Message(message) => Ok(NativeServiceMessage::Message(message)),
+            NativeReceiveReply::ParentExit(message) => {
+                Ok(NativeServiceMessage::ParentExit(message))
+            }
+            NativeReceiveReply::SysMetadata(_) => {
+                unreachable!("service receive retains its original purpose")
+            }
+        }
     }
 
     pub(crate) async fn sys_metadata(
@@ -784,7 +810,7 @@ impl NativeMailbox {
             .await?
         {
             NativeReceiveReply::SysMetadata(metadata) => Ok(metadata),
-            NativeReceiveReply::Message(_) => {
+            NativeReceiveReply::Message(_) | NativeReceiveReply::ParentExit(_) => {
                 unreachable!("metadata retains its original endpoint purpose")
             }
         }
@@ -1053,7 +1079,7 @@ impl NativeMailbox {
 /// One resident receive owner shared by native Rust execution homes.
 pub(crate) struct TaskBridge {
     mailbox: Arc<NativeMailbox>,
-    selected: Option<u64>,
+    selected: Option<(u64, dreamvm_process::ResidentNativeMessageKind)>,
     preparing: Option<u64>,
 }
 
@@ -1110,8 +1136,19 @@ impl RustProcess for TaskBridge {
         if request.result.is_some() || selected.is_some() {
             return Ok(None);
         }
+        let mut message_kind = dreamvm_process::ResidentNativeMessageKind::Message;
         let taken = match request.purpose {
-            NativeReceivePurpose::System => residents.take_native_system_message_owned(pid),
+            NativeReceivePurpose::Service | NativeReceivePurpose::System => residents
+                .take_native_service_message_owned(
+                    pid,
+                    matches!(request.purpose, NativeReceivePurpose::System),
+                )
+                .map(|message| {
+                    message.map(|(source, token, kind)| {
+                        message_kind = kind;
+                        (source, token)
+                    })
+                }),
             NativeReceivePurpose::Message => {
                 dreamvm_rust_process::take_native_message_with_residents(residents, pid)
             }
@@ -1134,7 +1171,7 @@ impl RustProcess for TaskBridge {
         };
         match &taken {
             Ok(Some(_)) => {
-                *selected = Some(request.generation);
+                *selected = Some((request.generation, message_kind));
                 *preparing = None;
             }
             Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
@@ -1169,13 +1206,20 @@ impl RustProcess for TaskBridge {
                 .lock()
                 .expect("native receive endpoint poisoned");
             let selected = self.selected.take();
-            match state
-                .request
-                .as_mut()
-                .filter(|request| Some(request.generation) == selected)
-            {
+            match state.request.as_mut().filter(|request| {
+                Some(request.generation) == selected.map(|(generation, _)| generation)
+            }) {
                 Some(request) => {
-                    request.result = Some(Ok(NativeReceiveReply::Message(source)));
+                    let (_, kind) = selected
+                        .expect("the original selected message retains its generation and kind");
+                    request.result = Some(Ok(match kind {
+                        dreamvm_process::ResidentNativeMessageKind::Message => {
+                            NativeReceiveReply::Message(source)
+                        }
+                        dreamvm_process::ResidentNativeMessageKind::ParentExit => {
+                            NativeReceiveReply::ParentExit(source)
+                        }
+                    }));
                     (None, request.waker.take())
                 }
                 None => (Some(source), None),

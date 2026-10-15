@@ -395,7 +395,8 @@ pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3Argu
 
 #[doc(hidden)]
 pub use resident_ops::{
-    ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope, ResidentNativeSysMetadata,
+    ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope, ResidentNativeMessageKind,
+    ResidentNativeSysMetadata,
 };
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;

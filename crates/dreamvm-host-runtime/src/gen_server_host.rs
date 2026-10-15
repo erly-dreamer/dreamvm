@@ -152,11 +152,10 @@ impl GenServerInbound {
         // Subscribe before observing closure: a source incident closes effects
         // before the scheduler delivers its original orderly terminal.
         let mut lifecycle = self.cancel_rx.clone();
-        let message = if system_only {
-            self.mailbox.receive_system(effects).await
-        } else {
-            self.mailbox.receive(effects, timeout, probe).await
-        };
+        let message = self
+            .mailbox
+            .receive_service(effects, timeout, probe, system_only)
+            .await;
         loop {
             if let Some(reason) = self.take_exit() {
                 crate::process_tier::retire_native_home_value(message);
@@ -166,22 +165,15 @@ impl GenServerInbound {
                 || *lifecycle.borrow()
                 || lifecycle.changed().await.is_err()
             {
-                return message.map(|source| {
-                    if system_only {
-                        let tag = crate::typed_gen_server::selected_tuple_field(source.clone(), 0)
-                            .ok()
-                            .and_then(|tag| {
-                                crate::typed_gen_server::decode_selected_owned::<Atom>(tag).ok()
-                            });
-                        if tag.is_some_and(|(_, tag)| tag.as_str() == "EXIT") {
-                            let reason = crate::typed_gen_server::selected_tuple_field(source, 2)
-                                .expect(
-                                    "the original parent exit selector retains its tuple reason",
-                                );
-                            return GenServerInboundEvent::ParentExit(reason);
-                        }
+                return message.map(|delivery| match delivery {
+                    crate::process_tier::NativeServiceMessage::ParentExit(source) => {
+                        let reason = crate::typed_gen_server::selected_tuple_field(source, 2)
+                            .expect("the original parent exit selector retains its tuple reason");
+                        GenServerInboundEvent::ParentExit(reason)
                     }
-                    GenServerInboundEvent::Message(source)
+                    crate::process_tier::NativeServiceMessage::Message(source) => {
+                        GenServerInboundEvent::Message(source)
+                    }
                 });
             }
         }
