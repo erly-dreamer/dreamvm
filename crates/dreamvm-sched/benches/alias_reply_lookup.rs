@@ -1,3 +1,4 @@
+//! Fixed-work preparation of local alias replies.
 #[cfg(all(target_os = "linux", not(loom)))]
 fn main() {
     dreamvm_sched::alias_reply_lookup_benchmark();

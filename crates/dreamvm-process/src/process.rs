@@ -12063,3 +12063,30 @@ mod migration_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "alias-entry-experiment"))]
+mod alias_entry_tests {
+    use super::*;
+
+    #[test]
+    fn keyed_entry_keeps_stored_wrapper_and_rejects_a_foreign_internal_ref() {
+        let domain = VmIdentityDomain::new();
+        let stored = domain.mint_ref([7, 0, 0]).unwrap();
+        let query = domain.mint_ref_words(&[7]).unwrap();
+        assert_eq!(stored, query);
+        let mut entries = RefRegistryMap::new(domain.clone());
+        entries.insert(stored, 42_u32);
+        let (reference, value) = entries.get_key_value(&query).unwrap();
+        assert_eq!(reference.ids(), &[7, 0, 0]);
+        assert!(std::ptr::eq(reference, entries.keys().next().unwrap()));
+        assert_eq!(*value, 42);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries
+                .get_key_value(&domain.mint_ref([8, 0, 0]).unwrap())
+                .is_none()
+        );
+        let foreign = VmIdentityDomain::new().mint_ref([7, 0, 0]).unwrap();
+        assert!(entries.get_key_value(&foreign).is_none());
+    }
+}

@@ -89150,10 +89150,21 @@ impl ProcessKernel {
         let Some((reference, target)) = self
             .with_resident(owner, |process| {
                 let rare = process.rare_opt()?;
+                #[cfg(not(all(
+                    feature = "alias-lookup-bench",
+                    feature = "alias-lookup-experiment"
+                )))]
                 let (reference, _) = rare.alias_monitors_out.iter().find(|(reference, mode)| {
                     *reference == alias
                         && matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
                 })?;
+                #[cfg(all(feature = "alias-lookup-bench", feature = "alias-lookup-experiment"))]
+                let (reference, _) =
+                    rare.alias_monitors_out
+                        .get_key_value(alias)
+                        .filter(|(_, mode)| {
+                            matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        })?;
                 let target = rare.monitors_out.get(reference)?.process_pid()?.clone();
                 Some((reference.clone(), target))
             })
@@ -110972,3 +110983,12 @@ impl PendingSelectedRevokedSpawn {
         }
     }
 }
+
+#[cfg(all(
+    feature = "alias-lookup-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_alias_perf.rs"]
+pub(crate) mod alias_lookup_perf;

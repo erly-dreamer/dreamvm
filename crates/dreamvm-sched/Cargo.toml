@@ -43,7 +43,7 @@ beam = [
 # Private scoped-term entry joining under the existing dispatcher loan.
 scoped-term-control-jit = ["beam", "dreamvm-interp/scoped-term-control-jit"]
 # Direct owning-crate workload; neither feature is forwarded by the facade.
-alias-lookup-bench = ["beam"]
+alias-lookup-bench = ["beam", "dreamvm-process/alias-entry-experiment"]
 alias-lookup-experiment = []
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
