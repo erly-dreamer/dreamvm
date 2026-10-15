@@ -13231,6 +13231,29 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn refused_binding_handoff_retains_original_binding_and_queue() {
+        let mut fixture = Fixture::new();
+        let moving = fixture.seat_bound(ProcessPriority::Low, 1);
+        fixture.store.with_resident_mut(&moving, |process| process.set_scheduler_binding(2)).unwrap();
+        let (neighbor, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let directory = route_fixture_residents(&mut fixture);
+        assert_eq!(fixture.store.migration_candidate().unwrap(), Some(neighbor.clone()));
+        assert_eq!(fixture.store.binding_migration_candidate().unwrap(), Some((moving.clone(), 1)));
+        let route = directory.resolve_route(&moving).unwrap();
+        let original = fixture.store.observe(&moving).unwrap().unwrap();
+        let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
+        fixture.store.abort_prepared_migration(source, body, &route)
+            .unwrap_or_else(|_| panic!("unpublished movement retains its exact source"));
+        assert_eq!(fixture.store.observe(&moving).unwrap(), Some(original));
+        assert_eq!(fixture.store.binding_migration_candidate().unwrap(), Some((moving, 1)));
+        let lease = fixture.store.dequeue().unwrap().unwrap();
+        assert_eq!(lease.process().pid, neighbor);
+        lease.finish_parked();
+        assert!(fixture.store.dequeue().unwrap().is_none());
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn migration_placeholder_restores_original_slot_after_neighbors_run() {
         let mut fixture = Fixture::new();
         let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);

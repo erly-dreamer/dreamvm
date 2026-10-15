@@ -942,7 +942,7 @@ Selected `erlang:process_flag/2` is also a lexical process-table row. It
 supports `async_dist`, `error_handler`, `priority`, `trap_exit`,
 `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `max_heap_size`,
 `message_queue_data`, `sensitive`, `monitor_nodes` in its bare and option-tuple
-forms, and `save_calls`. The body validates the complete flag and value before
+forms, `save_calls`, and `scheduler`. The body validates the complete flag and value before
 selecting one rootless semantic effect. The scheduler constructs and publishes
 the exact prior value before committing that effect, so a bad option, bad
 value, allocation failure, destination rejection, or retry cannot expose a
@@ -960,10 +960,11 @@ holder, and retains the opcode destination and failure label through
 settlement. External, tail-external, dynamic-apply, and fixed-opcode calls
 therefore share one selected process authority.
 
-The OTP `scheduler` flag remains outside this selected row. Its result and
-effect depend on physical run-queue binding and the online scheduler set, so it
-belongs to the scheduler-ownership continuation rather than a fabricated
-process-only flag. The lexical row is the sole `process_flag/2` BIF authority;
+The `scheduler` flag carries a nonnegative small integer to the actual
+scheduler owner, which validates the configured total and handles physical
+handoff before user execution resumes. Its canonical binding remains on
+Process, and zero clears it without requesting placement. The lexical row
+is the sole `process_flag/2` BIF authority;
 the displaced owning-Term callback, private monitor-nodes parser, and direct
 raw callback tests are removed. Existing real BEAM differentials exercise
 `trap_exit`, `priority`, `sensitive`, `error_handler`, `fullsweep_after`, and

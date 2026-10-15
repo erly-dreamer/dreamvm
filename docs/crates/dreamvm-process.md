@@ -541,10 +541,14 @@ masks trace flags and `save_calls` in the interpreter's slot snapshot instead
 of deleting their stored configuration.
 
 The process BIF uses the lexical call and typed post-call effect boundary.
-The process flag row intentionally omits OTP's `scheduler` flag: physical
-run-queue binding belongs to scheduler ownership, not to `ProcessFlags` or
-`ProcessHeap`. Pinned OTP validates positive bindings against the total
-scheduler count, including offline schedulers; zero clears the binding.
+`SelectedProcessFlag::Scheduler` carries a parsed nonnegative small value to
+scheduler ownership. `Process.scheduler_binding` remains the sole explicit
+binding and travels unchanged with complete owner transfer. Physical run-queue
+binding does not belong to `ProcessFlags` or `ProcessHeap`. The scheduler
+validates against the configured total, including offline schedulers, and
+publishes the prior value before changing the binding. Zero clears the binding
+without changing placement; a different home suspends user execution until
+complete handoff to that home.
 
 The selected `start_timer/{3,4}` and `send_after/{3,4}` effect retains a
 validated deadline, local destination identity, the lexical message argument
@@ -2773,12 +2777,3 @@ The lexical term context delegates fitting map-point installation to its
 original heap backend. The original holder lends the exact current-result,
 key and value roles; a miss returns the existing prepared point with its
 publication observation and promotion, without another heap authority.
-
-### Explicit scheduler binding mutation
-
-`SelectedProcessFlag::Scheduler` carries the parsed nonnegative small value
-into the scheduler-owned flag transaction. `Process.scheduler_binding` remains
-the sole explicit binding and travels unchanged with complete owner transfer.
-The scheduler validates the configured total, commits the prior-value return
-before the binding, and prevents continuation on an incompatible physical
-home. Clearing the binding changes no process identity or placement.

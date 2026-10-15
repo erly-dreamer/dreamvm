@@ -356,6 +356,16 @@ before parking. Fiber bodies return `Result<(), SelectedNativeExitSource>`.
 Typed exit payloads require `Encode + Send + 'static`. The scheduler builds the
 reason after reclaiming the parked process.
 
+BEAM code can bind an ordinary BEAM process to a one-based physical scheduler
+with `erlang:process_flag(scheduler, N)`. The call returns its previous explicit
+binding, or zero when unbound. Zero clears a binding without moving the
+process. A valid offline scheduler delays continuation until it is online.
+
+A process with a parked Rust, Fiber, or linked callback ancestor retains that
+ancestor's original executor affinity. A request for another scheduler fails
+with `badarg` before changing its binding. Binding to its current scheduler or
+clearing that binding remains supported.
+
 ## Keep caller-owned work in a BIF
 
 `#[bif]` exposes a Rust function through a BEAM module. A normal BIF runs in
