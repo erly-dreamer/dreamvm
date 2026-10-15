@@ -613,7 +613,11 @@ apply_trace() ->
         {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
         {trace, Worker, return_to, {?MODULE, apply_trace_invoke2, 2}},
         {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
-        {trace, Worker, return_to, {?MODULE, apply_trace_invoke3, 3}}
+        {trace, Worker, return_to, {?MODULE, apply_trace_invoke3, 3}},
+        {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
+        {trace, Worker, return_to, {?MODULE, apply_trace_worker, 1}},
+        {trace, Worker, call, {?MODULE, apply_trace_target, 1}, callback},
+        {trace, Worker, return_to, {?MODULE, apply_trace_worker, 1}}
     ] = Messages,
     Worker ! stop,
     Tracer ! stop,
@@ -623,7 +627,9 @@ apply_trace_worker(Parent) ->
     receive go -> ok end,
     {returned, first} = apply_trace_invoke2(fun apply_trace_target/1, [first]),
     {returned, second} = apply_trace_invoke3(?MODULE, apply_trace_target, [second]),
-    second = erlang:get(apply_trace_body),
+    third = apply_trace_tail2(fun apply_trace_target/1, [third]),
+    fourth = apply_trace_tail3(?MODULE, apply_trace_target, [fourth]),
+    fourth = erlang:get(apply_trace_body),
     Parent ! {self(), done},
     receive stop -> ok end.
 
@@ -640,4 +646,13 @@ apply_trace_target(first) ->
     first;
 apply_trace_target(second) ->
     first = erlang:put(apply_trace_body, second),
-    second.
+    second;
+apply_trace_target(third) ->
+    second = erlang:put(apply_trace_body, third),
+    third;
+apply_trace_target(fourth) ->
+    third = erlang:put(apply_trace_body, fourth),
+    fourth.
+
+apply_trace_tail2(Fun, Args) -> erlang:apply(Fun, Args).
+apply_trace_tail3(Module, Function, Args) -> erlang:apply(Module, Function, Args).
