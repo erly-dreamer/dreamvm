@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T14:57:40Z"
-git_commit       = "2b6887be8fc27c38ce3f20ad217a76ce20d16637"
+generated_at     = "2026-10-15T15:08:01Z"
+git_commit       = "57c18c0c54963d6f33b0a1732bcc459ca76b2f3e"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -331,7 +331,7 @@ process_info_blocked_states = "c0d2cb2b43509496e5856c30835f7a0216eccc3d5dc05e65b
 process_info_cross_list = "c17399b8557ca7b5382211ce2b0dc7d3199240faf8db8e04f1768d7cba44e818"
 process_info_cross_o4b = "006cdd8892ac5c62dc1ab87a4213a97f099f3bcdf3a93f8c9eb75812a3f9e183"
 process_info_cross_o4c = "0a4c024d53fe98f1c1a151292f477c09b80f897ceef7d71783a978aafad16d6e"
-process_info_cross_stacktrace = "7c40002b98142f68ac0e279939641fb5553204dbfcf907fbade5168ea20fdf71"
+process_info_cross_stacktrace = "68c4de7c6007136b726e8cbc4280413dbdba68e6b014c81acf400d9400f8b147"
 process_info_selected_transport = "e68e59ed58ac32ae2dcd9f9ee4e1ce2b09def25d978f84f0564450c2cb6d0a75"
 process_info_self_list_dict = "0a6361c4b1c227570427b40fcd91fa35164ad32511999f31cebf533cfb59b3e9"
 process_info_taskless = "9765e1114cb048fbe55f15b25f2ed40da09e49876247ba6b59036822ce3a0595"

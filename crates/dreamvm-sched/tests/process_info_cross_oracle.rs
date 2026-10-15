@@ -32,16 +32,21 @@ impl OwnedTermVisitor for SnapshotPids {
 /// value. Mirrors `process_model_flags::run_fixture` (the established
 /// real-`.beam` scheduler-driven harness).
 fn run_fixture(fixture_name: &str) -> Term {
+    run_fixture_entry(fixture_name, "run")
+}
+
+fn run_fixture_entry(fixture_name: &str, function: &str) -> Term {
     let fixture_name = fixture_name.to_owned();
+    let function = function.to_owned();
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-        .spawn(move || run_fixture_on_beam_stack(&fixture_name))
+        .spawn(move || run_fixture_on_beam_stack(&fixture_name, &function))
         .expect("spawn BEAM oracle")
         .join()
         .unwrap_or_else(|incident| std::panic::resume_unwind(incident))
 }
 
-fn run_fixture_on_beam_stack(fixture_name: &str) -> Term {
+fn run_fixture_on_beam_stack(fixture_name: &str, function: &str) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
@@ -66,7 +71,7 @@ fn run_fixture_on_beam_stack(fixture_name: &str) -> Term {
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
 
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let run_fn = sched.atom_table().intern(function).expect("intern entry");
     let entry_pid = sched.spawn_activated_module(
         arc_mod,
         EntryPoint {
@@ -817,5 +822,41 @@ fn process_info_dictionary_lookup_uses_exact_numeric_keys() {
             mk_atom("integer_tuple_key"),
             mk_atom("float_tuple_key"),
         ])
+    );
+}
+
+#[test]
+fn configured_backtrace_depth_limits_original_target_and_self_snapshots() {
+    let fixture = "process_info_cross_stacktrace";
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let fixture_stem = dreamvm_test_fixtures::fixture_path(fixture).with_extension("");
+    let eval = format!(
+        "{{module,{fixture}}}=code:load_abs(\"{}\"), io:format(\"~0p~n\",[{fixture}:depths()]),halt().",
+        fixture_stem.display(),
+    );
+    let output = std::process::Command::new("timeout")
+        .env(
+            "ERL_CRASH_DUMP",
+            std::env::temp_dir().join("process-info-depth.dump"),
+        )
+        .arg("10")
+        .arg(otp.executable("erl").expect("pinned erl"))
+        .args(["+S", "1:1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned depth oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("OTP output"),
+        "true\n"
+    );
+    let result = run_fixture_entry(fixture, "depths");
+    assert!(
+        matches!(result, Term::Atom(ref atom) if atom.as_str() == "true"),
+        "{result:?}"
     );
 }

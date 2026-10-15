@@ -28,7 +28,7 @@
 %% `run/0` returns `{ok, B, Stacktrace}` so the scheduler-driven test can pin the
 %% reply structurally (B's pid by position, the MFA chain exactly).
 -module(process_info_cross_stacktrace).
--export([run/0, worker_loop/1]).
+-export([run/0, depths/0, worker_loop/1, deep_worker/1]).
 
 worker_loop(Parent) ->
     R = deeper(Parent),
@@ -55,3 +55,91 @@ run() ->
     Stacktrace = process_info(B, current_stacktrace),
     B ! stop,
     {ok, B, Stacktrace}.
+
+%% The VM-wide configured depth applies to another live owner's snapshot,
+%% including zero. Keep its real continuation parked throughout each query.
+depths() ->
+    Parent = self(),
+    B = spawn(?MODULE, worker_loop, [Parent]),
+    receive {ready, B} -> ok end,
+    Deep = spawn(?MODULE, deep_worker, [Parent]),
+    receive {ready, Deep} -> ok end,
+    Saved = erlang:system_flag(backtrace_depth, 0),
+    try
+        {current_stacktrace, Zero} = process_info(B, current_stacktrace),
+        {current_stacktrace, SelfZero} = process_info(self(), current_stacktrace),
+        {backtrace, BacktraceZero} = process_info(B, backtrace),
+        true = is_binary(BacktraceZero) andalso byte_size(BacktraceZero) > 0,
+        0 = erlang:system_flag(backtrace_depth, 1),
+        {current_stacktrace, One} = process_info(B, current_stacktrace),
+        {current_stacktrace, SelfOne} = process_info(self(), current_stacktrace),
+        1 = erlang:system_flag(backtrace_depth, 2),
+        {current_stacktrace, Two} = process_info(B, current_stacktrace),
+        2 = erlang:system_flag(backtrace_depth, Saved),
+        {current_stacktrace, Restored} = process_info(B, current_stacktrace),
+        Saved = erlang:system_flag(backtrace_depth, 12),
+        {current_stacktrace, DeepTrace} = process_info(Deep, current_stacktrace),
+        12 = erlang:system_flag(backtrace_depth, Saved),
+        [] = Zero,
+        [] = SelfZero,
+        [{?MODULE, innermost, 1}] = mfas(One),
+        [{?MODULE, innermost, 1}, {?MODULE, deeper, 1}] = mfas(Two),
+        [{?MODULE, innermost, 1}, {?MODULE, deeper, 1},
+         {?MODULE, worker_loop, 1}] = mfas(Restored),
+        [{?MODULE, depths, 0}] = mfas(SelfOne),
+        DeepExpected = [{?MODULE, F, 1} || F <-
+                        [innermost, deep10, deep9, deep8, deep7, deep6,
+                         deep5, deep4, deep3, deep2, deep1, deep_worker]],
+        DeepExpected = mfas(DeepTrace),
+        true
+    after
+        erlang:system_flag(backtrace_depth, Saved),
+        B ! stop,
+        Deep ! stop
+    end.
+
+deep_worker(Parent) ->
+    R = deep1(Parent),
+    {done, R}.
+
+deep1(Parent) ->
+    R = deep2(Parent),
+    {done, R}.
+
+deep2(Parent) ->
+    R = deep3(Parent),
+    {done, R}.
+
+deep3(Parent) ->
+    R = deep4(Parent),
+    {done, R}.
+
+deep4(Parent) ->
+    R = deep5(Parent),
+    {done, R}.
+
+deep5(Parent) ->
+    R = deep6(Parent),
+    {done, R}.
+
+deep6(Parent) ->
+    R = deep7(Parent),
+    {done, R}.
+
+deep7(Parent) ->
+    R = deep8(Parent),
+    {done, R}.
+
+deep8(Parent) ->
+    R = deep9(Parent),
+    {done, R}.
+
+deep9(Parent) ->
+    R = deep10(Parent),
+    {done, R}.
+
+deep10(Parent) ->
+    R = innermost(Parent),
+    {done, R}.
+
+mfas(Stack) -> [{M, F, A} || {M, F, A, _Location} <- Stack].
