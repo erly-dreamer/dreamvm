@@ -1039,30 +1039,104 @@ pub struct ActionApply<S> {
 type RawActionContinuation<S> =
     dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Action<S> + Send;
 
+impl<S> Action<S> {
+    pub(crate) fn retire_unpublished(self) -> S {
+        use crate::process_tier::{
+            retire_native_home_value as retire, retire_process_apply_arguments,
+        };
+        match self {
+            Self::Continue { state }
+            | Self::ContinueTimeout { state, .. }
+            | Self::Hibernate { state } => state,
+            Self::ContinueWith { state, cont } => {
+                retire(cont);
+                state
+            }
+            Self::Stop { state, reason } => {
+                retire(reason);
+                state
+            }
+            Self::Apply(apply) => {
+                retire(apply.target);
+                retire_process_apply_arguments(apply.arguments);
+                retire(apply.resume);
+                apply.state
+            }
+        }
+    }
+}
+
+impl<S> CallReply<S> {
+    pub(crate) fn retire_unpublished(self) -> S {
+        use crate::process_tier::{
+            retire_native_home_value as retire, retire_process_apply_arguments,
+        };
+        match self {
+            Self::Reply(reply) | Self::ReplyHibernate(reply) => {
+                retire(reply.reply_to);
+                retire(reply.reply_term);
+                reply.state
+            }
+            Self::ReplyTimeout(reply) => {
+                retire(reply.reply_to);
+                retire(reply.reply_term);
+                reply.state
+            }
+            Self::Stop(reply) => {
+                retire(reply.reply_to);
+                retire(reply.reply_term);
+                retire(reply.reason);
+                reply.state
+            }
+            Self::StopNoReply { state, reason } => {
+                retire(reason);
+                state
+            }
+            Self::Defer { state }
+            | Self::DeferTimeout { state, .. }
+            | Self::DeferHibernate { state } => state,
+            Self::Apply(apply) => {
+                retire(apply.target);
+                retire_process_apply_arguments(apply.arguments);
+                retire(apply.resume);
+                apply.state
+            }
+        }
+    }
+}
+
 impl<S: 'static> Action<S> {
     /// Run a prepared generated import under this service's original process.
     ///
     /// Prepare with the generated `function_prepare(context, arguments)` during
     /// the callback. Inputs retire before this action retains the owned recipe.
-    /// Other callbacks wait until its one-shot continuation returns. Original
-    /// process termination suppresses the continuation and preserves its state
-    /// and reply capability through the existing terminal owner.
+    /// Other callbacks wait until its one-shot continuation returns. The action
+    /// preserves the original state and reply capability. Process termination
+    /// suppresses the continuation and releases its retained captures.
     pub fn import<T: dreamvm_nif::Decode + 'static>(
         state: S,
         call: dreamvm_nif::imports::ProcessImport<T>,
-        resume: impl FnOnce(S, Result<T,dreamvm_nif::ImportError>, &mut Context<'_>) -> Self
-            + Send + 'static,
+        resume: impl FnOnce(S, Result<T, dreamvm_nif::ImportError>, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
     ) -> Self {
-        let (registration,arguments)=call.into_parts();
+        let (registration, arguments) = call.into_parts();
         Self::apply_arguments(
             state,
             crate::process_tier::process_import_target(registration),
-            crate::process_tier::process_import_arguments(registration,arguments),
+            crate::process_tier::process_import_arguments(registration, arguments),
             true,
-            move |state,result,context| resume(state,
-                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
-                    .and_then(dreamvm_nif::imports::decode_process_import),
-                context),
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(|failure| {
+                            crate::process_tier::process_import_failure(failure, registration)
+                        })
+                        .and_then(dreamvm_nif::imports::decode_process_import),
+                    context,
+                )
+            },
         )
     }
 
@@ -1233,25 +1307,33 @@ impl<S: 'static> CallReply<S> {
     ///
     /// Prepare with the generated `function_prepare(context, arguments)` during
     /// the callback. Inputs retire before this action retains the owned recipe.
-    /// Other callbacks wait until its one-shot continuation returns. Original
-    /// process termination suppresses the continuation and preserves its state
-    /// and reply capability through the existing terminal owner.
+    /// Other callbacks wait until its one-shot continuation returns. The action
+    /// preserves the original state and reply capability. Process termination
+    /// suppresses the continuation and releases its retained captures.
     pub fn import<T: dreamvm_nif::Decode + 'static>(
         state: S,
         call: dreamvm_nif::imports::ProcessImport<T>,
-        resume: impl FnOnce(S, Result<T,dreamvm_nif::ImportError>, &mut Context<'_>) -> Self
-            + Send + 'static,
+        resume: impl FnOnce(S, Result<T, dreamvm_nif::ImportError>, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
     ) -> Self {
-        let (registration,arguments)=call.into_parts();
+        let (registration, arguments) = call.into_parts();
         Self::apply_arguments(
             state,
             crate::process_tier::process_import_target(registration),
-            crate::process_tier::process_import_arguments(registration,arguments),
+            crate::process_tier::process_import_arguments(registration, arguments),
             true,
-            move |state,result,context| resume(state,
-                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
-                    .and_then(dreamvm_nif::imports::decode_process_import),
-                context),
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(|failure| {
+                            crate::process_tier::process_import_failure(failure, registration)
+                        })
+                        .and_then(dreamvm_nif::imports::decode_process_import),
+                    context,
+                )
+            },
         )
     }
 
@@ -1861,7 +1943,11 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for Context<'_> {
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
-            self.host_op_tx,self.mailbox,self.service_pid,arguments,
-        ).map_err(|failure| crate::process_tier::process_import_failure(failure,registration))
+            self.host_op_tx,
+            self.mailbox,
+            self.service_pid,
+            arguments,
+        )
+        .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
     }
 }

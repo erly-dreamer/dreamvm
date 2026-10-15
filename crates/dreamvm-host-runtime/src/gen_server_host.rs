@@ -110,12 +110,22 @@ impl GenServerInbound {
         if let Some(reason) = self.take_exit() {
             return Ok(GenServerInboundEvent::Exit(reason));
         }
+        // Subscribe before observing closure: a source incident closes effects
+        // before the scheduler delivers its original orderly terminal.
+        let mut lifecycle = self.cancel_rx.clone();
         let message = self.mailbox.receive(effects, timeout, probe).await;
-        if let Some(reason) = self.take_exit() {
-            crate::process_tier::retire_native_home_value(message);
-            return Ok(GenServerInboundEvent::Exit(reason));
+        loop {
+            if let Some(reason) = self.take_exit() {
+                crate::process_tier::retire_native_home_value(message);
+                return Ok(GenServerInboundEvent::Exit(reason));
+            }
+            if !matches!(message, Err(RecvTimeout::Closed))
+                || *lifecycle.borrow()
+                || lifecycle.changed().await.is_err()
+            {
+                return message.map(GenServerInboundEvent::Message);
+            }
         }
-        message.map(GenServerInboundEvent::Message)
     }
 }
 
@@ -195,6 +205,9 @@ impl RustProcess for SupervisedGenServer {
         drop(terminal);
         crate::process_tier::retire_native_home_value(reason);
         self.mailbox.close();
+        // Wake an original driver whose effects closed before this hook ran.
+        // An earlier untrappable kill remains sticky on this same channel.
+        self.cancel_tx.send_if_modified(|killed| !*killed);
         disposition
     }
 }
@@ -2181,6 +2194,12 @@ async fn settle_facade_action<G: RawGenServer>(
     mut action: raw::Action<G::State>,
 ) -> ContinueControl<FacadeState<G>> {
     loop {
+        if !reply_router.native_home_is_live() {
+            return ContinueControl::Continue(FacadeState {
+                inner: action.retire_unpublished(),
+                reply_router,
+            });
+        }
         match action {
             raw::Action::Apply(apply) => {
                 let result = reply_router
@@ -2189,6 +2208,8 @@ async fn settle_facade_action<G: RawGenServer>(
                 if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
                     || !reply_router.native_home_is_live()
                 {
+                    crate::process_tier::retire_native_home_value(result);
+                    crate::process_tier::retire_native_home_value(apply.resume);
                     return ContinueControl::Continue(FacadeState {
                         inner: apply.state,
                         reply_router,
@@ -2264,6 +2285,12 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
 ) -> Served<FacadeState<G>> {
     let mut reply = reply;
     loop {
+        if !reply_router.native_home_is_live() {
+            return Served::Continue(FacadeState {
+                inner: reply.retire_unpublished(),
+                reply_router,
+            });
+        }
         if let raw::CallReply::Apply(apply) = reply {
             let result = reply_router
                 .apply(apply.target, apply.arguments, apply.caught)
@@ -2271,6 +2298,8 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
             if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
                 || !reply_router.native_home_is_live()
             {
+                crate::process_tier::retire_native_home_value(result);
+                crate::process_tier::retire_native_home_value(apply.resume);
                 return Served::Continue(FacadeState {
                     inner: apply.state,
                     reply_router,

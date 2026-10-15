@@ -44,7 +44,11 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
 
 fn runtime() -> SchedulerRuntime {
     runtime_with_modules(
-        &["convergence_apply_identity", "convergence_apply_exception", "convergence_apply_mailbox"],
+        &[
+            "convergence_apply_identity",
+            "convergence_apply_exception",
+            "convergence_apply_mailbox",
+        ],
         &[],
     )
 }
@@ -82,10 +86,12 @@ impl Request for Calls {
     type Reply = u64;
 }
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct ImportedSelf;
-impl Request for ImportedSelf {type Reply=Pid;}
+impl Request for ImportedSelf {
+    type Reply = Pid;
+}
 
 #[dreamvm_nif::beam_module("convergence_apply_identity")]
 mod imported_identity {
@@ -93,15 +99,19 @@ mod imported_identity {
     pub(super) fn target_self() -> Pid;
 }
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct ImportedError;
-impl Request for ImportedError {type Reply=Pid;}
+impl Request for ImportedError {
+    type Reply = Pid;
+}
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct ImportedCompound;
-impl Request for ImportedCompound {type Reply=Pid;}
+impl Request for ImportedCompound {
+    type Reply = Pid;
+}
 
 #[dreamvm_nif::beam_module("convergence_apply_exception")]
 mod imported_exception {
@@ -111,16 +121,20 @@ mod imported_exception {
 
 struct BorrowedImportNumbers<'a>(&'a std::rc::Rc<Vec<u64>>);
 impl Encode for BorrowedImportNumbers<'_> {
-    fn encode_selected<'build>(&self,context:&mut dreamvm_nif::SelectedEncodeContext<'build,'_>) -> Result<dreamvm_nif::__private::BuiltTerm<'build>,dreamvm_term::RegionSetTermBuildRejection> {
-        Encode::encode_selected(self.0.as_ref(),context)
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        Encode::encode_selected(self.0.as_ref(), context)
     }
 }
 #[dreamvm_nif::beam_module("convergence_apply_pdict")]
 mod imported_dictionary {
     #[import(process)]
-    pub(super) fn write(key:Atom,value:BorrowedImportNumbers<'_>) -> Atom;
+    pub(super) fn write(key: Atom, value: BorrowedImportNumbers<'_>) -> Atom;
     #[import(process)]
-    pub(super) fn read(key:Atom) -> Vec<u64>;
+    pub(super) fn read(key: Atom) -> Vec<u64>;
 }
 #[dreamvm_nif::beam_module("convergence_mixed_target")]
 mod imported_gc {
@@ -130,9 +144,9 @@ mod imported_gc {
 #[dreamvm_nif::beam_module("convergence_apply_mailbox")]
 mod imported_mailbox {
     #[import(process)]
-    pub(super) fn take(tag:Atom) -> u64;
+    pub(super) fn take(tag: Atom) -> u64;
     #[import(process)]
-    pub(super) fn take_wait_started(tag:Atom) -> u64;
+    pub(super) fn take_wait_started(tag: Atom) -> u64;
 }
 
 struct TypedService {
@@ -158,48 +172,71 @@ impl HandleCall<ApplySelf> for TypedService {
 }
 
 impl HandleCall<ImportedSelf> for TypedService {
-    fn handle_call(&mut self,_:ImportedSelf,context:&mut ServiceContext<'_>) -> TypedCallReply<Pid,Self> {
-        let call=imported_identity::target_self_prepare(context).unwrap();
-        TypedCallReply::<_,Self>::import(call,|state,result,context| {
-            let pid=result.unwrap();
-            assert_eq!(&pid,context.self_pid());
-            state.calls+=1;
+    fn handle_call(
+        &mut self,
+        _: ImportedSelf,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        let call = imported_identity::target_self_prepare(context).unwrap();
+        TypedCallReply::<_, Self>::import(call, |state, result, context| {
+            let pid = result.unwrap();
+            assert_eq!(&pid, context.self_pid());
+            state.calls += 1;
             TypedCallReply::Reply(pid)
         })
     }
 }
 
 impl HandleCall<ImportedError> for TypedService {
-    fn handle_call(&mut self,_:ImportedError,context:&mut ServiceContext<'_>) -> TypedCallReply<Pid,Self> {
-        let call=imported_exception::raise_error_prepare(context).unwrap();
-        TypedCallReply::<_,Self>::import(call,|state,result,context| {
-            let Err(dreamvm_nif::ImportError::Raised(exception))=result else {panic!("exact caught import exception")};
-            assert_eq!(exception.class,dreamvm_nif::ExceptionClass::Error);
-            assert_eq!(decode_owned::<Atom>(exception.reason),atom("boom"));
-            state.calls+=1;
+    fn handle_call(
+        &mut self,
+        _: ImportedError,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        let call = imported_exception::raise_error_prepare(context).unwrap();
+        TypedCallReply::<_, Self>::import(call, |state, result, context| {
+            let Err(dreamvm_nif::ImportError::Raised(exception)) = result else {
+                panic!("exact caught import exception")
+            };
+            assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
+            assert_eq!(decode_owned::<Atom>(exception.reason), atom("boom"));
+            state.calls += 1;
             TypedCallReply::Reply(context.self_pid().clone())
         })
     }
 }
 
 impl HandleCall<ImportedCompound> for TypedService {
-    fn handle_call(&mut self,_:ImportedCompound,context:&mut ServiceContext<'_>) -> TypedCallReply<Pid,Self> {
-        let numbers=std::rc::Rc::new((1..=256).collect::<Vec<u64>>());
-        let call=imported_dictionary::write_prepare(context,atom("generated_values"),BorrowedImportNumbers(&numbers)).unwrap();
-        let expected=std::rc::Rc::try_unwrap(numbers).unwrap();
-        context.send_self((atom("generated_unread"),7_u64)).unwrap();
-        TypedCallReply::<_,Self>::import(call,move |_,result,context| {
-            assert_eq!(result.unwrap(),atom("undefined"));
-            let call=imported_gc::gc_then_self_prepare(context).unwrap();
-            TypedCallReply::<_,Self>::import(call,move |_,result,context| {
-                assert_eq!(result.unwrap(),*context.self_pid());
-                let call=imported_dictionary::read_prepare(context,atom("generated_values")).unwrap();
-                TypedCallReply::<_,Self>::import(call,move |_,result,context| {
-                    assert_eq!(result.unwrap(),expected);
-                    let call=imported_mailbox::take_prepare(context,atom("generated_unread")).unwrap();
-                    TypedCallReply::<_,Self>::import(call,|state,result,context| {
-                        assert_eq!(result.unwrap(),7);
-                        state.calls+=1;
+    fn handle_call(
+        &mut self,
+        _: ImportedCompound,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        let numbers = std::rc::Rc::new((1..=256).collect::<Vec<u64>>());
+        let call = imported_dictionary::write_prepare(
+            context,
+            atom("generated_values"),
+            BorrowedImportNumbers(&numbers),
+        )
+        .unwrap();
+        let expected = std::rc::Rc::try_unwrap(numbers).unwrap();
+        context
+            .send_self((atom("generated_unread"), 7_u64))
+            .unwrap();
+        TypedCallReply::<_, Self>::import(call, move |_, result, context| {
+            assert_eq!(result.unwrap(), atom("undefined"));
+            let call = imported_gc::gc_then_self_prepare(context).unwrap();
+            TypedCallReply::<_, Self>::import(call, move |_, result, context| {
+                assert_eq!(result.unwrap(), *context.self_pid());
+                let call =
+                    imported_dictionary::read_prepare(context, atom("generated_values")).unwrap();
+                TypedCallReply::<_, Self>::import(call, move |_, result, context| {
+                    assert_eq!(result.unwrap(), expected);
+                    let call =
+                        imported_mailbox::take_prepare(context, atom("generated_unread")).unwrap();
+                    TypedCallReply::<_, Self>::import(call, |state, result, context| {
+                        assert_eq!(result.unwrap(), 7);
+                        state.calls += 1;
                         TypedCallReply::Reply(context.self_pid().clone())
                     })
                 })
@@ -215,7 +252,13 @@ impl HandleCall<Calls> for TypedService {
 }
 
 impl TypedGenServer for TypedService {
-    type Calls = dreamvm_host_runtime::calls![ApplySelf, ImportedSelf, ImportedError, ImportedCompound, Calls];
+    type Calls = dreamvm_host_runtime::calls![
+        ApplySelf,
+        ImportedSelf,
+        ImportedError,
+        ImportedCompound,
+        Calls
+    ];
     type Cast = NoMessage;
     type Info = NoMessage;
 }
@@ -252,21 +295,25 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawService {
         {
             return call.reply(Term::SmallInteger(state as u8), state);
         }
-        if matches!(&call.request, Term::Tuple(fields) if fields.first()==Some(&Term::Atom(atom("imported_self")))) {
-            let prepared=imported_identity::target_self_prepare(context).unwrap();
-            return CallReply::import(state,prepared,move |state,result,context| {
-                let pid=result.unwrap();
-                assert_eq!(pid.to_erly(),context.self_pid());
-                call.reply(Term::Pid(pid.to_erly()),state+1)
+        if matches!(&call.request, Term::Tuple(fields) if fields.first()==Some(&Term::Atom(atom("imported_self"))))
+        {
+            let prepared = imported_identity::target_self_prepare(context).unwrap();
+            return CallReply::import(state, prepared, move |state, result, context| {
+                let pid = result.unwrap();
+                assert_eq!(pid.to_erly(), context.self_pid());
+                call.reply(Term::Pid(pid.to_erly()), state + 1)
             });
         }
-        if matches!(&call.request, Term::Tuple(fields) if fields.first()==Some(&Term::Atom(atom("imported_error")))) {
-            let prepared=imported_exception::raise_error_prepare(context).unwrap();
-            return CallReply::import(state,prepared,move |state,result,context| {
-                let Err(dreamvm_nif::ImportError::Raised(exception))=result else {panic!("exact raw import exception")};
-                assert_eq!(exception.class,dreamvm_nif::ExceptionClass::Error);
-                assert_eq!(decode_owned::<Atom>(exception.reason),atom("boom"));
-                call.reply(Term::Pid(context.self_pid()),state+1)
+        if matches!(&call.request, Term::Tuple(fields) if fields.first()==Some(&Term::Atom(atom("imported_error"))))
+        {
+            let prepared = imported_exception::raise_error_prepare(context).unwrap();
+            return CallReply::import(state, prepared, move |state, result, context| {
+                let Err(dreamvm_nif::ImportError::Raised(exception)) = result else {
+                    panic!("exact raw import exception")
+                };
+                assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
+                assert_eq!(decode_owned::<Atom>(exception.reason), atom("boom"));
+                call.reply(Term::Pid(context.self_pid()), state + 1)
             });
         }
         CallReply::apply(
@@ -316,40 +363,81 @@ fn raw_call_retains_its_reply_capability_across_same_pid_apply() {
 
 #[test]
 fn generated_service_imports_resume_typed_state_and_original_raw_reply() {
-    let runtime=runtime();
-    let typed=runtime.node().spawn_service_blocking(ServiceSpec::typed(||TypedService{calls:0})).unwrap();
-    let raw=runtime.node().spawn_service_blocking(ServiceSpec::gen_server::<RawService>(Term::Nil)).unwrap();
+    let runtime = runtime();
+    let typed = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| TypedService { calls: 0 }))
+        .unwrap();
+    let raw = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawService>(Term::Nil))
+        .unwrap();
     for calls in 1..=2 {
-        assert_eq!(typed.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*typed.pid());
-        assert_eq!(typed.call_blocking(Calls,TIMEOUT).unwrap(),calls);
-        assert_eq!(raw.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*raw.pid());
-        assert_eq!(raw.call_blocking(Calls,TIMEOUT).unwrap(),calls);
-    }    assert_eq!(typed.call_blocking(ImportedError,TIMEOUT).unwrap(),*typed.pid());
-    assert_eq!(raw.call_blocking(ImportedError,TIMEOUT).unwrap(),*raw.pid());
-    assert_eq!(typed.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*typed.pid());
-    assert_eq!(raw.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*raw.pid());
-    assert_eq!(typed.call_blocking(Calls,TIMEOUT).unwrap(),4);
-    assert_eq!(raw.call_blocking(Calls,TIMEOUT).unwrap(),4);
-
+        assert_eq!(
+            typed.call_blocking(ImportedSelf, TIMEOUT).unwrap(),
+            *typed.pid()
+        );
+        assert_eq!(typed.call_blocking(Calls, TIMEOUT).unwrap(), calls);
+        assert_eq!(
+            raw.call_blocking(ImportedSelf, TIMEOUT).unwrap(),
+            *raw.pid()
+        );
+        assert_eq!(raw.call_blocking(Calls, TIMEOUT).unwrap(), calls);
+    }
+    assert_eq!(
+        typed.call_blocking(ImportedError, TIMEOUT).unwrap(),
+        *typed.pid()
+    );
+    assert_eq!(
+        raw.call_blocking(ImportedError, TIMEOUT).unwrap(),
+        *raw.pid()
+    );
+    assert_eq!(
+        typed.call_blocking(ImportedSelf, TIMEOUT).unwrap(),
+        *typed.pid()
+    );
+    assert_eq!(
+        raw.call_blocking(ImportedSelf, TIMEOUT).unwrap(),
+        *raw.pid()
+    );
+    assert_eq!(typed.call_blocking(Calls, TIMEOUT).unwrap(), 4);
+    assert_eq!(raw.call_blocking(Calls, TIMEOUT).unwrap(), 4);
 }
 
 #[test]
 fn generated_service_imports_seal_non_send_sources_and_keep_roots_through_gc() {
-    let runtime=runtime_with_modules(&["convergence_apply_pdict","convergence_mixed_target","convergence_apply_mailbox"],&["erlang"]);
-    let service=runtime.node().spawn_service_blocking(ServiceSpec::typed(||TypedService{calls:0})).unwrap();
-    assert_eq!(service.call_blocking(ImportedCompound,TIMEOUT).unwrap(),*service.pid());
-    assert_eq!(service.call_blocking(Calls,TIMEOUT).unwrap(),1);
+    let runtime = runtime_with_modules(
+        &[
+            "convergence_apply_pdict",
+            "convergence_mixed_target",
+            "convergence_apply_mailbox",
+        ],
+        &["erlang"],
+    );
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| TypedService { calls: 0 }))
+        .unwrap();
+    assert_eq!(
+        service.call_blocking(ImportedCompound, TIMEOUT).unwrap(),
+        *service.pid()
+    );
+    assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), 1);
 }
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct ImportProgress;
-impl Request for ImportProgress {type Reply=u64;}
+impl Request for ImportProgress {
+    type Reply = u64;
+}
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct ImportedReceive;
-impl Request for ImportedReceive {type Reply=u64;}
+impl Request for ImportedReceive {
+    type Reply = u64;
+}
 
 #[derive(Decode, Encode)]
 #[term(tuple)]
@@ -391,16 +479,25 @@ impl HandleCall<Wait> for SerializedService {
     }
 }
 impl HandleCall<ImportProgress> for SerializedService {
-    fn handle_call(&mut self,_:ImportProgress,_:&mut ServiceContext<'_>) -> TypedCallReply<u64,Self> {
+    fn handle_call(
+        &mut self,
+        _: ImportProgress,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
         TypedCallReply::Reply(self.resumed)
     }
 }
 
 impl HandleCall<ImportedReceive> for SerializedService {
-    fn handle_call(&mut self,_:ImportedReceive,context:&mut ServiceContext<'_>) -> TypedCallReply<u64,Self> {
-        let call=imported_mailbox::take_wait_started_prepare(context,atom("generated_release")).unwrap();
-        TypedCallReply::<_,Self>::import(call,|state,result,_| {
-            state.resumed+=1;
+    fn handle_call(
+        &mut self,
+        _: ImportedReceive,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let call = imported_mailbox::take_wait_started_prepare(context, atom("generated_release"))
+            .unwrap();
+        TypedCallReply::<_, Self>::import(call, |state, result, _| {
+            state.resumed += 1;
             TypedCallReply::Reply(result.unwrap())
         })
     }
@@ -535,13 +632,18 @@ impl HandleCall<Calls> for UncaughtService {
     }
 }
 impl HandleCall<ImportedReceive> for UncaughtService {
-    fn handle_call(&mut self,_:ImportedReceive,context:&mut ServiceContext<'_>) -> TypedCallReply<u64,Self> {
-        let call=imported_mailbox::take_wait_started_prepare(context,atom("generated_release")).unwrap();
-        let witness=DropWitness(self.continuation_drops.clone());
-        let resumes=self.resumes.clone();
-        TypedCallReply::<_,Self>::import(call,move |_,result,_| {
+    fn handle_call(
+        &mut self,
+        _: ImportedReceive,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let call = imported_mailbox::take_wait_started_prepare(context, atom("generated_release"))
+            .unwrap();
+        let witness = DropWitness(self.continuation_drops.clone());
+        let resumes = self.resumes.clone();
+        TypedCallReply::<_, Self>::import(call, move |_, result, _| {
             drop(witness);
-            resumes.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            resumes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             TypedCallReply::Reply(result.unwrap())
         })
     }
@@ -1582,178 +1684,474 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
 
 #[test]
 fn generated_service_import_retains_serialization_after_original_caller_timeout() {
-    let runtime=runtime();
-    let service=runtime.node().spawn_service_blocking(ServiceSpec::typed(||SerializedService{resumed:0,seen:vec![]})).unwrap();
-    let calling=service.clone();
-    let first=std::thread::spawn(move || calling.call_blocking(ImportedReceive,Duration::from_millis(25)));
-    let deadline=std::time::Instant::now()+TIMEOUT;
+    let runtime = runtime();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| SerializedService {
+            resumed: 0,
+            seen: vec![],
+        }))
+        .unwrap();
+    let calling = service.clone();
+    let first = std::thread::spawn(move || {
+        calling.call_blocking(ImportedReceive, Duration::from_millis(25))
+    });
+    let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
-        let summary=service.summary_blocking().unwrap().unwrap();
+        let summary = service.summary_blocking().unwrap().unwrap();
         // Only the actual BEAM target publishes its unmatched started tuple.
-        if summary.status=="waiting" && summary.message_queue_len==1 {break;}
-        assert!(std::time::Instant::now()<deadline,"generated receive never started: {summary:?}");
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "generated receive never started: {summary:?}"
+        );
         std::thread::yield_now();
     }
-    assert!(matches!(first.join().unwrap(),Err(dreamvm_host_runtime::CallError::Timeout)));
-    let queued=service.clone();
-    let (done,received)=std::sync::mpsc::channel();
-    let second=std::thread::spawn(move || done.send(queued.call_blocking(ImportProgress,TIMEOUT)).unwrap());
+    assert!(matches!(
+        first.join().unwrap(),
+        Err(dreamvm_host_runtime::CallError::Timeout)
+    ));
+    let queued = service.clone();
+    let (done, received) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        done.send(queued.call_blocking(ImportProgress, TIMEOUT))
+            .unwrap()
+    });
     loop {
-        let summary=service.summary_blocking().unwrap().unwrap();
-        if summary.status=="waiting" && summary.message_queue_len==2 {break;}
-        assert!(std::time::Instant::now()<deadline,"next callback was not retained: {summary:?}");
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "next callback was not retained: {summary:?}"
+        );
         std::thread::yield_now();
     }
-    assert!(matches!(received.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty)));
-    service.send_blocking((atom("generated_release"),41_u64)).unwrap();
-    assert_eq!(received.recv_timeout(TIMEOUT).unwrap().unwrap(),1);
+    assert!(matches!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    service
+        .send_blocking((atom("generated_release"), 41_u64))
+        .unwrap();
+    assert_eq!(received.recv_timeout(TIMEOUT).unwrap().unwrap(), 1);
     second.join().unwrap();
-    assert_eq!(service.call_blocking(ImportProgress,TIMEOUT).unwrap(),1);
+    assert_eq!(service.call_blocking(ImportProgress, TIMEOUT).unwrap(), 1);
 }
 
 #[test]
 fn generated_service_import_terminal_retires_original_state_and_continuation_once() {
-    use std::sync::atomic::{AtomicUsize,Ordering};
-    for close_vm in [false,true] {
-        let runtime=runtime();
-        let continuation_drops=Arc::new(AtomicUsize::new(0));
-        let resumes=Arc::new(AtomicUsize::new(0));
-        let state_drops=Arc::new(AtomicUsize::new(0));
-        let (terminated,termination)=std::sync::mpsc::channel();
-        let service=runtime.node().spawn_service_blocking(ServiceSpec::typed({
-            let continuation_drops=continuation_drops.clone();
-            let resumes=resumes.clone();
-            let state_drops=state_drops.clone();
-            move ||UncaughtService{continuation_drops:continuation_drops.clone(),resumes:resumes.clone(),state_drop:DropWitness(state_drops.clone()),terminated:terminated.clone()}
-        })).unwrap();
-        let calling=service.clone();
-        let waiting=std::thread::spawn(move || calling.call_blocking(ImportedReceive,TIMEOUT));
-        let deadline=std::time::Instant::now()+TIMEOUT;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for close_vm in [false, true] {
+        let runtime = runtime();
+        let continuation_drops = Arc::new(AtomicUsize::new(0));
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let state_drops = Arc::new(AtomicUsize::new(0));
+        let (terminated, termination) = std::sync::mpsc::channel();
+        let service = runtime
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed({
+                let continuation_drops = continuation_drops.clone();
+                let resumes = resumes.clone();
+                let state_drops = state_drops.clone();
+                move || UncaughtService {
+                    continuation_drops: continuation_drops.clone(),
+                    resumes: resumes.clone(),
+                    state_drop: DropWitness(state_drops.clone()),
+                    terminated: terminated.clone(),
+                }
+            }))
+            .unwrap();
+        let calling = service.clone();
+        let waiting = std::thread::spawn(move || calling.call_blocking(ImportedReceive, TIMEOUT));
+        let deadline = std::time::Instant::now() + TIMEOUT;
         loop {
-            let summary=service.summary_blocking().unwrap().unwrap();
-            if summary.status=="waiting" && summary.message_queue_len==1 {break;}
-            assert!(std::time::Instant::now()<deadline,"generated child never received: {summary:?}");
+            let summary = service.summary_blocking().unwrap().unwrap();
+            if summary.status == "waiting" && summary.message_queue_len == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "generated child never received: {summary:?}"
+            );
             std::thread::yield_now();
         }
         if close_vm {
-            assert_eq!(runtime.shutdown(),dreamvm_host_runtime::ShutdownOutcome::Drained);
+            assert_eq!(
+                runtime.shutdown(),
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+            );
         } else {
-            let target=service.pid().clone();
-            runtime.node().spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::async_task(move |mut context|async move {
-                context.exit(target,OwnedTerm::portable_atom(atom("kill"))).await.unwrap();
-                Ok(())
-            })).unwrap();
+            let target = service.pid().clone();
+            runtime
+                .node()
+                .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::async_task(
+                    move |mut context| async move {
+                        context
+                            .exit(target, OwnedTerm::portable_atom(atom("kill")))
+                            .await
+                            .unwrap();
+                        Ok(())
+                    },
+                ))
+                .unwrap();
         }
         assert!(waiting.join().unwrap().is_err());
-        while state_drops.load(Ordering::SeqCst)==0 {
-            assert!(std::time::Instant::now()<deadline,"original state did not retire");
+        while state_drops.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original state did not retire"
+            );
             std::thread::yield_now();
         }
-        assert_eq!(state_drops.load(Ordering::SeqCst),1);
-        assert_eq!(continuation_drops.load(Ordering::SeqCst),1);
-        assert_eq!(resumes.load(Ordering::SeqCst),0);
-        if !close_vm {assert!(termination.try_recv().is_err(),"kill invoked terminate");}
+        assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(resumes.load(Ordering::SeqCst), 0);
+        if !close_vm {
+            assert!(termination.try_recv().is_err(), "kill invoked terminate");
+        }
     }
 }
 
-#[derive(Decode,Encode)]
+#[derive(Decode, Encode)]
 #[term(tuple)]
 struct UnusedImport;
-impl Request for UnusedImport {type Reply=u64;}
-#[derive(Decode,Encode)]
+impl Request for UnusedImport {
+    type Reply = u64;
+}
+#[derive(Decode, Encode)]
 #[term(tuple)]
-struct FaultedImport {panic_encode:bool}
-impl Request for FaultedImport {type Reply=u64;}
+struct FaultedImport {
+    panic_encode: bool,
+}
+impl Request for FaultedImport {
+    type Reply = u64;
+}
 
-static LIVE_PREPARED_IMPORT_ROLES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+static LIVE_PREPARED_IMPORT_ROLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 struct PreparedImportRole(DropWitness);
 impl dreamvm_resources::NifResource for PreparedImportRole {
-    const RESOURCE_NAME:&'static str="prepared_service_import_role";
-    fn live_count()->&'static std::sync::atomic::AtomicUsize {&LIVE_PREPARED_IMPORT_ROLES}
+    const RESOURCE_NAME: &'static str = "prepared_service_import_role";
+    fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+        &LIVE_PREPARED_IMPORT_ROLES
+    }
 }
-impl Drop for PreparedImportRole {fn drop(&mut self) {let _=&self.0;panic!("unused prepared import resource retirement");}}
-struct FaultyImportArgument {drops:Arc<std::sync::atomic::AtomicUsize>,panic_encode:bool}
+impl Drop for PreparedImportRole {
+    fn drop(&mut self) {
+        let _ = &self.0;
+        panic!("unused prepared import resource retirement");
+    }
+}
+struct FaultyImportArgument {
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+    panic_encode: bool,
+}
 impl Encode for FaultyImportArgument {
-    fn encode_selected<'build>(&self,context:&mut dreamvm_nif::SelectedEncodeContext<'build,'_>) -> Result<dreamvm_nif::__private::BuiltTerm<'build>,dreamvm_term::RegionSetTermBuildRejection> {
-        assert!(!self.panic_encode,"service import encoding incident");
-        Encode::encode_selected(&7_u64,context)
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        assert!(!self.panic_encode, "service import encoding incident");
+        Encode::encode_selected(&7_u64, context)
     }
 }
 impl Drop for FaultyImportArgument {
-    fn drop(&mut self) {self.drops.fetch_add(1,std::sync::atomic::Ordering::SeqCst);panic!("service import source retirement incident");}
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("service import source retirement incident");
+    }
 }
 #[dreamvm_nif::beam_module("convergence_apply_identity")]
 mod unused_resource_import {
     #[import(process)]
-    pub(super) fn captured_fun(value:(dreamvm_resources::Resource<PreparedImportRole>,dreamvm_resources::Resource<PreparedImportRole>)) -> Pid;
+    pub(super) fn captured_fun(
+        value: (
+            dreamvm_resources::Resource<PreparedImportRole>,
+            dreamvm_resources::Resource<PreparedImportRole>,
+        ),
+    ) -> Pid;
 }
 #[dreamvm_nif::beam_module("convergence_apply_pdict")]
 mod faulted_import {
     #[import(process)]
-    pub(super) fn write(key:FaultyImportArgument,value:FaultyImportArgument) -> Atom;
+    pub(super) fn write(key: FaultyImportArgument, value: FaultyImportArgument) -> Atom;
 }
 struct ImportRetirementService {
-    roles:Arc<std::sync::atomic::AtomicUsize>,
-    sources:Arc<std::sync::atomic::AtomicUsize>,
-    state_drop:DropWitness,
-    callbacks:u64,
-    terminated:std::sync::mpsc::Sender<Atom>,
+    roles: Arc<std::sync::atomic::AtomicUsize>,
+    sources: Arc<std::sync::atomic::AtomicUsize>,
+    state_drop: DropWitness,
+    callbacks: u64,
+    terminated: std::sync::mpsc::Sender<Atom>,
 }
 impl HandleCall<UnusedImport> for ImportRetirementService {
-    fn handle_call(&mut self,_:UnusedImport,context:&mut ServiceContext<'_>) -> TypedCallReply<u64,Self> {
-        let a=dreamvm_resources::Resource::new(PreparedImportRole(DropWitness(self.roles.clone())));
-        let b=dreamvm_resources::Resource::new(PreparedImportRole(DropWitness(self.roles.clone())));
-        let call=unused_resource_import::captured_fun_prepare(context,(a,b)).unwrap();
-        assert_eq!(self.roles.load(std::sync::atomic::Ordering::SeqCst),0);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||drop(call))).is_ok());
-        assert_eq!(self.roles.load(std::sync::atomic::Ordering::SeqCst),2);
+    fn handle_call(
+        &mut self,
+        _: UnusedImport,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let a =
+            dreamvm_resources::Resource::new(PreparedImportRole(DropWitness(self.roles.clone())));
+        let b =
+            dreamvm_resources::Resource::new(PreparedImportRole(DropWitness(self.roles.clone())));
+        let call = unused_resource_import::captured_fun_prepare(context, (a, b)).unwrap();
+        assert_eq!(self.roles.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call))).is_ok());
+        assert_eq!(self.roles.load(std::sync::atomic::Ordering::SeqCst), 2);
         TypedCallReply::Reply(2)
     }
 }
 impl HandleCall<FaultedImport> for ImportRetirementService {
-    fn handle_call(&mut self,request:FaultedImport,context:&mut ServiceContext<'_>) -> TypedCallReply<u64,Self> {
-        self.callbacks+=1;
-        let argument=||FaultyImportArgument{drops:self.sources.clone(),panic_encode:request.panic_encode};
-        assert!(matches!(faulted_import::write_prepare(context,argument(),argument()),Err(dreamvm_nif::ImportError::Dispatch{..})));
+    fn handle_call(
+        &mut self,
+        request: FaultedImport,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        self.callbacks += 1;
+        let argument = || FaultyImportArgument {
+            drops: self.sources.clone(),
+            panic_encode: request.panic_encode,
+        };
+        assert!(matches!(
+            faulted_import::write_prepare(context, argument(), argument()),
+            Err(dreamvm_nif::ImportError::Dispatch { .. })
+        ));
         TypedCallReply::Reply(0)
     }
 }
 impl TypedGenServer for ImportRetirementService {
-    type Calls=dreamvm_host_runtime::calls![UnusedImport,FaultedImport];
-    type Cast=NoMessage;
-    type Info=NoMessage;
-    fn terminate(self,reason:OwnedTerm,_:&mut ServiceContext<'_>) {
-        assert_eq!(self.callbacks,1);
+    type Calls = dreamvm_host_runtime::calls![UnusedImport, FaultedImport];
+    type Cast = FaultedImport;
+    type Info = NoMessage;
+    fn handle_cast(
+        &mut self,
+        request: FaultedImport,
+        context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        self.callbacks += 1;
+        let argument = || FaultyImportArgument {
+            drops: self.sources.clone(),
+            panic_encode: request.panic_encode,
+        };
+        assert!(faulted_import::write_prepare(context, argument(), argument()).is_err());
+        let unpublished = argument();
+        dreamvm_host_runtime::TypedAction::apply(
+            atom("convergence_apply_identity"),
+            atom("target_self"),
+            vec![],
+            move |_, _, _| {
+                drop(unpublished);
+                panic!("post-terminal action must not resume")
+            },
+        )
+    }
+    fn terminate(self, reason: OwnedTerm, _: &mut ServiceContext<'_>) {
+        assert_eq!(self.callbacks, 1);
         self.terminated.send(decode_owned(reason)).unwrap();
-        let _=&self.state_drop;
+        let _ = &self.state_drop;
     }
 }
 #[test]
 fn generated_service_import_retires_unused_roles_and_preserves_source_first_cause() {
-    use std::sync::atomic::{AtomicUsize,Ordering};
-    for panic_encode in [false,true] {
-        let runtime=runtime_with_modules(&["convergence_apply_identity","convergence_apply_pdict"],&[]);
-        let roles=Arc::new(AtomicUsize::new(0));
-        let sources=Arc::new(AtomicUsize::new(0));
-        let states=Arc::new(AtomicUsize::new(0));
-        let (terminated,termination)=std::sync::mpsc::channel();
-        let service=runtime.node().spawn_service_blocking(ServiceSpec::typed({
-            let roles=roles.clone();let sources=sources.clone();let states=states.clone();
-            move ||ImportRetirementService{roles:roles.clone(),sources:sources.clone(),state_drop:DropWitness(states.clone()),callbacks:0,terminated:terminated.clone()}
-        })).unwrap();
-        assert_eq!(service.call_blocking(UnusedImport,TIMEOUT).unwrap(),2);
-        let error=service.call_blocking(FaultedImport{panic_encode},TIMEOUT).unwrap_err();
-        let dreamvm_host_runtime::CallError::ServerDown(reason)=error else {panic!("failed source must not reply: {error:?}")};
-        assert_eq!(decode_owned::<Atom>(reason),atom("system_limit"));
-        assert_eq!(termination.recv_timeout(TIMEOUT).unwrap(),atom("system_limit"));
-        let deadline=std::time::Instant::now()+TIMEOUT;
-        while states.load(Ordering::SeqCst)==0 {
-            assert!(std::time::Instant::now()<deadline,"original service state did not retire");
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (panic_encode, action) in [(false, false), (true, false), (false, true)] {
+        let runtime = runtime_with_modules(
+            &["convergence_apply_identity", "convergence_apply_pdict"],
+            &[],
+        );
+        let roles = Arc::new(AtomicUsize::new(0));
+        let sources = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(AtomicUsize::new(0));
+        let (terminated, termination) = std::sync::mpsc::channel();
+        let service = runtime
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed({
+                let roles = roles.clone();
+                let sources = sources.clone();
+                let states = states.clone();
+                move || ImportRetirementService {
+                    roles: roles.clone(),
+                    sources: sources.clone(),
+                    state_drop: DropWitness(states.clone()),
+                    callbacks: 0,
+                    terminated: terminated.clone(),
+                }
+            }))
+            .unwrap();
+        assert_eq!(service.call_blocking(UnusedImport, TIMEOUT).unwrap(), 2);
+        if action {
+            service
+                .cast_blocking(FaultedImport { panic_encode })
+                .unwrap();
+        } else {
+            let error = service
+                .call_blocking(FaultedImport { panic_encode }, TIMEOUT)
+                .unwrap_err();
+            let dreamvm_host_runtime::CallError::ServerDown(reason) = error else {
+                panic!("failed source must not reply: {error:?}")
+            };
+            assert_eq!(decode_owned::<Atom>(reason), atom("system_limit"));
+        }
+        assert_eq!(
+            termination.recv_timeout(TIMEOUT).unwrap(),
+            atom("system_limit")
+        );
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while states.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original service state did not retire"
+            );
             std::thread::yield_now();
         }
-        assert_eq!(roles.load(Ordering::SeqCst),2);
-        assert_eq!(sources.load(Ordering::SeqCst),2);
-        assert_eq!(states.load(Ordering::SeqCst),1);
+        assert_eq!(roles.load(Ordering::SeqCst), 2);
+        assert_eq!(sources.load(Ordering::SeqCst), if action { 3 } else { 2 });
+        assert_eq!(states.load(Ordering::SeqCst), 1);
         assert!(termination.try_recv().is_err());
+    }
+}
+
+// The raw factory has no Rust capture input. These counters belong only to
+// this nextest-isolated consumer and are reset after each joined termination.
+static RAW_IMPORT_SOURCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RAW_IMPORT_STATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RAW_IMPORT_TERMINATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+struct RawImportRetirement;
+struct RawImportState {
+    callbacks: u64,
+}
+impl Drop for RawImportState {
+    fn drop(&mut self) {
+        RAW_IMPORT_STATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+struct RawImportArgument;
+impl Encode for RawImportArgument {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        Encode::encode_selected(&7_u64, context)
+    }
+}
+impl Drop for RawImportArgument {
+    fn drop(&mut self) {
+        RAW_IMPORT_SOURCES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("raw import source or unpublished continuation retirement");
+    }
+}
+#[dreamvm_nif::beam_module("convergence_apply_pdict")]
+mod raw_faulted_import {
+    #[import(process)]
+    pub(super) fn write(key: RawImportArgument, value: RawImportArgument) -> Atom;
+}
+impl dreamvm_host_runtime::raw_gen_server::GenServer for RawImportRetirement {
+    type State = RawImportState;
+    fn init(_: Term) -> Result<Self::State, Term> {
+        Ok(RawImportState { callbacks: 0 })
+    }
+    fn handle_call(
+        mut state: Self::State,
+        call: dreamvm_host_runtime::raw_gen_server::Call,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
+        state.callbacks += 1;
+        assert!(
+            raw_faulted_import::write_prepare(context, RawImportArgument, RawImportArgument)
+                .is_err()
+        );
+        call.reply(Term::SmallInteger(0), state)
+    }
+    fn handle_cast(
+        mut state: Self::State,
+        _: Term,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        state.callbacks += 1;
+        assert!(
+            raw_faulted_import::write_prepare(context, RawImportArgument, RawImportArgument)
+                .is_err()
+        );
+        let unpublished = RawImportArgument;
+        dreamvm_host_runtime::raw_gen_server::Action::apply(
+            state,
+            atom("convergence_apply_identity"),
+            atom("target_self"),
+            vec![],
+            move |_, _, _| {
+                drop(unpublished);
+                panic!("post-terminal raw action must not resume")
+            },
+        )
+    }
+    fn handle_info(
+        state: Self::State,
+        _: Term,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
+    }
+    fn terminate(
+        reason: Term,
+        state: Self::State,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) {
+        assert_eq!(reason, Term::Atom(atom("system_limit")));
+        assert_eq!(state.callbacks, 1);
+        RAW_IMPORT_TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+#[test]
+fn raw_generated_import_failure_suppresses_initial_reply_and_action() {
+    use std::sync::atomic::Ordering;
+    for action in [false, true] {
+        let runtime = runtime_with_modules(
+            &["convergence_apply_identity", "convergence_apply_pdict"],
+            &[],
+        );
+        let service = runtime
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<RawImportRetirement>(Term::Nil))
+            .unwrap();
+        if action {
+            service
+                .cast_blocking(FaultedImport {
+                    panic_encode: false,
+                })
+                .unwrap();
+        } else {
+            let error = service
+                .call_blocking(
+                    FaultedImport {
+                        panic_encode: false,
+                    },
+                    TIMEOUT,
+                )
+                .unwrap_err();
+            let dreamvm_host_runtime::CallError::ServerDown(reason) = error else {
+                panic!("raw failed source must not reply: {error:?}")
+            };
+            assert_eq!(decode_owned::<Atom>(reason), atom("system_limit"));
+        }
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while RAW_IMPORT_STATES.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original raw service state did not retire"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            RAW_IMPORT_SOURCES.swap(0, Ordering::SeqCst),
+            if action { 3 } else { 2 }
+        );
+        assert_eq!(RAW_IMPORT_STATES.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(RAW_IMPORT_TERMINATIONS.swap(0, Ordering::SeqCst), 1);
     }
 }

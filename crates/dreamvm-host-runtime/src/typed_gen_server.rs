@@ -693,23 +693,35 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
     ///
     /// Prepare with the generated `function_prepare(context, arguments)` during
     /// the callback. Inputs retire before this action retains the owned recipe.
-    /// Other callbacks wait until its one-shot continuation returns. Original
-    /// process termination suppresses the continuation and preserves its state
-    /// and reply capability through the existing terminal owner.
+    /// Other callbacks wait until its one-shot continuation returns. The action
+    /// preserves the original state and reply capability. Process termination
+    /// suppresses the continuation and releases its retained captures.
     pub fn import<T: dreamvm_nif::Decode + 'static>(
         call: dreamvm_nif::imports::ProcessImport<T>,
-        resume: impl FnOnce(&mut S, Result<T,dreamvm_nif::ImportError>, &mut ServiceContext<'_>) -> Self
-            + Send + 'static,
+        resume: impl FnOnce(
+            &mut S,
+            Result<T, dreamvm_nif::ImportError>,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
     ) -> Self {
-        let (registration,arguments)=call.into_parts();
+        let (registration, arguments) = call.into_parts();
         Self::apply_arguments(
             crate::process_tier::process_import_target(registration),
-            crate::process_tier::process_import_arguments(registration,arguments),
+            crate::process_tier::process_import_arguments(registration, arguments),
             true,
-            move |state,result,context| resume(state,
-                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
-                    .and_then(dreamvm_nif::imports::decode_process_import),
-                context),
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(|failure| {
+                            crate::process_tier::process_import_failure(failure, registration)
+                        })
+                        .and_then(dreamvm_nif::imports::decode_process_import),
+                    context,
+                )
+            },
         )
     }
 
@@ -997,23 +1009,35 @@ impl<S: 'static> TypedAction<S> {
     ///
     /// Prepare with the generated `function_prepare(context, arguments)` during
     /// the callback. Inputs retire before this action retains the owned recipe.
-    /// Other callbacks wait until its one-shot continuation returns. Original
-    /// process termination suppresses the continuation and preserves its state
-    /// and reply capability through the existing terminal owner.
+    /// Other callbacks wait until its one-shot continuation returns. The action
+    /// preserves the original state and reply capability. Process termination
+    /// suppresses the continuation and releases its retained captures.
     pub fn import<T: dreamvm_nif::Decode + 'static>(
         call: dreamvm_nif::imports::ProcessImport<T>,
-        resume: impl FnOnce(&mut S, Result<T,dreamvm_nif::ImportError>, &mut ServiceContext<'_>) -> Self
-            + Send + 'static,
+        resume: impl FnOnce(
+            &mut S,
+            Result<T, dreamvm_nif::ImportError>,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
     ) -> Self {
-        let (registration,arguments)=call.into_parts();
+        let (registration, arguments) = call.into_parts();
         Self::apply_arguments(
             crate::process_tier::process_import_target(registration),
-            crate::process_tier::process_import_arguments(registration,arguments),
+            crate::process_tier::process_import_arguments(registration, arguments),
             true,
-            move |state,result,context| resume(state,
-                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
-                    .and_then(dreamvm_nif::imports::decode_process_import),
-                context),
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(|failure| {
+                            crate::process_tier::process_import_failure(failure, registration)
+                        })
+                        .and_then(dreamvm_nif::imports::decode_process_import),
+                    context,
+                )
+            },
         )
     }
 
@@ -1211,6 +1235,12 @@ struct TypedReplyRouter {
 }
 
 impl TypedReplyRouter {
+    fn native_home_is_closed(&self) -> bool {
+        self.native_mailbox
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.ensure_live().is_err())
+    }
+
     fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
         self.resource_owner
             .as_ref()
@@ -2074,12 +2104,104 @@ where
     )
 }
 
+// A callback may select an original terminal while preparing its result.
+// Keep its state for that terminal hook, but publish none of its new effects.
+fn retire_call_reply<R, S>(reply: TypedCallReply<R, S>) {
+    use crate::process_tier::{retire_native_home_value as retire, retire_process_apply_arguments};
+    match reply {
+        TypedCallReply::Apply(apply) => {
+            retire(apply.target);
+            retire_process_apply_arguments(apply.arguments);
+            retire(apply.resume);
+        }
+        TypedCallReply::Reply(reply)
+        | TypedCallReply::ReplyHibernate(reply)
+        | TypedCallReply::ReplyTimeout { reply, .. } => retire(reply),
+        TypedCallReply::Defer(reply)
+        | TypedCallReply::DeferHibernate(reply)
+        | TypedCallReply::DeferTimeout { reply, .. } => retire(reply),
+        TypedCallReply::Stop { reply, reason } => {
+            retire(reply);
+            retire(reason);
+        }
+        TypedCallReply::StopNoReply { reason } => retire(reason),
+        TypedCallReply::DefaultBadCall { request } => retire(request),
+    }
+}
+
+fn retire_call_dispatch<S>(dispatch: TypedCallDispatch<S>) -> S {
+    use crate::process_tier::{retire_native_home_value as retire, retire_process_apply_arguments};
+    match dispatch {
+        TypedCallDispatch::Continue { state, reply, .. } => {
+            retire(reply);
+            state
+        }
+        TypedCallDispatch::Stop {
+            state,
+            reason,
+            reply,
+        } => {
+            retire(reason);
+            retire(reply);
+            state
+        }
+        TypedCallDispatch::Apply {
+            state,
+            target,
+            arguments,
+            resume,
+            ..
+        } => {
+            retire(target);
+            retire_process_apply_arguments(arguments);
+            retire(resume);
+            state
+        }
+        TypedCallDispatch::Unmatched {
+            state,
+            reply,
+            request,
+        } => {
+            retire(reply);
+            retire(request);
+            state
+        }
+        TypedCallDispatch::DefaultBadCall { state, request } => {
+            retire(request);
+            state
+        }
+    }
+}
+
+fn retire_action<S>(action: TypedAction<S>) {
+    use crate::process_tier::{retire_native_home_value as retire, retire_process_apply_arguments};
+    match action {
+        TypedAction::Apply(apply) => {
+            retire(apply.target);
+            retire_process_apply_arguments(apply.arguments);
+            retire(apply.resume);
+        }
+        TypedAction::Stop { reason } => retire(reason),
+        TypedAction::Continue | TypedAction::ContinueTimeout { .. } | TypedAction::Hibernate => {}
+    }
+}
+
 // Erase the reply type while retaining original state and reply authority.
 fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
     reply: TypedCallReply<R, S>,
     state: S,
     reply_context: TypedReplyContext,
 ) -> TypedCallDispatch<S> {
+    if reply_context.router.native_home_is_closed() {
+        retire_call_reply(reply);
+        crate::process_tier::retire_native_home_value(reply_context);
+        return TypedCallDispatch::Continue {
+            state,
+            reply: None,
+            timeout: None,
+            hibernate: false,
+        };
+    }
     match reply {
         TypedCallReply::Apply(apply) => TypedCallDispatch::Apply {
             state,
@@ -2330,6 +2452,12 @@ async fn apply_call_dispatch<T: TypedGenServer>(
 ) -> Served<TypedState<T>> {
     let mut dispatch = dispatch;
     loop {
+        if reply_router.native_home_is_closed() {
+            return Served::Continue(TypedState {
+                service: retire_call_dispatch(dispatch),
+                reply_router,
+            });
+        }
         if let TypedCallDispatch::Apply {
             state,
             target,
@@ -2352,6 +2480,8 @@ async fn apply_call_dispatch<T: TypedGenServer>(
                     .ensure_live()
                     .is_err()
             {
+                crate::process_tier::retire_native_home_value(result);
+                crate::process_tier::retire_native_home_value(resume);
                 return Served::Continue(TypedState {
                     service: state,
                     reply_router,
@@ -2465,6 +2595,13 @@ async fn apply_action<T: TypedGenServer>(
     let mut service = service;
     let mut action = action;
     loop {
+        if reply_router.native_home_is_closed() {
+            retire_action(action);
+            return Served::Continue(TypedState {
+                service,
+                reply_router,
+            });
+        }
         let TypedAction::Apply(apply) = action else {
             break;
         };
@@ -2488,6 +2625,8 @@ async fn apply_action<T: TypedGenServer>(
                 .ensure_live()
                 .is_err()
         {
+            crate::process_tier::retire_native_home_value(result);
+            crate::process_tier::retire_native_home_value(apply.resume);
             return Served::Continue(TypedState {
                 service,
                 reply_router,
@@ -2754,8 +2893,6 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceInitContext {
 }
 
 impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
-
-
     async fn invoke_process_import(
         &mut self,
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
@@ -2781,7 +2918,11 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceContext<'_> {
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
-            self.host_op_tx,self.mailbox,self.service_pid,arguments,
-        ).map_err(|failure| crate::process_tier::process_import_failure(failure,registration))
+            self.host_op_tx,
+            self.mailbox,
+            self.service_pid,
+            arguments,
+        )
+        .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
     }
 }

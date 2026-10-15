@@ -136,9 +136,8 @@ can finish initialization.
 Arguments encode and their original Rust owners retire when the generated
 function is called, before suspension or polling its returned Async future.
 Borrowed values and non-Send input owners therefore do not have to survive a
-suspension. The
-returned future retains the exclusive process borrow and the sealed argument
-recipe. Successful results decode into the declared Rust type. BEAM exceptions
+suspension. The Async future retains the exclusive process borrow and the
+encoded arguments. Successful results decode into the declared Rust type. BEAM exceptions
 return `ImportError::Raised` or `ImportError::Undef`, leaving the context usable.
 
 Process imports have no per-import timeout. Dropping an active call cancels its
@@ -160,7 +159,10 @@ original state and reply capability, then gives the continuation a decoded
 `Result<T, ImportError>` and a fresh callback scope. Other callbacks stay queued
 until it returns its next action. Handle preparation errors before returning an
 action. Dropping an unused prepared call retires its arguments without running
-BEAM; original process termination suppresses an active continuation.
+BEAM; original process termination suppresses an active continuation. If encoding
+or source retirement panics, the original process stops with `system_limit`.
+The driver discards the callback's unpublished reply or action and retains its
+state for termination, even if discarding a captured owner also panics.
 
 ### Await an isolated call with `Node::eval`
 

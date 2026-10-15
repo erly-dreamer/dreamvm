@@ -379,7 +379,7 @@ pub(crate) fn prepare_original_process_arguments<
     source: A,
 ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_messaging::ProcessApplyError> {
     use dreamvm_messaging::ProcessApplyError as Failure;
-    let Some(mailbox)=mailbox.filter(|mailbox| mailbox.ensure_live().is_ok()) else {
+    let Some(mailbox) = mailbox.filter(|mailbox| mailbox.ensure_live().is_ok()) else {
         let retired = std::panic::catch_unwind(AssertUnwindSafe(|| source.retire()));
         retire_native_home_value(retired);
         return Err(Failure::Closed);
@@ -444,18 +444,25 @@ impl Drop for PendingProcessApply {
             retire_native_home_value(target);
         }
         if let Some(arguments) = self.arguments.take() {
-            use dreamvm_node_substrate::ProcessApplyArguments;
-            match arguments {
-                ProcessApplyArguments::Owned(roles) => {
-                    for role in roles {
-                        retire_native_home_value(role);
-                    }
-                }
-                ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
-                ProcessApplyArguments::Prepared { recipe, .. } => {
-                    drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
-                }
+            retire_process_apply_arguments(arguments);
+        }
+    }
+}
+
+// Retire each known owner independently after publication has been refused.
+pub(crate) fn retire_process_apply_arguments(
+    arguments: dreamvm_node_substrate::ProcessApplyArguments,
+) {
+    use dreamvm_node_substrate::ProcessApplyArguments;
+    match arguments {
+        ProcessApplyArguments::Owned(roles) => {
+            for role in roles {
+                retire_native_home_value(role);
             }
+        }
+        ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
+        ProcessApplyArguments::Prepared { recipe, .. } => {
+            drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
         }
     }
 }
@@ -5020,14 +5027,17 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for AsyncCtx {
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
-        prepare_original_process_arguments(&self.host_op_tx, Some(&self.mailbox), &self.pid, arguments)
-            .map_err(|failure| process_import_failure(failure, registration))
+        prepare_original_process_arguments(
+            &self.host_op_tx,
+            Some(&self.mailbox),
+            &self.pid,
+            arguments,
+        )
+        .map_err(|failure| process_import_failure(failure, registration))
     }
 }
 
 impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
-
-
     async fn invoke_process_import(
         &mut self,
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
@@ -5049,14 +5059,17 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ThreadCtx {
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
     ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
-        prepare_original_process_arguments(&self.host_op_tx, Some(&self.mailbox), &self.pid, arguments)
-            .map_err(|failure| process_import_failure(failure, registration))
+        prepare_original_process_arguments(
+            &self.host_op_tx,
+            Some(&self.mailbox),
+            &self.pid,
+            arguments,
+        )
+        .map_err(|failure| process_import_failure(failure, registration))
     }
 }
 
 impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
-
-
     fn invoke_process_import(
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
