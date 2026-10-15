@@ -256,6 +256,13 @@ without putting ordinary table access behind a global mutex. The table retains
 port IDs, owners, and monitor references as `dreamvm_term` wrappers rather than
 canonical `erly_symbols` values.
 
+Selected `ports/0` snapshots the exact original Port identities from the same
+VM-shared committed Live index that owns counts and routing. It reserves
+snapshot storage fallibly while holding that index's existing lock, excludes
+unpublished and Closing seats, and releases the lock before the caller's
+existing bounded term builder installs the list. It never reads a sibling's
+mutable table. Local `port_ids()` iteration remains table-local.
+
 Selected port creation reserves the exact OS or RAM-file table slot before
 minting an identity. A borrowing open guard exposes that fresh identity
 to the lexical destination transaction while the table still contains no port.

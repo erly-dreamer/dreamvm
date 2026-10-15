@@ -484,10 +484,9 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
-- **Node-wide enumeration and trace selection.** Port counts now use the
-  shared committed live set. The selected ports/0 plan still collects local
-  table IDs. Complete or qualify ports/0, system_info(procs), and all/existing
-  process trace selection across scheduler homes using current owners.
+- **Node-wide enumeration and trace selection.** Complete or qualify
+  system_info(procs) and all/existing process trace selection across scheduler
+  homes using current owners.
   Verify actual target records, returned counts, and publication ordering.
   Remove the old four-surface measurements from current claims; a correct
   global count does not establish global record inspection.

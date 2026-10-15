@@ -218,6 +218,26 @@ impl PortIdGenerator {
             .count()
     }
 
+    /// Snapshot exact committed identities without borrowing sibling tables.
+    pub(crate) fn selected_port_identities(
+        &self,
+    ) -> Result<Vec<dreamvm_term::Port>, crate::PortIdentityError> {
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = state
+            .ids
+            .values()
+            .filter(|row| row.phase == SelectedPortPhase::Live);
+        let mut ports = Vec::new();
+        ports
+            .try_reserve(live.clone().count())
+            .map_err(|_| crate::PortIdentityError::Storage)?;
+        ports.extend(live.map(|row| row.port.clone()));
+        Ok(ports)
+    }
+
     pub(crate) fn selected_max_ports(&self) -> u32 {
         self.live
             .lock()

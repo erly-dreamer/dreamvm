@@ -6805,17 +6805,14 @@ impl PortTable {
         }
     }
 
-    /// Prepare the unordered selected `ports/0` destination build input.
+    /// Prepare the node-wide unordered `ports/0` destination build input.
     ///
     /// Capacity is reserved before any identity is cloned into the result.
     #[doc(hidden)]
     pub fn selected_ports_plan(&self) -> Result<crate::ResidentPortBuildPlan, PortIdentityError> {
-        let mut ports = Vec::new();
-        ports
-            .try_reserve(self.len())
-            .map_err(|_| PortIdentityError::Storage)?;
-        ports.extend(self.port_ids());
-        Ok(crate::ResidentPortBuildPlan::Ports(ports))
+        Ok(crate::ResidentPortBuildPlan::Ports(
+            self.id_gen.selected_port_identities()?,
+        ))
     }
 
     /// Prepare one selected `port_info/1,2` destination build input.
@@ -11103,6 +11100,12 @@ mod tests {
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert!(
+            live_on_sibling
+                .selected_port_identities()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             live_on_sibling.selected_port_home(&unpublished, &identity.table.identity_domain),
             None
@@ -11136,6 +11139,12 @@ mod tests {
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert!(
+            live_on_sibling
+                .selected_port_identities()
+                .unwrap()
+                .is_empty()
+        );
 
         let identity = table
             .prepare_selected_port_open(
@@ -11161,6 +11170,12 @@ mod tests {
             None
         );
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert!(
+            live_on_sibling
+                .selected_port_identities()
+                .unwrap()
+                .is_empty()
+        );
         let completed = prepared.detach();
         let completed = completed
             .attach(&mut same_home_sibling)
@@ -11193,6 +11208,10 @@ mod tests {
             None
         );
         assert_eq!(live_on_sibling.selected_port_count(), 1);
+        assert_eq!(
+            live_on_sibling.selected_port_identities().unwrap(),
+            [port.clone()]
+        );
         assert_eq!(table.vm_port_count(), 1);
         assert!(matches!(
             live_on_sibling.reserve_selected_port_live(0),
@@ -11213,6 +11232,12 @@ mod tests {
             .expect("live selected port");
         assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert!(
+            live_on_sibling
+                .selected_port_identities()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             live_on_sibling.selected_port_home(&port, &table.identity_domain),
             None
@@ -13005,8 +13030,8 @@ mod tests {
 
     #[test]
     fn port_ids_returns_all_open_port_ids() {
-        // Unit test for `PortTable::port_ids` -- the backing helper for
-        // `erlang:ports/0` in `dreamvm-interp::try_intercept_port`.
+        // Local iteration remains available for the original table owner;
+        // node-wide erlang:ports/0 uses the shared committed identity index.
         let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         assert_eq!(table.port_ids().count(), 0, "empty table must yield no IDs");
