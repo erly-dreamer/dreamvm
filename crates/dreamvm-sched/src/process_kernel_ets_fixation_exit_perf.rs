@@ -95,21 +95,34 @@ impl Worker {
         assert!(!self.scheduler.kernel.state().live_set_handle().contains(pid));
         assert!(!self.scheduler.kernel.resident_has_pending_owner_exit(pid));
         assert!(!self.scheduler.kernel.resident_has_pending_service(pid));
-        assert!(self.physically_absent(&HashSet::from([pid.clone()])));
+        assert!(!self.physically_present(pid));
         assert_eq!(self.scheduler.kernel.pending_owner_exit_retry_len(), 0);
         assert_eq!(self.scheduler.kernel.pending_resident_action_len(), 0);
     }
 
-    fn run_fixture(&mut self, function: &str, args: &[Term]) -> (DreamPid, Term) {
+    fn physically_present(&self, pid: &DreamPid) -> bool {
+        let mut present = false;
+        self.scheduler.kernel.residents.visit_residents(|process| present |= process.pid == *pid);
+        present
+    }
+
+    fn run_fixture(&mut self, function: &str, args: &[Term], report: &Sender<Event>) -> (DreamPid, Term) {
         let pid = self.spawn(function, args);
         let value = dreamvm_etf::owned_to_etf(self.scheduler.run_entry(&pid).unwrap()).unwrap();
         assert!(self.exited.insert(pid.clone()), "the exact original normal completion occurs once");
+        while self.physically_present(&pid)
+            || self.scheduler.kernel.pending_owner_exit_retry_len() != 0
+            || self.scheduler.kernel.pending_resident_service_len() != 0
+            || self.scheduler.kernel.pending_resident_action_len() != 0 {
+            assert!(Instant::now() < self.deadline, "same-phase physical close deadline");
+            self.step(report);
+        }
         self.assert_returned(&pid);
         (pid, value)
     }
 
-    fn inspect(&mut self, fixers: &[DreamPid]) {
-        let (pid, value) = self.run_fixture("inspect", &[self.names_term()]);
+    fn inspect(&mut self, fixers: &[DreamPid], report: &Sender<Event>) {
+        let (pid, value) = self.run_fixture("inspect", &[self.names_term()], report);
         let fields = tuple(&value);
         assert_eq!(fields.len(), 3);
         assert_eq!(fields[0], atom("fixation_inspection"));
@@ -152,13 +165,13 @@ impl Worker {
         match self.input.work {
             Work::Targets => for _ in 0..count {
                 assert!(Instant::now() < self.deadline, "fixed target work deadline");
-                let (pid, value) = self.run_fixture("target", &[self.names_term(), integer(self.input.nesting)]);
+                let (pid, value) = self.run_fixture("target", &[self.names_term(), integer(self.input.nesting)], report);
                 assert_eq!(value, Term::Tuple(vec![atom("target_done"), Term::Pid(pid.to_erly()),
                     integer(self.input.nesting), integer(self.input.tables)]));
                 originals.push(pid);
             },
             Work::Pairs => {
-                let (pid, value) = self.run_fixture("pairs", &[self.names_term(), integer(count)]);
+                let (pid, value) = self.run_fixture("pairs", &[self.names_term(), integer(count)], report);
                 assert_eq!(value, Term::Tuple(vec![atom("pairs_done"), Term::Pid(pid.to_erly()),
                     integer(count), integer(self.input.tables)]));
                 originals.push(pid);
@@ -202,7 +215,11 @@ impl Worker {
             crate::RunResult::Exited(_, reason, _) => panic!("abnormal fixture exit {reason:?}"),
             crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("fixture terminated VM"),
             crate::RunResult::Drained => { self.parks += 1; self.scheduler.park_for_io_public(1); },
-            _ => {},
+            crate::RunResult::Yielded(pid) | crate::RunResult::Waiting(pid) => {
+                assert!(self.births.contains(&pid) && !self.exited.contains(&pid));
+            },
+            crate::RunResult::ResidentActionWait(pid) => assert!(self.births.contains(&pid)),
+            other => panic!("unexpected fixation service outcome: {other:?}"),
         }
     }
 
@@ -219,7 +236,7 @@ impl Worker {
                         self.fixers.push(pid);
                     }
                 },
-                Ok(Command::Inspect(tag, fixers)) => { assert_eq!(self.home, 0); self.inspect(&fixers); report.send(Event::Inspected(tag)).unwrap(); },
+                Ok(Command::Inspect(tag, fixers)) => { assert_eq!(self.home, 0); self.inspect(&fixers, &report); report.send(Event::Inspected(tag)).unwrap(); },
                 Ok(Command::Go(deadline)) => { assert!(!self.work_done); self.deadline = deadline; self.work(&report); },
                 Ok(Command::BeginTeardown(deadline)) => { assert!(self.work_done && !self.teardown); self.teardown = true; self.deadline = deadline; },
                 Ok(Command::StopFixers) => {

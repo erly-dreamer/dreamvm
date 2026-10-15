@@ -41,7 +41,9 @@ The clock tuple is observed, not replaced by a fabricated timestamp.
 
 Each target executes zero, one or three actual successful fixing calls per
 table, then returns its exact PID/nesting/table-count tuple. `run_entry` drives
-the original selected natural exit; the driver verifies complete physical Store
+the original selected natural exit; it then continues actual same-scheduler
+service under the same phase deadline until the complete physical Store census
+(including Closing) and owner/service/action queues settle. It verifies complete physical Store
 census including retained Closing bodies, shared LiveSet absence and no exact
 owner-exit/service holder or outstanding owner/action retry. Every original
 normal completion is counted once. Reused numeric target IDs are rejected
@@ -71,6 +73,13 @@ no command resets either. Both peers use a 1500-second outer TERM timeout with
 ten seconds before KILL. Panics report failure; dropped command senders unblock
 other homes. Failed packets must retain their original source, inputs and
 output, without timeout calibration or reduced populations.
+Checks between operations cannot preempt one synchronous `run_entry`; the
+declared external bound remains necessary for a wedged call. Post-result
+service uses the original normal-completion accounting for genuine background
+actors, canonical Drained parking, known original PID yield/wait/action outcomes,
+and rejects abnormal exits, exceptions, halt/node termination, capacity or
+profile/trace waits and unknown actors. It never forces a resident halt or
+restarts the phase deadline to obtain a retirement proof.
 
 Whole-command CPU, instructions, cycles and RSS include code/table assembly,
 real BIF fixing/copying, messages, metadata inspections, full row validation,
