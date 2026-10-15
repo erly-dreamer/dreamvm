@@ -2714,17 +2714,28 @@ fn assert_cached_policy_home_lifecycle(
                     .expect("original home observes cancelled context");
             }
             CachedPolicyHome::Fiber => {
-                executor.block_on(node.with_process(async |controller| {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        let _monitor = controller.monitor(parent.pid().clone()).await.unwrap();
-                        controller.exit(parent.pid().clone(), atom("kill")).await.unwrap();
-                        let Some(dreamvm_messaging::Delivery::Down { reason, .. }) =
-                            controller.recv::<Atom>().await
-                        else { panic!("the original Fiber monitor observes its terminal"); };
-                        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(),
-                            erly_etf::Term::Atom(atom("killed")));
-                    }).await.expect("the monitored original Fiber kill completes");
-                })).unwrap();
+                executor
+                    .block_on(node.with_process(async |controller| {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            let _monitor = controller.monitor(parent.pid().clone()).await.unwrap();
+                            controller
+                                .exit(parent.pid().clone(), atom("kill"))
+                                .await
+                                .unwrap();
+                            let Some(dreamvm_messaging::Delivery::Down { reason, .. }) =
+                                controller.recv::<Atom>().await
+                            else {
+                                panic!("the original Fiber monitor observes its terminal");
+                            };
+                            assert_eq!(
+                                dreamvm_etf::owned_to_etf(reason).unwrap(),
+                                erly_etf::Term::Atom(atom("killed"))
+                            );
+                        })
+                        .await
+                        .expect("the monitored original Fiber kill completes");
+                    }))
+                    .unwrap();
             }
         },
         CachedPolicyFinish::VmClose => {
@@ -2754,14 +2765,15 @@ fn assert_cached_policy_home_lifecycle(
     );
     assert_eq!(
         witness.fiber_home_resumes.load(Ordering::Relaxed),
-        usize::from(matches!(home, CachedPolicyHome::Fiber)
-            && matches!(finish, CachedPolicyFinish::Return))
+        usize::from(
+            matches!(home, CachedPolicyHome::Fiber) && matches!(finish, CachedPolicyFinish::Return)
+        )
     );
-    if matches!(home, CachedPolicyHome::Fiber)
-        && !matches!(finish, CachedPolicyFinish::Return)
-    {
-        assert!(matches!(finished_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    if matches!(home, CachedPolicyHome::Fiber) && !matches!(finish, CachedPolicyFinish::Return) {
+        assert!(matches!(
+            finished_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
     assert!(!witness.wrong_thread.load(Ordering::Relaxed));
     assert!(!witness.dropped_in_callback.load(Ordering::Relaxed));

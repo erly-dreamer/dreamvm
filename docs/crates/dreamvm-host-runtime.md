@@ -954,7 +954,8 @@ restores the exact original host before waking its Rust continuation.
 `apply` keeps uncaught exceptions process-terminal; `apply_caught` returns owned
 class, reason and stacktrace to the parent. Abandoning a dispatched apply closes
 the context immediately and queues ordinary resident termination. Native-only
-builds expose no apply verb. `apply_fun` and `apply_fun_caught` use the same
+Async and Thread contexts expose no raw apply verb. `apply_fun` and
+`apply_fun_caught` use the same
 request, acknowledgement and cancellation owners with an owned fun target;
 ordinary interpreter apply/2 supplies callable and exception semantics. Fiber
 uses that same target and root authority while retaining its original coroutine
