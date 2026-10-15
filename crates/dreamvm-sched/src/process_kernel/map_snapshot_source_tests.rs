@@ -69,7 +69,6 @@ fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
             let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
             let module = dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
             let module = scheduler.activate_portable_module(Arc::new(module)).unwrap();
-            scheduler.register_module(Arc::clone(&module));
             if name == "map_snapshot_perf" { fixture = Some(module); }
         }
         let args = [erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(builder.as_bytes()).unwrap()),
@@ -82,6 +81,8 @@ fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
         let collections = scheduler.vm_registries().gc_accounting.totals().0;
         send(&mut scheduler, &pid, "collect");
         wait_stage(&mut scheduler, &pid, 1, kind, deadline);
+        // totals().0 counts all completed collections. The fixture's explicit
+        // major request and returned stage establish the collection kind.
         assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections);
         // Reacquire the rewritten dictionary word after collection. Neither
         // the old word nor an exported/reimported equivalent is a witness.
