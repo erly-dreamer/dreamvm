@@ -1229,7 +1229,13 @@ fn drain_for_shutdown(
     // host eval which just returned. This settling pass shares the graceful
     // shutdown deadline and therefore cannot turn a bounded stop into an
     // unbounded wait for a busy process.
-    let settled = drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, false);
+    let settled = drive_until_terminal(
+        scheduler,
+        service.as_deref_mut(),
+        runtime,
+        deadline,
+        ShutdownPhase::Settling,
+    );
     if let Some(service) = service.as_deref_mut() {
         service.begin_shutdown(scheduler, runtime);
     }
@@ -1240,17 +1246,34 @@ fn drain_for_shutdown(
     #[cfg(feature = "beam")]
     let drain_service = service.as_deref_mut();
     #[cfg(not(feature = "beam"))]
-    let drain_service = service;
-    let primary_drained =
-        hooks_completed && drive_until_terminal(scheduler, drain_service, runtime, deadline, true);
+    let drain_service = service.as_deref_mut();
+    let primary_drained = hooks_completed
+        && drive_until_terminal(
+            scheduler,
+            drain_service,
+            runtime,
+            deadline,
+            ShutdownPhase::Applications,
+        );
     // Siblings are already in their ordinary shutdown service loop. Complete
     // the exact heart notification while they still drive; waiting for their
     // acknowledgements first would strand a heart owned by a sibling.
     #[cfg(feature = "beam")]
     let stop_completed =
-        primary_drained && complete_init_stop(scheduler, service, runtime, deadline);
+        primary_drained && complete_init_stop(scheduler, service.as_deref_mut(), runtime, deadline);
     #[cfg(not(feature = "beam"))]
     let stop_completed = primary_drained;
+    // Remaining detached services do not receive orderly shutdown callbacks.
+    // Their original cancellation/completion owner must nevertheless retire
+    // state and captures before this runtime can truthfully report Drained.
+    scheduler.begin_hosted_shutdown();
+    let hosted_retired = drive_until_terminal(
+        scheduler,
+        service,
+        runtime,
+        deadline,
+        ShutdownPhase::HostedRetirement,
+    );
     let mut sibling_stopped = false;
     let mut sibling_timed_out = false;
     // Each sibling applies `deadline` inside its own drain and therefore
@@ -1269,7 +1292,7 @@ fn drain_for_shutdown(
         sibling_timed_out |= matches!(outcome, ShutdownOutcome::TimedOut);
     }
 
-    if !settled || !primary_drained || !stop_completed || sibling_timed_out {
+    if !settled || !primary_drained || !stop_completed || !hosted_retired || sibling_timed_out {
         ShutdownOutcome::TimedOut
     } else if sibling_stopped {
         ShutdownOutcome::SchedulerStopped
@@ -1326,11 +1349,28 @@ fn drain_sibling_for_shutdown(
     }
     scheduler.begin_shutdown_drain();
     loop {
-        if !drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, true) {
+        if !drive_until_terminal(
+            scheduler,
+            service.as_deref_mut(),
+            runtime,
+            deadline,
+            ShutdownPhase::Applications,
+        ) {
             return ShutdownOutcome::TimedOut;
         }
         if !scheduler.has_pending_init_stop() {
-            return ShutdownOutcome::Drained;
+            scheduler.begin_hosted_shutdown();
+            return if drive_until_terminal(
+                scheduler,
+                service,
+                runtime,
+                deadline,
+                ShutdownPhase::HostedRetirement,
+            ) {
+                ShutdownOutcome::Drained
+            } else {
+                ShutdownOutcome::TimedOut
+            };
         }
         // Local quiescence is not the shared stop's heart acknowledgement.
         // Keep service and resident owner alive until the primary completes
@@ -1377,12 +1417,19 @@ fn complete_init_stop(
     true
 }
 
+#[derive(Clone, Copy)]
+enum ShutdownPhase {
+    Settling,
+    Applications,
+    HostedRetirement,
+}
+
 fn drive_until_terminal(
     scheduler: &mut Scheduler,
     mut service: Option<&mut dyn SchedulerRuntimeService>,
     runtime: &tokio::runtime::Handle,
     deadline: Option<Instant>,
-    wait_for_managed_shutdown: bool,
+    phase: ShutdownPhase,
 ) -> bool {
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1398,7 +1445,7 @@ fn drive_until_terminal(
         if park_for_resident_action_if_needed(&result, scheduler) {
             continue;
         }
-        if shutdown_run_is_terminal(&result, scheduler, wait_for_managed_shutdown) {
+        if shutdown_run_is_terminal(&result, scheduler, phase) {
             // The service cycle may have admitted scheduler work after the
             // slot reported `Drained`. Recheck once before declaring the whole
             // VM quiescent; a non-terminal result returns to the ordinary loop.
@@ -1409,7 +1456,7 @@ fn drive_until_terminal(
             if park_for_resident_action_if_needed(&recheck, scheduler) {
                 continue;
             }
-            if shutdown_run_is_terminal(&recheck, scheduler, wait_for_managed_shutdown) {
+            if shutdown_run_is_terminal(&recheck, scheduler, phase) {
                 return true;
             }
         } else if matches!(result, RunResult::Drained) && !scheduler_has_pollable_traps(scheduler) {
@@ -1425,13 +1472,20 @@ fn drive_until_terminal(
 fn shutdown_run_is_terminal(
     result: &RunResult,
     scheduler: &mut Scheduler,
-    wait_for_managed_shutdown: bool,
+    phase: ShutdownPhase,
 ) -> bool {
     match result {
-        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => true,
+        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+            !matches!(phase, ShutdownPhase::HostedRetirement)
+                || !scheduler.hosted_shutdown_pending()
+        }
         RunResult::Drained => {
             !scheduler_has_pollable_traps(scheduler)
-                && (!wait_for_managed_shutdown || !scheduler.graceful_shutdown_pending())
+                && match phase {
+                    ShutdownPhase::Settling => true,
+                    ShutdownPhase::Applications => !scheduler.graceful_shutdown_pending(),
+                    ShutdownPhase::HostedRetirement => !scheduler.hosted_shutdown_pending(),
+                }
         }
         _ => false,
     }
@@ -1440,10 +1494,12 @@ fn shutdown_run_is_terminal(
 #[cfg(not(feature = "beam"))]
 fn shutdown_run_is_terminal(
     result: &RunResult,
-    _scheduler: &mut Scheduler,
-    _wait_for_managed_shutdown: bool,
+    scheduler: &mut Scheduler,
+    phase: ShutdownPhase,
 ) -> bool {
     matches!(result, RunResult::Drained)
+        && (!matches!(phase, ShutdownPhase::HostedRetirement)
+            || !scheduler.hosted_shutdown_pending())
 }
 
 fn drain_to_quiescence(scheduler: &mut Scheduler) {

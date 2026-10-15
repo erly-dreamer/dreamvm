@@ -2608,7 +2608,7 @@ async fn apply_call_dispatch<T: TypedGenServer>(
                 if let Some(reply) = reply {
                     reply.publish(tx);
                 }
-                let fenced = tx
+                let _fenced = tx
                     .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
                     .await
                     .is_ok();
@@ -2618,9 +2618,6 @@ async fn apply_call_dispatch<T: TypedGenServer>(
                 }));
                 if let Err(payload) = termination {
                     std::panic::resume_unwind(payload);
-                }
-                if fenced {
-                    let _ = tx.complete_hosted_exit_owned(pid.to_erly());
                 }
                 Served::Stopped
             }
@@ -2734,7 +2731,7 @@ async fn apply_action<T: TypedGenServer>(
             reply_router,
         }),
         TypedAction::Stop { reason } => {
-            let fenced = tx
+            let _fenced = tx
                 .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
                 .await
                 .is_ok();
@@ -2744,9 +2741,6 @@ async fn apply_action<T: TypedGenServer>(
             }));
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
             }
             Served::Stopped
         }

@@ -204,7 +204,15 @@ where
     let watcher = runtime.spawn(AccountedFuture::new(
         async move {
             match handle.await {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Tokio has retired the original future, including every
+                    // state and capture, before resolving its JoinHandle.
+                    if let Some(route) = exit_route
+                        && route.role == SupervisedHostTaskRole::TerminalProducer
+                    {
+                        let _ = route.effects.complete_hosted_exit_owned();
+                    }
+                }
                 Err(join_err) if join_err.is_panic() => {
                     // Bound the payload so a runaway panic message cannot bloat
                     // the log line or the exit reason (the same 256-byte cap the

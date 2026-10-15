@@ -1364,7 +1364,14 @@ When a controller is running, it owns the kernel `shutdown_func`: the hook runs
 once before the first application stop callback. A `VmConfig` shutdown
 deadline bounds cooperative controller work and the surrounding runtime drain;
 expiry is reported as `TimedOut`.
-Detached and unsupervised processes do not hold graceful shutdown open.
+Detached and unsupervised processes do not hold application graceful shutdown
+open. Remaining hosted services receive cancellation, without orderly terminate
+callbacks. Their original supervised task joins initialization and the ready
+driver, then emits the existing generation-bound exit completion only after
+state and captures retire. Closing the mailbox or consuming its terminal reason
+does not substitute for that receipt. The same shutdown deadline bounds this
+retirement phase on owned and borrowed Tokio runtimes; unfinished retirement
+reports `TimedOut`, never `Drained`.
 Dropping without an explicit stop still stops and joins the scheduler, but
 callers that care about graceful drain should inspect `Vm::stop`'s outcome.
 An owned Tokio runtime is released only after the scheduler has joined; a lent

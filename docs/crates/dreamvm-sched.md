@@ -546,6 +546,14 @@ Both paths withdraw cancellation receipts into lexical cleanup and retire them
 after physical resident close, including active-scope unwind. The first incident
 remains retained until every independent cleanup completes.
 
+Embedded shutdown first cancels remaining hosted service drivers through a
+selected `ShutdownCancellation` terminal disposition. Its hidden host hook
+preserves the callback-free default and permits the hosted adapter to defer
+close until its original task retires. The existing attachment tombstone and
+generation-bound completion retain terminal custody; application graceful stop
+remains separate. Final contained halt after the deadline still skips user
+callbacks and consumes any remaining original terminal owner.
+
 Final immediate halt also vetoes completed-trap, interrupted ordinary-trap
 and direct native-fiber polling before wake consumption or user future
 execution. Original trap notifications and receipt payloads remain

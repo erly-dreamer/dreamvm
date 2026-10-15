@@ -178,6 +178,12 @@ pub trait DriveRustProcess: Send {
     #[doc(hidden)]
     fn kill(&mut self) {}
 
+    /// Cancel contained shutdown work without an orderly exit callback.
+    #[doc(hidden)]
+    fn shutdown(&mut self) -> ExitDisposition {
+        ExitDisposition::Immediate
+    }
+
     /// Returns `true` if the wrapped resource has been closed (the process
     /// exited). The scheduler reaps closed hosts from its drive registry.
     fn is_closed(&self) -> bool;
@@ -241,6 +247,18 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
                 .expect("a live scheduler host holds an open RustProcess resource");
         }
         self.resource.as_resource_ref().close();
+    }
+
+    fn shutdown(&mut self) -> ExitDisposition {
+        let disposition = if self.resource.is_closed() {
+            ExitDisposition::Immediate
+        } else {
+            self.resource
+                .with_value_mut(|implementation: &mut T| implementation.handle_shutdown())
+                .expect("a live scheduler host holds an open RustProcess resource")
+        };
+        self.resource.as_resource_ref().close();
+        disposition
     }
 
     fn is_closed(&self) -> bool {

@@ -20,6 +20,10 @@ APIs and by DREAM's Rust implementations of OTP services.
   `handle_message_owned` and `handle_exit_owned` callbacks pass `OwnedTerm`
   values across the host boundary. Untrappable kill selects `handle_kill`
   instead of an orderly exit callback, then closes the same resource.
+- The hidden contained-shutdown hook defaults to immediate cancellation with
+  no callback. Hosted adapters may return `Deferred` only when their original
+  task watcher completes the generation-bound exit after state and captures
+  retire. This does not invoke an orderly terminate callback.
 - `spawn_rust_process` is the doc-hidden bare-table adapter for low-level
   composition and focused tests. Production scheduler roots instead use one
   typed admission that prepares the host and tracker before joining resident

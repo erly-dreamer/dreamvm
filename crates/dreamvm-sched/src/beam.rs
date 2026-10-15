@@ -7505,6 +7505,12 @@ impl Scheduler {
         self.deliver_node_teardown();
     }
 
+    /// Whether original hosted terminal or driver retirement custody remains.
+    #[doc(hidden)]
+    pub fn hosted_shutdown_pending(&self) -> bool {
+        self.kernel.hosted_shutdown_pending()
+    }
+
     /// Returns `true` when the resident Store holds no live processes.
     ///
     /// Note: `Scheduler::new` always spawns a task-less runtime helper, so this

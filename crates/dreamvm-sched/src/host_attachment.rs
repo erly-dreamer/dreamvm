@@ -517,6 +517,7 @@ impl PreparedHostTerminalAttachment {
 pub(crate) enum HostTerminalExitPolicy {
     Orderly,
     UntrappableKill,
+    ShutdownCancellation,
 }
 
 /// Result of selecting one live host's terminal callback.
@@ -1953,6 +1954,9 @@ impl HostAttachmentStore {
                 drop(callback_reason);
                 host.kill();
                 ExitDisposition::Immediate
+            } else if policy == HostTerminalExitPolicy::ShutdownCancellation {
+                drop(callback_reason);
+                host.shutdown()
             } else {
                 host.exit_owned(callback_reason.into_owned())
             }

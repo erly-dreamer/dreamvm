@@ -92,6 +92,16 @@ pub trait RustProcess: Send + Sync + 'static {
     #[doc(hidden)]
     fn handle_kill(&mut self) {}
 
+    /// Cancel remaining hosted work during contained VM shutdown.
+    ///
+    /// The default preserves callback-free halt. A hosted implementation may
+    /// defer physical close until its original task has retired, then send the
+    /// existing generation-bound hosted exit completion.
+    #[doc(hidden)]
+    fn handle_shutdown(&mut self) -> ExitDisposition {
+        ExitDisposition::Immediate
+    }
+
     /// Called immediately before a VM-side exit tears this native process
     /// down.
     ///

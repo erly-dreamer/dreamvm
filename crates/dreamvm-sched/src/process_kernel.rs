@@ -15433,11 +15433,17 @@ impl SelectedResidentTerminal {
     }
 
     pub(crate) fn replace_reason(&mut self, reason: ExitReason) {
-        self.prepared.host_exit_policy = if reason.is_kill() {
-            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
-        } else {
-            crate::host_attachment::HostTerminalExitPolicy::Orderly
-        };
+        // Materializing a replacement reason does not turn contained
+        // shutdown cancellation into an orderly user callback.
+        if self.prepared.host_exit_policy
+            != crate::host_attachment::HostTerminalExitPolicy::ShutdownCancellation
+        {
+            self.prepared.host_exit_policy = if reason.is_kill() {
+                crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+            } else {
+                crate::host_attachment::HostTerminalExitPolicy::Orderly
+            };
+        }
         self.reason = reason;
         #[cfg(feature = "beam")]
         {
@@ -74493,6 +74499,61 @@ impl ProcessKernel {
         self.select_resident_exit_with_mode(pid, reason, ResidentExitMode::Ordinary, None, None)
     }
 
+    /// Cancel a remaining host through its original selected terminal owner.
+    pub(crate) fn select_hosted_shutdown(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let mut selected = match self.select_resident_exit(pid, ExitReason::Normal)? {
+            ResidentTerminalStart::Ready(selected) => selected,
+            other => return Ok(other),
+        };
+        selected.prepared.host_exit_policy =
+            crate::host_attachment::HostTerminalExitPolicy::ShutdownCancellation;
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
+        match self.prepare_selected_resident_terminal_inner(selected, Some(reason), false) {
+            Ok(Some(prepared)) => Ok(ResidentTerminalStart::Prepared(prepared)),
+            Ok(None) => Ok(ResidentTerminalStart::Deferred),
+            Err(failure) => {
+                let disposition = failure.disposition();
+                let (selected, reason) = failure.into_terminal_and_preselection_replacement();
+                self.park_live_panic_selection(
+                    selected,
+                    LivePanicOwnerExitPayload::Owned { reason },
+                    0,
+                    disposition,
+                )
+            }
+        }
+    }
+
+    /// Cancel remaining hosted drivers without invoking orderly callbacks.
+    /// Existing closing attachments remain until their original completion.
+    #[doc(hidden)]
+    pub fn begin_hosted_shutdown(&mut self) {
+        let pids: Vec<_> = self.host_attachments.pids().cloned().collect();
+        for pid in pids {
+            match self
+                .select_hosted_shutdown(&pid)
+                .expect("shutdown retains the original hosted terminal authority")
+            {
+                ResidentTerminalStart::Ready(selected) => {
+                    self.finish_selected_resident_terminal(selected)
+                }
+                ResidentTerminalStart::Prepared(prepared) => {
+                    self.finish_prepared_selected_resident_terminal(prepared)
+                }
+                ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+            }
+        }
+    }
+
+    /// Whether original hosted terminal or driver retirement custody remains.
+    #[doc(hidden)]
+    pub fn hosted_shutdown_pending(&self) -> bool {
+        !self.host_attachments.is_vacant()
+    }
+
     /// Keep a failed pre-seating apply's producer through original-owner exit.
     /// Dropping its transport would leave cancellation armed and could turn
     /// an orderly deferred terminal into an untrappable kill.
@@ -83324,16 +83385,10 @@ impl ProcessKernel {
     /// Native-only runtimes have no kernel application environment deadline.
     pub fn apply_kernel_shutdown_timeout(&self, _timeout_ms: &mut Option<u64>) {}
 
-    /// Begin native shutdown by synchronously retiring every resident.
-    ///
-    /// A native-only runtime has no application-controller drain. Shutdown is
-    /// therefore the same owner-thread halt sweep used by final kernel
-    /// destruction: callbacks are skipped, but exact host/fiber payloads and
-    /// resident bodies are destroyed under terminal containment.
+    /// Begin callback-free native shutdown through original host cancellation.
+    /// Final contained halt still retires remaining non-host resident bodies.
     pub fn begin_shutdown_drain(&mut self) {
-        if let Err(payload) = self.shutdown_residents_contained() {
-            std::panic::resume_unwind(payload);
-        }
+        self.begin_hosted_shutdown();
     }
 
     /// Whether original native call or receive custody needs another turn.

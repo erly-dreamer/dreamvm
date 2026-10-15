@@ -102,9 +102,11 @@ if shutdown != ShutdownOutcome::Drained {
 ```
 
 `stop().await` (or `stop_blocking()`) drains the VM: supervisors stop their
-children, and the VM waits for processes to finish. `Drained` is the only
-outcome meaning everything exited on its own — see
-[Errors and process lifecycle](errors-and-lifecycle.md) for the others.
+children, then remaining hosted services are cancelled without orderly
+terminate callbacks. `Drained` confirms their state and captures have retired.
+If retirement cannot finish within the shutdown deadline, the outcome is
+`TimedOut`. See [Errors and process lifecycle](errors-and-lifecycle.md) for
+shutdown outcomes.
 
 Finish application-level protocol shutdown while the VM is running. For OTP
 TLS, await `ssl:close/1` when the peer needs a `close_notify` alert. Ordinary

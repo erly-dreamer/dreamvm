@@ -13,6 +13,22 @@ use crate::{CrossSchedSignal, Scheduler};
 type SchedulerExitValue = OwnedTerm;
 
 impl Scheduler {
+    /// Cancel remaining native hosts after the managed application drain.
+    #[doc(hidden)]
+    pub fn begin_hosted_shutdown(&mut self) {
+        let pids: Vec<_> = self.kernel.rust_host_pids();
+        for pid in pids {
+            match self.kernel.select_hosted_shutdown(&pid)
+                .expect("shutdown retains the original hosted terminal authority")
+            {
+                crate::process_kernel::ResidentTerminalStart::Ready(selected) => { self.finish_selected_process_immediately(selected, 0); },
+                crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => { let _ = self.finish_prepared_selected_process_immediately(prepared); },
+                crate::process_kernel::ResidentTerminalStart::Deferred | crate::process_kernel::ResidentTerminalStart::Missing => {}
+            }
+        }
+    }
+
+
     /// Retire native Resource sockets after canonical Port link signals have
     /// entered their original Home lanes. Connected ownership is not a Port
     /// process-death authority. Native backing closes synchronously without

@@ -238,6 +238,14 @@ impl RustProcess for SupervisedGenServer {
         self.cancel_tx.send_replace(true);
     }
 
+    fn handle_shutdown(&mut self) -> ExitDisposition {
+        // Closed means the reason was consumed, not that its task retired.
+        // The original task watcher is the only completion producer here.
+        self.cancel_tx.send_replace(true);
+        self.mailbox.close();
+        ExitDisposition::Deferred
+    }
+
     fn handle_exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
         let Some(exit) = self.exit.upgrade() else {
             crate::process_tier::retire_native_home_value(reason);
@@ -998,7 +1006,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
             std::panic::resume_unwind(payload);
         }
         if fenced {
-            complete_hosted_exit_etf(tx, pid, reason);
+            drop(reason);
         }
     }
 
@@ -1189,40 +1197,42 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let state = init(&runtime_authority)?;
-            let init_timeout = G::init_timeout(&state);
-            let init_continue = G::init_continue(&state);
-            Ok((state, init_timeout, init_continue))
-        }))
-        .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
-        let (mut state, init_timeout, init_continue) = match startup {
-            Ok(startup) => startup,
-            Err(reason) => {
-                let cleanup = claim_selected_init_reason(&runtime_authority, reason);
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
+            let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let state = init(&runtime_authority)?;
+                let init_timeout = G::init_timeout(&state);
+                let init_continue = G::init_continue(&state);
+                Ok((state, init_timeout, init_continue))
+            }))
+            .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
+            let (mut state, init_timeout, init_continue) = match startup {
+                Ok(startup) => startup,
+                Err(reason) => {
+                    let cleanup = claim_selected_init_reason(&runtime_authority, reason);
 
-                let _ = ack_tx.send(InitAck::Failed { cleanup });
+                    let _ = ack_tx.send(InitAck::Failed { cleanup });
+                    return;
+                }
+            };
+            D::bind_pid(&mut state, &pid);
+            let drive = drive::<D>(
+                inbound.cancel_rx.clone(),
+                inbound,
+                wiring,
+                pid,
+                state,
+                init_timeout,
+                init_continue,
+            );
+            if ack_tx.send(InitAck::Ready).is_err() {
                 return;
             }
-        };
-        D::bind_pid(&mut state, &pid);
-        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive::<D>(
-            inbound.cancel_rx.clone(),
-            inbound,
-            wiring,
-            pid,
-            state,
-            init_timeout,
-            init_continue,
-        );
-        if ack_tx.send(InitAck::Ready).is_err() {
-            return;
-        }
-        if !runtime_authority.wait_startup_ready().await {
-            return;
-        }
-        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+            if !runtime_authority.wait_startup_ready().await {
+                return;
+            }
+            drive.await;
+        });
     });
     Ok((seat, StartedChild::initializing(started_pid, ack_rx, None)))
 }
@@ -1263,61 +1273,62 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
-        let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
-        inbound.join_closed_terminal().await;
-        if let Some(reason) = inbound.take_exit() {
-            // The scheduler already selected the exact startup reason and
-            // original hosted exit purpose. Join that cleanup, without
-            // replacing it with a factory result or publishing ready.
-            crate::process_tier::retire_native_home_value(reason);
-            crate::process_tier::retire_native_home_value(result);
-            let _ = wiring.effects.complete_hosted_exit_owned();
-            let cleanup = runtime_authority.selected_initialization_close_claim();
-            let _ = ack_tx.send(InitAck::Failed { cleanup });
-            return;
-        }
-        if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
-            crate::process_tier::retire_native_home_value(result);
-            let _ = ack_tx.send(InitAck::Failed {
-                cleanup: Some(cleanup),
-            });
-            return;
-        }
-        let Some(result) = result else {
-            return;
-        };
-        let mut state = match result {
-            Ok(state) => state,
-            Err(reason) => {
-                fail_async_init(&runtime_authority, reason, ack_tx);
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
+            let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
+            let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+            inbound.join_closed_terminal().await;
+            if let Some(reason) = inbound.take_exit() {
+                // The scheduler already selected the exact startup reason and
+                // original hosted exit purpose. Join that cleanup, without
+                // replacing it with a factory result or publishing ready.
+                crate::process_tier::retire_native_home_value(reason);
+                crate::process_tier::retire_native_home_value(result);
+                let cleanup = runtime_authority.selected_initialization_close_claim();
+                let _ = ack_tx.send(InitAck::Failed { cleanup });
                 return;
             }
-        };
-        if init_cancelled(&inbound.cancel_rx) {
-            return;
-        }
-        D::bind_pid(&mut state, &pid);
-        if init_cancelled(&inbound.cancel_rx) {
-            return;
-        }
-        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive::<D>(
-            inbound.cancel_rx.clone(),
-            inbound,
-            wiring,
-            pid,
-            state,
-            Timeout::Infinity,
-            None,
-        );
-        if ack_tx.send(InitAck::Ready).is_err() {
-            return;
-        }
-        if !runtime_authority.wait_startup_ready().await {
-            return;
-        }
-        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+            if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
+                crate::process_tier::retire_native_home_value(result);
+                let _ = ack_tx.send(InitAck::Failed {
+                    cleanup: Some(cleanup),
+                });
+                return;
+            }
+            let Some(result) = result else {
+                return;
+            };
+            let mut state = match result {
+                Ok(state) => state,
+                Err(reason) => {
+                    fail_async_init(&runtime_authority, reason, ack_tx);
+                    return;
+                }
+            };
+            if init_cancelled(&inbound.cancel_rx) {
+                return;
+            }
+            D::bind_pid(&mut state, &pid);
+            if init_cancelled(&inbound.cancel_rx) {
+                return;
+            }
+            let drive = drive::<D>(
+                inbound.cancel_rx.clone(),
+                inbound,
+                wiring,
+                pid,
+                state,
+                Timeout::Infinity,
+                None,
+            );
+            if ack_tx.send(InitAck::Ready).is_err() {
+                return;
+            }
+            if !runtime_authority.wait_startup_ready().await {
+                return;
+            }
+            drive.await;
+        });
     });
     Ok((
         seat,
@@ -1575,41 +1586,43 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let state = init(&runtime_authority)?;
-            let init_timeout = G::init_timeout(&state);
-            let init_continue = G::init_continue(&state);
-            Ok((state, init_timeout, init_continue))
-        }))
-        .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
-        let (mut state, init_timeout, init_continue) = match startup {
-            Ok(startup) => startup,
-            Err(reason) => {
-                let cleanup = claim_selected_init_reason(&runtime_authority, reason);
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
+            let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let state = init(&runtime_authority)?;
+                let init_timeout = G::init_timeout(&state);
+                let init_continue = G::init_continue(&state);
+                Ok((state, init_timeout, init_continue))
+            }))
+            .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
+            let (mut state, init_timeout, init_continue) = match startup {
+                Ok(startup) => startup,
+                Err(reason) => {
+                    let cleanup = claim_selected_init_reason(&runtime_authority, reason);
 
-                let _ = ack_tx.send(InitAck::Failed { cleanup });
+                    let _ = ack_tx.send(InitAck::Failed { cleanup });
+                    return;
+                }
+            };
+            D::bind_pid(&mut state, &pid);
+            let drive = drive_hibernating::<D>(
+                inbound.cancel_rx.clone(),
+                inbound,
+                wiring,
+                pid,
+                state,
+                init_timeout,
+                init_continue,
+                hibernate_after,
+            );
+            if ack_tx.send(InitAck::Ready).is_err() {
                 return;
             }
-        };
-        D::bind_pid(&mut state, &pid);
-        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive_hibernating::<D>(
-            inbound.cancel_rx.clone(),
-            inbound,
-            wiring,
-            pid,
-            state,
-            init_timeout,
-            init_continue,
-            hibernate_after,
-        );
-        if ack_tx.send(InitAck::Ready).is_err() {
-            return;
-        }
-        if !runtime_authority.wait_startup_ready().await {
-            return;
-        }
-        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+            if !runtime_authority.wait_startup_ready().await {
+                return;
+            }
+            drive.await;
+        });
     });
     Ok((seat, StartedChild::initializing(started_pid, ack_rx, None)))
 }
@@ -1651,62 +1664,63 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
-        let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
-        inbound.join_closed_terminal().await;
-        if let Some(reason) = inbound.take_exit() {
-            // The scheduler already selected the exact startup reason and
-            // original hosted exit purpose. Join that cleanup, without
-            // replacing it with a factory result or publishing ready.
-            crate::process_tier::retire_native_home_value(reason);
-            crate::process_tier::retire_native_home_value(result);
-            let _ = wiring.effects.complete_hosted_exit_owned();
-            let cleanup = runtime_authority.selected_initialization_close_claim();
-            let _ = ack_tx.send(InitAck::Failed { cleanup });
-            return;
-        }
-        if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
-            crate::process_tier::retire_native_home_value(result);
-            let _ = ack_tx.send(InitAck::Failed {
-                cleanup: Some(cleanup),
-            });
-            return;
-        }
-        let Some(result) = result else {
-            return;
-        };
-        let mut state = match result {
-            Ok(state) => state,
-            Err(reason) => {
-                fail_async_init(&runtime_authority, reason, ack_tx);
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
+            let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
+            let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+            inbound.join_closed_terminal().await;
+            if let Some(reason) = inbound.take_exit() {
+                // The scheduler already selected the exact startup reason and
+                // original hosted exit purpose. Join that cleanup, without
+                // replacing it with a factory result or publishing ready.
+                crate::process_tier::retire_native_home_value(reason);
+                crate::process_tier::retire_native_home_value(result);
+                let cleanup = runtime_authority.selected_initialization_close_claim();
+                let _ = ack_tx.send(InitAck::Failed { cleanup });
                 return;
             }
-        };
-        if init_cancelled(&inbound.cancel_rx) {
-            return;
-        }
-        D::bind_pid(&mut state, &pid);
-        if init_cancelled(&inbound.cancel_rx) {
-            return;
-        }
-        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive_hibernating::<D>(
-            inbound.cancel_rx.clone(),
-            inbound,
-            wiring,
-            pid,
-            state,
-            Timeout::Infinity,
-            None,
-            hibernate_after,
-        );
-        if ack_tx.send(InitAck::Ready).is_err() {
-            return;
-        }
-        if !runtime_authority.wait_startup_ready().await {
-            return;
-        }
-        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+            if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
+                crate::process_tier::retire_native_home_value(result);
+                let _ = ack_tx.send(InitAck::Failed {
+                    cleanup: Some(cleanup),
+                });
+                return;
+            }
+            let Some(result) = result else {
+                return;
+            };
+            let mut state = match result {
+                Ok(state) => state,
+                Err(reason) => {
+                    fail_async_init(&runtime_authority, reason, ack_tx);
+                    return;
+                }
+            };
+            if init_cancelled(&inbound.cancel_rx) {
+                return;
+            }
+            D::bind_pid(&mut state, &pid);
+            if init_cancelled(&inbound.cancel_rx) {
+                return;
+            }
+            let drive = drive_hibernating::<D>(
+                inbound.cancel_rx.clone(),
+                inbound,
+                wiring,
+                pid,
+                state,
+                Timeout::Infinity,
+                None,
+                hibernate_after,
+            );
+            if ack_tx.send(InitAck::Ready).is_err() {
+                return;
+            }
+            if !runtime_authority.wait_startup_ready().await {
+                return;
+            }
+            drive.await;
+        });
     });
     Ok((
         seat,
@@ -2074,7 +2088,6 @@ async fn drive_inner<D: HostedDriver>(
                 .await
                 {
                     D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
-                    complete_hosted_exit_owned(&mut tx, &pid);
                 } else {
                     crate::process_tier::retire_native_home_value(reason);
                     crate::process_tier::retire_native_home_value(state);
@@ -2088,7 +2101,7 @@ async fn drive_inner<D: HostedDriver>(
                             D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
                         }));
                     match termination {
-                        Ok(()) => complete_hosted_exit_owned(&mut tx, &pid),
+                        Ok(()) => (),
                         Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
@@ -2189,9 +2202,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                     match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            if begin_selected_hosted_exit(&mut tx, &pid, reason).await {
-                                complete_hosted_exit_owned(&mut tx, &pid);
-                            }
+                            let _ = begin_selected_hosted_exit(&mut tx, &pid, reason).await;
                             return;
                         }
                     }
@@ -2220,9 +2231,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
 
-                                if begin_selected_hosted_exit(&mut tx, &pid, reason).await {
-                                    complete_hosted_exit_owned(&mut tx, &pid);
-                                }
+                                let _ = begin_selected_hosted_exit(&mut tx, &pid, reason).await;
                                 return;
                             }
                         }
@@ -2295,7 +2304,6 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 .await
                 {
                     D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
-                    complete_hosted_exit_owned(&mut tx, &pid);
                 } else {
                     crate::process_tier::retire_native_home_value(reason);
                     crate::process_tier::retire_native_home_value(state);
@@ -2309,7 +2317,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                             D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
                         }));
                     match termination {
-                        Ok(()) => complete_hosted_exit_owned(&mut tx, &pid),
+                        Ok(()) => (),
                         Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
@@ -2725,7 +2733,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                     std::panic::resume_unwind(payload);
                 }
                 if fenced {
-                    complete_hosted_exit_etf(tx, pid, reply.reason);
+                    drop(reply.reason);
                 }
                 Served::Stopped
             }
@@ -2739,7 +2747,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                     std::panic::resume_unwind(payload);
                 }
                 if fenced {
-                    complete_hosted_exit_etf(tx, pid, reason);
+                    drop(reason);
                 }
                 Served::Stopped
             }
@@ -2785,7 +2793,7 @@ async fn stop_for_term_conversion<G: RawGenServer>(
         std::panic::resume_unwind(payload);
     }
     if fenced {
-        complete_hosted_exit_etf(tx, pid, callback_reason);
+        drop(callback_reason);
     }
     Served::Stopped
 }
@@ -2801,11 +2809,6 @@ async fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason
     } else {
         true
     }
-}
-
-fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) {
-    drop(reason);
-    complete_hosted_exit_owned(tx, pid);
 }
 
 async fn begin_selected_hosted_exit(
@@ -2827,8 +2830,4 @@ async fn begin_selected_hosted_exit(
     } else {
         true
     }
-}
-
-fn complete_hosted_exit_owned(tx: &mut DreamSubstrateTx, pid: &DreamPid) {
-    let _ = tx.complete_hosted_exit_owned(pid.to_erly());
 }
