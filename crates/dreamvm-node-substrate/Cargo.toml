@@ -1,4 +1,5 @@
 [package]
+autobenches = false
 name = "dreamvm-node-substrate"
 version.workspace = true
 edition.workspace = true
