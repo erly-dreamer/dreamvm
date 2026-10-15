@@ -53,6 +53,14 @@ The project must target Erlang and have a committed `manifest.toml`. See
 runtime profiles. The generated executable runs the compiled BEAM code, but
 does not include the Gleam compiler.
 
+Gleam's `gleam_otp` actors use the same BEAM process and supervision
+semantics. A locked shipment can include `gleam_otp` and `gleam_erlang`
+alongside `gleam_stdlib`. A one-for-one supervisor restarts a killed counter
+actor with fresh state. Subject calls and specific monitor receives leave
+unrelated subject messages queued, and stopping the supervisor shuts down its
+child. This supports that actor lifecycle without promising every API in
+those packages.
+
 For Rust calling BEAM code, follow [Calling BEAM from Rust](calling-beam-from-rust.md).
 Use real Gleam-generated `.beam` code and the pinned C BEAM as the
 compatibility oracle. The runnable service example includes an ordinary OTP

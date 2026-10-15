@@ -518,9 +518,10 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   rather than hard-coding the count.
 - **Gleam ecosystem suites still need anchored coverage.** The locked Gleam
   build-project fixture runs stdlib list transformations and Unicode/string
-  FFI on DREAM and pinned OTP. It does not replace the `gleam-lang/stdlib`
-  corpus or cover `gleam_otp` actors, supervision, monitors, and selective
-  receive. Extend the current fixture and corpus acquisition through the
+  FFI on DREAM and pinned OTP. A real `gleam_otp` counter actor also covers
+  one-for-one restart, subject calls, selective monitor receives and supervisor
+  shutdown. These bounded consumers do not replace anchored package suites or
+  establish complete API coverage. Extend corpus acquisition through the
   existing package locks and runner. See
   `docs/plans/conformance-corpus-breadth.md`.
 - **Ejected example builds cache a vendored erly that nothing invalidates.**

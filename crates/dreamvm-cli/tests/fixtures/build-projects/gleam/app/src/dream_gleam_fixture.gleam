@@ -51,12 +51,13 @@ fn counter_start(notifications: Subject(#(Pid, Subject(CounterMessage)))) {
   |> actor.start
 }
 
-fn down_reason(monitor: process.Monitor) {
-  let assert Ok(process.ProcessDown(monitor: received, pid: _, reason: reason)) =
+fn down_reason(monitor: process.Monitor, expected_pid: Pid) {
+  let assert Ok(process.ProcessDown(monitor: received, pid: pid, reason: reason)) =
     process.new_selector()
     |> process.select_specific_monitor(monitor, fn(down) { down })
     |> process.selector_receive(1000)
   let assert True = received == monitor
+  let assert True = pid == expected_pid
   reason
 }
 
@@ -81,15 +82,15 @@ pub fn otp_probe() {
   let assert True = reply_pid == first_pid
   let first_monitor = process.monitor(first_pid)
   process.kill(first_pid)
-  let first_reason = down_reason(first_monitor)
+  let first_reason = down_reason(first_monitor, first_pid)
   let assert Ok(#(second_pid, second)) = process.receive(notifications, 1000)
   let assert True = first_pid != second_pid
   let #(replacement_pid, reset_count) = actor.call(second, 1000, Add(0, _))
   let assert True = replacement_pid == second_pid
   let second_monitor = process.monitor(second_pid)
   stop_supervisor(supervisor.pid)
-  let supervisor_reason = down_reason(supervisor_monitor)
-  let second_reason = down_reason(second_monitor)
+  let supervisor_reason = down_reason(supervisor_monitor, supervisor.pid)
+  let second_reason = down_reason(second_monitor, second_pid)
   let assert Ok(sentinel) = process.receive(unread, 0)
   let assert True = owner == process.self()
   #(

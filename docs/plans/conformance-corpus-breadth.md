@@ -74,11 +74,12 @@ The ecosystem manifest and anchored acquisition already exist. Keep package
 versions independent of toolchain pins and use the package's real published
 support range when attributing failures.
 
-- Extend the locked Gleam build-project fixture beyond its stdlib list and
-  Unicode/string FFI probe with real `gleam_otp` consumers and reproducible
-  offline provisioning. The `gleeunit` runner is already implemented. Add
-  anchored corpus entries, prioritize OTP actors, supervision, monitors, and
-  selective receive, then expand stdlib coverage.
+- Expand anchored Gleam package suites beyond the locked fixture's stdlib
+  list/Unicode probe and supervised counter actor. The actor consumer covers
+  subject calls, selective monitor receives, one-for-one restart and supervisor
+  shutdown; it does not establish complete `gleam_otp` coverage. Keep
+  reproducible offline provisioning and use the existing `gleeunit` runner
+  for package corpus entries, then expand stdlib coverage.
 - Continue Phoenix coverage through its recorded cases and actual adoption
   boundaries, including Plug/Cowboy lifecycle and capture/teardown. The initial
   harvest exists; it is not still a queue of unrecorded files. Attribute the
