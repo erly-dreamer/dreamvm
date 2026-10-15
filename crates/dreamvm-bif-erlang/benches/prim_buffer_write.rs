@@ -101,10 +101,18 @@ mod linux {
         let lowered =
             dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
                 .unwrap();
-        scheduler.activate_portable_module(Arc::new(lowered)).unwrap()
+        scheduler
+            .activate_portable_module(Arc::new(lowered))
+            .unwrap()
     }
 
-    fn apply_sequence(scheduler: &mut Scheduler, module: &Arc<ActivatedExecutionModule>, callable: &OwnedTerm, arguments: &OwnedTerm, repeat: usize) {
+    fn apply_sequence(
+        scheduler: &mut Scheduler,
+        module: &Arc<ActivatedExecutionModule>,
+        callable: &OwnedTerm,
+        arguments: &OwnedTerm,
+        repeat: usize,
+    ) {
         let pid = scheduler.spawn_activated_module(
             Arc::clone(module),
             EntryPoint {
@@ -123,9 +131,11 @@ mod linux {
         };
         assert_eq!(elements.len(), repeat);
         assert!(matches!(tail.as_ref(), erly_etf::Term::Nil));
-        assert!(elements.iter().all(
-            |value| matches!(value, erly_etf::Term::Atom(atom) if atom.as_str() == "ok")
-        ));
+        assert!(
+            elements
+                .iter()
+                .all(|value| matches!(value, erly_etf::Term::Atom(atom) if atom.as_str() == "ok"))
+        );
     }
 
     fn worker(
@@ -212,8 +222,13 @@ mod linux {
         assert!(matches!(case, Case::Direct | Case::Large));
         let (_, len) = case.shape();
         let expected_calls = rounds * REPEAT;
-        let expected_bytes = expected_calls.checked_mul(len).expect("shared FIFO byte extent");
-        assert!(expected_bytes <= 64 * 1024 * 1024, "shared FIFO retention cap");
+        let expected_bytes = expected_calls
+            .checked_mul(len)
+            .expect("shared FIFO byte extent");
+        assert!(
+            expected_bytes <= 64 * 1024 * 1024,
+            "shared FIFO retention cap"
+        );
         let primary = new_scheduler();
         let root_environment = primary.arc_environment();
         let root_domain = primary.vm_identity_domain().clone();
@@ -231,7 +246,9 @@ mod linux {
                 modules.push(module);
             }
             let mut publishers = Some(publishers);
-            for (index, ((scheduler, &cpu), module)) in schedulers.into_iter().zip(cpus).zip(modules).enumerate() {
+            for (index, ((scheduler, &cpu), module)) in
+                schedulers.into_iter().zip(cpus).zip(modules).enumerate()
+            {
                 let (command, control) = mpsc::channel();
                 commands.push(command);
                 let publishers = if index == 0 { publishers.take() } else { None };
@@ -240,52 +257,93 @@ mod linux {
                 let environment = Arc::clone(&root_environment);
                 let domain = root_domain.clone();
                 let owner_rounds = rounds / cpus.len();
-                workers.push(std::thread::Builder::new()
-                    .name(format!("shared-buffer-write-{cpu}"))
-                    .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                    .spawn_scoped(scope, move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut scheduler = scheduler;
-                            pin(cpu);
-                            let home_id = scheduler.scheduler_id().0;
-                            assert_eq!(home_id, u32::try_from(index + 1).unwrap());
-                            assert!(scheduler.vm_identity_domain().same_vm(&domain));
-                            assert!(Arc::ptr_eq(&scheduler.arc_environment(), &environment));
-                            // Claim this real home only after the scheduler reaches its final
-                            // thread. Fixture activation also occurs on that claimed leader home.
-                            let initial = scheduler.run_one();
-                            assert!(matches!(initial, dreamvm_sched::RunResult::Drained), "unexpected initial work: {initial:?}");
-                            if let Some(publishers) = publishers {
-                                let activated = activate_fixture(&mut scheduler);
-                                for publisher in publishers { publisher.send(Arc::clone(&activated)).unwrap(); }
+                workers.push(
+                    std::thread::Builder::new()
+                        .name(format!("shared-buffer-write-{cpu}"))
+                        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                        .spawn_scoped(scope, move || {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let mut scheduler = scheduler;
+                                    pin(cpu);
+                                    let home_id = scheduler.scheduler_id().0;
+                                    assert_eq!(home_id, u32::try_from(index + 1).unwrap());
+                                    assert!(scheduler.vm_identity_domain().same_vm(&domain));
+                                    assert!(Arc::ptr_eq(
+                                        &scheduler.arc_environment(),
+                                        &environment
+                                    ));
+                                    // Claim this real home only after the scheduler reaches its final
+                                    // thread. Fixture activation also occurs on that claimed leader home.
+                                    let initial = scheduler.run_one();
+                                    assert!(
+                                        matches!(initial, dreamvm_sched::RunResult::Drained),
+                                        "unexpected initial work: {initial:?}"
+                                    );
+                                    if let Some(publishers) = publishers {
+                                        let activated = activate_fixture(&mut scheduler);
+                                        for publisher in publishers {
+                                            publisher.send(Arc::clone(&activated)).unwrap();
+                                        }
+                                    }
+                                    let module = module.recv_timeout(DEADLINE).unwrap();
+                                    let callable = owned(
+                                        &scheduler,
+                                        PreparedTermBuildPlan::build(0, |builder, _| {
+                                            let callable = builder.external_fun(
+                                                Atom::known(ALIAS),
+                                                Atom::known("write"),
+                                                2,
+                                            )?;
+                                            builder.select_result(callable)
+                                        })
+                                        .unwrap(),
+                                    );
+                                    let input = arguments(&scheduler, &buffer, 1, len, 7);
+                                    events.send(true).unwrap();
+                                    control.recv_timeout(DEADLINE).unwrap();
+                                    for _ in 0..owner_rounds {
+                                        apply_sequence(
+                                            &mut scheduler,
+                                            &module,
+                                            &callable,
+                                            &input,
+                                            REPEAT,
+                                        );
+                                    }
+                                    events.send(true).unwrap();
+                                    // Retain original input and activated owners until the parent has
+                                    // verified the complete shared FIFO with every writer stopped.
+                                    control.recv_timeout(DEADLINE).unwrap();
+                                    (home_id, owner_rounds * REPEAT, owner_rounds * REPEAT * len)
+                                }));
+                            match result {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    let _ = events.send(false);
+                                    std::panic::resume_unwind(error)
+                                }
                             }
-                            let module = module.recv_timeout(DEADLINE).unwrap();
-                            let callable = owned(&scheduler, PreparedTermBuildPlan::build(0, |builder, _| {
-                                let callable = builder.external_fun(Atom::known(ALIAS), Atom::known("write"), 2)?;
-                                builder.select_result(callable)
-                            }).unwrap());
-                            let input = arguments(&scheduler, &buffer, 1, len, 7);
-                            events.send(true).unwrap();
-                            control.recv_timeout(DEADLINE).unwrap();
-                            for _ in 0..owner_rounds {
-                                apply_sequence(&mut scheduler, &module, &callable, &input, REPEAT);
-                            }
-                            events.send(true).unwrap();
-                            // Retain original input and activated owners until the parent has
-                            // verified the complete shared FIFO with every writer stopped.
-                            control.recv_timeout(DEADLINE).unwrap();
-                            (home_id, owner_rounds * REPEAT, owner_rounds * REPEAT * len)
-                        }));
-                        match result { Ok(value) => value, Err(error) => { let _ = events.send(false); std::panic::resume_unwind(error) } }
-                    }).unwrap());
+                        })
+                        .unwrap(),
+                );
             }
             drop(events);
-            for _ in &commands { assert!(phases.recv_timeout(DEADLINE).unwrap()); }
-            for command in &commands { command.send(()).unwrap(); }
-            for _ in &commands { assert!(phases.recv_timeout(DEADLINE).unwrap()); }
+            for _ in &commands {
+                assert!(phases.recv_timeout(DEADLINE).unwrap());
+            }
+            for command in &commands {
+                command.send(()).unwrap();
+            }
+            for _ in &commands {
+                assert!(phases.recv_timeout(DEADLINE).unwrap());
+            }
             let fingerprint = {
                 let mut state = buffer.selected.lock().unwrap();
-                assert_eq!((state.len, state.generation), (expected_bytes, expected_calls as u64));
+                assert_eq!(
+                    (state.len, state.generation),
+                    (expected_bytes, expected_calls as u64)
+                );
                 assert!(state.accumulator.is_empty());
                 let mut fingerprint = 0u64;
                 let mut offset = 0;
@@ -304,18 +362,30 @@ mod linux {
                 assert!(state.queue.is_empty());
                 fingerprint
             };
-            for command in commands { command.send(()).unwrap(); }
-            let results = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
+            for command in commands {
+                command.send(()).unwrap();
+            }
+            let results = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>();
             (results, fingerprint)
         });
         let home_ids: Vec<_> = results.iter().map(|result| result.0).collect();
         assert_eq!(home_ids, [1, 2, 3, 4]);
-        let home_ids = home_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(":");
+        let home_ids = home_ids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(":");
         let calls: usize = results.iter().map(|result| result.1).sum();
         let bytes: usize = results.iter().map(|result| result.2).sum();
         assert_eq!((calls, bytes), (expected_calls, expected_bytes));
-        println!("topology=shared vm_count=1 home_count=4 home_ids={home_ids} same_vm=true shared_environment=true case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
-            cfg!(feature = "prim-buffer-owned-chunks"), dreamvm_sched::BEAM_INTERP_STACK_SIZE);
+        println!(
+            "topology=shared vm_count=1 home_count=4 home_ids={home_ids} same_vm=true shared_environment=true case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprint}",
+            cfg!(feature = "prim-buffer-owned-chunks"),
+            dreamvm_sched::BEAM_INTERP_STACK_SIZE
+        );
     }
 
     pub(super) fn run() {
@@ -343,7 +413,10 @@ mod linux {
             assert!(!cpus[..index].contains(&cpu));
         }
         match read("DREAM_BUFFER_TOPOLOGY").as_str() {
-            "shared" => { shared(case, rounds, &cpus); return; }
+            "shared" => {
+                shared(case, rounds, &cpus);
+                return;
+            }
             "independent" => {}
             _ => panic!("invalid topology"),
         }
