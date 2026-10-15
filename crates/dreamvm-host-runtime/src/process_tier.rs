@@ -1173,7 +1173,7 @@ mod async_effect_cancellation_tests {
                         ),
                     )
                     .unwrap();
-                scheduler.run_one();
+                assert!(matches!(scheduler.run(), dreamvm_sched::RunResult::Drained));
                 assert_eq!(polls.load(Ordering::SeqCst), 1);
                 for _ in 0..32 {
                     scheduler.run_one();
@@ -1183,9 +1183,7 @@ mod async_effect_cancellation_tests {
                     scheduler
                         .test_deliver_owned_message(&pid, OwnedTerm::portable_small(19).unwrap())
                 );
-                for _ in 0..32 {
-                    scheduler.run_one();
-                }
+                assert!(matches!(scheduler.run(), dreamvm_sched::RunResult::Drained));
                 assert_eq!(messages.load(Ordering::SeqCst), 1);
                 assert_eq!(
                     scheduler.test_with_resident(&pid, |process| process.pending_message_len()),

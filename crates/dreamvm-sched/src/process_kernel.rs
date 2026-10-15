@@ -102413,9 +102413,10 @@ mod tests {
 
         // Live enumeration excludes this exiting resident; its selected
         // service still settles the receive event before terminal delivery.
-        let (progressed, legacy_exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
+        let (progressed, returned_exits, retry) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
         assert!(progressed);
-        assert!(legacy_exits.is_empty());
+        assert!(returned_exits.is_empty());
+        assert!(!retry);
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(!kernel.host_attachments.receive_trace_pending(&pid));
 
