@@ -8,6 +8,9 @@
 -export([
     run/0,
     return_to/0,
+    chronology/0,
+    chronology_worker/1,
+    chronology_target/0,
     apply_trace/0,
     apply_trace_worker/1,
     apply_trace_target/1,
@@ -656,3 +659,56 @@ apply_trace_target(fourth) ->
 
 apply_trace_tail2(Fun, Args) -> erlang:apply(Fun, Args).
 apply_trace_tail3(Module, Function, Args) -> erlang:apply(Module, Function, Args).
+
+%% Strict timestamp pairs must increase in the actual tracer mailbox order.
+%% The real nonempty match program crosses the selected trace service, while
+%% running edges exercise its existing scheduler continuation boundaries.
+chronology() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, chronology_worker, [Parent]),
+    1 = erlang:trace_pattern(
+        {?MODULE, chronology_target, 0},
+        [{'_', [], [{return_trace}]}],
+        [local]
+    ),
+    1 = erlang:trace(Worker, true, [
+        call, arity, return_to, running, strict_monotonic_timestamp,
+        {tracer, Tracer}
+    ]),
+    Worker ! go,
+    receive {Worker, done} -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    [
+        {trace_ts, Worker, call, {?MODULE, chronology_target, 0}, CallTs},
+        {trace_ts, Worker, return_from, {?MODULE, chronology_target, 0}, ok, FromTs},
+        {trace_ts, Worker, return_to, {?MODULE, chronology_worker, 1}, ToTs}
+    ] = [Event || Event <- Messages,
+                  lists:member(element(3, Event), [call, return_from, return_to])],
+    case CallTs < FromTs andalso FromTs < ToTs of
+        true -> ok;
+        false -> error({terminal_trace_timestamp_order, CallTs, FromTs, ToTs})
+    end,
+    [First | Rest] = Messages,
+    lists:foldl(fun(Event, Previous) ->
+        Timestamp = element(tuple_size(Event), Event),
+        case Previous < Timestamp of
+            true -> Timestamp;
+            false -> error({trace_timestamp_order, Previous, Timestamp, Event})
+        end
+    end, element(tuple_size(First), First), Rest),
+    Worker ! stop,
+    Tracer ! stop,
+    selected_trace_timestamp_order.
+
+chronology_worker(Parent) ->
+    receive go -> ok end,
+    ok = chronology_target(),
+    Parent ! {self(), done},
+    receive stop -> ok end.
+
+chronology_target() ->
+    undefined = erlang:put(chronology_body, once),
+    ok.

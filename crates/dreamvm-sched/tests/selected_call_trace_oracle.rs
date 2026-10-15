@@ -1191,3 +1191,12 @@ fn apply_instructions_trace_the_actual_callback_once_across_replay() {
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("apply_trace"), expected);
 }
+
+#[test]
+fn trace_timestamps_follow_actual_entry_return_and_running_event_order() {
+    let expected = "selected_trace_timestamp_order";
+    let otp = run_pinned_otp("chronology")
+        .expect("pinned OTP is required for trace timestamp chronology");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("chronology"), expected);
+}
