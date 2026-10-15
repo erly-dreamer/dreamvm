@@ -459,6 +459,10 @@ impl Scheduler {
     }
 
     fn advance_autoload_activation_retries(&mut self) {
+        #[cfg(test)]
+        if option_env!("DREAM_AUTOLOAD_SKIP_EMPTY").is_some() {
+            return self.advance_autoload_activation_retries_nonempty();
+        }
         let wake = Arc::new(AutoloadRetryWake(Arc::clone(&self.io.sched_inbox_notify)));
         let waker = waker_ref(&wake);
         let mut context = Context::from_waker(&waker);
@@ -468,6 +472,40 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .poll_activation_retries(&mut context);
+        for (module, flight, prepared) in ready {
+            self.install_prepared_autoload(module, flight, prepared);
+        }
+        let publications = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_publication_retries(&mut context);
+        for (module, flight) in publications {
+            self.finish_autoload_coordinator(
+                module.atom().clone(),
+                flight,
+                dreamvm_interp::OnLoadCoordinatorPhase::PublishReady,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn advance_autoload_activation_retries_nonempty(&mut self) {
+        let mut coordinator = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !coordinator.has_active_flights() {
+            // The outer caller still drains admissions and completed intents.
+            return;
+        }
+        let wake = Arc::new(AutoloadRetryWake(Arc::clone(&self.io.sched_inbox_notify)));
+        let waker = waker_ref(&wake);
+        let mut context = Context::from_waker(&waker);
+        let ready = coordinator.poll_activation_retries(&mut context);
+        drop(coordinator);
         for (module, flight, prepared) in ready {
             self.install_prepared_autoload(module, flight, prepared);
         }
