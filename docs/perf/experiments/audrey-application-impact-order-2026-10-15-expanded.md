@@ -1,7 +1,7 @@
 # Application-impact execution order
 
-The frozen input snapshot contains 447 unresolved findings across
-23 reports: 244 scheduler findings through F0272, 84 interpreter findings
+The frozen input snapshot contains 446 unresolved findings across
+23 reports: 243 scheduler findings through F0272, 84 interpreter findings
 through F0084, eighteen xtask findings through F0018, and six new Rustler
 shim findings through F0006. The complete IDs,
 titles, report hashes and within-report order live in the
@@ -42,12 +42,8 @@ it; work each report end to end before advancing to the next report.
 | 22 | xtask | Maintainer compilation, oracle and integrity commands |
 | 23 | dreamvm-bif-macro | Attribute expansion during compilation |
 
-OS-signal empty-drain work F0254 leads: the ordinary async-I/O delivery
-pass calls it every logical slot, resolving the signal server and locking an
-empty queue. Qualify its existing readiness read with retained/claimed fanout,
-concurrent publication, subscription-arm order and the existing polling bounds;
-its producer does not itself notify a scheduler. Relationship-trace existence
-F0236 follows: the Boolean withdraws/restores a resident, including queue,
+Relationship-trace existence
+F0236 leads: the Boolean withdraws/restores a resident, including queue,
 depth and generation work on false results. Preserve every structural/refusal
 check in any shared-read replacement. Routed arrival F0264 then reuses an
 already prepared exact address on the message path. Empty child-request sender
@@ -107,7 +103,7 @@ or code-query work. Portable-batch duplicate checking and qualified boot-waiter
 folds remain assembly/recovery work, with their original error order retained. Boot token/path/capacity changes, crashdump and break-menu
 rendering follow, including process-owner classification and caller text.
 Virtual-clock-only census work remains explicit override/tooling work. Observer cancellation is absent from ordinary production.
-The five scheduler bands contain 39/50/54/32/69 entries in this snapshot.
+The five scheduler bands contain 38/50/54/32/69 entries in this snapshot.
 
 New interpreter local-call owner borrowing, fitting-send target borrowing,
 tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
@@ -149,6 +145,6 @@ work and smaller repeated reads/formatting. Oracle batching must retain fixture
 isolation and attribution; caches must bind every required source/toolchain
 input. These tooling findings do not authorize a whole-suite sweep.
 
-The next scheduler findings are F0254, F0236, F0264, F0248 and F0188. Every
+The next scheduler findings are F0236, F0264, F0248, F0188 and F0173. Every
 proposed fix still requires independent source verification and its owning
 correctness or matched measurement controls.

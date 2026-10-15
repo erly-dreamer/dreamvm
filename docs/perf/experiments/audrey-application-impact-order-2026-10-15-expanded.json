@@ -1,19 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "adb1c34f77d3e7c266d2e2e2efcffada3078ef45",
+  "base_source": "9153eb7a2d937726312162b4124afd000a78be82",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 447,
+  "pending_findings": 446,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "af602332dbd6be62bf6e6cb48e3edbdb722f5078198dedf09e911b28c5a446cd",
+      "input_sha256": "a54df0ffe0507233a0972792367f56b06a3bd4f19e2b147f0e2e7ccbd601e94b",
       "findings": [
-        {
-          "id": "F-0254",
-          "title": "Empty OS-signal drains resolve a server and lock the signal queue"
-        },
         {
           "id": "F-0236",
           "title": "A relationship-trace Boolean query withdraws and restores the resident"
@@ -991,7 +987,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0254",
             "F-0236",
             "F-0264",
             "F-0248",
@@ -2435,6 +2430,6 @@
     }
   ],
   "refresh_rule": "Frozen input snapshot with scheduler through F0272, interpreter through F0084, xtask through F0018 and new rustler through F0006. Reconcile later arrivals before changing their blocks; preserve prior unresolved relative order within bands unless reachability evidence changes it. Later arrivals remain in the active goal, not assumed processed.",
-  "previous_snapshot_sha256": "03616d94f50410ebefbfaa089c78cb429afd16713944f962b86f0c627089f492",
+  "previous_snapshot_sha256": "22e1340dfe743cea864a33a4f5c77f047fbc91a0c319c10288effc63cbf8b8a0",
   "input_snapshot_captured_utc": "2026-10-15T07:22:25Z"
 }
