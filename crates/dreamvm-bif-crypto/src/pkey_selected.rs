@@ -1002,13 +1002,14 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
     let digest = atom_at(args, 1)?;
     check_digest(&algorithm, &digest)?;
     let source = read_input(args, 2)?;
+    let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
         // The OpenSSL DSA adapter owns its digest context for plaintext and
         // consumes prehashed bytes unchanged for OTP's {digest, Data} form.
-        source.bytes.clone()
+        source.bytes
     } else {
-        resolve_input(&algorithm, &digest, source.clone())?
+        resolve_input(&algorithm, &digest, source)?
     };
     let options = read_options(args, 4, &algorithm, &digest, false)?;
     check_algorithm(&algorithm)?;
@@ -1050,7 +1051,7 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
             crate::backend::dss_sign(
                 &digest,
                 &input,
-                source.prehashed,
+                prehashed,
                 &components[0],
                 &components[1],
                 &components[2],
@@ -1072,11 +1073,12 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     let digest = atom_at(args, 1)?;
     check_digest(&algorithm, &digest)?;
     let source = read_input(args, 2)?;
+    let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
-        source.bytes.clone()
+        source.bytes
     } else {
-        resolve_input(&algorithm, &digest, source.clone())?
+        resolve_input(&algorithm, &digest, source)?
     };
     let options = read_options(args, 5, &algorithm, &digest, true)?;
     // pkey.c validates options before inspecting the signature binary.
@@ -1139,7 +1141,7 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
             crate::backend::dss_verify(
                 &digest,
                 &input,
-                source.prehashed,
+                prehashed,
                 &signature,
                 &components[0],
                 &components[1],
