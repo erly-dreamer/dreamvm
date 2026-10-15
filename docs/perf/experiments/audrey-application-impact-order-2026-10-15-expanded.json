@@ -1,23 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "63cb4d360eaf8011b0ef335ec0056f161c5400c7",
+  "base_source": "b31b0f0c707f6b5070b1c41fcb74a8eed85ffd41",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 306,
+  "pending_findings": 307,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "a8f3c24be7794b93994759fd231645c93788a3e9b693ec88921b17f57703cc39",
+      "input_sha256": "a74c8c0e5dbb8545002c3a4285d3ba9991738ebc5bc470692f8adbb1c9186499",
       "findings": [
-        {
-          "id": "F-0126",
-          "title": "Nonmoving result writers duplicate the atom-table handle"
-        },
-        {
-          "id": "F-0038",
-          "title": "Dequeue discards the selected run-lane head and searches for it again"
-        },
         {
           "id": "F-0039",
           "title": "Pending FIFO front operations repeatedly move or scan the entire backlog"
@@ -59,6 +51,10 @@
           "title": "Exact-current receive operations copy a PID already retained by their operation scope"
         },
         {
+          "id": "F-0173",
+          "title": "Native arrival draining retains the atom table once per front"
+        },
+        {
           "id": "F-0009",
           "title": "Native host drive clones every active PID before using it only by borrow"
         },
@@ -85,6 +81,10 @@
         {
           "id": "F-0114",
           "title": "Running heap inventories clone the PID solely for two borrowed absence checks"
+        },
+        {
+          "id": "F-0174",
+          "title": "Receive service retains a tracer runtime before discovering that it is unused"
         },
         {
           "id": "F-0040",
@@ -225,6 +225,10 @@
         {
           "id": "F-0117",
           "title": "Kernel remote-relationship paths copy node-name text from existing canonical Atoms"
+        },
+        {
+          "id": "F-0175",
+          "title": "Untagged monitor completion allocates a second root vector that stays empty"
         },
         {
           "id": "F-0118",
@@ -671,8 +675,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0126",
-            "F-0038",
             "F-0039",
             "F-0035",
             "F-0036",
@@ -683,6 +685,7 @@
             "F-0094",
             "F-0123",
             "F-0134",
+            "F-0173",
             "F-0009",
             "F-0098",
             "F-0111",
@@ -690,6 +693,7 @@
             "F-0171",
             "F-0001",
             "F-0114",
+            "F-0174",
             "F-0040",
             "F-0103",
             "F-0052",
@@ -730,6 +734,7 @@
             "F-0020",
             "F-0082",
             "F-0117",
+            "F-0175",
             "F-0118",
             "F-0083",
             "F-0086",
@@ -1683,5 +1688,5 @@
     }
   ],
   "refresh_rule": "Preserve appended unresolved entries; refresh arrivals against current reachability when encountered and reassess report priority at report boundaries. Counts and old hashes are snapshot identities, never deletion criteria.",
-  "previous_snapshot_sha256": "2ac50be672629b5c27d056df40ebada41595841dd8735afac95c501d731311d4"
+  "previous_snapshot_sha256": "61d0e98233ddee1505596e6da2cff2c1e106dbe6035c16ab8039913d0e2a75d7"
 }
