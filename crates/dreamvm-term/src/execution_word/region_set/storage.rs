@@ -14101,6 +14101,16 @@ impl RegionSetFunMetadata {
         &self.function
     }
 
+    /// Consume this metadata and return its canonical module and function names.
+    ///
+    /// The remaining metadata retires with this value. Captured environment
+    /// values remain in their original RegionSet owner.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn into_names(self) -> (AtomIndex, AtomIndex) {
+        (self.module, self.function)
+    }
+
     /// Optional canonical creator identity.
     #[must_use]
     pub fn creator(&self) -> Option<&Pid> {

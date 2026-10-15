@@ -57325,15 +57325,22 @@ struct SelectedFunDispatchMetadata {
 
 impl From<RegionSetFunMetadata> for SelectedFunDispatchMetadata {
     fn from(metadata: RegionSetFunMetadata) -> Self {
+        let arity = metadata.arity();
+        let fun_label = metadata.fun_label();
+        let index = metadata.index();
+        let new_uniq = metadata.new_uniq().copied();
+        let kind = metadata.kind();
+        let environment_len = metadata.environment_len();
+        let (module, function) = metadata.into_names();
         Self {
-            module: metadata.module().clone(),
-            function: metadata.function().clone(),
-            arity: metadata.arity(),
-            fun_label: metadata.fun_label(),
-            index: metadata.index(),
-            new_uniq: metadata.new_uniq().copied(),
-            kind: metadata.kind(),
-            environment_len: metadata.environment_len(),
+            module,
+            function,
+            arity,
+            fun_label,
+            index,
+            new_uniq,
+            kind,
+            environment_len,
         }
     }
 }
