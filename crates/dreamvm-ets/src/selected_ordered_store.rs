@@ -1847,56 +1847,56 @@ fn ordered_nonterminal_failure(
 fn rebuild_path(mut path: Vec<ResidentEtsOrderedFrame>, mut child: Link) -> Link {
     while let Some(frame) = path.pop() {
         let rebuilt = match frame.branch {
-            ResidentEtsOrderedBranch::Left => ResidentEtsOrderedNode::new(
+            ResidentEtsOrderedBranch::Left => balance(
                 frame.node.key.clone(),
                 Arc::clone(&frame.node.objects),
                 child,
                 frame.node.right.clone(),
             ),
-            ResidentEtsOrderedBranch::Right => ResidentEtsOrderedNode::new(
+            ResidentEtsOrderedBranch::Right => balance(
                 frame.node.key.clone(),
                 Arc::clone(&frame.node.objects),
                 frame.node.left.clone(),
                 child,
             ),
         };
-        child = Some(balance(rebuilt));
+        child = Some(rebuilt);
     }
     child
 }
 
-fn balance(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
-    let skew = i32::from(height(&node.left)) - i32::from(height(&node.right));
+// Select the existing rotation before allocating its parent. The owned parent
+// parts move into their final node; every retained node still uses new's checks.
+fn balance(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+    let skew = i32::from(height(&left)) - i32::from(height(&right));
     if skew > 1 {
-        let left = node
-            .left
+        let child = left
             .as_ref()
             .expect("left-heavy AVL node has a left child");
-        if height(&left.left) < height(&left.right) {
-            return rotate_left_right(node);
+        if height(&child.left) < height(&child.right) {
+            return rotate_left_right(key, objects, left, right);
         }
-        return rotate_right(node);
+        return rotate_right(key, objects, left, right);
     }
     if skew < -1 {
-        let right = node
-            .right
+        let child = right
             .as_ref()
             .expect("right-heavy AVL node has a right child");
-        if height(&right.right) < height(&right.left) {
-            return rotate_right_left(node);
+        if height(&child.right) < height(&child.left) {
+            return rotate_right_left(key, objects, left, right);
         }
-        return rotate_left(node);
+        return rotate_left(key, objects, left, right);
     }
-    node
+    ResidentEtsOrderedNode::new(key, objects, left, right)
 }
 
-fn rotate_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
-    let left = node.left.as_ref().expect("right rotation has a left child");
+fn rotate_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+    let left = left.as_ref().expect("right rotation has a left child");
     let right = ResidentEtsOrderedNode::new(
-        node.key.clone(),
-        Arc::clone(&node.objects),
+        key,
+        objects,
         left.right.clone(),
-        node.right.clone(),
+        right,
     );
     ResidentEtsOrderedNode::new(
         left.key.clone(),
@@ -1906,15 +1906,14 @@ fn rotate_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode
     )
 }
 
-fn rotate_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
-    let right = node
-        .right
+fn rotate_left(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+    let right = right
         .as_ref()
         .expect("left rotation has a right child");
     let left = ResidentEtsOrderedNode::new(
-        node.key.clone(),
-        Arc::clone(&node.objects),
-        node.left.clone(),
+        key,
+        objects,
+        left,
         right.left.clone(),
     );
     ResidentEtsOrderedNode::new(
@@ -1925,9 +1924,8 @@ fn rotate_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode>
     )
 }
 
-fn rotate_left_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
-    let left = node
-        .left
+fn rotate_left_right(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+    let left = left
         .as_ref()
         .expect("double rotation has a left child");
     let pivot = left
@@ -1941,10 +1939,10 @@ fn rotate_left_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrdere
         pivot.left.clone(),
     );
     let new_right = ResidentEtsOrderedNode::new(
-        node.key.clone(),
-        Arc::clone(&node.objects),
+        key,
+        objects,
         pivot.right.clone(),
-        node.right.clone(),
+        right,
     );
     ResidentEtsOrderedNode::new(
         pivot.key.clone(),
@@ -1954,9 +1952,8 @@ fn rotate_left_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrdere
     )
 }
 
-fn rotate_right_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
-    let right = node
-        .right
+fn rotate_right_left(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+    let right = right
         .as_ref()
         .expect("double rotation has a right child");
     let pivot = right
@@ -1964,9 +1961,9 @@ fn rotate_right_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrdere
         .as_ref()
         .expect("right-left rotation has a pivot");
     let new_left = ResidentEtsOrderedNode::new(
-        node.key.clone(),
-        Arc::clone(&node.objects),
-        node.left.clone(),
+        key,
+        objects,
+        left,
         pivot.left.clone(),
     );
     let new_right = ResidentEtsOrderedNode::new(
@@ -1989,12 +1986,12 @@ fn remove_selected_node(node: &Arc<ResidentEtsOrderedNode>) -> Link {
         (left, None) => left.clone(),
         (Some(left), Some(right)) => {
             let (new_left, predecessor) = remove_max(Arc::clone(left));
-            Some(balance(ResidentEtsOrderedNode::new(
+            Some(balance(
                 predecessor.key.clone(),
                 Arc::clone(&predecessor.objects),
                 new_left,
                 Some(Arc::clone(right)),
-            )))
+            ))
         }
     }
 }
@@ -2004,13 +2001,13 @@ fn remove_max(node: Arc<ResidentEtsOrderedNode>) -> (Link, Arc<ResidentEtsOrdere
         return (node.left.clone(), node);
     };
     let (new_right, maximum) = remove_max(Arc::clone(right));
-    let rebuilt = ResidentEtsOrderedNode::new(
+    let rebuilt = balance(
         node.key.clone(),
         Arc::clone(&node.objects),
         node.left.clone(),
         new_right,
     );
-    (Some(balance(rebuilt)), maximum)
+    (Some(rebuilt), maximum)
 }
 
 fn height(link: &Link) -> u16 {
