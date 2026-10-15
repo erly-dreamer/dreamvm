@@ -151,7 +151,12 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
         let original_live = fixture.table.live_set_handle();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let mut starts = Vec::new();
             for &cpu in cpus {
+                let ready_tx = ready_tx.clone();
+                let (start_tx, start_rx) = std::sync::mpsc::channel();
+                starts.push(start_tx);
                 let directory = Arc::clone(&directory);
                 let domain = domain.clone();
                 let original_live = Arc::clone(&original_live);
@@ -159,6 +164,8 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                     pin(cpu);
                     let mut table = ProcessTable::with_pid_directory_in_domain(directory, Default::default(), domain);
                     assert!(Arc::ptr_eq(&table.live_set_handle(), &original_live));
+                    ready_tx.send(()).unwrap();
+                    start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     for _ in 0..total / cpus.len() {
                         let pid = publish(&mut table);
                         table.remove_process_halted(&pid);
@@ -166,6 +173,9 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                     }
                 }));
             }
+            drop(ready_tx);
+            for _ in cpus { ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); }
+            for start in starts { start.send(()).unwrap(); }
             for worker in workers { worker.join().unwrap(); }
         });
     }
@@ -181,10 +191,15 @@ fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
     let registry = Arc::clone(&fixture.registry);
     let received = std::thread::scope(|scope| {
         let mut workers = Vec::new();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut starts = Vec::new();
         for (worker, ((_, slot), &cpu)) in fixture.sockets.iter().zip(cpus).enumerate() {
             let slot = Arc::clone(slot);
             let registry = Arc::clone(&registry);
             let owner = owners[worker].clone();
+            let ready_tx = ready_tx.clone();
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            starts.push(start_tx);
             workers.push(scope.spawn(move || {
                 pin(cpu);
                 assert!((registry.process_liveness.get().unwrap())(&owner));
@@ -194,6 +209,8 @@ fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                 let mut payload = [0_u8; 16];
                 payload[..8].copy_from_slice(&(worker as u64).to_le_bytes());
                 let mut receipt = [0_u8; 17];
+                ready_tx.send(()).unwrap();
+                start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 for round in 0..total / cpus.len() {
                     payload[8..].copy_from_slice(&(round as u64).to_le_bytes());
                     let key = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
@@ -218,6 +235,9 @@ fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                 total / cpus.len()
             }));
         }
+        drop(ready_tx);
+        for _ in cpus { ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); }
+        for start in starts { start.send(()).unwrap(); }
         workers.into_iter().map(|worker| worker.join().unwrap()).sum::<usize>()
     });
     assert_eq!(received, total);
