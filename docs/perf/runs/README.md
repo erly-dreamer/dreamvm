@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Retained native gen_server activation rejected, 2026-10-15](native-retained-gen-server-2026-10-15.md)
+
 - [Native host signal selection and bounded population, 2026-10-15](native-host-signal-selection-2026-10-15.md)
 
 - [Keyed native population diagnostic, 2026-10-15](native-population-keyed-2026-10-15.md)

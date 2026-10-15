@@ -38,6 +38,15 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [retained native gen_server comparison](runs/native-retained-gen-server-2026-10-15.md)
+rejects default activation of scoped term-control execution on its frozen
+source. All thirty original 300,000-call runs return the expected result, but
+enabling the feature increases median child CPU by 19.48 percent and user
+instructions by 13.43 percent, with disjoint ranges and overlapping A/A noise.
+Peak RSS ranges overlap. Functional native returns and natural heap suspension
+are qualified separately; this comparison does not establish historical
+recovery or measure the later event-driven native service cut.
+
 The [latest integration screen](runs/caller-native-basket-screen-2026-10-15.md)
 refreshes the retained subset with frozen current and historical executables.
 All outputs agree, but every row still misses historical default performance.
