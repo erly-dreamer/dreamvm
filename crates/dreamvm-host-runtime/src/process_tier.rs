@@ -1137,7 +1137,6 @@ mod async_effect_cancellation_tests {
                 )
                 .expect("test scheduler");
                 let mailbox = Arc::new(NativeMailbox::default());
-                let effects = RuntimeHostEffects::trusted(scheduler.host_op_sender());
                 let pid = scheduler
                     .admit_root_rust_host(
                         TaskBridge {
@@ -1148,6 +1147,13 @@ mod async_effect_cancellation_tests {
                         dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "test-async"),
                     )
                     .expect("admit original async bridge");
+                let effects = RuntimeHostEffects::Resident(
+                    dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                        scheduler.host_op_sender(),
+                        pid.clone(),
+                    )
+                    .expect("bind original resident generation"),
+                );
                 assert!(
                     scheduler
                         .test_deliver_owned_message(&pid, OwnedTerm::portable_small(11).unwrap())

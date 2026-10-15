@@ -2194,8 +2194,14 @@ impl HostAttachmentStore {
                 SelectedRustProcessDriveStop::MailboxEmpty => {
                     assert!(receive_trace.is_none());
                 }
-                SelectedRustProcessDriveStop::Retry(_) => {
+                SelectedRustProcessDriveStop::Retry(rejection) => {
                     assert!(receive_trace.is_none());
+                    // A bounded detach frontier needs another owner turn,
+                    // rather than the capacity-refusal backoff.
+                    progressed |= matches!(
+                        rejection,
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }
+                    );
                     retry = true;
                 }
                 SelectedRustProcessDriveStop::Fatal(reason) => {

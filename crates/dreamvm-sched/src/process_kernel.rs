@@ -81918,9 +81918,6 @@ impl ProcessKernel {
             self.reap_failed_hosted_service_start_with_placement(&pid, placement);
             return Err(RootRustHostAdmissionError::Name { reason, existing });
         }
-        self.residents
-            .nominate_pending_service(&pid, 0, dreamvm_timer::now_ms())
-            .expect("a published Rust host retains its preadmitted initial Service seat");
         Ok(pid)
     }
 
@@ -82266,21 +82263,6 @@ impl ProcessKernel {
         self.host_attachments.is_empty()
             && !self.host_attachments.selected_send_pending()
             && self.file_device_service.is_none()
-    }
-
-    /// Select only hosts whose original resident state owes signal service.
-    /// Later service still reacquires its ordinary exact resident authority.
-    #[cfg(all(feature = "beam", test))]
-    pub(crate) fn rust_host_signal_service_pids(&self) -> Vec<DreamPid> {
-        self.host_attachments
-            .pids()
-            .filter(|pid| {
-                self.residents
-                    .native_signal_service_pending(pid)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect()
     }
 
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
@@ -88593,7 +88575,7 @@ impl ProcessKernel {
             progressed |= self.drain_native_process_signals(pid);
         }
         let defaults = self.state().pending_work_defaults().get();
-        let candidates = if defaults.pending_messages().is_some() {
+        let candidates: Vec<_> = if defaults.pending_messages().is_some() {
             pids.into_iter().chain(self.rust_host_pids()).collect()
         } else if !self.has_pending_work_limited_residents() {
             return progressed;
@@ -107101,7 +107083,7 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
-    fn native_signal_cohort_skips_empty_hosts_and_reselects_real_work() {
+    fn native_host_service_retains_accepted_cold_introspection() {
         struct Host;
         impl dreamvm_rust_process::RustProcess for Host {
             fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
@@ -107115,20 +107097,10 @@ mod tests {
                 RootRustHostConfig::new(SpawnOpts::default(), "signal-cohort"),
             )
             .unwrap();
-        assert_eq!(kernel.rust_host_pids(), vec![pid.clone()]);
-        assert!(kernel.rust_host_signal_service_pids().is_empty());
-
-        // A later actual signal changes the authoritative Inbox, without a
-        // cached host work bit or membership transition.
-        let reference = kernel.services.mint_ref();
-        kernel
-            .with_resident_mut(&pid, |process| {
-                process.push_signal(Signal::Demonitor { ref_id: reference });
-            })
-            .unwrap();
-        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid.clone()]);
-        assert!(kernel.drain_native_process_signals(&pid));
-        assert!(kernel.rust_host_signal_service_pids().is_empty());
+        let initial = kernel.pending_resident_service_due(u64::MAX).unwrap();
+        assert_eq!(initial.pid(), &pid);
+        kernel.complete_pending_resident_service(&initial).unwrap();
+        assert!(!kernel.resident_has_pending_service(&pid));
 
         // Actual host introspection remains selected after its arrival has
         // moved into the accepted cold request, with no Inbox signal left.
@@ -107171,33 +107143,15 @@ mod tests {
                 .with_resident(&pid, dreamvm_process::Process::has_pending_signals)
                 .unwrap()
         );
-        assert_eq!(kernel.rust_host_signal_service_pids(), vec![pid.clone()]);
+        assert!(kernel.resident_has_pending_service(&pid));
         assert!(matches!(
             kernel.complete_rust_host_selected_introspect(&pid, None),
             Ok(true)
         ));
-        assert!(kernel.rust_host_signal_service_pids().is_empty());
-
-        // The common resident predicate also preserves accepted Taskless GC,
-        // including a request deferred behind a prior collection. This is a
-        // Taskless predicate control, not a RustHost collection proof.
-        let taskless = kernel.spawn_resident(SpawnOpts::default());
-        stage_taskless_test_gc(&mut kernel, &pid, &taskless, 73);
-        kernel
-            .with_resident_mut(&taskless, |process| {
-                process.rare_mut().pending_system_gc[0].deferred_collection = true;
-                process.flags.gc_request = None;
-                assert!(!process.has_pending_signals());
-                assert!(!process.has_pending_system_gc());
-            })
-            .unwrap();
-        assert!(
-            kernel
-                .residents
-                .native_signal_service_pending(&taskless)
-                .unwrap()
-        );
-        assert!(kernel.rust_host_signal_service_pids().is_empty());
+        let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
+        assert_eq!(service.pid(), &pid);
+        kernel.complete_pending_resident_service(&service).unwrap();
+        assert!(!kernel.resident_has_pending_service(&pid));
     }
 
     #[test]

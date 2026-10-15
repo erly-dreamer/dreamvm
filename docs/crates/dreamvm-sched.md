@@ -6719,3 +6719,20 @@ owned result. The resulting recipe enters the original direct native trap.
 If pending-trap publication refuses capacity, the caller's existing preadmitted
 materialization seat retains the completion for retry, without replaying the
 callback or retaining a shared pending-index reservation across child work.
+
+### Native host service nomination
+
+RustHost activation, arrivals and demand-driven receive prompts join the existing
+resident General Service queue. Each selected service binds only that host's
+current resident and attachment, settles retained trace work, performs a bounded
+receive and services its eligible collection. Progress and capacity refusal
+retain the same queue membership. An idle host releases it; no whole-host drive
+or collection scan supplies periodic polling. Global FIFO send and exit
+operations retain their existing maintenance boundary.
+
+Demand-driven receive prompts retain one existing effect acknowledgement until
+actual owner entry, rather than acknowledging nomination. Repeated cancellation
+and rearming therefore cannot replenish the trusted effect lane before resident
+service runs. The receipt has no registered user waker and is retired outside
+the endpoint mutex. Per-driver observations now describe a selected host service
+slice, not a scan of all admitted hosts.

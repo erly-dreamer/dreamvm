@@ -3623,10 +3623,11 @@ impl Scheduler {
                 });
     }
 
-    /// Drive the installed native hosts once for the diagnostic drive-pass bench.
+    /// Service nominated native work for the diagnostic drive-pass bench.
     ///
-    /// This hidden helper lets `benches/drive_pass.rs` measure the same host pass
-    /// used by a scheduler slot without including the rest of [`Self::run_one`].
+    /// This hidden helper runs the scheduler's retained host operations and
+    /// existing resident service queue, excluding the rest of [`Self::run_one`].
+    /// Idle hosts without a nomination are not polled.
     #[doc(hidden)]
     pub fn drive_rust_hosts_for_bench(&mut self) {
         self.drive_rust_hosts();

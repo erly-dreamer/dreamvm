@@ -60,7 +60,11 @@ pub trait RustProcess: Send + Sync + 'static {
 
     /// Perform one bounded receive under the resident owner.
     ///
-    /// Demand-driven homes may arbitrate cancellation around this operation.
+    /// The scheduler calls this hook on initial activation and nominated
+    /// resident work, not on every scheduler turn. Implementations must not
+    /// depend on periodic polling when the resident has no work. Demand-driven
+    /// homes nominate their existing owner service when receive intent changes
+    /// and may arbitrate cancellation around this operation.
     /// Unrequested mail stays in the resident inbox. The returned message
     /// still follows the host's ordinary receive-trace settlement.
     #[doc(hidden)]

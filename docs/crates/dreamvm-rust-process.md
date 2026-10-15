@@ -43,8 +43,9 @@ fields is likewise not local authority. Message consumption validates the
 wrapper before touching the mailbox, and a host cannot be driven or exited
 through another VM's resident authority. Messages sent to their pid enter a normal
 DREAM mailbox. The
-scheduler drives each registered host, charges one reduction for each message
-removed from that mailbox, and owns the complete exit cleanup across process,
+scheduler drives a host on initial activation and existing resident service
+nomination, charges one reduction for each message removed from that mailbox,
+and owns the complete exit cleanup across process,
 port, ETS, native-route, and resource-owner state.
 
 Before a scheduler-hosted callback runs, drive gating, deferred-message
@@ -61,6 +62,11 @@ arbitrate receive intent and cancellation around the existing bounded resident
 take. Async homes keep unrequested messages resident; committed results pass
 through the same receive-trace settlement before external delivery. Canceled
 preparation retires under owner service without touching the source message.
+The scheduler does not periodically poll idle receive hooks. Demand-driven
+homes prompt the existing resident service owner when intent, cancellation or
+a deadline changes. One outstanding prompt retains its original receipt until
+owner entry, so cancellation and rearming cannot flood the trusted effect lane.
+Explicit standalone `RustProcessHost::drive` calls retain their manual contract.
 
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count

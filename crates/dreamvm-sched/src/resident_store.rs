@@ -1118,7 +1118,6 @@ pub(crate) enum PendingResidentServiceKind {
 }
 
 /// Exact non-withdrawing observation of one resident-service FIFO front.
-#[cfg(any(feature = "beam", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingResidentServiceObservation {
     address: ResidentAddress,
@@ -1126,7 +1125,6 @@ pub(crate) struct PendingResidentServiceObservation {
     pub(crate) retry: PendingResidentServiceRetry,
 }
 
-#[cfg(any(feature = "beam", test))]
 impl PendingResidentServiceObservation {
     pub(crate) fn pid(&self) -> &Pid {
         &self.pid
@@ -3169,6 +3167,13 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             }
             _ => unreachable!("a prepared runtime seat validated its phase"),
         };
+        // Active native roots may be installed before the Store home thread
+        // is claimed. Seat their initial service with the private admission,
+        // using the capacity already reserved for every live resident.
+        let initial_host_service = matches!(
+            execution,
+            ResidentExecution::Active(ActiveExecution::RustHost(_))
+        );
         let body = {
             let _scope = seat
                 .store
@@ -3216,6 +3221,14 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
         }
         if pending_spawn {
             store.pending_spawn.insert_prepared(address);
+        }
+        if initial_host_service {
+            store.resident_body_mut(address).pending_service = Some(PendingResidentServiceRetry {
+                kind: PendingResidentServiceKind::General,
+                attempt: 0,
+                retry_not_before_ms: 0,
+            });
+            store.pending_service.insert_prepared(address);
         }
         if let Some(plan) = enqueue {
             store.enqueue_prevalidated(address.slot, plan);
@@ -5467,31 +5480,6 @@ impl ResidentStore {
             && (!observe_pending_fatal_exit
                 || !process.inbox.pending_fatal_exit(process.flags.trap_exit)))
         .then(|| process.pid.clone()))
-    }
-
-    /// Select native signal service from the actual stopped resident state.
-    /// This fresh read grants no body or route authority to the later drain.
-    #[cfg(all(feature = "beam", test))]
-    pub(crate) fn native_signal_service_pending(
-        &self,
-        pid: &Pid,
-    ) -> Result<bool, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
-            return Ok(false);
-        };
-        let body = self.resident_body(address);
-        let process = &body.process;
-        if matches!(
-            process.status,
-            ProcessStatus::Exiting(_) | ProcessStatus::Exited
-        ) {
-            return Ok(false);
-        }
-        Ok(body.pending_relationship_trace.is_some()
-            || process.has_pending_signals()
-            || process.has_staged_arrival()
-            || process.has_deferred_message_builders()
-            || process.has_pending_selected_system_tasks())
     }
 
     /// Read one resident in place.

@@ -140,7 +140,8 @@ pub enum SelectedRustProcessDriveStop {
 /// file host, the global name server, an io device, ...) cannot store them in
 /// one collection by their concrete types. This trait is the `dyn`-safe view:
 /// the scheduler holds `Box<dyn DriveRustProcess>` and calls [`Self::drive`]
-/// once per slot to dispatch at most one owned mailbox message.
+/// when the resident has nominated work, dispatching at most one owned
+/// mailbox message per call. Idle hosts are not periodically polled.
 ///
 /// A call to a hosted OTP service first enters its ordinary process-table
 /// mailbox. Driving this trait hands that envelope to the concrete host, which
