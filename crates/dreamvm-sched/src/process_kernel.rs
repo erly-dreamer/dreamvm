@@ -22635,10 +22635,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Resolve and reserve one selected send destination before source build.
     fn prepare_selected_send_destination(
         &mut self,
-        sender: &DreamPid,
         target: crate::task::PendingResidentSendTarget,
         policy: dreamvm_interp::SelectedSendPolicy,
     ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
+        let sender = &self
+            .context
+            .residents
+            .current_process()
+            .expect("an active BEAM scope owns its current process")
+            .pid;
         prepare_selected_send_destination_in(self.context.state, sender, target, policy)
     }
 
@@ -22664,7 +22669,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_process::ResidentInetControlMailboxPreparation as Preparation;
 
-        let pid = self.process().pid.clone();
         if self.process().has_pending_fatal_exit() {
             return RunningResidentInetControlSettlement::SignalFirst(pending);
         }
@@ -22787,7 +22791,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .expect("an active selected inet transfer retains exact VM registries");
                         dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
                             vm,
-                            &pid,
+                            &self.process().pid,
                             event_message,
                             token,
                         )
@@ -22854,7 +22858,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         self.with_resident_ops(heap_scope, |residents| {
-            residents.commit_exact_current_inet_control_forward(&pid, forward.removal);
+            let pid = residents
+                .current_pid()
+                .expect("one current-resident operation retains its bound pid");
+            residents.commit_exact_current_inet_control_forward(pid, forward.removal);
         });
         let target = pending.new_owner.clone();
         RunningResidentInetControlSettlement::Send(PendingResidentSend::inet_control_owned(
@@ -24990,7 +24997,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ) => return Err(RunningResidentSendSettlement::Fatal(Failure::Detach)),
             }
         }
-        let sender = self.process().pid.clone();
         let (mut destination, trace_target, additional_trace_target, seq_trace_receiver, operation) =
             match target {
                 dreamvm_interp::SelectedSendTarget::InvalidTraceable { .. } => (
@@ -25007,8 +25013,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         additional_trace_target,
                         seq_trace_receiver,
                         operation,
-                    } = match self.prepare_selected_send_destination(&sender, target.into(), policy)
-                    {
+                    } = match self.prepare_selected_send_destination(target.into(), policy) {
                         Ok(prepared) => prepared,
                         Err(_) => {
                             return Err(RunningResidentSendSettlement::Retry(
@@ -25953,7 +25958,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(target) => target,
                 Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
             };
-            let sender = self.process().pid.clone();
             let PreparedSelectedSendDestination {
                 destination,
                 trace_target,
@@ -25961,7 +25965,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 seq_trace_receiver,
                 operation,
             } = match self.prepare_selected_send_destination(
-                &sender,
                 crate::task::PendingResidentSendTarget::Pid(target),
                 dreamvm_interp::SelectedSendPolicy::default(),
             ) {
@@ -25999,7 +26002,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else {
                 dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
-                    &sender,
+                    &self.process().pid,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
                 )
             } {
@@ -26062,13 +26065,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
         let prepared = {
-            let sender = self.process().pid.clone();
             let routes = match if self.process().flags.sensitive {
                 Ok(Vec::new())
             } else {
                 dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
-                    &sender,
+                    &self.process().pid,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
                 )
             } {
@@ -26109,7 +26111,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 seq_trace_receiver,
                 operation,
             } = match self.prepare_selected_send_destination(
-                &sender,
                 target,
                 dreamvm_interp::SelectedSendPolicy::default(),
             ) {
@@ -30233,9 +30234,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             publication_incident = publication_incident.or(Some(incident));
         }
-        let pid = self.process().pid.clone();
         let cleanup = self.with_resident_ops(heap_scope, |residents| {
-            residents.commit_exact_current_selected_mailbox_await(&pid, generation)
+            let pid = residents
+                .current_pid()
+                .expect("one current-resident operation retains its bound pid");
+            residents.commit_exact_current_selected_mailbox_await(pid, generation)
         });
         let cleanup = cleanup.expect(
             "validated mailbox-await destination commits its exact generation after trace publication",
@@ -30543,7 +30546,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentReceiveRemoval;
         use dreamvm_interp::ResidentReceiveFailure as Failure;
 
-        let pid = self.process().pid.clone();
         let (request, removal, trace) = match pending {
             PendingResidentReceiveRemoval::Unprepared { request } => {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -30610,7 +30612,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .vm_registries
                             .expect("an active selected BEAM receive retains exact VM registries");
                         dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
-                            vm, &pid, message, token,
+                            vm,
+                            &self.process().pid,
+                            message,
+                            token,
                         )
                         .map(|(tracer, recipe)| {
                             crate::task::PendingResidentReceiveTrace::new(tracer, recipe)
@@ -30673,7 +30678,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         self.with_resident_ops(heap_scope, |residents| {
-            if let Some(timer) = residents.commit_exact_current_receive_removal(&pid, removal) {
+            let pid = residents
+                .current_pid()
+                .expect("one current-resident operation retains its bound pid");
+            if let Some(timer) = residents.commit_exact_current_receive_removal(pid, removal) {
                 residents.cancel_receive_timer_ref(&timer);
             }
         });
@@ -30707,7 +30715,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(pending) = task.pending_fiber_receive.take() else {
             return SelectedFiberReceiveDrive::Absent;
         };
-        let pid = self.process().pid.clone();
         let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind, purpose) =
             match pending {
                 PendingResidentFiberReceive::Ready { resume } => {
@@ -30903,7 +30910,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                                 dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
                                     vm,
-                                    &pid,
+                                    &self.process().pid,
                                     event_message,
                                     token,
                                 )
@@ -31198,7 +31205,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         let timer = self.with_resident_ops(heap_scope, |residents| {
-            residents.commit_exact_current_fiber_receive_removal(&pid, removal)
+            let pid = residents
+                .current_pid()
+                .expect("one current-resident operation retains its bound pid");
+            residents.commit_exact_current_fiber_receive_removal(pid, removal)
         });
         if let Some(timer) = timer {
             self.context.cancel_receive_timer_ref(&timer);
@@ -31287,6 +31297,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 if !refs.is_empty() {
                     if let Some(deadline) = deadline_abs {
+                        let pid = self.process().pid.clone();
                         let rearmed = dreamvm_process::ResidentOwner::arm_fiber_wake(
                             &mut self.context,
                             &pid,

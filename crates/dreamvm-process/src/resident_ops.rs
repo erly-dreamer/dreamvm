@@ -7372,8 +7372,11 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Borrow the exact current pid when the scheduler installed one.
+    ///
+    /// The reference remains valid for the bound operation scope and can be
+    /// used with mutable operations on this handle.
     #[must_use]
-    pub fn current_pid(&self) -> Option<&Pid> {
+    pub fn current_pid(&self) -> Option<&'a Pid> {
         self.current.as_ref().map(CurrentResident::pid)
     }
 
