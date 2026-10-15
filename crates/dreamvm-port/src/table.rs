@@ -13110,3 +13110,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "table_accept_zero_gate_tests.rs"]
+mod accept_zero_gate_tests;

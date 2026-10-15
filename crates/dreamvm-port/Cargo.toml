@@ -36,6 +36,8 @@ command-fds = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true }
 toml = { workspace = true }
