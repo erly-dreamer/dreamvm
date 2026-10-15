@@ -29,6 +29,7 @@ fn run(
     fixture_dir: &Path,
     cwd: &Path,
     candidates: &[PathBuf; 2],
+    eval: &str,
 ) -> String {
     let mut command = Command::new(binary);
     if dream {
@@ -41,7 +42,7 @@ fn run(
         .arg(&candidates[1])
         .arg("-pz")
         .arg(fixture_dir)
-        .args(["-eval", EVAL])
+        .args(["-eval", eval])
         .current_dir(cwd)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
@@ -131,6 +132,7 @@ fn loader_candidate_and_logger_terminals_match_pinned_otp() {
             &fixture_dir,
             scratch.path(),
             &candidates,
+            EVAL,
         );
         let actual = run(
             &PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")),
@@ -139,6 +141,7 @@ fn loader_candidate_and_logger_terminals_match_pinned_otp() {
             &fixture_dir,
             scratch.path(),
             &candidates,
+            EVAL,
         );
         for marker in ["RESULT|", "PORT|"] {
             assert_eq!(
@@ -170,4 +173,45 @@ fn loader_candidate_and_logger_terminals_match_pinned_otp() {
         oracle_results[0], oracle_results[1],
         "reversing the loader paths must change the first winner"
     );
+}
+
+#[test]
+fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+    let scratch = tempfile::tempdir().expect("on-disk loader scratch");
+    std::fs::write(
+        scratch.path().join("compressed_loader.beam"),
+        dreamvm_test_fixtures::fixture_bytes("compressed_loader"),
+    )
+    .expect("write original compiler gzip bytes");
+    let paths = [scratch.path().to_path_buf(), scratch.path().to_path_buf()];
+    let eval = r#"
+        {ok,B}=file:read_file("compressed_loader.beam"),
+        {module,compressed_loader}=code:load_binary(compressed_loader,"compressed_loader.beam",B),
+        120=compressed_loader:run(),
+        code:purge(compressed_loader), code:delete(compressed_loader),
+        {module,compressed_loader}=code:load_abs("compressed_loader"),
+        120=compressed_loader:run(),
+        io:format("COMPRESSED|120,120~n"),halt().
+    "#;
+    for (binary, dream) in [
+        (otp.executable("erl").expect("pinned erl"), false),
+        (PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")), true),
+    ] {
+        let output = run(
+            &binary,
+            dream,
+            otp.root(),
+            scratch.path(),
+            scratch.path(),
+            &paths,
+            eval,
+        );
+        assert!(
+            output.lines().any(|line| line == "COMPRESSED|120,120"),
+            "{output}"
+        );
+    }
 }

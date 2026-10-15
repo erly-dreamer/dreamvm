@@ -32,7 +32,10 @@
 //!
 //! # Input limits
 //!
-//! Loading currently requires an uncompressed IFF container, a `StrT` chunk
+//! Loading accepts ordinary IFF containers and compiler-produced gzip streams.
+//! Decompression retains the declared FORM and validates the complete stream,
+//! including trailing members. Storage growth is fallible; no extra default
+//! byte quota is imposed. Loading currently requires a `StrT` chunk
 //! even when unused, and starts bytecode at `Code` payload offset 20 regardless
 //! of the declared sub-header size. Repeated chunk IDs select their first
 //! occurrence. Present optional chunks must contain decodable payloads; empty
@@ -40,7 +43,7 @@
 //! string-valued `source` entry when present. The instruction
 //! decoder accepts `Type` versions 2, 3, and 4 and validates their contents.
 //! These restrictions differ from OTP 29.0.5's executable loader, which accepts
-//! compressed files, extended code headers, arbitrary well-formed compile
+//! extended code headers, arbitrary well-formed compile
 //! metadata, and empty optional chunks, selects final chunk occurrences, and
 //! uses type-table facts only for versions 3 and 4.
 //!
@@ -76,6 +79,7 @@ mod records;
 pub use records::{RawRecordDef, RawRecordDefault, RawRecordField, RecordChunkError};
 
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -324,6 +328,14 @@ pub enum LoaderError {
     #[error("I/O error reading .beam file: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Whole-file gzip decoding failed, including its checksum or trailer.
+    #[error("gzip BEAM decoding failed: {0}")]
+    Gzip(std::io::Error),
+
+    /// Storage for the declared decoded FORM could not be reserved.
+    #[error("cannot reserve decoded BEAM storage: {0}")]
+    DecodedCapacity(std::collections::TryReserveError),
+
     /// The `.beam` file failed IFF / chunk parsing (from `erly-beam-format`).
     #[error("BEAM format error: {0}")]
     BeamFormat(#[from] erly_beam_format::BeamError),
@@ -375,6 +387,9 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 /// This is the core entry point for embedded modules and callers that already
 /// own the bytes. [`load_beam`] adds the filesystem read.
 ///
+/// Compiler-produced gzip streams are decoded and fully validated before the
+/// IFF parser runs. The raw source digest still covers the original bytes.
+///
 /// All chunk decoding happens here. Required: an atom table
 /// (`AtU8`/`Atom`) plus `Code`, `ExpT`, `ImpT`, and `StrT`, enforced by
 /// `ParsedBeam::parse`. DREAM rejects an obsolete `Atom`-only table after the
@@ -384,9 +399,17 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 /// # Errors
 ///
 /// Returns a [`LoaderError`] when the IFF container, a structural chunk, the
-/// instruction stream, or the native-record definitions are malformed.
+/// instruction stream, gzip stream, or native-record definitions are malformed,
+/// or decoded FORM storage cannot be reserved.
 pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
-    let beam = ParsedBeam::parse(bytes)?;
+    let decoded;
+    let container = if bytes.starts_with(b"\x1f\x8b") {
+        decoded = decode_gzip_form(bytes)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let beam = ParsedBeam::parse(container)?;
 
     // BEAM-compat: reject a file whose only atom table is the obsolete
     // latin-1 `Atom` chunk (no `AtU8`). erly decodes both chunks but stays
@@ -401,6 +424,45 @@ pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     }
 
     build_module_repr(&beam, bytes)
+}
+
+// OTP prepare_loading/2 gunzips before iff_init selects the declared FORM.
+// Validate later members too, without retaining their decoded trailing bytes.
+fn decode_gzip_form(bytes: &[u8]) -> Result<Vec<u8>, LoaderError> {
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut header = [0; 12];
+    decoder.read_exact(&mut header).map_err(LoaderError::Gzip)?;
+    if &header[..4] != b"FOR1" || &header[8..] != b"BEAM" {
+        return Err(erly_beam_format::BeamError::InvalidMagic.into());
+    }
+    let declared = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let length = declared
+        .checked_add(8)
+        .filter(|length| *length >= header.len() && declared <= i32::MAX as usize)
+        .ok_or(erly_beam_format::BeamError::BadFormSize {
+            declared,
+            actual: header.len(),
+        })?;
+    let mut form = Vec::new();
+    form.try_reserve_exact(header.len())
+        .map_err(LoaderError::DecodedCapacity)?;
+    form.extend_from_slice(&header);
+    let mut scratch = [0; 8192];
+    while form.len() < length {
+        let count = scratch.len().min(length - form.len());
+        decoder
+            .read_exact(&mut scratch[..count])
+            .map_err(LoaderError::Gzip)?;
+        form.try_reserve_exact(count)
+            .map_err(LoaderError::DecodedCapacity)?;
+        form.extend_from_slice(&scratch[..count]);
+    }
+    loop {
+        if decoder.read(&mut scratch).map_err(LoaderError::Gzip)? == 0 {
+            break;
+        }
+    }
+    Ok(form)
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +922,56 @@ mod tests {
         let bytes = dreamvm_test_fixtures::fixture_bytes("compressed_loader");
         assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
         assert_compressed_fixture(parse_beam(bytes).expect("compiler gzip BEAM must load"));
+    }
+
+    #[test]
+    fn gzip_form_validates_members_and_trailers_beyond_retained_form() {
+        use std::io::Write;
+        fn gzip(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).expect("test gzip input");
+            encoder.finish().expect("test gzip trailer")
+        }
+        let original = dreamvm_test_fixtures::fixture_bytes("compressed_loader");
+        let form = decode_gzip_form(original).expect("compiler gzip");
+        let expected = parse_beam(&form).expect("decoded IFF");
+        let mut decoded_tail = form.clone();
+        decoded_tail.extend_from_slice(b"ignored decoded tail");
+        let mut second_member = original.to_vec();
+        second_member.extend(gzip(b"ignored decoded tail"));
+        for input in [gzip(&decoded_tail), second_member.clone()] {
+            let module =
+                parse_beam(&input).expect("OTP accepts decoded tail and concatenated members");
+            assert_eq!(module.md5, expected.md5);
+            assert_eq!(
+                module.source_identity,
+                BeamSourceIdentity::RawBeam(RawBeamSha256::digest(&input))
+            );
+        }
+        let mut bad_crc = second_member.clone();
+        let crc = bad_crc.len() - 8;
+        bad_crc[crc] ^= 1;
+        let mut raw_tail = original.to_vec();
+        raw_tail.extend_from_slice(b"invalid raw suffix");
+        for input in [
+            bad_crc,
+            second_member[..second_member.len() - 1].to_vec(),
+            raw_tail,
+        ] {
+            assert!(matches!(parse_beam(&input), Err(LoaderError::Gzip(_))));
+        }
+        for size in [0_u32, 4, u32::MAX] {
+            let mut invalid = form.clone();
+            invalid[4..8].copy_from_slice(&size.to_be_bytes());
+            assert!(parse_beam(&gzip(&invalid)).is_err());
+        }
+        let mut oversized = form.clone();
+        oversized[4..8].copy_from_slice(&(form.len() as u32 + 100).to_be_bytes());
+        assert!(matches!(
+            parse_beam(&gzip(&oversized)),
+            Err(LoaderError::Gzip(_))
+        ));
     }
 
     #[test]

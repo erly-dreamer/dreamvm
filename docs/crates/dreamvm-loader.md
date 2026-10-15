@@ -164,13 +164,25 @@ Native-record compact-integer diagnostics identify the first byte of the
 failing operand even when the decoder consumed its complete magnitude before
 discovering the range error.
 
+### Compressed executable input
+
+The shared executable entry point accepts compiler-produced whole-file gzip
+streams before the existing IFF parser. It retains only the declared first
+FORM, using checked length arithmetic and fallible chunk-sized storage growth.
+It validates the complete gzip stream, including subsequent members and their
+trailers, while discarding decoded bytes outside the FORM through fixed scratch
+storage. No additional default decompression quota is imposed. Invalid framing,
+truncated streams, CRC errors, and storage refusal return typed loader errors.
+Raw SHA-256 covers the complete original input; module MD5 covers the decoded
+significant chunks. This follows OTP prepare_loading/2 and beam_file.c iff_init.
+
 ### Known runtime-admission gaps
 
 The current erly container and disassembly entry points follow tooling rules
 that differ from ERTS loading: first-occurrence chunk selection, strict compile
 source metadata, a fixed code-header offset, an unconditional `StrT` gate,
 decoding of empty optional chunks, and validation of ignored type-table
-versions. Whole-file gzip decoding is also absent. The
+versions. The
 [parity register](../reference/otp-parity-gaps.md#address-parity-gaps-to-close)
 owns the individual triggers, pinned-OTP evidence, and closure requirements.
 Closing these gaps requires a coordinated runtime-decoding boundary in erly
