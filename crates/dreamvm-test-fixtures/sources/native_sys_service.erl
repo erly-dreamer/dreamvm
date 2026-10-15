@@ -8,6 +8,7 @@
          callback_boundary/1, stop_suspended/1, kill_suspended/1, prepare_close/1,
          run_boundary/0, run_stop/0, run_kill/0, run_close/0,
          timeout_restart/1, run_timeout/0,
+         deferred_boundary/1, run_deferred/0,
          init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start(_, _) -> supervisor:start_link({local, native_sys_supervisor}, ?MODULE, supervisor).
@@ -29,7 +30,13 @@ handle_call({push_call}, _, State) ->
 handle_call({hold, Observer}, _, State) ->
     ok = held_callback(Observer),
     {reply, {self(), State}, State};
-handle_call({arm_timeout}, _, State) -> {reply, armed, State, 100}.
+handle_call({arm_timeout}, _, State) -> {reply, armed, State, 100};
+handle_call({defer}, From, State) ->
+    undefined = put(deferred_reply, From),
+    {noreply, State};
+handle_call({release_deferred}, _, State) ->
+    gen_server:reply(erase(deferred_reply), {self(), State}),
+    {reply, {self(), State}, State}.
 handle_cast(cast, State) -> {noreply, State * 10 + 2}.
 handle_info(info, State) -> {noreply, State * 10 + 3};
 handle_info(timeout, State) ->
@@ -46,6 +53,7 @@ run_stop() -> run_case(stop_suspended).
 run_kill() -> run_case(kill_suspended).
 run_close() -> run_case(prepare_close).
 run_timeout() -> run_case(timeout_restart).
+run_deferred() -> run_case(deferred_boundary).
 run_case(Function) ->
     {ok, _} = application:ensure_all_started(native_sys_probe),
     Pid = target(),
@@ -164,6 +172,16 @@ timeout_restart(Pid) ->
     true = erlang:monotonic_time(millisecond) - Started >= 100,
     {Pid, 4} = gen_server:call(Pid, {inspect}),
     true = unregister(native_sys_timer),
+    {true, true, true}.
+
+deferred_boundary(Pid) ->
+    Deferred = gen_server:send_request(Pid, {defer}),
+    ok = sys:suspend(Pid, 2000),
+    timeout = gen_server:wait_response(Deferred, 0),
+    ok = status(Pid, suspended),
+    ok = sys:resume(Pid, 2000),
+    {Pid, 0} = gen_server:call(Pid, {release_deferred}),
+    {reply, {Pid, 0}} = gen_server:wait_response(Deferred, 2000),
     {true, true, true}.
 
 status(Pid, Expected) ->

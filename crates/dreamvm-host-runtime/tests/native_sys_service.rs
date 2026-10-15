@@ -26,6 +26,7 @@ static TERMINATES: AtomicUsize = AtomicUsize::new(0);
 static DROPPED_TRACE: AtomicUsize = AtomicUsize::new(0);
 static HELD_DROPS: AtomicUsize = AtomicUsize::new(0);
 static HELD_RESUMES: AtomicUsize = AtomicUsize::new(0);
+static DEFERRED_DROPS: AtomicUsize = AtomicUsize::new(0);
 
 #[dreamvm_nif::beam_module("native_sys_service")]
 mod beam {
@@ -36,6 +37,12 @@ struct Held;
 impl Drop for Held {
     fn drop(&mut self) {
         HELD_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+struct Deferred;
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        DEFERRED_DROPS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -59,6 +66,18 @@ impl Request for ArmTimeout {
 }
 #[derive(Decode, Encode)]
 #[term(tuple)]
+struct Defer;
+impl Request for Defer {
+    type Reply = (Pid, u64);
+}
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct ReleaseDeferred;
+impl Request for ReleaseDeferred {
+    type Reply = (Pid, u64);
+}
+#[derive(Decode, Encode)]
+#[term(tuple)]
 struct Hold {
     observer: Atom,
 }
@@ -69,6 +88,7 @@ impl Request for Hold {
 #[derive(Default)]
 struct State {
     trace: u64,
+    deferred: Option<tokio::sync::oneshot::Sender<(Pid, u64)>>,
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -112,7 +132,8 @@ impl HandleCall<PushCall> for State {
     }
 }
 impl TypedGenServer for State {
-    type Calls = dreamvm_host_runtime::calls![Inspect, PushCall, Hold, ArmTimeout];
+    type Calls =
+        dreamvm_host_runtime::calls![Inspect, PushCall, Hold, ArmTimeout, Defer, ReleaseDeferred];
     type Cast = Atom;
     type Info = Atom;
     fn handle_cast(&mut self, msg: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
@@ -152,6 +173,34 @@ impl HandleCall<ArmTimeout> for State {
             reply: Atom::known("armed"),
             after: Duration::from_millis(100),
         }
+    }
+}
+impl HandleCall<Defer> for State {
+    fn handle_call(
+        &mut self,
+        _: Defer,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<(Pid, u64), Self> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        assert!(self.deferred.replace(send).is_none());
+        let deferred = Deferred;
+        TypedCallReply::defer(async move {
+            let _deferred = deferred;
+            receive
+                .await
+                .expect("the later serialized callback supplies the original reply")
+        })
+    }
+}
+impl HandleCall<ReleaseDeferred> for State {
+    fn handle_call(
+        &mut self,
+        _: ReleaseDeferred,
+        ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<(Pid, u64), Self> {
+        let reply = (ctx.self_pid().clone(), self.trace);
+        self.deferred.take().unwrap().send(reply.clone()).unwrap();
+        TypedCallReply::Reply(reply)
     }
 }
 
@@ -301,6 +350,10 @@ fn public_vm_stop_retires_a_suspended_typed_service() {
 fn resume_restarts_the_full_relative_typed_receive_timeout() {
     probe(false, "timeout_restart");
 }
+#[test]
+fn deferred_reply_does_not_block_the_serialized_sys_boundary() {
+    probe(false, "deferred_boundary");
+}
 
 fn probe(raw: bool, function: &str) {
     let _guard = SERIAL
@@ -312,6 +365,7 @@ fn probe(raw: bool, function: &str) {
         &DROPPED_TRACE,
         &HELD_DROPS,
         &HELD_RESUMES,
+        &DEFERRED_DROPS,
     ] {
         counter.store(0, Ordering::SeqCst);
     }
@@ -333,6 +387,7 @@ fn probe(raw: bool, function: &str) {
         "kill_suspended" => "run_kill",
         "prepare_close" => "run_close",
         "timeout_restart" => "run_timeout",
+        "deferred_boundary" => "run_deferred",
         _ => unreachable!(),
     };
     let oracle = std::process::Command::new("timeout")
@@ -382,7 +437,7 @@ fn probe(raw: bool, function: &str) {
     assert_eq!(result, (true, true, true));
     if matches!(
         function,
-        "roundtrip" | "callback_boundary" | "timeout_restart"
+        "roundtrip" | "callback_boundary" | "timeout_restart" | "deferred_boundary"
     ) {
         assert_eq!(
             vm.node()
@@ -439,5 +494,9 @@ fn probe(raw: bool, function: &str) {
     assert_eq!(
         HELD_RESUMES.load(Ordering::SeqCst),
         usize::from(function == "callback_boundary")
+    );
+    assert_eq!(
+        DEFERRED_DROPS.load(Ordering::SeqCst),
+        usize::from(function == "deferred_boundary")
     );
 }
