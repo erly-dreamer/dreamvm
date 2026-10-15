@@ -38,6 +38,16 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [expanded CPU screen](runs/runtime-expanded-basket-2026-10-15.md) refreshes
+the retained basket and restores full authored parser, mutual-recursion,
+tail-call, external-call and append inputs. All outputs agree across current,
+historical default/interpreter and pinned OTP, but every row still misses
+historical default performance in this single round. Full parser takes
+13.53980 perf task-clock seconds versus 2.05602 historically; gen_server 300K
+takes 20.75270 versus 2.93649. Separate current profiles guide binary-scanner
+and common runtime source inspection without assigning isolated costs to
+generic helper symbols. Wider subsystem and application rows remain open.
+
 The [integrated population observation](runs/native-owner-service-integrated-population-2026-10-15.md)
 completes the original 10,000- and 100,000-process inputs in both Rust-only and
 mixed mode inside the unchanged bound. Every run reaches zero occupied heap

@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Integrated authored CPU screen, 2026-10-15](runtime-expanded-basket-2026-10-15.md)
+
 - [Rust and mixed populations complete 100K, 2026-10-15](native-owner-service-integrated-population-2026-10-15.md)
 
 - [Native owner service completes 10K, 2026-10-15](native-owner-service-population-2026-10-15.md)
