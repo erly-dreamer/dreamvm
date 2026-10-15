@@ -7058,7 +7058,7 @@ impl ListToBinaryContinuation {
         if self.result_form == IolistResultForm::Size {
             let size = self.size;
             context.return_term(&[], |builder, _| {
-                let value = builder.bigint(num_bigint::BigInt::from(size))?;
+                let value = builder.unsigned_integer(size as u64)?;
                 builder.select_result(value)
             })?;
             return Ok(YieldingBifStep::Complete {
