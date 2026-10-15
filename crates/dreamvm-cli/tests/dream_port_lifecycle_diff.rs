@@ -1270,7 +1270,8 @@ main(_) ->
         io:format("~p=~p~n", [Mode, result(fun() -> delivery(Mode) end)])
     end, [priority, repeated, plain_reset, empty_reset, unlink_reset]),
     io:format("missing=~p~n", [result(fun missing/0)]),
-    io:format("validation=~p~n", [result(fun validation/0)]).
+    io:format("validation=~p~n", [result(fun validation/0)]),
+    io:format("cross_home=~p~n", [result(fun cross_home/0)]).
 result(F) -> try F() catch C:R -> {C, R} end.
 open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
 priority_flag(Expected) -> {priority_messages, Expected} = process_info(self(), priority_messages).
@@ -1316,6 +1317,54 @@ missing() ->
     noproc = try link(P, [priority]) of _ -> unexpected catch error:R -> R end,
     process_flag(trap_exit, true),
     priority_flag(false),
+    Node = atom_to_binary(node(), utf8),
+    Creation = erlang:system_info(creation),
+    Stale = binary_to_term(<<131, 120, 119, (byte_size(Node)):8, Node/binary,
+                             1:64, (Creation bxor 1):32>>),
+    self() ! ordinary_before_stale,
+    true = link(Stale, [priority]),
+    {messages, [{'EXIT', Stale, noproc}, ordinary_before_stale]} = process_info(self(), messages),
+    receive {'EXIT', Stale, noproc} -> ok after 0 -> error(stale_exit_lost) end,
+    receive ordinary_before_stale -> ok after 0 -> error(stale_ordinary_lost) end,
+    priority_flag(false),
+    true.
+cross_home() ->
+    P = open(),
+    true = unlink(P),
+    Parent = self(),
+    {Actor, ActorRef} = spawn_opt(fun() ->
+        process_flag(trap_exit, true),
+        2 = erlang:system_info(scheduler_id),
+        Answer = result(fun() ->
+            true = link(P, [priority]),
+            priority_flag(true),
+            {links, Links} = process_info(self(), links),
+            true = lists:member(P, Links),
+            Ref = monitor(port, P),
+            self() ! ordinary_cross_home,
+            Parent ! {armed, self()},
+            receive {'DOWN', Ref, port, P, cross_home_reason} -> ok
+                after 2000 -> error(cross_home_down_timeout) end,
+            {messages, [{'EXIT', P, cross_home_reason}, ordinary_cross_home]} = process_info(self(), messages),
+            receive {'EXIT', P, cross_home_reason} -> ok after 0 -> error(cross_home_exit_lost) end,
+            receive ordinary_cross_home -> ok after 0 -> error(cross_home_ordinary_lost) end,
+            priority_flag(false),
+            true
+        end),
+        Parent ! {cross_result, self(), Answer}
+    end, [monitor, {scheduler, 2}]),
+    Early = receive
+        {armed, Actor} -> true = exit(P, cross_home_reason), none;
+        {cross_result, Actor, Failure} -> {failed, Failure}
+    after 2000 -> error(cross_home_admission_timeout) end,
+    Answer = case Early of
+        none -> receive {cross_result, Actor, Value} -> Value
+            after 2000 -> error(cross_home_result_timeout) end;
+        {failed, FailureValue} -> FailureValue
+    end,
+    receive {'DOWN', ActorRef, process, Actor, normal} -> ok
+        after 2000 -> error(cross_home_actor_timeout) end,
+    true = Answer,
     true.
 validation() ->
     P = open(),
