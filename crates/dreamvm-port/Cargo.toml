@@ -10,6 +10,8 @@ description = "Erlang ports, external processes, and native port drivers for DRE
 default = []
 # Test-only reserve refusal at the selected owner-close boundary.
 fault-inject = []
+# Private installed-accept zero gate; no facade forwarding.
+classic-accept-zero-gate = []
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

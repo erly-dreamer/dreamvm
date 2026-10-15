@@ -3874,6 +3874,10 @@ pub struct PortTable {
     /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
     inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
     classic_ports: HashMap<u64, ClassicPortSeat>,
+    // Derived only from operations installed in original Live listener seats.
+    // Detached polls, reserved capacity and completed FIFO work are excluded.
+    #[cfg(feature = "classic-accept-zero-gate")]
+    installed_classic_accepts: usize,
     /// Retained selected port-worker edges, shared with admitted OS workers.
     profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
@@ -3987,6 +3991,12 @@ impl Drop for PortTable {
         }
         for id in self.ip_tracers.keys() {
             self.id_gen.retire_selected_port(*id);
+        }
+        // Terminal withdrawal leaves no installed listener seats, including
+        // canceled operations still retained by the original closing carrier.
+        #[cfg(feature = "classic-accept-zero-gate")]
+        {
+            self.installed_classic_accepts = 0;
         }
         for (id, seat) in self.classic_ports.drain() {
             let ClassicPortSeat::Live { resource, .. } = seat else {
@@ -4737,6 +4747,8 @@ impl PortTable {
 
             inet_drivers: HashMap::new(),
             classic_ports: HashMap::new(),
+            #[cfg(feature = "classic-accept-zero-gate")]
+            installed_classic_accepts: 0,
 
             profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
                 &data_notify,
@@ -5828,6 +5840,10 @@ impl PortTable {
         );
         let nominated = operation.is_nominated();
         accepts.operations.push(operation);
+        #[cfg(feature = "classic-accept-zero-gate")]
+        {
+            self.installed_classic_accepts += 1;
+        }
         drop(slot);
         if nominated {
             self.data_notify.notify_one();
@@ -5839,6 +5855,10 @@ impl PortTable {
     /// A dead caller also selects its source for exact cancellation.
     #[doc(hidden)]
     pub fn take_classic_async_accept_work(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
+        #[cfg(feature = "classic-accept-zero-gate")]
+        if self.installed_classic_accepts == 0 {
+            return None;
+        }
         for seat in self.classic_ports.values_mut() {
             let ClassicPortSeat::Live { port, accepts, .. } = seat else {
                 continue;
@@ -5851,6 +5871,10 @@ impl PortTable {
                 continue;
             };
             let operation = accepts.operations.remove(index);
+            #[cfg(feature = "classic-accept-zero-gate")]
+            {
+                self.installed_classic_accepts -= 1;
+            }
             accepts.reserved.fetch_add(1, Ordering::AcqRel);
             return Some(PreparedClassicAsyncAcceptWork {
                 slot: PreparedClassicAsyncAcceptSlot {
@@ -8146,6 +8170,10 @@ impl PortTable {
             else {
                 unreachable!("selected classic close retains a live seat");
             };
+            #[cfg(feature = "classic-accept-zero-gate")]
+            {
+                self.installed_classic_accepts -= accepts.operations.len();
+            }
             self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
             let live_close_observer =
                 self.drain_monitors_to_downs_canonical(port_id, &port, reason);
@@ -8385,6 +8413,10 @@ impl PortTable {
             else {
                 unreachable!("same original classic seat");
             };
+            #[cfg(feature = "classic-accept-zero-gate")]
+            {
+                self.installed_classic_accepts -= accepts.operations.len();
+            }
             self.close_classic_accept_operations(port, &mut accepts, &mut accept_sources);
             closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::ClassicAccepts(
                 accepts,
@@ -9517,13 +9549,19 @@ impl PortTable {
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0
             || !self.pending_port_deliveries.is_empty()
-            || self.classic_ports.values().any(|seat| match seat {
-                ClassicPortSeat::Pending { .. } => false,
-                ClassicPortSeat::Live { accepts, .. } => accepts
-                    .operations
-                    .iter()
-                    .any(|operation| operation.is_nominated() || !operation.caller_is_live()),
-            })
+            || {
+                #[cfg(feature = "classic-accept-zero-gate")]
+                if self.installed_classic_accepts == 0 {
+                    return false;
+                }
+                self.classic_ports.values().any(|seat| match seat {
+                    ClassicPortSeat::Pending { .. } => false,
+                    ClassicPortSeat::Live { accepts, .. } => accepts
+                        .operations
+                        .iter()
+                        .any(|operation| operation.is_nominated() || !operation.caller_is_live()),
+                })
+            }
     }
 }
 
