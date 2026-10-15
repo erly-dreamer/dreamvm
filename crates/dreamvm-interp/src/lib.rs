@@ -79693,7 +79693,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let process_index = self.bif_table.process_bif_index(bif).and_then(|index| {
             self.proc_ctx.as_deref().and_then(|context| {
-                context.process_bif_table
+                context
+                    .process_bif_table
                     .entry_view(index)
                     .filter(|entry| usize::try_from(entry.arity).ok() == Some(operands.len()))
                     .and_then(|_| context.process_bif_table.selected_index(index))
