@@ -43,7 +43,8 @@
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
-         sensitive_target/1, gc_requester/1, await_one/0]).
+         sensitive_target/1, gc_requester/1, await_one/0,
+         snapshot_target/2, snapshot_peer/1, snapshot_mark/1, snapshot_queries/3]).
 
 target(ReadyTo) ->
     ReadyTo ! {target_ready, self()},
@@ -158,3 +159,153 @@ await_one() ->
     receive
         Message -> Message
     end.
+
+%% Owning process-info workload. All relationships are created by these real
+%% BEAM processes; the Rust driver supplies only placement, ordinary service,
+%% phase bounds and terminal validation. Monitor references never leave the VM.
+snapshot_target(Caller, Population) ->
+    put(snapshot_payload, {graph, [1,2,3,4,5,6,7,8]}),
+    Target = self(),
+    Pairs = snapshot_start_peers(Population, Target, []),
+    Peers = [Pid || {Pid, _Ref} <- Pairs],
+    snapshot_await_watching(Peers),
+    lists:foreach(fun(Pid) -> true = erlang:suspend_process(Pid) end, Peers),
+    0 = process_flag(save_calls, Population),
+    snapshot_fill_history(Population),
+    Caller ! {snapshot_ready, Target, Peers},
+    snapshot_target_loop(Caller, Pairs).
+
+snapshot_start_peers(0, _Target, Acc) -> lists:reverse(Acc);
+snapshot_start_peers(Left, Target, Acc) ->
+    Peer = spawn(?MODULE, snapshot_peer, [Target]),
+    true = link(Peer),
+    Ref = monitor(process, Peer),
+    snapshot_start_peers(Left - 1, Target, [{Peer, Ref} | Acc]).
+
+snapshot_peer(Target) ->
+    Ref = monitor(process, Target),
+    Target ! {snapshot_watching, self()},
+    receive
+        {snapshot_peer_stop, Target} ->
+            true = demonitor(Ref, [flush]),
+            ok
+    end.
+
+snapshot_await_watching([]) -> ok;
+snapshot_await_watching(Peers) ->
+    receive
+        {snapshot_watching, Peer} ->
+            true = lists:member(Peer, Peers),
+            snapshot_await_watching(lists:delete(Peer, Peers))
+    end.
+
+snapshot_fill_history(0) -> ok;
+snapshot_fill_history(Left) ->
+    ok = ?MODULE:snapshot_mark(ok),
+    snapshot_fill_history(Left - 1).
+
+snapshot_mark(Value) -> Value.
+
+snapshot_target_loop(Caller, Pairs) ->
+    receive
+        {snapshot_stop, Caller} ->
+            lists:foreach(fun({Peer, _Ref}) ->
+                true = erlang:resume_process(Peer),
+                Peer ! {snapshot_peer_stop, self()}
+            end, Pairs),
+            snapshot_await_peer_exits(Pairs),
+            Caller ! {snapshot_stopped, self()},
+            ok
+    end.
+
+snapshot_await_peer_exits([]) -> ok;
+snapshot_await_peer_exits(Pairs) ->
+    receive
+        {'DOWN', Ref, process, Peer, normal} ->
+            {value, {Peer, Ref}, Rest} = lists:keytake(Ref, 2, Pairs),
+            snapshot_await_peer_exits(Rest)
+    end.
+
+snapshot_queries(ReadyTo, Items, Total) ->
+    receive
+        {snapshot_ready, Target, Peers} ->
+            ReadyTo ! {snapshot_queries_ready, self(), Target, Peers},
+            receive snapshot_go -> ok end,
+            Last = snapshot_query_loop(Target, Peers, Items, Total, undefined),
+            Target ! {snapshot_stop, self()},
+            receive {snapshot_stopped, Target} -> ok end,
+            {snapshot_done, Target, Total, Peers, Last}
+    end.
+
+snapshot_query_loop(_Target, _Peers, _Items, 0, Last) -> Last;
+snapshot_query_loop(Target, Peers, Items, Left, _Last) ->
+    Result = case Items of
+        default -> erlang:process_info(Target);
+        _ -> erlang:process_info(Target, Items)
+    end,
+    true = snapshot_validate_result(Target, Peers, Items, Result),
+    snapshot_query_loop(Target, Peers, Items, Left - 1, Result).
+
+snapshot_validate_result(Target, Peers, default, Result) ->
+    Keys = [current_function, initial_call, status, message_queue_len, links,
+            dictionary, trap_exit, error_handler, priority, group_leader,
+            total_heap_size, heap_size, stack_size, reductions,
+            garbage_collection, suspending],
+    Keys = [Key || {Key, _Value} <- Result],
+    lists:foreach(fun({Key, Value}) ->
+        true = snapshot_validate_value(Target, Peers, Key, Value)
+    end, Result),
+    true;
+snapshot_validate_result(Target, Peers, Items, Result) when is_list(Items) ->
+    Items = [Key || {Key, _Value} <- Result],
+    lists:foreach(fun({Key, Value}) ->
+        true = snapshot_validate_value(Target, Peers, Key, Value)
+    end, Result),
+    true;
+snapshot_validate_result(Target, Peers, Item, {Item, Value}) ->
+    snapshot_validate_value(Target, Peers, Item, Value).
+
+snapshot_validate_value(_Target, _Peers, status, waiting) -> true;
+snapshot_validate_value(_Target, _Peers, message_queue_len, 0) -> true;
+snapshot_validate_value(_Target, Peers, links, Value) ->
+    lists:sort(Peers) =:= lists:sort(Value);
+snapshot_validate_value(_Target, Peers, monitors, Value) ->
+    lists:sort([{process, Pid} || Pid <- Peers]) =:= lists:sort(Value);
+snapshot_validate_value(_Target, Peers, monitored_by, Value) ->
+    lists:sort(Peers) =:= lists:sort(Value);
+snapshot_validate_value(_Target, Peers, suspending, Value) ->
+    lists:sort([{Pid, 1, 0} || Pid <- Peers]) =:= lists:sort(Value);
+snapshot_validate_value(_Target, [], last_calls, false) -> true;
+snapshot_validate_value(_Target, Peers, last_calls, Value) ->
+    lists:duplicate(length(Peers), {?MODULE, snapshot_mark, 1}) =:= Value;
+snapshot_validate_value(_Target, _Peers, {dictionary, snapshot_payload}, Value) ->
+    Value =:= {graph, [1,2,3,4,5,6,7,8]};
+snapshot_validate_value(_Target, _Peers, dictionary, Value) ->
+    Value =:= [{snapshot_payload, {graph, [1,2,3,4,5,6,7,8]}}];
+snapshot_validate_value(_Target, _Peers, current_function, Value) ->
+    Value =:= {?MODULE, snapshot_target_loop, 2};
+snapshot_validate_value(_Target, _Peers, initial_call, Value) ->
+    Value =:= {?MODULE, snapshot_target, 2};
+snapshot_validate_value(_Target, _Peers, trap_exit, false) -> true;
+snapshot_validate_value(_Target, _Peers, error_handler, error_handler) -> true;
+snapshot_validate_value(_Target, _Peers, priority, normal) -> true;
+snapshot_validate_value(Target, _Peers, group_leader, Target) -> true;
+snapshot_validate_value(_Target, _Peers, Key, Value)
+        when Key =:= total_heap_size; Key =:= heap_size;
+             Key =:= stack_size; Key =:= reductions ->
+    is_integer(Value) andalso Value >= 0;
+snapshot_validate_value(_Target, _Peers, garbage_collection, Value) ->
+    %% Every returned GC property is inspected. Its physical limits/counters
+    %% can change during the complete fixed workload, independently of policy.
+    Keys = [max_heap_size, min_bin_vheap_size, min_heap_size,
+            fullsweep_after, minor_gcs],
+    Keys = [Key || {Key, _} <- Value],
+    lists:foreach(fun
+        ({max_heap_size, Limits}) ->
+            #{size := Size, kill := Kill, error_logger := Log,
+              include_shared_binaries := Shared} = Limits,
+            true = is_integer(Size) andalso Size >= 0,
+            true = is_boolean(Kill), true = is_boolean(Log), true = is_boolean(Shared);
+        ({_Key, Count}) -> true = is_integer(Count) andalso Count >= 0
+    end, Value),
+    true.
