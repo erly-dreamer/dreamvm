@@ -51,10 +51,11 @@ four-worker results do not establish shared-VM or application throughput.
 The supplemental large-cohort rows use eight aggregate batches: 32 MiB of
 checked target bytes for either one or four independent owners. Each process
 holds only its one 4 MiB output until verification/discard. This control covers
-spare capacity retained by all 64 collected source Vecs before the resource's
-direct-freeze decision; the one-binary `large` case does not cover that peak.
-Its matched supplementary source and numerical results remain distinct from
-the original sixteen-row campaign.
+the live capacity of a complete 64-input producer cohort; the one-binary
+`large` case does not cover that peak.
+The selected producer freezes each such large input immediately, before another
+is collected. This control checks that early capacity shedding bounds the live
+producer cohort; retaining all 64 spare Vec capacities was the rejected shape.
 
 The separate shared controls accept only `direct` and `large`, with four real
 `SchedulerSet` homes sharing one original resource. Every home is first driven

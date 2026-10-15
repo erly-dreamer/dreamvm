@@ -99,7 +99,9 @@ refusal. The guard retains the resource borrow and publishes its
 final byte count and mutation generation when the loan ends.
 
 Append preparation consumes no source or queue bytes before terminal admission.
-The caller retains its owned chunks and preparation receipt across refusal.
+The caller retains its owned chunks and frozen backings across refusal. An
+unpublished preparation receipt is discarded; the next attempt requalifies the
+current geometry before committing.
 A collected binary of at least 2048 bytes already guarantees direct append, so
 its spare capacity is shed immediately. Smaller collected buffers remain owned
 until the original flush/direct geometry chooses freezing or accumulator copying.
