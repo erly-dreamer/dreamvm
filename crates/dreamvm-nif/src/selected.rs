@@ -2343,26 +2343,43 @@ impl Decode for bool {
     }
 }
 
-fn decode_small_signed<T>(
+fn decode_machine_integer<T>(
     state: &mut SelectedScalarDecodeState,
     document: &SelectedTermDocument,
     work_budget: usize,
     expected: &'static str,
 ) -> SelectedDecodeProgress<T>
 where
-    T: TryFrom<i64>,
+    T: TryFrom<i128>,
 {
     if work_budget == 0 || state.terminal {
         return SelectedDecodeProgress::Pending { work_charged: 0 };
     }
     state.terminal = true;
-    let Some(SelectedNodeKind::Small(value)) = document.kind(state.node) else {
-        return SelectedDecodeProgress::Failed {
-            error: ConvError::wrong_type(expected, document.kind_name(state.node)),
-            work_charged: 1,
-        };
+    let value = match document.kind(state.node) {
+        Some(SelectedNodeKind::Small(value)) => i128::from(*value),
+        Some(SelectedNodeKind::BigInt { sign, limbs }) => {
+            let Some([limb]) = document.limbs(*limbs) else {
+                return SelectedDecodeProgress::Failed {
+                    error: ConvError::wrong_type(expected, "integer outside target range"),
+                    work_charged: 1,
+                };
+            };
+            let magnitude = i128::from(*limb);
+            if matches!(sign, dreamvm_bif_traits::NifLoadBigIntSign::Negative) {
+                -magnitude
+            } else {
+                magnitude
+            }
+        }
+        _ => {
+            return SelectedDecodeProgress::Failed {
+                error: ConvError::wrong_type(expected, document.kind_name(state.node)),
+                work_charged: 1,
+            };
+        }
     };
-    match T::try_from(*value) {
+    match T::try_from(value) {
         Ok(value) => SelectedDecodeProgress::Ready {
             value,
             work_charged: 1,
@@ -2391,7 +2408,7 @@ macro_rules! impl_signed_decode {
                 document: &SelectedTermDocument,
                 work_budget: usize,
             ) -> SelectedDecodeProgress<Self> {
-                decode_small_signed(state, document, work_budget, stringify!($ty))
+                decode_machine_integer(state, document, work_budget, stringify!($ty))
             }
         }
     )*};
@@ -4007,6 +4024,57 @@ mod tests {
 
     fn materialize(plan: PreparedTermBuildPlan) -> (OwnedTerm, OwnedFixture) {
         materialize_in_domain(plan, VmIdentityDomain::new(), None)
+    }
+
+    #[test]
+    fn selected_machine_integer_codec_round_trips_canonical_full_ranges() {
+        for expected in [
+            i64::MIN,
+            -(1i64 << 60) - 1,
+            -(1i64 << 60),
+            (1i64 << 60) - 1,
+            1i64 << 60,
+            i64::MAX,
+        ] {
+            let recipe = SelectedEncodeRecipe::try_from_owned(expected)
+                .unwrap_or_else(|_| panic!("signed integer recipe"));
+            let (roles, plan) = recipe.into_parts();
+            assert!(roles.is_empty());
+            let (source, _fixture) = materialize(plan);
+            let (_, actual) = drive::<i64>(OwnedDecodeSession::new(source));
+            assert_eq!(actual, expected);
+        }
+        let recipe = SelectedEncodeRecipe::try_from_owned(u64::MAX)
+            .unwrap_or_else(|_| panic!("unsigned integer recipe"));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (source, _fixture) = materialize(plan);
+        let (_, actual) = drive::<u64>(OwnedDecodeSession::new(source));
+        assert_eq!(actual, u64::MAX);
+    }
+
+    #[test]
+    fn selected_machine_integer_decode_rejects_values_outside_target_range() {
+        for value in [
+            BigInt::from(i64::MAX) + 1u8,
+            BigInt::from(i64::MIN) - 1u8,
+            BigInt::from(1u8) << 128,
+        ] {
+            let recipe = SelectedEncodeRecipe::try_from_owned(value)
+                .unwrap_or_else(|_| panic!("out-of-range integer recipe"));
+            let (roles, plan) = recipe.into_parts();
+            assert!(roles.is_empty());
+            let (source, _fixture) = materialize(plan);
+            let (_, document) = project_document(OwnedTermDocumentSession::new(source));
+            let mut state = i64::begin_decode(&document, document.root()).unwrap();
+            assert!(matches!(
+                i64::resume_decode(&mut state, &document, 1),
+                SelectedDecodeProgress::Failed {
+                    work_charged: 1,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

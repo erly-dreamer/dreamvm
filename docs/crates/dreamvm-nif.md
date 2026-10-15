@@ -26,6 +26,10 @@ to read a process heap outside its destination scope.
   or the session that owns it. `SelectedSemanticTermDocumentSession` produces
   an immutable host document when an open-ended canonical value must be kept
   outside the VM.
+- Machine integer decoders accept canonical small and bounded bignum values
+  across their Rust target range. The numeric conversion inspects at most one
+  64-bit magnitude limb and retains normal target-range rejection; document
+  construction remains independently budgeted.
 - `ConvError` reports a typed shape mismatch. `Bytes` is a BEAM binary,
   `ByteList` is a proper list of byte integers, and `Vec<T>` is a proper list.
   `IoData` flattens supported iodata into an owned buffer.
