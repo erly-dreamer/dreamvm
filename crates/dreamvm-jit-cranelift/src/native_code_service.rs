@@ -4686,6 +4686,85 @@ mod tests {
             "the loop body does not escape between same-function iterations: {operations:?}"
         );
 
+        // The same constant-size list loop must release its actual native
+        // quantum before completing. Admit a sibling only after that cut.
+        let iterations = 4096;
+        let long_entry = scheduler
+            .prepare_selected_direct_entry(
+                call_run.clone(),
+                &[Term::Integer(iterations), accumulator.clone()],
+            )
+            .expect("original long loop entry");
+        let long_pid = scheduler
+            .try_spawn_activated_boot_driver(Arc::clone(&activated), long_entry)
+            .expect("original long loop owner");
+        execution_word_invocation::observation::begin_term(source, entry_ip, 2);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let mut yielded = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Yielded(owner) if owner == long_pid => {
+                    let term = execution_word_invocation::observation::snapshot();
+                    let operations =
+                        crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+                    assert!(term.term_calls > 0, "native entry precedes the cut: {term:?}");
+                    assert_eq!(term.term_returns, 0);
+                    assert!(operations.call_ext_completed > 0);
+                    assert!(operations.call_ext_completed < iterations as u64);
+                    yielded = true;
+                    break;
+                }
+                RunResult::Exited(owner, _, _) if owner == long_pid => {
+                    panic!("long loop completes before releasing its native quantum")
+                }
+                RunResult::Exception(owner, error) if owner == long_pid => {
+                    panic!("long loop budget cut raises: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(yielded, "real native loop reaches the original scheduler cut");
+        let sibling_result = Term::Atom(Atom::known("sibling"));
+        let sibling_entry = scheduler
+            .prepare_selected_direct_entry(
+                call_run.clone(),
+                &[Term::Integer(0), sibling_result.clone()],
+            )
+            .expect("original sibling entry");
+        let sibling_pid = scheduler
+            .try_spawn_activated_boot_driver(Arc::clone(&activated), sibling_entry)
+            .expect("independently runnable sibling");
+        let mut sibling_finished = false;
+        let mut long_finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, result)
+                    if owner == sibling_pid =>
+                {
+                    assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), sibling_result);
+                    sibling_finished = true;
+                }
+                RunResult::Exited(owner, SchedulerExitReason::Normal, result)
+                    if owner == long_pid =>
+                {
+                    assert!(sibling_finished, "sibling progresses before native work completes");
+                    assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), accumulator);
+                    long_finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == long_pid || owner == sibling_pid => {
+                    panic!("native loop or sibling raises: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(long_finished, "original native loop resumes to completion");
+        let operations =
+            crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert_eq!(operations.call_ext_completed, iterations as u64);
+        assert_eq!(operations.call_ext_opcode_debits, iterations as u64);
+        assert_eq!(operations.call_ext_handoffs, 0);
+
         let bad_entry = scheduler
             .prepare_selected_direct_entry(
                 call_run,
