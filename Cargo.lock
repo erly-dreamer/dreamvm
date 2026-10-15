@@ -2033,6 +2033,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-liveview"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-liveview-macro",
+ "dreamvm-native",
+ "inventory",
+]
+
+[[package]]
+name = "dreamvm-liveview-macro"
+version = "0.8.0-dev"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "dreamvm-loader"
 version = "0.8.0-dev"
 dependencies = [
