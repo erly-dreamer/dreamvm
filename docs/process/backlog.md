@@ -685,6 +685,27 @@ must identify the actual build profile and workload.
   committed original monitor DOWN is demonstrated. Attribute the failure
   before changing terminal ordering, deadlines, or the oracle.
 
+- **Attribute the intermittent custom-monitor-tag timeout.** A workspace
+  nextest run observed `my_tag timeout 'DOWN'` instead of `my_tag {c,1} 'DOWN'` in
+  `integration::dream_monitor_custom_tag_drives_down_first_element`. The same
+  compiled test passes its exact filter in 1.28 seconds. Reproduce with
+  `cargo test -p dreamvm-cli --test integration
+  dream_monitor_custom_tag_drives_down_first_element -- --exact --nocapture`.
+  Both immediate-death and live-target paths retain the observer's tag before
+  monitor publication; the source audit does not establish a cause. Locate
+  the missing DOWN before changing registration, receive deadlines or tags.
+
+- **Attribute the intermittent TLS close-probe timeout.** A workspace nextest
+  run reached the 90-second bound for the `recv_after_close` shape in
+  `ssl_socket_close_recv_diff::closing_a_tls_socket_ends_its_receives_like_otp`.
+  The same compiled test passes all its shapes in 79.92 seconds on rerun.
+  Reproduce with `cargo test -p dreamvm-cli --test ssl_socket_close_recv_diff
+  closing_a_tls_socket_ends_its_receives_like_otp -- --exact --nocapture`.
+  The shape prints only its final verdict, so absent output does not identify
+  a stalled receive: application startup, connection, handshake and close also
+  precede it. Identify the stalled phase before changing wake custody or
+  deadlines; neither the rerun nor the source audit establishes a fix.
+
 - **One test still declares more sequential budget than its cap allows, and it
   wants a look rather than a number.** `session_cookie_round_trip_returns_200`
   does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
