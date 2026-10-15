@@ -11,6 +11,7 @@ use std::time::Duration;
 enum Work {
     Unrelated,
     Io,
+    IoAligned,
     Requestor,
     Controller,
     Populated,
@@ -101,13 +102,23 @@ impl Fixture {
         pid
     }
 
-    fn finish(mut self) {
+    fn finish(mut self, aligned: bool) {
         for pid in &self.extra {
             self.table.remove_process_halted(pid);
         }
         self.table.remove_process_halted(&self.component.controller);
         assert!(!self.table.live_set_handle().contains(&self.controller));
         assert!(self.registry.slots.lock().unwrap().is_empty());
+        if aligned {
+            assert_eq!(self.extra.len(), self.sockets.len());
+            assert_eq!(self.receipts.descriptors.load(Ordering::Relaxed), self.sockets.len());
+            assert_eq!(self.receipts.exits.load(Ordering::Relaxed), self.extra.len() + 1);
+            for (key, slot) in &self.sockets {
+                assert!(matches!(*slot.state.lock().unwrap(), SockState::Closed));
+                assert!(self.registry.closed_info(key).is_some());
+            }
+            assert!(self.extra.iter().all(|pid| !self.table.live_set_handle().contains(pid)));
+        }
         self.footprint("retired");
         #[cfg(feature = "socket-exit-associations")]
         assert_eq!(self.registry.exit_associations.component_footprint().0, 0);
@@ -129,6 +140,11 @@ impl SocketSet {
     }
 
     fn add_socket(&mut self) {
+        self.add_socket_for(self.controller.clone());
+    }
+
+    fn add_socket_for(&mut self, controller: Pid) {
+        assert!((self.registry.process_liveness.get().unwrap())(&controller));
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::DGRAM,
@@ -146,7 +162,7 @@ impl SocketSet {
             SockDomain::Inet,
             SockType::Dgram,
             libc::IPPROTO_UDP,
-            Some(self.controller.clone()),
+            Some(controller),
             SockState::Raw(socket),
         ));
         #[cfg(feature = "socket-exit-associations")]
@@ -219,9 +235,18 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
     total
 }
 
-fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
+fn io(fixture: &mut Fixture, total: usize, cpus: &[usize], aligned: bool) -> usize {
     assert_eq!(fixture.sockets.len(), cpus.len());
-    let owners: Vec<_> = cpus.iter().map(|_| fixture.participant()).collect();
+    let owners: Vec<_> = if aligned {
+        fixture.sockets.iter().map(|(_, slot)| slot.owner().unwrap()).collect()
+    } else {
+        cpus.iter().map(|_| fixture.participant()).collect()
+    };
+    for (index, owner) in owners.iter().enumerate() {
+        assert!(owner.local_parts(fixture.table.identity_domain()).is_some());
+        assert!(!owners[..index].contains(owner));
+        assert_eq!(fixture.sockets[index].1.owner().as_ref() == Some(owner), aligned);
+    }
     let registry = Arc::clone(&fixture.registry);
     let received = std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -445,6 +470,7 @@ pub(crate) fn run_from_env() {
     let work = match read("DREAM_SOCKET_EXIT_WORK").as_str() {
         "unrelated" => Work::Unrelated,
         "io" => Work::Io,
+        "io-aligned" => Work::IoAligned,
         "requestor" => Work::Requestor,
         "controller" => Work::Controller,
         "populated" => Work::Populated,
@@ -462,7 +488,7 @@ pub(crate) fn run_from_env() {
     if work != Work::Unrelated {
         assert!(sockets > 0);
     }
-    if !matches!(work, Work::Unrelated | Work::Io) {
+    if !matches!(work, Work::Unrelated | Work::Io | Work::IoAligned) {
         assert_eq!(cpus, [2]);
     }
     if work == Work::Controller {
@@ -474,7 +500,17 @@ pub(crate) fn run_from_env() {
         assert!(!cpus[..index].contains(&cpu));
     }
     pin(cpus[0]);
-    let mut fixture = Fixture::new(sockets);
+    let mut fixture = if work == Work::IoAligned {
+        assert_eq!(sockets, cpus.len());
+        let mut fixture = Fixture::new(0);
+        for _ in &cpus {
+            let owner = fixture.participant();
+            fixture.component.add_socket_for(owner);
+        }
+        fixture
+    } else {
+        Fixture::new(sockets)
+    };
     println!(
         "ordinary_library=true test=false observers=false associations={} topology=shared-reference-component",
         cfg!(feature = "socket-exit-associations")
@@ -487,7 +523,8 @@ pub(crate) fn run_from_env() {
     fixture.footprint("admitted");
     let digest = match work {
         Work::Unrelated => unrelated(&mut fixture, total, &cpus),
-        Work::Io => io(&mut fixture, total, &cpus),
+        Work::Io => io(&mut fixture, total, &cpus, false),
+        Work::IoAligned => io(&mut fixture, total, &cpus, true),
         Work::Requestor => requestor(&mut fixture, total),
         Work::Controller => controller(&mut fixture, total),
         Work::Populated => retained(&mut fixture, total, false),
@@ -495,7 +532,7 @@ pub(crate) fn run_from_env() {
     };
     assert_eq!(digest, total);
     fixture.footprint("completed");
-    fixture.finish();
+    fixture.finish(work == Work::IoAligned);
     println!(
         "work={work:?} sockets={sockets} total={total} owners={} cpus={cpus:?}",
         cpus.len()

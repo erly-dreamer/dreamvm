@@ -3,12 +3,12 @@
 This private workload compares the original socket-registry exit scan with the
 default-off `socket-exit-associations` candidate. It uses the owning inet
 registry, real UDP descriptors, real operation queues, and actual
-`ProcessTable` publication and retirement for ten controls. The two four-owner
+`ProcessTable` publication and retirement for twelve controls. The two four-owner
 unrelated-exit controls use real sibling schedulers and their production
 registry observer. No row executes loaded BEAM code or measures application
 throughput.
 
-`inputs.json` specifies the complete twelve-row workload. Build the ordinary
+`inputs.json` specifies the complete fourteen-row workload. Build the ordinary
 consumer benchmark with `cargo bench -p dreamvm-sched --bench socket_exit
 --no-run --features socket-exit-consumer-bench` for the baseline and add
 `,dreamvm-bif-inet/socket-exit-associations` for the candidate. The consumer
@@ -58,7 +58,14 @@ setup, admission, halt, barriers and teardown; it does not isolate exit latency.
 Four-worker I/O retains the original reference-component setup: four actual
 sockets and four published requestor PIDs from the one reference table, with
 four operation threads sharing its registry and LiveSet. Those operation threads
-are not four scheduler homes. Every worker signals readiness before an explicit
+are not four scheduler homes. The original `io` rows use requestors distinct
+from the persistent socket controller. Additional `io-aligned` rows retain one
+distinct real published controller per worker and create each original `Slot`
+with that PID at birth. Every operation uses its own socket controller; no
+owner field is overwritten and no PID is shared between workers. Both shapes
+use the same UDP admission, datagram, payload, completion, and final process
+retirement checks. This separates owner-map allocation churn from association
+locking without removing the cross-owner controls. Every worker signals readiness before an explicit
 start message; readiness, start and command waits have thirty-second bounds.
 
 ## Work and semantic controls
