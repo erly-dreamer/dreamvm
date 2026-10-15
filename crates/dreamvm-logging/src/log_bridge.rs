@@ -98,9 +98,12 @@ fn map_level(level: LogLevel) -> Level {
     }
 }
 
-/// Build the `LogEvent` a record maps to, given the identity context (if any).
-/// Split out so the mapping is unit-testable without the process-global logger.
-pub fn event_for(record: &Record, context: Option<&[(String, String)]>) -> LogEvent {
+/// Build a log event, taking ownership of its process metadata.
+///
+/// Pass an empty vector for an unscoped host record. The event places module,
+/// explicit target and source-location fields before the supplied pairs,
+/// preserving their order without copying their strings.
+pub fn event_for(record: &Record, context: Vec<(String, String)>) -> LogEvent {
     let level = map_level(record.level());
     let module = record.module_path().unwrap_or_else(|| record.target());
 
@@ -113,9 +116,7 @@ pub fn event_for(record: &Record, context: Option<&[(String, String)]>) -> LogEv
     if let (Some(file), Some(line)) = (record.file(), record.line()) {
         meta.push(("file".to_owned(), format!("{file}:{line}")));
     }
-    if let Some(context) = context {
-        meta.extend_from_slice(context);
-    }
+    meta.extend(context);
     LogEvent::new(level, record.args().to_string(), meta)
 }
 
@@ -139,13 +140,13 @@ impl Log for DreamLogBridge {
                 // `Metadata::target` is what `enabled` sees, so it must remain
                 // the threshold key when the full record arrives too.
                 if context.backend.allow(level, Some(record.target())) {
-                    context.backend.emit(event_for(record, Some(&context.meta)));
+                    context.backend.emit(event_for(record, context.meta));
                 }
             }
             None => {
                 // Unscoped records are host diagnostics. Do not assign them to
                 // whichever VM happened to run most recently on this thread.
-                backend::emit_host(&event_for(record, None));
+                backend::emit_host(&event_for(record, Vec::new()));
             }
         }
     }
@@ -217,7 +218,7 @@ mod tests {
     #[test]
     fn event_carries_module_and_source_metadata() {
         let args = format_args!("planning route {}", 7);
-        let ev = event_for(&record(LogLevel::Info, "skutter::planner", &args), None);
+        let ev = event_for(&record(LogLevel::Info, "skutter::planner", &args), Vec::new());
         assert_eq!(ev.level, Level::Info);
         assert_eq!(ev.message, "planning route 7");
         assert!(
@@ -236,7 +237,7 @@ mod tests {
     fn context_closure_stamps_process_identity() {
         let meta = vec![("pid".to_owned(), "<0.42.0>".to_owned())];
         let args = format_args!("hi");
-        let ev = event_for(&record(LogLevel::Error, "m", &args), Some(&meta));
+        let ev = event_for(&record(LogLevel::Error, "m", &args), meta);
         assert!(ev.meta.iter().any(|(k, v)| k == "pid" && v == "<0.42.0>"));
     }
 

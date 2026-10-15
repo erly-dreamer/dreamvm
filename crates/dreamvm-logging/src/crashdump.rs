@@ -626,19 +626,9 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
 /// Map DREAM's owned [`CrashDump`] into the erly producer builder and encode
 /// it to the OTP text format.
 ///
-/// The borrowed `&'a str` fields of [`EtsTableEntry`] (the table type) are
-/// backed by `ets_types`, an owned `Vec<String>` that outlives the
-/// `encode` call: the built `erly_crashdump::CrashDump` and `ets_types` share
-/// this function's scope, so the borrow is valid for the whole encode.
+/// Table types and port driver names borrow the input dump through the
+/// synchronous encode call.
 fn render_otp_text(dump: &CrashDump) -> String {
-    // Owned backing for the borrowed `&'a str` table-type field. The encoded
-    // string is produced before this Vec drops, so the borrow holds.
-    let ets_types: Vec<String> = dump
-        .ets_tables
-        .iter()
-        .map(|t| t.table_type.clone())
-        .collect();
-
     let header = CrashDumpHeader {
         // OTP's current crash-dump format version; `crashdump_viewer`
         // accepts up to 0.5 (erl_crash_dump.c:566).
@@ -687,11 +677,10 @@ fn render_otp_text(dump: &CrashDump) -> String {
     let ets_tables: Vec<EtsTableEntry<'_>> = dump
         .ets_tables
         .iter()
-        .zip(ets_types.iter())
-        .map(|(t, ty)| EtsTableEntry {
+        .map(|t| EtsTableEntry {
             owner: Pid::from_str(&t.owner).ok(),
             registered_name: Atom::from_str(&t.name).ok(),
-            table_type: ty.as_str(),
+            table_type: t.table_type.as_str(),
             size: t.object_count.unwrap_or(0),
             // DREAM stores word count; the reader stores `Words * 8` and the
             // encoder divides back, so feed words*8 to round-trip the count.
@@ -741,24 +730,12 @@ fn render_otp_text(dump: &CrashDump) -> String {
 
     let distribution = map_distribution(dump.node.as_ref());
 
-    // Port sections. The `driver` field of `PortEntry` borrows `&'a str`, so
-    // back it with an owned `Vec<String>` that outlives the encode (same scope
-    // as `ets_types`). A port whose id string does not parse is dropped rather
-    // than emitted as a malformed `=port:` heading; filtering to the parseable
-    // ports first keeps the driver backing index-aligned with the entries.
-    let emittable_ports: Vec<(Port, &PortInfo)> = dump
+    // Omit malformed port headings; valid entries borrow the original name.
+    let ports: Vec<PortEntry<'_>> = dump
         .ports
         .iter()
-        .filter_map(|p| Port::from_str(&p.id).ok().map(|port| (port, p)))
-        .collect();
-    let port_drivers: Vec<String> = emittable_ports
-        .iter()
-        .map(|(_, p)| p.name.clone().unwrap_or_default())
-        .collect();
-    let ports: Vec<PortEntry<'_>> = emittable_ports
-        .iter()
-        .zip(port_drivers.iter())
-        .map(|((port, p), driver)| {
+        .filter_map(|p| {
+            let port = Port::from_str(&p.id).ok()?;
             let connected_pid = p
                 .connected_pid
                 .as_deref()
@@ -772,11 +749,11 @@ fn render_otp_text(dump: &CrashDump) -> String {
             if p.binary_mode {
                 flags.insert(PortFlag::BinaryIo);
             }
-            PortEntry {
-                port: port.clone(),
+            Some(PortEntry {
+                port,
                 state: PortState { flags, raw: None },
                 connected_pid,
-                driver: driver.as_str(),
+                driver: p.name.as_deref().unwrap_or_default(),
                 // DREAM does not track these per-port in the crash dump; absent,
                 // not fabricated.
                 links: Vec::new(),
@@ -789,7 +766,7 @@ fn render_otp_text(dump: &CrashDump) -> String {
                 output_bytes: p.output_bytes,
                 queue_bytes: p.queue_bytes,
                 port_data: None,
-            }
+            })
         })
         .collect();
 

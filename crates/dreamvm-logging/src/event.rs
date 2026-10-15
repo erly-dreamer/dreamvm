@@ -64,9 +64,8 @@ pub fn render_msg(msg: &EtfTerm) -> String {
                 Some("string") => return render_chardata(&parts[1]),
                 _ => {}
             }
-            let format = render_chardata(&parts[0]);
             render_format(&parts[0], &parts[1])
-                .unwrap_or_else(|| fallback_format(format, &parts[1]))
+                .unwrap_or_else(|| fallback_format(render_chardata(&parts[0]), &parts[1]))
         }
         EtfTerm::Map(_) => render_report(msg),
         _ => render_chardata(msg),
