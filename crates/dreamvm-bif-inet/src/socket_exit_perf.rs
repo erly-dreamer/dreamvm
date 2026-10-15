@@ -30,7 +30,10 @@ fn pin(cpu: usize) {
 }
 
 fn publish(table: &mut ProcessTable) -> Pid {
-    let pid = table.reserve_direct_process(SpawnOpts::default()).unwrap().publish(table);
+    let pid = table
+        .reserve_direct_process(SpawnOpts::default())
+        .unwrap()
+        .publish(table);
     assert!(table.live_set_handle().contains(&pid));
     pid
 }
@@ -55,8 +58,12 @@ impl Fixture {
             let registry = Arc::downgrade(&registry);
             let receipts = Arc::clone(&receipts);
             Arc::new(move |pid| {
-                let registry = registry.upgrade().expect("fixture retains registry through process close");
-                receipts.descriptors.fetch_add(registry.close_owned_by(pid), Ordering::Relaxed);
+                let registry = registry
+                    .upgrade()
+                    .expect("fixture retains registry through process close");
+                receipts
+                    .descriptors
+                    .fetch_add(registry.close_owned_by(pid), Ordering::Relaxed);
                 receipts.exits.fetch_add(1, Ordering::Relaxed);
             })
         });
@@ -64,7 +71,15 @@ impl Fixture {
         // Observer and original liveness view precede every process publication.
         let controller = publish(&mut table);
         let inbox = Arc::new(NativeMessageInbox::new());
-        let mut fixture = Self { table, registry, receipts, inbox, controller, extra: Vec::new(), sockets: Vec::new() };
+        let mut fixture = Self {
+            table,
+            registry,
+            receipts,
+            inbox,
+            controller,
+            extra: Vec::new(),
+            sockets: Vec::new(),
+        };
         for _ in 0..sockets {
             fixture.add_socket();
         }
@@ -72,15 +87,25 @@ impl Fixture {
     }
 
     fn add_socket(&mut self) {
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).unwrap();
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
         socket.set_nonblocking(true).unwrap();
-        socket.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
         let key = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = self.registry.identity_domain.mint_ref(key).unwrap();
         let slot = Arc::new(Slot::new(
             SocketRegistryEntry::new(reference, Arc::clone(&self.inbox), false),
-            SockDomain::Inet, SockType::Dgram, libc::IPPROTO_UDP,
-            Some(self.controller.clone()), SockState::Raw(socket),
+            SockDomain::Inet,
+            SockType::Dgram,
+            libc::IPPROTO_UDP,
+            Some(self.controller.clone()),
+            SockState::Raw(socket),
         ));
         #[cfg(feature = "socket-exit-associations")]
         slot.prepare_exit_associations(&self.registry).unwrap();
@@ -98,7 +123,12 @@ impl Fixture {
         let key = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = self.registry.identity_domain.mint_ref(key).unwrap();
         let admission = if read {
-            admit_operation_ref(&slot.read_queue, &slot.pending_recv, key, reference, owner.clone(),
+            admit_operation_ref(
+                &slot.read_queue,
+                &slot.pending_recv,
+                key,
+                reference,
+                owner.clone(),
                 #[cfg(feature = "socket-exit-associations")]
                 slot.exit_associations.get(),
             )
@@ -106,7 +136,9 @@ impl Fixture {
             admit_writer_ref(slot, key, reference, owner.clone())
         };
         match admission {
-            QueueAdmission::Active(registration) | QueueAdmission::Waiting(registration) => registration,
+            QueueAdmission::Active(registration) | QueueAdmission::Waiting(registration) => {
+                registration
+            }
             QueueAdmission::SystemLimit => panic!("bounded qualification admission refused"),
         }
     }
@@ -116,8 +148,10 @@ impl Fixture {
         let footprint = self.registry.exit_associations.component_footprint();
         #[cfg(not(feature = "socket-exit-associations"))]
         let footprint = (0, 0, 0, 0, 0);
-        println!("index_phase={phase} pid_rows={} pairs={} tickets={} pid_capacity={} socket_capacity={}",
-            footprint.0, footprint.1, footprint.2, footprint.3, footprint.4);
+        println!(
+            "index_phase={phase} pid_rows={} pairs={} tickets={} pid_capacity={} socket_capacity={}",
+            footprint.0, footprint.1, footprint.2, footprint.3, footprint.4
+        );
     }
 
     fn finish(mut self) {
@@ -162,7 +196,11 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                 let original_live = Arc::clone(&original_live);
                 workers.push(scope.spawn(move || {
                     pin(cpu);
-                    let mut table = ProcessTable::with_pid_directory_in_domain(directory, Default::default(), domain);
+                    let mut table = ProcessTable::with_pid_directory_in_domain(
+                        directory,
+                        Default::default(),
+                        domain,
+                    );
                     assert!(Arc::ptr_eq(&table.live_set_handle(), &original_live));
                     ready_tx.send(()).unwrap();
                     start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -174,14 +212,29 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                 }));
             }
             drop(ready_tx);
-            for _ in cpus { ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); }
-            for start in starts { start.send(()).unwrap(); }
-            for worker in workers { worker.join().unwrap(); }
+            for _ in cpus {
+                ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            for start in starts {
+                start.send(()).unwrap();
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
         });
     }
-    assert_eq!(fixture.receipts.exits.load(Ordering::Relaxed) - exits, total);
-    assert_eq!(fixture.receipts.descriptors.load(Ordering::Relaxed), descriptors);
-    assert_eq!(fixture.registry.slots.lock().unwrap().len(), fixture.sockets.len());
+    assert_eq!(
+        fixture.receipts.exits.load(Ordering::Relaxed) - exits,
+        total
+    );
+    assert_eq!(
+        fixture.receipts.descriptors.load(Ordering::Relaxed),
+        descriptors
+    );
+    assert_eq!(
+        fixture.registry.slots.lock().unwrap().len(),
+        fixture.sockets.len()
+    );
     total
 }
 
@@ -215,20 +268,26 @@ fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
                     payload[8..].copy_from_slice(&(round as u64).to_le_bytes());
                     let key = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
                     let reference = registry.identity_domain.mint_ref(key).unwrap();
-                    let registration = match admit_writer_ref(&slot, key, reference, owner.clone()) {
+                    let registration = match admit_writer_ref(&slot, key, reference, owner.clone())
+                    {
                         QueueAdmission::Active(registration) => registration,
                         _ => panic!("one writer per I/O socket must be current"),
                     };
                     let sent = {
                         let state = slot.state.lock().unwrap();
-                        let SockState::Raw(socket) = &*state else { panic!("original raw descriptor") };
+                        let SockState::Raw(socket) = &*state else {
+                            panic!("original raw descriptor")
+                        };
                         socket.send_to(&payload, &destination).unwrap()
                     };
                     assert_eq!(sent, payload.len());
                     assert_eq!(peer.recv(&mut receipt).unwrap(), payload.len());
                     assert_eq!(&receipt[..payload.len()], &payload);
                     complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
-                    assert!(matches!(*registration.state.lock().unwrap(), SelectRegistrationState::Cancelled));
+                    assert!(matches!(
+                        *registration.state.lock().unwrap(),
+                        SelectRegistrationState::Cancelled
+                    ));
                     drop(registration);
                 }
                 assert!(slot.pending_send.lock().unwrap().is_empty());
@@ -236,9 +295,16 @@ fn io(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
             }));
         }
         drop(ready_tx);
-        for _ in cpus { ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); }
-        for start in starts { start.send(()).unwrap(); }
-        workers.into_iter().map(|worker| worker.join().unwrap()).sum::<usize>()
+        for _ in cpus {
+            ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        for start in starts {
+            start.send(()).unwrap();
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<usize>()
     });
     assert_eq!(received, total);
     received
@@ -252,17 +318,29 @@ fn requestor(fixture: &mut Fixture, total: usize) -> usize {
         let owner = publish(&mut fixture.table);
         let first = fixture.registration(&slot, &owner, true);
         let next = fixture.registration(&slot, &survivor, true);
-        queue_select_notification(&next, slot.registry.socket_ref.clone(), SelectNotification::Select);
+        queue_select_notification(
+            &next,
+            slot.registry.socket_ref.clone(),
+            SelectNotification::Select,
+        );
         assert!(fixture.inbox.drain().is_empty());
         let descriptors = fixture.receipts.descriptors.load(Ordering::Relaxed);
         fixture.table.remove_process_halted(&owner);
-        assert_eq!(fixture.receipts.descriptors.load(Ordering::Relaxed), descriptors);
-        assert!(matches!(*first.state.lock().unwrap(), SelectRegistrationState::Cancelled));
+        assert_eq!(
+            fixture.receipts.descriptors.load(Ordering::Relaxed),
+            descriptors
+        );
+        assert!(matches!(
+            *first.state.lock().unwrap(),
+            SelectRegistrationState::Cancelled
+        ));
         let notices = fixture.inbox.drain();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].to, survivor);
         let state = next.state.lock().unwrap();
-        let SelectRegistrationState::NotificationQueued(expected) = &*state else { panic!("FIFO successor readiness") };
+        let SelectRegistrationState::NotificationQueued(expected) = &*state else {
+            panic!("FIFO successor readiness")
+        };
         assert!(notices[0].message.same_publication(expected));
         drop(state);
         complete_operation(&slot.read_queue, &slot.pending_recv, Some(&survivor));
@@ -288,24 +366,47 @@ fn controller(fixture: &mut Fixture, total: usize) -> usize {
         let next = fixture.registration(&slot, &follower, false);
         let before = fixture.receipts.descriptors.load(Ordering::Relaxed);
         fixture.table.remove_process_halted(&fixture.controller);
-        assert_eq!(fixture.receipts.descriptors.load(Ordering::Relaxed) - before, 1);
-        assert!(matches!(*first.state.lock().unwrap(), SelectRegistrationState::Cancelled));
-        assert!(matches!(*next.state.lock().unwrap(), SelectRegistrationState::Cancelled));
+        assert_eq!(
+            fixture.receipts.descriptors.load(Ordering::Relaxed) - before,
+            1
+        );
+        assert!(matches!(
+            *first.state.lock().unwrap(),
+            SelectRegistrationState::Cancelled
+        ));
+        assert!(matches!(
+            *next.state.lock().unwrap(),
+            SelectRegistrationState::Cancelled
+        ));
         assert!(slot.pending_send.lock().unwrap().is_empty());
         let notices = fixture.inbox.drain();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].to, follower);
         let (payload, _, _, _) = notices[0].message.clone().into_parts();
-        let OwnedMessagePayload::Recipe(recipe) = payload else { panic!("original socket select recipe") };
+        let OwnedMessagePayload::Recipe(recipe) = payload else {
+            panic!("original socket select recipe")
+        };
         let OwnedMessageBuildRecipe::SocketSelect {
             socket,
             event: SocketSelectEvent::Abort { handle, reason },
-        } = &*recipe else { panic!("queued follower receives closed abort") };
+        } = &*recipe
+        else {
+            panic!("queued follower receives closed abort")
+        };
         assert_eq!(socket, &slot.registry.socket_ref);
-        assert!(socket.local_parts(&fixture.registry.identity_domain).is_some());
+        assert!(
+            socket
+                .local_parts(&fixture.registry.identity_domain)
+                .is_some()
+        );
         assert_eq!(handle, &next.handle);
         assert_eq!(reason.as_str(), "closed");
-        assert!(fixture.registry.closed_info(&fixture.sockets[0].0).is_some());
+        assert!(
+            fixture
+                .registry
+                .closed_info(&fixture.sockets[0].0)
+                .is_some()
+        );
         done += 1;
     }
     native_message_inbox::clear_current_inbox();
@@ -324,7 +425,11 @@ fn retained(fixture: &mut Fixture, total: usize, stale: bool) -> usize {
             held.push(fixture.registration(slot, &next, false));
         }
     }
-    fixture.footprint(if stale { "cancelled-arcs-held" } else { "populated-queues" });
+    fixture.footprint(if stale {
+        "cancelled-arcs-held"
+    } else {
+        "populated-queues"
+    });
     let digest = unrelated(fixture, total, &[2]);
     for (_, slot) in &fixture.sockets {
         if stale {
@@ -343,25 +448,43 @@ fn retained(fixture: &mut Fixture, total: usize, stale: bool) -> usize {
 }
 
 pub(crate) fn run_from_env() {
-    const { assert!(!cfg!(feature = "test-observability")); }
+    const {
+        assert!(!cfg!(feature = "test-observability"));
+    }
     let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    assert_eq!(nofile.current, Some(8192), "inherit the qualified RLIMIT_NOFILE soft limit");
+    assert_eq!(
+        nofile.current,
+        Some(8192),
+        "inherit the qualified RLIMIT_NOFILE soft limit"
+    );
     println!("nofile_soft=8192 nofile_hard={:?}", nofile.maximum);
     let read = |name| std::env::var(name).unwrap();
     let work = match read("DREAM_SOCKET_EXIT_WORK").as_str() {
-        "unrelated" => Work::Unrelated, "io" => Work::Io,
-        "requestor" => Work::Requestor, "controller" => Work::Controller,
-        "populated" => Work::Populated, "stale" => Work::Stale,
+        "unrelated" => Work::Unrelated,
+        "io" => Work::Io,
+        "requestor" => Work::Requestor,
+        "controller" => Work::Controller,
+        "populated" => Work::Populated,
+        "stale" => Work::Stale,
         _ => panic!("unknown socket exit workload"),
     };
     let sockets: usize = read("DREAM_SOCKET_EXIT_SOCKETS").parse().unwrap();
     let total: usize = read("DREAM_SOCKET_EXIT_TOTAL").parse().unwrap();
-    let cpus: Vec<usize> = read("DREAM_SOCKET_EXIT_CPUS").split(',').map(|cpu| cpu.parse().unwrap()).collect();
+    let cpus: Vec<usize> = read("DREAM_SOCKET_EXIT_CPUS")
+        .split(',')
+        .map(|cpu| cpu.parse().unwrap())
+        .collect();
     assert!(matches!(cpus.len(), 1 | 4));
     assert!(sockets <= 4096 && total > 0 && total <= 65536 && total.is_multiple_of(cpus.len()));
-    if work != Work::Unrelated { assert!(sockets > 0); }
-    if !matches!(work, Work::Unrelated | Work::Io) { assert_eq!(cpus, [2]); }
-    if work == Work::Controller { assert_eq!(sockets, 1); }
+    if work != Work::Unrelated {
+        assert!(sockets > 0);
+    }
+    if !matches!(work, Work::Unrelated | Work::Io) {
+        assert_eq!(cpus, [2]);
+    }
+    if work == Work::Controller {
+        assert_eq!(sockets, 1);
+    }
     let allowed = rustix::thread::sched_getaffinity(None).unwrap();
     for (index, &cpu) in cpus.iter().enumerate() {
         assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
@@ -369,8 +492,15 @@ pub(crate) fn run_from_env() {
     }
     pin(cpus[0]);
     let mut fixture = Fixture::new(sockets);
-    println!("ordinary_library=true test=false observers=false associations={} topology=shared-reference-component", cfg!(feature = "socket-exit-associations"));
-    println!("slot_bytes={} registration_bytes={}", std::mem::size_of::<Slot>(), std::mem::size_of::<SelectRegistration>());
+    println!(
+        "ordinary_library=true test=false observers=false associations={} topology=shared-reference-component",
+        cfg!(feature = "socket-exit-associations")
+    );
+    println!(
+        "slot_bytes={} registration_bytes={}",
+        std::mem::size_of::<Slot>(),
+        std::mem::size_of::<SelectRegistration>()
+    );
     fixture.footprint("admitted");
     let digest = match work {
         Work::Unrelated => unrelated(&mut fixture, total, &cpus),
@@ -383,6 +513,9 @@ pub(crate) fn run_from_env() {
     assert_eq!(digest, total);
     fixture.footprint("completed");
     fixture.finish();
-    println!("work={work:?} sockets={sockets} total={total} owners={} cpus={cpus:?}", cpus.len());
+    println!(
+        "work={work:?} sockets={sockets} total={total} owners={} cpus={cpus:?}",
+        cpus.len()
+    );
     println!("work_digest={digest}");
 }

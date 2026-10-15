@@ -906,7 +906,9 @@ impl ListenerState {
 
     #[cfg(feature = "getopts-requested-kernel")]
     pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> Option<KernelOptSnapshot> {
-        self.inner.kind().map(|kind| read_requested_kernel_opts(&kind, mask))
+        self.inner
+            .kind()
+            .map(|kind| read_requested_kernel_opts(&kind, mask))
     }
 
     /// Read a raw option while retaining the exact current listener descriptor.
@@ -5437,46 +5439,62 @@ pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> 
         priority: mask.read(KernelOptField::Priority, || read_priority_opt(&fd)),
         reuseport: mask.read(KernelOptField::Reuseport, || sock.reuse_port().ok()),
         broadcast: mask.read(KernelOptField::Broadcast, || sock.broadcast().ok()),
-        dontroute: mask.read(KernelOptField::Dontroute, || read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0)),
+        dontroute: mask.read(KernelOptField::Dontroute, || {
+            read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0)
+        }),
         ttl: mask.read(KernelOptField::Ttl, || sock.ttl().ok()),
         recvtos: mask.read(KernelOptField::Recvtos, || sock.recv_tos().ok()),
-        recvttl: mask.read(KernelOptField::Recvttl, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0)),
-        keepidle: mask.read(KernelOptField::Keepidle, || sock.keepalive_time().ok().map(|d| d.as_secs() as u32)),
-        keepintvl: mask.read(KernelOptField::Keepintvl, || sock.keepalive_interval().ok().map(|d| d.as_secs() as u32)),
+        recvttl: mask.read(KernelOptField::Recvttl, || {
+            read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0)
+        }),
+        keepidle: mask.read(KernelOptField::Keepidle, || {
+            sock.keepalive_time().ok().map(|d| d.as_secs() as u32)
+        }),
+        keepintvl: mask.read(KernelOptField::Keepintvl, || {
+            sock.keepalive_interval().ok().map(|d| d.as_secs() as u32)
+        }),
         keepcnt: mask.read(KernelOptField::Keepcnt, || sock.keepalive_retries().ok()),
         only_v6: mask.read(KernelOptField::OnlyV6, || sock.only_v6().ok()),
         recvtclass: mask.read(KernelOptField::Recvtclass, || sock.recv_tclass_v6().ok()),
-        tclass: mask.read(KernelOptField::Tclass, || read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32)),
+        tclass: mask.read(KernelOptField::Tclass, || {
+            read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32)
+        }),
         // OTP reads IP_MULTICAST_{TTL,LOOP} at IPPROTO_IP for any socket; on Linux
         // these succeed on TCP and IPv6 descriptors too, returning the IPv4
         // defaults (TTL 1, loop on) the inet driver reports.
-        multicast_if: if mask.requests(KernelOptField::MulticastIf) { match sock.local_addr() {
-            Ok(address) if address.is_ipv4() => {
-                match crate::raw_sockopt::raw_getsockopt(
-                    &fd,
-                    libc::IPPROTO_IP,
-                    libc::IP_MULTICAST_IF,
-                    4,
-                ) {
-                    Ok(bytes) if bytes.len() == 4 => {
-                        MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
+        multicast_if: if mask.requests(KernelOptField::MulticastIf) {
+            match sock.local_addr() {
+                Ok(address) if address.is_ipv4() => {
+                    match crate::raw_sockopt::raw_getsockopt(
+                        &fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_MULTICAST_IF,
+                        4,
+                    ) {
+                        Ok(bytes) if bytes.len() == 4 => {
+                            MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
+                        }
+                        _ => MulticastInterface::Unavailable,
                     }
-                    _ => MulticastInterface::Unavailable,
                 }
+                Ok(address) if address.is_ipv6() => {
+                    read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
+                        .map_or(MulticastInterface::Unavailable, |index| {
+                            MulticastInterface::Ipv6(index as u32)
+                        })
+                }
+                Ok(_) => MulticastInterface::Unsupported,
+                Err(_) => MulticastInterface::Unavailable,
             }
-            Ok(address) if address.is_ipv6() => {
-                read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
-                    .map_or(MulticastInterface::Unavailable, |index| {
-                        MulticastInterface::Ipv6(index as u32)
-                    })
-            }
-            Ok(_) => MulticastInterface::Unsupported,
-            Err(_) => MulticastInterface::Unavailable,
-        } } else { MulticastInterface::Unavailable },
-        multicast_ttl: mask.read(KernelOptField::MulticastTtl, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
-            .map(|v| v as u32)),
-        multicast_loop: mask.read(KernelOptField::MulticastLoop, || read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
-            .map(|v| v != 0)),
+        } else {
+            MulticastInterface::Unavailable
+        },
+        multicast_ttl: mask.read(KernelOptField::MulticastTtl, || {
+            read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL).map(|v| v as u32)
+        }),
+        multicast_loop: mask.read(KernelOptField::MulticastLoop, || {
+            read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP).map(|v| v != 0)
+        }),
     }
 }
 

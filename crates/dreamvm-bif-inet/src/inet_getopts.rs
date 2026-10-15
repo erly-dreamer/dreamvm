@@ -364,7 +364,10 @@ impl Snapshot {
     }
 
     #[cfg(feature = "getopts-requested-kernel")]
-    fn from_socket(socket: &crate::resource::SocketState, mask: crate::resource::KernelOptMask) -> Self {
+    fn from_socket(
+        socket: &crate::resource::SocketState,
+        mask: crate::resource::KernelOptMask,
+    ) -> Self {
         let inner = socket.inner();
         let mut soft = socket.soft_opts();
         soft.send_timeout_ms = socket.send_timeout_ms();
@@ -384,7 +387,10 @@ impl Snapshot {
         }
     }
     #[cfg(feature = "getopts-requested-kernel")]
-    fn from_listener(listener: &crate::resource::ListenerState, mask: crate::resource::KernelOptMask) -> Option<Self> {
+    fn from_listener(
+        listener: &crate::resource::ListenerState,
+        mask: crate::resource::KernelOptMask,
+    ) -> Option<Self> {
         Some(Self {
             active: listener.listen_active(),
             kernel: listener.requested_kernel_opts(mask)?,
@@ -393,7 +399,10 @@ impl Snapshot {
         })
     }
     #[cfg(feature = "getopts-requested-kernel")]
-    fn from_datagram(socket: &crate::udp::UdpSocketState, mask: crate::resource::KernelOptMask) -> Self {
+    fn from_datagram(
+        socket: &crate::udp::UdpSocketState,
+        mask: crate::resource::KernelOptMask,
+    ) -> Self {
         let inner = socket.inner();
         let mut soft = socket.soft_opts();
         soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
@@ -409,26 +418,42 @@ impl Snapshot {
         }
     }
     #[cfg(feature = "getopts-requested-kernel")]
-    fn read(resource: &dreamvm_term::ResourceRef, mask: crate::resource::KernelOptMask) -> Option<Self> {
+    fn read(
+        resource: &dreamvm_term::ResourceRef,
+        mask: crate::resource::KernelOptMask,
+    ) -> Option<Self> {
         if let Some(socket) = crate::tcp::lookup_socket(resource) {
-            return socket.with_value(|state| Self::from_socket(state, mask)).ok();
+            return socket
+                .with_value(|state| Self::from_socket(state, mask))
+                .ok();
         }
         if let Some(listener) = crate::tcp::lookup_listener(resource) {
-            return listener.with_value(|state| Self::from_listener(state, mask)).ok().flatten();
+            return listener
+                .with_value(|state| Self::from_listener(state, mask))
+                .ok()
+                .flatten();
         }
         crate::udp::lookup_udp(resource)?
             .with_value(|state| Self::from_datagram(state, mask))
             .ok()
     }
     #[cfg(feature = "getopts-requested-kernel")]
-    fn read_classic(resource: &crate::classic_port::ClassicPortResource, mask: crate::resource::KernelOptMask) -> Option<Self> {
+    fn read_classic(
+        resource: &crate::classic_port::ClassicPortResource,
+        mask: crate::resource::KernelOptMask,
+    ) -> Option<Self> {
         use crate::classic_port::ClassicResource;
         match resource.original_resource() {
-            ClassicResource::Connected(socket) => socket.with_value(|state| Self::from_socket(state, mask)).ok(),
-            ClassicResource::Listener(listener) => {
-                listener.with_value(|state| Self::from_listener(state, mask)).ok().flatten()
-            }
-            ClassicResource::Datagram(socket) => socket.with_value(|state| Self::from_datagram(state, mask)).ok(),
+            ClassicResource::Connected(socket) => socket
+                .with_value(|state| Self::from_socket(state, mask))
+                .ok(),
+            ClassicResource::Listener(listener) => listener
+                .with_value(|state| Self::from_listener(state, mask))
+                .ok()
+                .flatten(),
+            ClassicResource::Datagram(socket) => socket
+                .with_value(|state| Self::from_datagram(state, mask))
+                .ok(),
         }
     }
 }
@@ -612,7 +637,8 @@ impl YieldingBifContinuation for Query {
                 else {
                     return self.error(context, work);
                 };
-                let Some(snapshot) = Snapshot::read(&resource,
+                let Some(snapshot) = Snapshot::read(
+                    &resource,
                     #[cfg(feature = "getopts-requested-kernel")]
                     self.kernel_mask,
                 ) else {
@@ -1191,12 +1217,21 @@ fn classic_kernel_mask(mut cursor: &[u8]) -> crate::resource::KernelOptMask {
     while let Some((&id, tail)) = cursor.split_first() {
         cursor = tail;
         if id == 34 {
-            let Some(header) = cursor.get(..13) else { break };
-            let size = u32::from_be_bytes(header[9..13].try_into().expect("checked raw header")) as usize;
-            if size > 64 * 1024 { break; }
+            let Some(header) = cursor.get(..13) else {
+                break;
+            };
+            let size =
+                u32::from_be_bytes(header[9..13].try_into().expect("checked raw header")) as usize;
+            if size > 64 * 1024 {
+                break;
+            }
             let supplied = header[8] != 0;
-            let Some(skip) = 13_usize.checked_add(if supplied { size } else { 0 }) else { break };
-            let Some(rest) = cursor.get(skip..) else { break };
+            let Some(skip) = 13_usize.checked_add(if supplied { size } else { 0 }) else {
+                break;
+            };
+            let Some(rest) = cursor.get(skip..) else {
+                break;
+            };
             cursor = rest;
             continue;
         }
@@ -1248,10 +1283,12 @@ pub(crate) fn classic_control_getopts(
 ) -> Result<Vec<u8>, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     const LIMIT: usize = 64 * 1024;
-    let mut snapshot = Snapshot::read_classic(resource,
+    let mut snapshot = Snapshot::read_classic(
+        resource,
         #[cfg(feature = "getopts-requested-kernel")]
         classic_kernel_mask(request),
-    ).ok_or(Error::Driver("einval"))?;
+    )
+    .ok_or(Error::Driver("einval"))?;
     snapshot.active = active;
     let mut reply = Vec::new();
     reply.try_reserve_exact(LIMIT).map_err(|_| Error::Storage)?;
