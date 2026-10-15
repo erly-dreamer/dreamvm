@@ -12,6 +12,9 @@ use dreamvm_term::{Pid, VmIdentityDomain};
 
 type SocketKey = [u32; 3];
 
+#[cfg(test)]
+type SnapshotHook = Arc<dyn Fn(&Pid) + Send + Sync>;
+
 pub(super) struct Source {
     associations: Arc<Associations>,
     socket: SocketKey,
@@ -35,6 +38,12 @@ pub(super) struct Associations {
     identity_domain: VmIdentityDomain,
     by_process: Mutex<HashMap<Pid, HashMap<SocketKey, usize>>>,
     process_liveness: OnceLock<super::ProcessLiveness>,
+    #[cfg(test)]
+    fail_reservation: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_snapshots: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    requestor_snapshot_hook: Mutex<Option<SnapshotHook>>,
 }
 
 impl Associations {
@@ -43,6 +52,35 @@ impl Associations {
             identity_domain,
             by_process: Mutex::new(HashMap::new()),
             process_liveness: OnceLock::new(),
+            #[cfg(test)]
+            fail_reservation: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_snapshots: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            requestor_snapshot_hook: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_reservation(&self) {
+        self.fail_reservation.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_snapshots(&self, count: usize) {
+        self.fail_snapshots.store(count, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_requestor_snapshot_hook(&self, hook: SnapshotHook) {
+        *self.requestor_snapshot_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(super) fn after_requestor_snapshot(&self, owner: &Pid) {
+        let hook = self.requestor_snapshot_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(owner);
         }
     }
 
@@ -87,6 +125,10 @@ impl Associations {
         if requestor && self.process_liveness.get().is_some_and(|probe| !probe(owner)) {
             return Err(());
         }
+        #[cfg(test)]
+        if self.fail_reservation.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(());
+        }
         if let Some(sockets) = by_process.get_mut(owner) {
             if let Some(count) = sockets.get_mut(&socket) {
                 *count = count.checked_add(1).ok_or(())?;
@@ -113,6 +155,14 @@ impl Associations {
     pub(super) fn try_keys(&self, owner: &Pid) -> Result<Vec<SocketKey>, ()> {
         if owner.local_parts(&self.identity_domain).is_none() {
             return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if self.fail_snapshots.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |remaining| remaining.checked_sub(1),
+        ).is_ok() {
+            return Err(());
         }
         let by_process = self.by_process.lock().expect("socket associations poisoned");
         let Some(sockets) = by_process.get(owner) else {

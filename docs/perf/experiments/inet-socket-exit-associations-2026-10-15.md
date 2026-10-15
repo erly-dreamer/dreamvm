@@ -74,6 +74,23 @@ and result ordering; it does not use the new requestor-refusal check.
 
 ## Qualification still required
 
+Source-only constructed tests force the actual queue/association admission and
+slots/state/owner transfer boundaries with channel-gated liveness observations.
+The transfer case deliberately captures an empty requestor cohort before the new
+controller is published, then requires the second controller lookup to close it.
+The admission case observes live under the real locks, publishes simulated
+Closing, and requires either retirement of that admitted request or refusal of
+a later first request. These are boundary tests, not a replacement for real
+`LiveSet` lifecycle and scheduler/CLI coverage: publication and close methods on
+`LiveSet` are private to its owning process crate. No API is widened for tests.
+
+Per-table test-only refusal hooks reject reservation before map/queue mutation,
+and snapshot refusal exercises the original complete fallback on an actual
+unindexed pending reader and controller close. The reservation control retains
+the exact previous writer Arc and checks a real nonblocking listener sees no
+connection from the refused connect. All channels have bounded waits. Test hooks
+are absent from ordinary release libraries and do not introduce runtime policy.
+
 The source is unformatted and uncompiled until the orchestrator grants a focused
 execution lease. Existing real socket cancellation, controller, close, sendfile,
 and VM-isolation coverage must remain green, followed by owning normal-library

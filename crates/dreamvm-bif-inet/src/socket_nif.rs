@@ -1278,6 +1278,8 @@ impl PrimSocketRegistry {
             // Without the production liveness handshake, or on allocation
             // refusal, retain the original complete cleanup path.
             let keys = self.process_liveness.get().map(|_| self.exit_associations.try_keys(owner));
+            #[cfg(test)]
+            self.exit_associations.after_requestor_snapshot(owner);
             let slots = self.slots.lock().expect("prim_socket registry poisoned");
             match keys {
                 Some(Ok(keys)) => keys.into_iter().filter_map(|key| slots.get(&key).cloned()).collect(),
@@ -11862,6 +11864,11 @@ mod tests {
             Ok([0, 0, 1])
         );
         clear_current_prim_socket_registry();
+    }
+
+    #[cfg(feature = "socket-exit-associations")]
+    mod exit_association_tests {
+        include!("socket_exit_associations_tests.rs");
     }
 
     #[cfg(feature = "socket-exit-associations")]
