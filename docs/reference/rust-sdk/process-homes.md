@@ -29,9 +29,10 @@ processes. They use BEAM-compatible process semantics even in a Rust-only
 exclusive `AsyncCtx` to your external future. The body may borrow local values
 and remain on a current-thread executor with non-Send state. A multithreaded
 executor may move a Send body between threads; this does not grant Thread or
-Fiber affinity. Repeated MFA, fun, typed service call and mailbox operations share its pid and dictionary. Async
-call inputs are sealed on that executor before their owned recipe enters the
-original process heap. Encoding and source retirement happen outside heap loans.
+Fiber affinity. Repeated MFA, fun, typed service call and mailbox operations
+share its pid and dictionary. Async call inputs are sealed on that executor
+before their owned recipe enters the original process heap. Encoding and source
+retirement happen outside heap loans.
 
 The result is `Result<BodyResult, ProcessScopeError>`. Normal body return closes
 the original process before exposing its result. `Spawn` preserves admission

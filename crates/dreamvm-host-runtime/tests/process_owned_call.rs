@@ -1009,7 +1009,13 @@ fn assert_external_scope_terminal(mode: ScopeTerminal) {
         };
         let shutdown = match mode {
             ScopeTerminal::Drop | ScopeTerminal::DropPanic | ScopeTerminal::DropPrepared => {
-                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(scope))).is_ok());
+                let address = node.try_assume_pid_scope(pid.to_erly()).unwrap();
+                let (reason, ()) = tokio::time::timeout(TIMEOUT, async {
+                    tokio::join!(address.wait(), async {
+                        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(scope))).is_ok());
+                    })
+                }).await.unwrap();
+                assert_eq!(decode_owned::<Atom>(reason.unwrap()), atom("killed"));
                 None
             }
             ScopeTerminal::VmStop | ScopeTerminal::VmStopPrepared => {
