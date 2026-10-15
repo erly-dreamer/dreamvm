@@ -78,10 +78,12 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
+#[cfg(feature = "test-observability")]
 fn atom(name: &str) -> erly_etf::Term {
     erly_etf::Term::Atom(Atom::known(name))
 }
 
+#[cfg(feature = "test-observability")]
 fn integer(value: i64) -> erly_etf::Term {
     match value {
         0..=255 => erly_etf::Term::SmallInteger(value as u8),
@@ -880,4 +882,133 @@ fn remote_process_flag_preserves_reference_reply_and_issued_mutation() {
         String::from_utf8(output.stdout).unwrap(),
         "{0,3,badarg,0,4,badarg,2,badarg,5,badtype,badtype}\n{true,badarg}\n"
     );
+}
+
+#[derive(Debug)]
+struct RemoteFlagResource {
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for RemoteFlagResource {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl dreamvm_term::ErasedResource for RemoteFlagResource {
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn force_close(&self) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn remote_flag_resource_argument(
+    scheduler: &mut Scheduler,
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+) -> OwnedTerm {
+    let resource = dreamvm_term::ResourceRef::from_erased(
+        Arc::new(RemoteFlagResource { drops }),
+        "selected_process_flag_oracle::RemoteFlagResource",
+    );
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        assert!(roots.is_empty());
+        let resource = builder.resource(resource)?;
+        // Both inputs are invalid compound arguments containing distinct
+        // resource identities. Neither may disappear with the requester.
+        let nil = builder.nil()?;
+        let mut list = nil;
+        for _ in 0..512 {
+            list = builder.cons(resource, list)?;
+        }
+        let value = builder.tuple(&[resource, list])?;
+        builder.select_result(value)
+    })
+    .expect("invalid heap-backed argument recipe");
+    let (source, incident) = scheduler
+        .test_with_resident_ops(|residents| {
+            residents.with_term_domain_lease(|lease| {
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    lease,
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> {
+                        unreachable!()
+                    },
+                )
+            })
+        })
+        .expect("build original resource argument");
+    assert!(!incident);
+    source
+}
+
+#[test]
+fn remote_flag_invalid_inputs_outlive_requester_until_target_retirement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for target_exits in [false, true] {
+        let Scenario { scheduler, owner } = Scenario::new();
+        let mut schedulers = dreamvm_sched::SchedulerSet::build(scheduler, 2).into_schedulers();
+        let mut target_home = schedulers.pop().expect("target scheduler");
+        let mut caller_home = schedulers.pop().expect("requester scheduler");
+        let target = target_home.test_admit_resident(SpawnOpts::default());
+        if target_exits {
+            target_home.test_with_resident_ops(|residents| {
+                assert!(residents.enqueue_exit_signal(
+                    &target,
+                    target.clone(),
+                    dreamvm_process::ExitReason::Kill,
+                    false,
+                    false,
+                ));
+            });
+        }
+        let flag_drops = Arc::new(AtomicUsize::new(0));
+        let value_drops = Arc::new(AtomicUsize::new(0));
+        let function = caller_home
+            .atom_table()
+            .intern("remote_invalid")
+            .expect("fixture function");
+        let mut entry = caller_home
+            .prepare_selected_direct_entry(
+                function,
+                &[
+                    erly_etf::Term::Pid(target.to_erly()),
+                    erly_etf::Term::Nil,
+                    erly_etf::Term::Nil,
+                ],
+            )
+            .expect("original target argument");
+        entry.args[1] = remote_flag_resource_argument(&mut caller_home, Arc::clone(&flag_drops));
+        entry.args[2] = remote_flag_resource_argument(&mut caller_home, Arc::clone(&value_drops));
+        let requester = caller_home.spawn_activated_module(owner, entry, SpawnOpts::default());
+        assert_eq!(
+            drive_to_exit(&mut caller_home, &requester),
+            Value::atom("issued")
+        );
+        assert!(!caller_home.test_contains_resident(&requester));
+        assert_eq!(flag_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(value_drops.load(Ordering::SeqCst), 0);
+        for _ in 0..DRIVE_BUDGET {
+            let _ = target_home.run_one();
+            if flag_drops.load(Ordering::SeqCst) == 1 && value_drops.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            flag_drops.load(Ordering::SeqCst),
+            1,
+            "flag input, target_exits={target_exits}"
+        );
+        assert_eq!(
+            value_drops.load(Ordering::SeqCst),
+            1,
+            "value input, target_exits={target_exits}"
+        );
+        drop(target_home);
+        drop(caller_home);
+        assert_eq!(flag_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(value_drops.load(Ordering::SeqCst), 1);
+    }
 }

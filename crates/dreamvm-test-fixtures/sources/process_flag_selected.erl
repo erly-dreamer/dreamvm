@@ -8,7 +8,7 @@
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
          async_dist_consumer/0, async_dist_plain/0,
-         remote_run/0, remote_target/1, remote_exit/0]).
+         remote_run/0, remote_target/1, remote_exit/0, remote_invalid/3]).
 
 run() ->
     Trap0 = process_flag(trap_exit, true),
@@ -317,3 +317,10 @@ remote_exit() ->
     Ref = erts_internal:process_flag(Target, save_calls, 2),
     IsReference = is_reference(Ref),
     receive {Ref, Result} -> {IsReference, Result} end.
+
+%% Return without receiving the RPC reply. The controller holds the target's
+%% original scheduler idle until this requester has physically retired.
+remote_invalid(Target, Flag, Value) ->
+    Ref = erts_internal:process_flag(Target, Flag, Value),
+    true = is_reference(Ref),
+    issued.
