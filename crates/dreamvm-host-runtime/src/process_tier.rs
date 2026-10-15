@@ -1918,7 +1918,8 @@ pub enum ProcessScopeError {
 }
 
 struct ExternalScopeCompletion<F, R> {
-    mailbox: Arc<NativeMailbox>,
+    mailbox: Option<Arc<NativeMailbox>>,
+    source: Option<F>,
     sender: Option<tokio::sync::oneshot::Sender<Option<Result<(), SelectedNativeExitSource>>>>,
     future: Option<crate::supervise::AccountedFuture<F>>,
     outcome: Option<Result<R, ProcessScopeError>>,
@@ -1934,27 +1935,39 @@ impl<F, R> ExternalScopeCompletion<F, R> {
 
 impl<F, R> Drop for ExternalScopeCompletion<F, R> {
     fn drop(&mut self) {
+        retire_native_home_value(self.source.take());
         retire_native_home_value(self.future.take());
         retire_native_home_value(self.outcome.take());
-        let retired = {
-            self.mailbox.state.lock().expect("native receive endpoint poisoned").scope_waker.take()
-        };
-        retire_native_home_value(retired);
-        self.finish(if self.mailbox.ensure_live().is_ok() {
-            Some(Err(SelectedNativeExitSource::kill()))
-        } else {
-            None
-        });
+        if let Some(mailbox) = self.mailbox.as_ref() {
+            let retired = {
+                mailbox.state.lock().expect("native receive endpoint poisoned").scope_waker.take()
+            };
+            retire_native_home_value(retired);
+            let live = mailbox.ensure_live().is_ok();
+            self.finish(if live {
+                Some(Err(SelectedNativeExitSource::kill()))
+            } else {
+                None
+            });
+        }
     }
 }
 
-pub(crate) async fn with_external_process<R, F>(
+pub(crate) fn with_external_process<R, F>(
     node: &crate::Node,
     body: F,
-) -> Result<R, ProcessScopeError>
+) -> impl std::future::Future<Output = Result<R, ProcessScopeError>>
 where
     F: AsyncFnOnce(&mut AsyncCtx) -> R,
 {
+    let mut admission = ExternalScopeCompletion::<F, ()> {
+        mailbox: None,
+        source: Some(body),
+        sender: None,
+        future: None,
+        outcome: None,
+    };
+    async move {
     use futures_util::FutureExt as _;
     let (context_sender, context_receiver) = tokio::sync::oneshot::channel();
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -1982,9 +1995,12 @@ where
         .get()
         .and_then(|runtime| runtime.allocation_context())
         .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Processes));
+    let body = admission.source.take().expect("one scope retains its body before admission");
+    drop(admission);
     let future = AssertUnwindSafe(async { body(&mut context).await }).catch_unwind();
     let mut completion = ExternalScopeCompletion {
-        mailbox: Arc::clone(&mailbox),
+        mailbox: Some(Arc::clone(&mailbox)),
+        source: None,
         sender: Some(sender),
         future: Some(crate::supervise::AccountedFuture::new(future, accounting)),
         outcome: None,
@@ -2014,6 +2030,7 @@ where
     drop(completion);
     retire_native_home_value(context);
     outcome
+    }
 }
 
 /// The pid, mailbox, messaging, and lifecycle effects available to an async
@@ -4653,7 +4670,8 @@ mod external_scope_retirement_tests {
         let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sender, mut receiver) = tokio::sync::oneshot::channel();
         let completion = ExternalScopeCompletion {
-            mailbox: Arc::new(NativeMailbox::default()),
+            mailbox: Some(Arc::new(NativeMailbox::default())),
+            source: None,
             sender: Some(sender),
             future: Some(crate::supervise::AccountedFuture::new(
                 std::future::pending::<()>(),

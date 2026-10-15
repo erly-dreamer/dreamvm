@@ -53,6 +53,9 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
     }
 }
 fn runtime() -> SchedulerRuntime {
+    runtime_with_user_slots(None)
+}
+fn runtime_with_user_slots(user_slots: Option<u32>) -> SchedulerRuntime {
     let table = dreamvm::build_bif_table();
     let mut scheduler = common::scheduler_on_node(AtomTable::default(), table.clone(), None);
     for bytes in [
@@ -83,6 +86,10 @@ fn runtime() -> SchedulerRuntime {
             .activate_portable_module(Arc::new(module))
             .unwrap();
         scheduler.register_module(activated);
+    }
+    if let Some(user_slots) = user_slots {
+        let baseline = u32::try_from(scheduler.test_resident_count()).unwrap();
+        scheduler.set_max_processes(baseline + user_slots);
     }
     SchedulerRuntime::spawn(scheduler).unwrap()
 }
@@ -1347,4 +1354,53 @@ fn external_scope_unpolled_and_closed_calls_retain_independent_source_owners() {
         assert_eq!(incidents.load(Ordering::Relaxed), 1, "neither refused nor unpolled input encodes");
         assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
     }
+}
+
+#[test]
+fn dropping_unpolled_external_scope_contains_original_body_capture() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let runtime = runtime();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let wrong_thread = Arc::new(AtomicBool::new(false));
+    let body = ScopeBodyDrop {
+        thread: std::thread::current().id(), local: std::rc::Rc::new(()),
+        drops: drops.clone(), wrong_thread: wrong_thread.clone(), panic_drop: true,
+    };
+    let body_entered = entered.clone();
+    let scope = runtime.node().with_process(async move |_context| {
+        std::hint::black_box(&body);
+        body_entered.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(scope))).is_ok());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(entered.load(Ordering::Relaxed), 0);
+    assert!(!wrong_thread.load(Ordering::Relaxed));
+    let target = runtime.node().spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil)).unwrap();
+    assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
+}
+
+#[test]
+fn external_scope_admission_refusal_retires_original_body_without_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let runtime = runtime_with_user_slots(Some(1));
+    let keeper = runtime.node().spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil)).unwrap();
+    let executor = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let wrong_thread = Arc::new(AtomicBool::new(false));
+    let body = ScopeBodyDrop {
+        thread: std::thread::current().id(), local: std::rc::Rc::new(()),
+        drops: drops.clone(), wrong_thread: wrong_thread.clone(), panic_drop: true,
+    };
+    let body_entered = entered.clone();
+    let outcome = executor.block_on(runtime.node().with_process(async move |_context| {
+        std::hint::black_box(&body);
+        body_entered.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert!(matches!(outcome, Err(dreamvm_host_runtime::ProcessScopeError::Spawn(dreamvm_host_runtime::SpawnError::ProcessLimitReached))));
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(entered.load(Ordering::Relaxed), 0);
+    assert!(!wrong_thread.load(Ordering::Relaxed));
+    assert_eq!(keeper.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
 }
