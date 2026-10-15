@@ -42,7 +42,7 @@ pub struct Slot<A> {
 /// Scalar values supported by the first LiveView assigns and push protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
-    /// Signed BEAM small integer.
+    /// Signed integer covering the full Rust `i64` range.
     Integer(i64),
     /// UTF-8 binary.
     Text(String),
@@ -99,7 +99,10 @@ pub trait Field: Sized {
 }
 impl Field for i64 {
     fn read(value: MapValueRef<'_>) -> Result<Self, ViewError> {
-        value.as_small().ok_or(ViewError::InvalidField)
+        value
+            .as_i64()
+            .map_err(|_| ViewError::ProjectionRefused)?
+            .ok_or(ViewError::InvalidField)
     }
 }
 impl Field for String {
@@ -110,7 +113,7 @@ impl Field for String {
                     .map(str::to_owned)
                     .map_err(|_| ViewError::InvalidField)
             })
-            .map_err(|_| ViewError::InvalidField)?
+            .map_err(|_| ViewError::ProjectionRefused)?
             .ok_or(ViewError::InvalidField)?
     }
 }
@@ -118,7 +121,7 @@ impl Field for bool {
     fn read(value: MapValueRef<'_>) -> Result<Self, ViewError> {
         match value
             .as_atom()
-            .map_err(|_| ViewError::InvalidField)?
+            .map_err(|_| ViewError::ProjectionRefused)?
             .as_ref()
             .map(|atom| atom.as_str())
         {
@@ -129,8 +132,9 @@ impl Field for bool {
     }
 }
 
-/// Maximum map pairs visited by one synchronous field lookup.
-/// Larger maps fail explicitly rather than being partially decoded.
+/// Maximum candidate pairs examined by one synchronous field lookup.
+/// Immutable maps use their existing hash route, so this is a work bound,
+/// not a limit on total assigns or payload map size.
 pub const MAX_MAP_PAIRS: usize = 4096;
 
 /// Borrowed argument map. Only declared fields are projected and decoded.
@@ -152,8 +156,8 @@ impl<'call> Payload<'call> {
             .with_term_ref(self.index, |map| {
                 map.with_binary_map_value(key.as_bytes(), MAX_MAP_PAIRS, T::read)
             })
-            .map_err(|_| ViewError::InvalidField)?
-            .map_err(|_| ViewError::InvalidField)?
+            .map_err(|_| ViewError::ProjectionRefused)?
+            .map_err(|_| ViewError::ProjectionRefused)?
             .ok_or(ViewError::InvalidField)?
     }
     /// Decode an atom-keyed socket assign.
@@ -165,8 +169,8 @@ impl<'call> Payload<'call> {
             .with_term_ref(self.index, |map| {
                 map.with_atom_map_value(&atom(key), MAX_MAP_PAIRS, T::read)
             })
-            .map_err(|_| ViewError::InvalidField)?
-            .map_err(|_| ViewError::InvalidField)?
+            .map_err(|_| ViewError::ProjectionRefused)?
+            .map_err(|_| ViewError::ProjectionRefused)?
             .ok_or(ViewError::InvalidField)?
     }
     fn changed(self, key: &str) -> Result<bool, ViewError> {
@@ -175,6 +179,9 @@ impl<'call> Payload<'call> {
                 map.with_atom_map_value(&atom("__changed__"), MAX_MAP_PAIRS, |changes| {
                     if changes.is_nil() {
                         return Ok(true);
+                    }
+                    if !changes.is_map().map_err(|_| ViewError::ProjectionRefused)? {
+                        return Err(ViewError::InvalidField);
                     }
                     changes
                         .with_atom_map_value(&atom(key), MAX_MAP_PAIRS, |_| true)

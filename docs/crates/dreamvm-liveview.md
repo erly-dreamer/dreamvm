@@ -34,11 +34,14 @@ executor, timer owner or mailbox. Host-origin info messages use the channel's
 ordinary address and mailbox.
 
 `#[derive(Assigns)]` supports named fields of `i64`, `String` and `bool`.
+Signed integers round-trip over the full Rust `i64` range.
 The scoped `Payload` projects only requested atom-keyed assigns or
 string-keyed params, session and event values. Each field lookup has an
-explicit SDK bound of 4096 map pairs; exceeding it is a conversion failure,
-never a successful partial decode. This is a borrowed semantic map lookup,
-not an ioctl projection or detached document snapshot.
+explicit SDK work bound of 4096 candidate pairs. Immutable maps follow
+the existing hash route, without limiting logical map size. Exceeding the
+work bound is a conversion failure, never a successful partial decode. This
+is a borrowed semantic map lookup, not an ioctl projection or detached
+document snapshot.
 
 `#[derive(LiveEvent)]` maps client names to unit or named-field variants.
 Unit variants also decode atom-shaped server info messages. Unknown info
@@ -56,8 +59,8 @@ fun; Rust returns only escaped binary dynamics or nil for unchanged slots.
 The supported initial template is flat static HTML with escaped dynamic
 values. Components, comprehensions, uploads, navigation, layouts supplied by
 Rust and code migration require separate actual consumers. Dynamic text is
-always escaped; no raw-HTML opt-out is exposed. Phoenix scaffolding, routes, endpoint and
-application supervision belong to the application.
+always escaped; no raw-HTML opt-out is exposed. Phoenix scaffolding, routes,
+endpoint and application supervision belong to the application.
 
 The public facade does not advertise a complete loaded native BEAM module.
 The companion is a real loaded module and supplies the LiveView callback
