@@ -73286,7 +73286,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref()
             .and_then(|context| context.resident_ets_registry.as_ref())
-            .cloned()
         else {
             return Some(Err(InterpError::EtsSettlementFailed(
                 ResidentEtsFailure::StaleRequest,
@@ -73297,7 +73296,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Err(failure) = self.process.begin_ets_settlement(
                 owner.shared_dispatch_borrow(),
                 operation,
-                Arc::clone(&registry),
+                Arc::clone(registry),
             ) {
                 return Some(Err(
                     if matches!(failure, ResidentEtsFailure::RequestExhausted) {
