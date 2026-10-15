@@ -1,11 +1,13 @@
-//! A synchronous SDK caller shuts down a VM whose native process owns live I/O.
+//! A synchronous SDK caller observes native owner-exit and VM-stop I/O release.
 
 #![cfg(all(feature = "beam", unix))]
 
+use std::future::Future;
 use std::io::Read;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,7 @@ struct Ready {
     pid: Pid,
     listener_port: u16,
     datagram_port: u16,
+    ports_owned: bool,
 }
 
 struct BodyDrop(mpsc::Sender<ThreadId>);
@@ -38,8 +41,8 @@ impl Drop for BodyDrop {
     }
 }
 
-fn decode_ready(source: OwnedTerm) -> Ready {
-    let mut session = OwnedDecodeSession::<Ready>::new(source);
+fn decode_value<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
         session = match session.resume(64) {
             OwnedDecodeProgress::Pending { session, .. } => session,
@@ -70,6 +73,22 @@ fn accept_peer(listener: &TcpListener) -> TcpStream {
                 std::thread::yield_now();
             }
             Err(error) => panic!("accept the real owner connection: {error}"),
+        }
+    }
+}
+
+fn await_socket_rebind<T>(bind: impl Fn() -> std::io::Result<T>) -> T {
+    // A process DOWN is not a physical descriptor receipt. Observe the actual
+    // release separately while retaining the VM, as with the OS-port EOF below.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match bind() {
+            Ok(socket) => return socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                assert!(Instant::now() < deadline, "the owned socket never released its address");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("rebind the actual released address: {error}"),
         }
     }
 }
@@ -144,8 +163,12 @@ fn assert_live_resource_close(close_at: CloseAt) {
                     Vec::new(),
                 )
                 .expect("open actual resources as this admitted thread process");
-            let ready = decode_ready(source);
+            let ready: Ready = decode_value(source);
             assert_eq!(ready.pid, ctx.self_pid());
+            assert!(
+                ready.ports_owned,
+                "every real Port has the original connected owner"
+            );
             assert_eq!(std::thread::current().id(), original_thread);
             assert!(tokio::runtime::Handle::try_current().is_err());
             ready_tx.send((ready, original_thread)).unwrap();
@@ -199,24 +222,36 @@ fn assert_live_resource_close(close_at: CloseAt) {
             None
         }
         CloseAt::NormalOwnerExit | CloseAt::AbnormalOwnerExit => {
+            // Poll the actual external monitor before publishing the exit command.
+            // Both requests use the original bounded host ingress in FIFO order.
+            let mut exit = std::pin::pin!(owner.wait());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(exit.as_mut().poll(&mut context).is_pending());
             owner
                 .send_blocking(Atom::from_utf8(b"finish").unwrap())
                 .unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            let reason = loop {
+                match exit.as_mut().poll(&mut context) {
+                    Poll::Ready(reason) => break reason.unwrap(),
+                    Poll::Pending => {
+                        assert!(Instant::now() < deadline, "the original owner never exited");
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            let reason: Atom = decode_value(reason);
+            let expected = if matches!(close_at, CloseAt::NormalOwnerExit) {
+                b"normal".as_slice()
+            } else {
+                b"resource_owner_failed".as_slice()
+            };
+            assert_eq!(reason, Atom::from_utf8(expected).unwrap());
             Some(vm)
         }
     };
     assert!(tokio::runtime::Handle::try_current().is_err());
     assert_eq!(drop_rx.recv_timeout(TIMEOUT).unwrap(), original_thread);
-    if retained_vm.is_some() {
-        let deadline = Instant::now() + TIMEOUT;
-        while owner.summary_blocking().unwrap().is_some() {
-            assert!(
-                Instant::now() < deadline,
-                "the original owner never retired"
-            );
-            std::thread::yield_now();
-        }
-    }
     await_port_marker(&marker);
     peer.set_nonblocking(false).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -225,8 +260,8 @@ fn assert_live_resource_close(close_at: CloseAt) {
         0,
         "the TCP peer sees closure"
     );
-    let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)).unwrap();
-    let _datagram = UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)).unwrap();
+    let _listener = await_socket_rebind(|| TcpListener::bind((Ipv4Addr::LOCALHOST, ready.listener_port)));
+    let _datagram = await_socket_rebind(|| UdpSocket::bind((Ipv4Addr::LOCALHOST, ready.datagram_port)));
     // Owner-exit cases retain the VM until after all I/O evidence.
     if let Some(vm) = retained_vm {
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

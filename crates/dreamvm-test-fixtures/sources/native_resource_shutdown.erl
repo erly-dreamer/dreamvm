@@ -27,4 +27,8 @@ open({PeerPort, MarkerBytes}) ->
         error(port_readiness_timeout)
     end,
     put(native_shutdown_resources, {Listener, Socket, Datagram, Port}),
-    {ready, self(), ListenerPort, DatagramPort}.
+    Owner = self(),
+    Owned = lists:all(fun(P) ->
+        erlang:port_info(P, connected) =:= {connected, Owner}
+    end, [Listener, Socket, Datagram, Port]),
+    {ready, Owner, ListenerPort, DatagramPort, Owned}.

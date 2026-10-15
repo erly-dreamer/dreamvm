@@ -462,11 +462,15 @@ examples and feature choices start at the
 The `live_resource_shutdown` consumer starts an embedded VM from a synchronous
 host without an entered Tokio runtime. Its original Thread process receives
 the setup message in committed BEAM code and opens live classic TCP, UDP and
-an OS port. It checks live descriptors before `Vm::stop_blocking`, then TCP
-EOF, socket rebind, OS-child command EOF and original-thread capture
-retirement while retaining the Node and process handles. Port EOF uses the
-existing bounded asynchronous close observation. This qualifies embedded VM
-stop, not ordinary owner exit, TLS close_notify or a directly driven scheduler.
+an OS port. BEAM port metadata verifies the original connected owner. The
+consumer checks live descriptors before VM stop or normal/abnormal owner
+exit, then requires TCP EOF, socket rebind, OS-child command EOF and
+original-thread capture retirement while retaining the Node and process
+handles. Owner-exit controls retain the VM until every resource observation
+completes and check the exact original monitor reason. Process DOWN and
+physical descriptor release are separate observations: linked Port exit may
+be queued, so rebind and OS-port EOF use bounded state observations. Directly
+driven scheduler teardown and TLS close_notify remain separate contracts.
 
 ## Same-pid apply measurement boundary
 

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-15T06:54:20Z"
-git_commit       = "70fa3a0f38bfaa15ffaa1cfa89c6287d217dba2a"
+generated_at     = "2026-10-15T07:00:32Z"
+git_commit       = "b4cb3abc8c374402e3546c5d38d967115084ab3d"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -282,7 +282,7 @@ native_get_state_probe = "819adb38a5e00b13a4ea6ca740c4de171b17f5253c830b5ee30aaf
 native_ho_native_callback = "6080b8eb659f23c543273d1f3d749d5bae8f0d9a5e6a2f0e1d0d6f85c8f75521"
 native_ho_native_target = "df0059009a74c243a7629d2c2a3f2fc7d1caedbba6618530a84015fcee47d4fe"
 native_records = "43e4710f8d924efa1dfbc469c1bb0b7eb251b098ed473fec58342f6113b68038"
-native_resource_shutdown = "90b03c960a133f680c060f02ff26316ebdb6703ee70346f6c68e4417322843e0"
+native_resource_shutdown = "79d48c1b7eaec91e0b085c26fde48b5014f36d4770c0c9ff5f6774445e54d786"
 native_spawn_contract = "037272ffad626e9c2e0852d12c23c2426cb857bee20f36e29bb43b54449de21c"
 native_wrapper_call = "d11ecec92c6a462736bca7960359659e44acc34b14b1a52918fca5b3487d3804"
 nested_ho_bif_test = "f8832c1c170937f599cef3e1c96190efc62fe4936919a69e3b9fa876d0a6ee43"
