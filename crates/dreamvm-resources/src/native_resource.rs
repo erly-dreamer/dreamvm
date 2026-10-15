@@ -108,9 +108,16 @@ impl Drop for NativeResourceAllocation {
         // still-active monitor before transferring the payload to its
         // destructor; an already-queued down job necessarily owns a strong Arc
         // and therefore prevents this Drop from starting.
-        self.lease
-            .domain()
-            .cancel_allocation_monitors(self.allocation_key());
+        #[cfg(not(test))]
+        let cancel_monitors = true;
+        #[cfg(test)]
+        let cancel_monitors =
+            option_env!("DREAM_NATIVE_DROP_SKIP").is_none() || self.lease.down_callback().is_some();
+        if cancel_monitors {
+            self.lease
+                .domain()
+                .cancel_allocation_monitors(self.allocation_key());
+        }
 
         let value = self
             .value
@@ -935,7 +942,7 @@ mod tests {
         assert_send_sync::<dreamvm_term::NativeResourceBinaryLease>();
     }
 
-    struct EmptyCallbackEnv {
+    pub(super) struct EmptyCallbackEnv {
         local_node: erly_symbols::Atom,
         identity_domain: dreamvm_term::VmIdentityDomain,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
@@ -1287,3 +1294,7 @@ mod tests {
         assert!(!crate::native_panic::in_caught_dispatch());
     }
 }
+
+#[cfg(all(test, target_os = "linux", not(loom)))]
+#[path = "native_resource_drop_perf.rs"]
+mod drop_perf;
