@@ -201,11 +201,20 @@ pub(crate) fn run_from_env() {
     let cpus = read("DREAM_ETS_SLOT_CPUS").split(',').map(|cpu| cpu.parse::<usize>().unwrap()).collect::<Vec<_>>();
     let homes = cpus.len();
     assert!(matches!(homes, 1 | 4));
-    assert!(matches!(size, 8 | 1024));
-    assert!(matches!(case.as_str(), "first" | "middle" | "final" | "fullwalk" | "lookup" | "hashslot"));
-    assert!(!matches!(case.as_str(), "lookup" | "hashslot") || size == 1024);
-    assert!(total > 0 && total <= 4096 && total.is_multiple_of(homes));
-    let walks = if case == "fullwalk" { assert!(total.is_multiple_of(size * homes)); total / size } else { 0 };
+    let reads = matches!(case.as_str(), "lookup_same" | "lookup_cycle" | "keywalk" | "hashlookup" | "mutation_churn");
+    if reads {
+        assert!(matches!(size, 0 | 1 | 8 | 1024));
+        assert!(size > 1 || case == "lookup_same");
+        assert!(!matches!(case.as_str(), "hashlookup" | "mutation_churn") || size == 1024);
+        assert!(total > 0 && total <= if case == "mutation_churn" { 4096 } else { 65536 });
+    } else {
+        assert!(matches!(size, 8 | 1024));
+        assert!(matches!(case.as_str(), "first" | "middle" | "final" | "fullwalk" | "lookup" | "hashslot"));
+        assert!(!matches!(case.as_str(), "lookup" | "hashslot") || size == 1024);
+        assert!(total > 0 && total <= 4096);
+    }
+    assert!(total.is_multiple_of(homes));
+    let walks = if matches!(case.as_str(), "fullwalk" | "keywalk") { assert!(total.is_multiple_of(size * homes)); total / size } else { 0 };
     let allowed = rustix::thread::sched_getaffinity(None).unwrap();
     for (index, &cpu) in cpus.iter().enumerate() {
         assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
@@ -247,12 +256,12 @@ pub(crate) fn run_from_env() {
                     assert!(Arc::ptr_eq(&scheduler.kernel.state().live_set_handle(), &live));
                     assert!(Arc::ptr_eq(&scheduler.env.resident_ets_registry, &registry));
                     let result = Worker::spawn(&mut scheduler, &module, "await_one", &[]);
-                    let caller = Worker::spawn(&mut scheduler, &module, "queries", &[
+                    let caller = Worker::spawn(&mut scheduler, &module, if reads { "reads" } else { "queries" }, &[
                         Term::Pid(result.to_erly()), atom(&case), integer(size), integer(total / homes), integer(walks / homes),
                     ]);
                     let ready = (home == 0).then(|| Worker::spawn(&mut scheduler, &module, "await_one", &[]));
-                    let owner = ready.as_ref().map(|ready| Worker::spawn(&mut scheduler, &module, "owner", &[
-                        Term::Pid(ready.to_erly()), integer(size), atom(if case == "hashslot" { "set" } else { "ordered_set" }),
+                    let owner = ready.as_ref().map(|ready| Worker::spawn(&mut scheduler, &module, if reads { "read_owner" } else { "owner" }, &[
+                        Term::Pid(ready.to_erly()), integer(size), atom(if matches!(case.as_str(), "hashslot" | "hashlookup") { "set" } else { "ordered_set" }),
                     ]));
                     let births = [Some(caller.clone()), Some(result.clone()), ready.clone(), owner.clone()].into_iter().flatten().collect::<HashSet<_>>();
                     assert_eq!(births.len(), if home == 0 { 4 } else { 2 });
@@ -304,6 +313,15 @@ pub(crate) fn run_from_env() {
         workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
     });
     for receipt in receipts { println!("{receipt}"); }
-    println!("ordinary_library=true test=false observers=false topology=same-vm-scheduler-homes homes={homes} table_rows={size} point_or_walk_object_calls={total} additional_terminal_calls={walks} slot_cursor_bytes={} worker_stack_bytes={} prep_seconds=600 work_seconds=180 teardown_seconds=600", std::mem::size_of::<dreamvm_ets::ResidentEtsSlotCursor>(), crate::BEAM_INTERP_STACK_SIZE);
+    if reads {
+        let calls = match case.as_str() {
+            "keywalk" => total * 2 + walks,
+            "mutation_churn" => total * 5,
+            _ => total,
+        };
+        println!("ordinary_library=true test=false observers=false topology=same-vm-scheduler-homes homes={homes} table_rows={size} logical_units={total} actual_work_bif_calls={calls} walks={walks} base_table_verified=true worker_stack_bytes={} prep_seconds=600 work_seconds=180 teardown_seconds=600", crate::BEAM_INTERP_STACK_SIZE);
+    } else {
+        println!("ordinary_library=true test=false observers=false topology=same-vm-scheduler-homes homes={homes} table_rows={size} point_or_walk_object_calls={total} additional_terminal_calls={walks} slot_cursor_bytes={} worker_stack_bytes={} prep_seconds=600 work_seconds=180 teardown_seconds=600", std::mem::size_of::<dreamvm_ets::ResidentEtsSlotCursor>(), crate::BEAM_INTERP_STACK_SIZE);
+    }
     println!("work_digest={case}:{size}:{total}:{homes}");
 }

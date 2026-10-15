@@ -1,0 +1,265 @@
+{
+  "schema": 1,
+  "rows": [
+    {
+      "name": "lookup_same-n0-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "0",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n0-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "0",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n1-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "1",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n1-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "1",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_same-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_same",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_cycle-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_cycle",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_cycle-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_cycle",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_cycle-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_cycle",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "lookup_cycle-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "lookup_cycle",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "keywalk-n8-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "keywalk",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "object",
+      "actual_work_bif_calls": 139264,
+      "aggregate_walks": 8192
+    },
+    {
+      "name": "keywalk-n8-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "keywalk",
+        "DREAM_ETS_SLOT_SIZE": "8",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "object",
+      "actual_work_bif_calls": 139264,
+      "aggregate_walks": 8192
+    },
+    {
+      "name": "keywalk-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "keywalk",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "object",
+      "actual_work_bif_calls": 131136,
+      "aggregate_walks": 64
+    },
+    {
+      "name": "keywalk-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "keywalk",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "object",
+      "actual_work_bif_calls": 131136,
+      "aggregate_walks": 64
+    },
+    {
+      "name": "hashlookup-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "hashlookup",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "hashlookup-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "hashlookup",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "65536",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 65536,
+      "unit": "query",
+      "actual_work_bif_calls": 65536,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "mutation_churn-n1024-h1",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "mutation_churn",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2"
+      },
+      "logical_units": 4096,
+      "unit": "cycle",
+      "actual_work_bif_calls": 20480,
+      "aggregate_walks": 0
+    },
+    {
+      "name": "mutation_churn-n1024-h4",
+      "env": {
+        "DREAM_ETS_SLOT_CASE": "mutation_churn",
+        "DREAM_ETS_SLOT_SIZE": "1024",
+        "DREAM_ETS_SLOT_CALLS": "4096",
+        "DREAM_ETS_SLOT_CPUS": "2,3,4,5"
+      },
+      "logical_units": 4096,
+      "unit": "cycle",
+      "actual_work_bif_calls": 20480,
+      "aggregate_walks": 0
+    }
+  ]
+}

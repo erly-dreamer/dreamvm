@@ -1,5 +1,9 @@
 # Selected-interpreter ETS slot rank controls
 
+The same runner also has a separate [traversal-seat matrix](ets_traversal_seat.md).
+Its added fixture entries do not change the twenty slot-rank row objects or
+their original operations and counts below.
+
 The maintained `ets_slot_rank` bench uses the original interpreted
 `ets:slot/2` path against one real named/public table. A real BEAM owner creates
 the complete table and stays alive through all caller work. Directly admitted
