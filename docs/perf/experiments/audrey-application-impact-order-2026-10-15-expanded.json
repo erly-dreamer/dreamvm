@@ -1,19 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "3bdd4cb4b5ac000b21a75a890c5e1df5b86ad018",
+  "base_source": "de96aacace119a6982af3159b3928b5d76cff15f",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 326,
+  "pending_findings": 404,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "0cf3ad80293aa72f63a77b168f9db564dd0415342ac284e59d806b06a99987f3",
+      "input_sha256": "3bddb2c912125f85163f4fcf3b592609e35add0ccc045d91fc611822254ebf05",
       "findings": [
-        {
-          "id": "F-0189",
-          "title": "Alias reply handling scans the whole monitor-alias registry for a known reference"
-        },
         {
           "id": "F-0095",
           "title": "Owner-local sends clone the atom table before a path that only borrows it"
@@ -73,6 +69,10 @@
         {
           "id": "F-0001",
           "title": "Yielding root checks allocate ordinal maps that they immediately discard"
+        },
+        {
+          "id": "F-0216",
+          "title": "Increasing root maps run quadratic duplicate-prefix checks"
         },
         {
           "id": "F-0114",
@@ -169,6 +169,10 @@
         {
           "id": "F-0186",
           "title": "Port output tracing copies endpoints before discovering an empty route set"
+        },
+        {
+          "id": "F-0227",
+          "title": "Port DOWN publication copies the FIFO front identities before borrowing them"
         },
         {
           "id": "F-0202",
@@ -371,6 +375,14 @@
           "title": "Unmonitored asynchronous spawn clones its reply reference into an eager Option argument"
         },
         {
+          "id": "F-0211",
+          "title": "Native-spawn output clones sources solely for synchronous encoding"
+        },
+        {
+          "id": "F-0212",
+          "title": "Native-spawn workers clone a runtime handle only to call spawn"
+        },
+        {
           "id": "F-0157",
           "title": "Classic port birth copies identities solely for synchronous trace preparation"
         },
@@ -495,8 +507,28 @@
           "title": "Migration reseating scans past the unique pending address it has already restamped"
         },
         {
+          "id": "F-0217",
+          "title": "Scheduler-online acknowledgements repeatedly scan the full acknowledgement prefix"
+        },
+        {
           "id": "F-0170",
           "title": "Standalone kernel destruction recreates ingress channels twice"
+        },
+        {
+          "id": "F-0209",
+          "title": "Optional tracer callbacks scan the same descriptor prefix twice"
+        },
+        {
+          "id": "F-0210",
+          "title": "Module-tracer event plans allocate four option seats even for no options"
+        },
+        {
+          "id": "F-0214",
+          "title": "Completed module-tracer document sessions retain their entire temporary plan tree"
+        },
+        {
+          "id": "F-0207",
+          "title": "Exact-module trace enumeration scans unrelated module shards"
         },
         {
           "id": "F-0113",
@@ -577,6 +609,66 @@
         {
           "id": "F-0101",
           "title": "Self-monitor setup clones the registered identity at its final ownership handoff"
+        },
+        {
+          "id": "F-0220",
+          "title": "A single-module status query snapshots every loaded module"
+        },
+        {
+          "id": "F-0221",
+          "title": "Status queries keep the code-server mutex locked during filesystem reads and BEAM parsing"
+        },
+        {
+          "id": "F-0225",
+          "title": "Metadata-only code queries clone an unused code-path snapshot"
+        },
+        {
+          "id": "F-0218",
+          "title": "Concurrent code queries repeatedly shift the middle of their waiting queue"
+        },
+        {
+          "id": "F-0205",
+          "title": "Activation retries stage ready keys before building their actual output"
+        },
+        {
+          "id": "F-0226",
+          "title": "Autoload completion polling retains a PID for a Boolean liveness test"
+        },
+        {
+          "id": "F-0222",
+          "title": "Code publication retains current owners only to compare their pointers"
+        },
+        {
+          "id": "F-0223",
+          "title": "On-load completion clones fields that its consumed candidates already own"
+        },
+        {
+          "id": "F-0224",
+          "title": "Retryable batch activation clones errors that it immediately discards"
+        },
+        {
+          "id": "F-0206",
+          "title": "Boot evaluation reverses token lists just to inspect their final token"
+        },
+        {
+          "id": "F-0215",
+          "title": "Boot path bindings force borrowed path text into fresh Strings"
+        },
+        {
+          "id": "F-0228",
+          "title": "Boot script capacity excludes its optional leading status item"
+        },
+        {
+          "id": "F-0208",
+          "title": "Live crashdump copies function strings out of a disposable index"
+        },
+        {
+          "id": "F-0213",
+          "title": "Break-menu process enumeration replaces each already canonical PID with another owner"
+        },
+        {
+          "id": "F-0219",
+          "title": "Observed code cancellation allocates a second queue while draining the first"
         },
         {
           "id": "F-0005",
@@ -751,7 +843,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0189",
             "F-0095",
             "F-0185",
             "F-0096",
@@ -767,6 +858,7 @@
             "F-0162",
             "F-0171",
             "F-0001",
+            "F-0216",
             "F-0114",
             "F-0174",
             "F-0040",
@@ -796,6 +888,7 @@
           "ids": [
             "F-0089",
             "F-0186",
+            "F-0227",
             "F-0202",
             "F-0203",
             "F-0091",
@@ -851,6 +944,8 @@
             "F-0182",
             "F-0056",
             "F-0142",
+            "F-0211",
+            "F-0212",
             "F-0157",
             "F-0161",
             "F-0033",
@@ -882,12 +977,17 @@
             "F-0199",
             "F-0200",
             "F-0037",
+            "F-0217",
             "F-0170"
           ]
         },
         {
           "priority_band": "optional tracing, NIF atoms, match-spec building and saved-call recording",
           "ids": [
+            "F-0209",
+            "F-0210",
+            "F-0214",
+            "F-0207",
             "F-0113",
             "F-0115",
             "F-0116",
@@ -913,6 +1013,21 @@
         {
           "priority_band": "loading, assembly, diagnostics and exceptional paths",
           "ids": [
+            "F-0220",
+            "F-0221",
+            "F-0225",
+            "F-0218",
+            "F-0205",
+            "F-0226",
+            "F-0222",
+            "F-0223",
+            "F-0224",
+            "F-0206",
+            "F-0215",
+            "F-0228",
+            "F-0208",
+            "F-0213",
+            "F-0219",
             "F-0005",
             "F-0192",
             "F-0193",
@@ -963,15 +1078,27 @@
       "report_rank": 2,
       "crate": "dreamvm-interp",
       "report": "performance-and-efficiency-dreamvm-interp-findings.md",
-      "input_sha256": "f5684520572cd931908d8debd0fd5aeb27c665132735ef5900bcf00742cc2452",
+      "input_sha256": "c5ca5e41a559f23d5f177f84a6e22d84486a28a80e185dd3bdf94efa88cee897",
       "findings": [
         {
           "id": "F-0029",
           "title": "Local-call interception clones module owners before rejecting unrelated modules"
         },
         {
+          "id": "F-0068",
+          "title": "Every local call clones the dispatch owner already lent by the instruction loop"
+        },
+        {
           "id": "F-0043",
           "title": "Running list and tuple construction clone an atom-table handle they can borrow"
+        },
+        {
+          "id": "F-0074",
+          "title": "Fitting local send clones its target despite exclusively borrowed preparation"
+        },
+        {
+          "id": "F-0061",
+          "title": "Tuple-update admission searches every source coordinate a second time"
         },
         {
           "id": "F-0026",
@@ -986,12 +1113,20 @@
           "title": "Canonical binary-match admission allocates a Vec before copying it inline"
         },
         {
+          "id": "F-0080",
+          "title": "UTF-16 construction sizing lends every non-atom operand twice"
+        },
+        {
           "id": "F-0015",
           "title": "X-prefix dictionary and fallback BIF admission discards reusable argument backing"
         },
         {
           "id": "F-0039",
           "title": "Fun dispatch clones names out of metadata it already owns"
+        },
+        {
+          "id": "F-0075",
+          "title": "Successful fun dispatch rereads the register its caller just qualified"
         },
         {
           "id": "F-0007",
@@ -1026,12 +1161,40 @@
           "title": "Reopening a vacant map snapshot discards its reusable semantic buffers"
         },
         {
+          "id": "F-0060",
+          "title": "Immediate yielding equality retains atom owners for a borrowed comparison"
+        },
+        {
           "id": "F-0038",
           "title": "Every ETS intercept retains a registry owner used only for initial admission"
         },
         {
+          "id": "F-0077",
+          "title": "ETS traversal and predicate checks reacquire dispatch owners already retained"
+        },
+        {
+          "id": "F-0078",
+          "title": "Every pending ETS hash slice retains an unused table owner"
+        },
+        {
+          "id": "F-0065",
+          "title": "The compiled-match-spec predicate retains a program used only for is_some"
+        },
+        {
           "id": "F-0013",
           "title": "ETS page-result steps recreate unused terminal atoms and table identities"
+        },
+        {
+          "id": "F-0059",
+          "title": "ETS counter preparation duplicates the complete decoded integer vector"
+        },
+        {
+          "id": "F-0062",
+          "title": "ETS counter result preparation allocates a disposable source-word vector"
+        },
+        {
+          "id": "F-0083",
+          "title": "One-limb ETS counter outputs reconstruct a digit with64 bit queries"
         },
         {
           "id": "F-0012",
@@ -1043,7 +1206,7 @@
         },
         {
           "id": "F-0036",
-          "title": "Scalar atom-name predicates unnecessarily retain canonical Atom owners"
+          "title": "Atom-name projections retain canonical owners used only by borrow"
         },
         {
           "id": "F-0052",
@@ -1066,6 +1229,10 @@
           "title": "Yielding and Rustler detachment copy already allocated owned-result buffers"
         },
         {
+          "id": "F-0082",
+          "title": "Successful Rustler terminals clone a document only to lend it to the encoder"
+        },
+        {
           "id": "F-0021",
           "title": "ETF closure encoding recopies the entire environment for every child"
         },
@@ -1076,6 +1243,10 @@
         {
           "id": "F-0054",
           "title": "Scoped native term operations clone the request owner for synchronous borrowed reads"
+        },
+        {
+          "id": "F-0084",
+          "title": "Native term control linearly searches its source-ordered site directory"
         },
         {
           "id": "F-0055",
@@ -1090,6 +1261,10 @@
           "title": "Native-record admission repacks its producers' coordinate and root buffers"
         },
         {
+          "id": "F-0066",
+          "title": "Unrelated system_info keys retain two unused dispatch owners"
+        },
+        {
           "id": "F-0020",
           "title": "Scalar process_info requests still capture and format an unused execution backtrace"
         },
@@ -1102,6 +1277,10 @@
           "title": "Every module-info key stages all exports, functions, NIFs and the digest"
         },
         {
+          "id": "F-0064",
+          "title": "Module-info dispatch clones a newly created owner immediately before dropping it"
+        },
+        {
           "id": "F-0010",
           "title": "persistent_term:get/0 allocates a second buffer only to flatten snapshot pairs"
         },
@@ -1110,12 +1289,20 @@
           "title": "Bounded call-trace dumps still resolve the complete caller stack"
         },
         {
+          "id": "F-0071",
+          "title": "Pending call-trace evaluation clones its full route before consulting saved progress"
+        },
+        {
           "id": "F-0041",
           "title": "Active debugger reroute checks allocate a copy of the existing module atom"
         },
         {
           "id": "F-0030",
           "title": "Trace depth inspection clones a program before calling a borrowing downcast"
+        },
+        {
+          "id": "F-0081",
+          "title": "Trace-literal binary chunks are unpacked one bit at a time"
         },
         {
           "id": "F-0003",
@@ -1130,6 +1317,10 @@
           "title": "Module breakpoint enumeration rescans every site for every function"
         },
         {
+          "id": "F-0058",
+          "title": "Successful debugger enumeration constructs two unused error atoms"
+        },
+        {
           "id": "F-0049",
           "title": "Enabled send diagnostics allocate owned strings for fixed type labels"
         },
@@ -1138,8 +1329,16 @@
           "title": "Module dispatch successors clone bucket owners they immediately replace"
         },
         {
+          "id": "F-0070",
+          "title": "Dispatch-table batch insertion hashes every addition once per changed shard"
+        },
+        {
           "id": "F-0050",
           "title": "Atomic loading builds quadratic list paths even for successful module-name batches"
+        },
+        {
+          "id": "F-0057",
+          "title": "Atom-list validation retains every atom before the output pass retains it again"
         },
         {
           "id": "F-0031",
@@ -1162,12 +1361,28 @@
           "title": "Unrelated application-controller calls still allocate and probe ac_tab"
         },
         {
+          "id": "F-0067",
+          "title": "Adding code paths walks the same list twice and stages two path vectors"
+        },
+        {
+          "id": "F-0072",
+          "title": "Virtual-file answers copy their owned bytes into a second retained allocation"
+        },
+        {
+          "id": "F-0073",
+          "title": "Loader admission keeps two copies of the same frozen path list"
+        },
+        {
           "id": "F-0048",
           "title": "Loaded-module enumeration looks up the current entry it is already visiting"
         },
         {
           "id": "F-0045",
           "title": "Static handler-name helpers clone atoms for exclusively borrowed lookups"
+        },
+        {
+          "id": "F-0076",
+          "title": "External-call fallback copies target names already lent by its caller"
         },
         {
           "id": "F-0027",
@@ -1186,8 +1401,20 @@
           "title": "Map-query exceptions allocate a disposable literal-coordinate vector"
         },
         {
+          "id": "F-0063",
+          "title": "Badfun materialization selects arguments absent from its result"
+        },
+        {
           "id": "F-0056",
           "title": "Failed match-spec diagnostics allocate a false value omitted from the result"
+        },
+        {
+          "id": "F-0069",
+          "title": "No-heart stop and reboot controls build an unused shutdown recipe"
+        },
+        {
+          "id": "F-0079",
+          "title": "Code-service observations update module counters even when their increment is zero"
         }
       ],
       "priority_bands": [
@@ -1195,12 +1422,17 @@
           "priority_band": "ordinary calls, construction, receive checks and guards",
           "ids": [
             "F-0029",
+            "F-0068",
             "F-0043",
+            "F-0074",
+            "F-0061",
             "F-0026",
             "F-0042",
             "F-0014",
+            "F-0080",
             "F-0015",
             "F-0039",
+            "F-0075",
             "F-0007",
             "F-0008",
             "F-0044",
@@ -1213,14 +1445,21 @@
             "F-0016",
             "F-0025",
             "F-0005",
-            "F-0006"
+            "F-0006",
+            "F-0060"
           ]
         },
         {
           "priority_band": "ETS and match-spec execution",
           "ids": [
             "F-0038",
+            "F-0077",
+            "F-0078",
+            "F-0065",
             "F-0013",
+            "F-0059",
+            "F-0062",
+            "F-0083",
             "F-0012",
             "F-0011",
             "F-0036",
@@ -1234,9 +1473,11 @@
           "priority_band": "detachment, serialization and conditional native execution",
           "ids": [
             "F-0023",
+            "F-0082",
             "F-0021",
             "F-0022",
             "F-0054",
+            "F-0084",
             "F-0055",
             "F-0018",
             "F-0017"
@@ -1245,9 +1486,11 @@
         {
           "priority_band": "process/code introspection and exception capture",
           "ids": [
+            "F-0066",
             "F-0020",
             "F-0019",
             "F-0004",
+            "F-0064",
             "F-0010"
           ]
         },
@@ -1255,11 +1498,14 @@
           "priority_band": "optional tracing/debugging",
           "ids": [
             "F-0028",
+            "F-0071",
             "F-0041",
             "F-0030",
+            "F-0081",
             "F-0003",
             "F-0002",
             "F-0040",
+            "F-0058",
             "F-0049"
           ]
         },
@@ -1267,19 +1513,28 @@
           "priority_band": "loading, purge, topology and uncommon errors",
           "ids": [
             "F-0024",
+            "F-0070",
             "F-0050",
+            "F-0057",
             "F-0031",
             "F-0032",
             "F-0033",
             "F-0034",
             "F-0035",
+            "F-0067",
+            "F-0072",
+            "F-0073",
             "F-0048",
             "F-0045",
+            "F-0076",
             "F-0027",
             "F-0046",
             "F-0047",
             "F-0001",
-            "F-0056"
+            "F-0063",
+            "F-0056",
+            "F-0069",
+            "F-0079"
           ]
         }
       ]
@@ -1385,7 +1640,32 @@
       ]
     },
     {
-      "report_rank": 4,
+      "crate": "dreamvm-jit-cranelift",
+      "report": "performance-and-efficiency-dreamvm-jit-cranelift-findings.md",
+      "findings": [
+        {
+          "id": "F-0003",
+          "title": "Default native entry re-finds its head by a linear per-function BTreeMap lookup on every invocation and resume"
+        },
+        {
+          "id": "F-0004",
+          "title": "Parent-record scratch is freshly allocated and zeroed for every cold native entry"
+        },
+        {
+          "id": "F-0001",
+          "title": "Scoped term select-case completion re-derives its outcome with two full plan scans per operation"
+        },
+        {
+          "id": "F-0002",
+          "title": "Term artifact lowering and verification re-scan the whole plan per successor, three verification passes per emitted artifact"
+        }
+      ],
+      "ranking_notes": "CLI Cargo.toml includes the backend and src/lib.rs configures runtime_native_code_service_factory; facade embedding alone has no production backend edge. Prioritize admitted default native entry/resume head lookup and cold-entry scratch over default-off scoped term execution and artifact compilation. Frequency is actual admitted native work, not every interpreted instruction.",
+      "input_sha256": "12a35ee23e5b9eef54b9b834f6e1190c0081e9e55119a82505c9969a242b010e",
+      "report_rank": 4
+    },
+    {
+      "report_rank": 5,
       "crate": "dreamvm-bif-traits",
       "report": "performance-and-efficiency-dreamvm-bif-traits-findings.md",
       "input_sha256": "d8c70682445a53b44e7f3aa0e153003d395c9496bfb85f09515edf774d8db96f",
@@ -1421,7 +1701,24 @@
       ]
     },
     {
-      "report_rank": 5,
+      "crate": "dreamvm-nif-derive",
+      "report": "performance-and-efficiency-dreamvm-nif-derive-findings.md",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Generated map encode allocates a fresh `Arc<str>` atom per field key per encode call"
+        },
+        {
+          "id": "F-0002",
+          "title": "Generated map encode sorts pairs at runtime although the required key order is fixed at expansion time"
+        }
+      ],
+      "ranking_notes": "Generated code executes on typed SDK encode calls despite living in a macro crate. Per-key allocation and map pair ordering scale with field count. Cache changes require measurement; preserve field encoding/side-effect and error order rather than assuming changed evaluation order is unobservable.",
+      "input_sha256": "f202156df49b9789ae0da82e40f3612c62836ee92d08629c572b2674f5230e1e",
+      "report_rank": 6
+    },
+    {
+      "report_rank": 7,
       "crate": "dreamvm-nif",
       "report": "performance-and-efficiency-dreamvm-nif-findings.md",
       "input_sha256": "67afbb7f14b8a041f12844e6edf166ed72b1c26c4790b4dbeb83c5470b4e0664",
@@ -1446,7 +1743,7 @@
       ]
     },
     {
-      "report_rank": 6,
+      "report_rank": 8,
       "crate": "dreamvm-bif-maps",
       "report": "performance-and-efficiency-dreamvm-bif-maps-findings.md",
       "input_sha256": "e84d775a5e25c3613b1a27bae6c6d00f6642b4f608f09ba281725346e134ce03",
@@ -1478,7 +1775,7 @@
       ]
     },
     {
-      "report_rank": 7,
+      "report_rank": 9,
       "crate": "dreamvm-bif-lists",
       "report": "performance-and-efficiency-dreamvm-bif-lists-findings.md",
       "input_sha256": "911226677bb0793792d7c9f2dbe7a89adac92d17e5236df78974a66cfdf4b683",
@@ -1502,7 +1799,7 @@
       ]
     },
     {
-      "report_rank": 8,
+      "report_rank": 10,
       "crate": "dreamvm-persistent-term",
       "report": "performance-and-efficiency-dreamvm-persistent-term-findings.md",
       "input_sha256": "1cf6fefa286d3fce67cb02964d46527fb6b00ed7551a2c49611c80b0d51b7864",
@@ -1526,7 +1823,7 @@
       ]
     },
     {
-      "report_rank": 9,
+      "report_rank": 11,
       "crate": "dreamvm-bif-crypto",
       "report": "performance-and-efficiency-dreamvm-bif-crypto-findings.md",
       "input_sha256": "e7b4d8a5965ab7502aaf2929930235f1516b49af710ae5038f444e9ba2f29c1e",
@@ -1576,7 +1873,7 @@
       ]
     },
     {
-      "report_rank": 10,
+      "report_rank": 12,
       "crate": "dreamvm-bif-jiffy",
       "report": "performance-and-efficiency-dreamvm-bif-jiffy-findings.md",
       "input_sha256": "3b0036e3e61fddbc999a322575a78496de2d4a18c3da280e8844533abfcb36c6",
@@ -1620,7 +1917,7 @@
       ]
     },
     {
-      "report_rank": 11,
+      "report_rank": 13,
       "crate": "dreamvm-bif-zstd",
       "report": "performance-and-efficiency-dreamvm-bif-zstd-findings.md",
       "input_sha256": "5ddcace7e33aca0f1e355ab7d3979992a2f177ddff4f6249f952a1f4e7c542bc",
@@ -1640,7 +1937,7 @@
       ]
     },
     {
-      "report_rank": 12,
+      "report_rank": 14,
       "crate": "dreamvm-bif-asn1",
       "report": "performance-and-efficiency-dreamvm-bif-asn1-findings.md",
       "input_sha256": "bc5eab613b4add3480424dee00770977e8783ab2d03c385e081ba8158dc6f6e5",
@@ -1664,7 +1961,7 @@
       ]
     },
     {
-      "report_rank": 13,
+      "report_rank": 15,
       "crate": "dreamvm-bif-os-mon",
       "report": "performance-and-efficiency-dreamvm-bif-os-mon-findings.md",
       "input_sha256": "e3d0df76b0f89a638d310019ba966edf01c1d6dfa803298b44d9eab3b2b0b32c",
@@ -1694,7 +1991,7 @@
       ]
     },
     {
-      "report_rank": 14,
+      "report_rank": 16,
       "crate": "dreamvm-ir",
       "report": "performance-and-efficiency-dreamvm-ir-findings.md",
       "input_sha256": "d9d330125a5fabc80e14adafb12432bea81fa550afe5bec2044a31710abcf558",
@@ -1726,7 +2023,7 @@
       ]
     },
     {
-      "report_rank": 15,
+      "report_rank": 17,
       "crate": "dreamvm-native-statepoint",
       "report": "performance-and-efficiency-dreamvm-native-statepoint-findings.md",
       "input_sha256": "004ec5094aafb5094dd59e227b8ed2656e68995ef1a1e01ce23515fe86228abd",
@@ -1762,7 +2059,7 @@
       ]
     },
     {
-      "report_rank": 16,
+      "report_rank": 18,
       "crate": "dreamvm-boot-image",
       "report": "performance-and-efficiency-dreamvm-boot-image-findings.md",
       "input_sha256": "46d903121ccb9e480cfa8059599be6d44ce14c5e1adf0d06f0c121a79fe78390",
@@ -1780,8 +2077,128 @@
           "title": "Encoder scratch indexes clone source keys that can be borrowed"
         }
       ]
+    },
+    {
+      "crate": "dreamvm-acceptance",
+      "report": "performance-and-efficiency-dreamvm-acceptance-findings.md",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "WebSocket frame sends issue two separate TLS writes per frame where one merged write does one"
+        }
+      ],
+      "ranking_notes": "Per-frame TLS writes are load-driver/harness work included in benchmark latency, not work inside a running DREAM service. Test actual TLS record/flush behavior before treating two write calls as two transport operations.",
+      "input_sha256": "7393ff44553b79b12f9659e892d736ee59303f7894d8fd3cf5d4800a1d3fdfd7",
+      "report_rank": 19
+    },
+    {
+      "crate": "dreamvm-test",
+      "report": "performance-and-efficiency-dreamvm-test-findings.md",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "`with_elixir_roots` builds the code path twice per VM construction"
+        }
+      ],
+      "ranking_notes": "Test VM setup rescans toolchain library roots. Preserve separate invalid-OTP/invalid-Elixir diagnostics; a nonempty combined path alone does not prove both original roots valid.",
+      "input_sha256": "12b9ada569c51634a8d9b8e3d35fcd12b8578b37ad2deccdfdf9c0d7a71989cc",
+      "report_rank": 20
+    },
+    {
+      "crate": "xtask",
+      "report": "performance-and-efficiency-xtask-findings.md",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "The jiffy reference NIF is rebuilt from C source on every invocation, including every read-only verify"
+        },
+        {
+          "id": "F-0003",
+          "title": "The interp oracle spawns one full Erlang VM per fixture"
+        },
+        {
+          "id": "F-0004",
+          "title": "The pg oracle spot-check spawns ten full Erlang VMs"
+        },
+        {
+          "id": "F-0005",
+          "title": "The loader oracle spawns one full Erlang VM per fixture (eight per run)"
+        },
+        {
+          "id": "F-0002",
+          "title": "`compile_term_formatter` recompiles the identical formatter once per oracle generator"
+        },
+        {
+          "id": "F-0008",
+          "title": "boot-aot-inventory re-opens and re-scans every archive for every transcript module"
+        },
+        {
+          "id": "F-0017",
+          "title": "native-text-corpus deep-copies every boot module's inflated bytes to satisfy a borrow"
+        },
+        {
+          "id": "F-0018",
+          "title": "native-text-corpus fully parses every BEAM twice per run"
+        },
+        {
+          "id": "F-0015",
+          "title": "native-text-corpus SHA-256 hashes every module's bytes four times per run"
+        },
+        {
+          "id": "F-0016",
+          "title": "native-text-corpus deep-clones every record's output JSON after its last use"
+        },
+        {
+          "id": "F-0007",
+          "title": "surface-inventory reads every prefilter-passing source file twice"
+        },
+        {
+          "id": "F-0006",
+          "title": "Every oracle verify path reads the committed oracle file twice per invocation"
+        },
+        {
+          "id": "F-0014",
+          "title": "check-build-locks re-reads and re-parses the workspace Cargo.toml once per audited lock"
+        },
+        {
+          "id": "F-0012",
+          "title": "check-runtime-shims spawns three `git ls-files` over the same `crates` pathspec"
+        },
+        {
+          "id": "F-0009",
+          "title": "install runs the identical `cargo metadata` spawn twice"
+        },
+        {
+          "id": "F-0010",
+          "title": "gen-gc-oracle re-derives the toolchain facts its build already returns"
+        },
+        {
+          "id": "F-0013",
+          "title": "zstd oracle rendering allocates a probe string per field per file line"
+        },
+        {
+          "id": "F-0011",
+          "title": "check-facade-aliases reads its three entry source files twice each"
+        }
+      ],
+      "ranking_notes": "Maintainer tools only. Repeated C/Erlang compiles and VM launches precede population-scaled archive/corpus work and small repeated reads/formatting. Batching must preserve fixture/scope isolation and error attribution; caching must track all toolchain/source inputs. No full sweep is authorized for this task.",
+      "input_sha256": "a37171f92573456c765245a9960690acafdd3e61562a08450a75c336119f404c",
+      "report_rank": 21
+    },
+    {
+      "crate": "dreamvm-bif-macro",
+      "report": "performance-and-efficiency-dreamvm-bif-macro-findings.md",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "`expand_bif` recomputes the uppercase function-ident form four times per `#[bif]` expansion"
+        }
+      ],
+      "ranking_notes": "Expansion-time repeated identifier formatting; no generated runtime cost is alleged. Cold but included.",
+      "input_sha256": "32c87a0014b2fce2bed7f2ea8adee4a6e088cd4edd7396c5af8d4c834277b335",
+      "report_rank": 22
     }
   ],
-  "refresh_rule": "Preserve appended unresolved entries; refresh arrivals against current reachability when encountered and reassess report priority at report boundaries. Counts and old hashes are snapshot identities, never deletion criteria.",
-  "previous_snapshot_sha256": "61d0e98233ddee1505596e6da2cff2c1e106dbe6035c16ab8039913d0e2a75d7"
+  "refresh_rule": "This is the frozen current input snapshot, with scheduler through F0228, interpreter through F0084 and xtask through F0018. Reconcile arrivals/resolutions before changing finding blocks; preserve prior unresolved relative order within report bands unless current reachability evidence changes it. Future arrivals are included in the active goal, not silently assumed processed.",
+  "previous_snapshot_sha256": "4728df6fc6409479477c5a8d46688b6b5f0c39dd2407a9e4119a6c90a73461df"
 }

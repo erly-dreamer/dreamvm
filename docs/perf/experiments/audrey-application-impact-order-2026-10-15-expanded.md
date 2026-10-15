@@ -1,105 +1,93 @@
-# Expanded application-impact order after initial scheduler fixes
+# Application-impact execution order
 
-The current prospective inventory contains 326 unresolved findings across
-sixteen reports. The scheduler input now extends through F0204 and contains
-184 unresolved entries. The complete IDs, titles, input hashes and execution
-order live in the
+The current frozen input snapshot contains 404 unresolved findings across
+22 reports: 207 scheduler findings through F0228, 84 interpreter findings
+through F0084, and eighteen xtask findings through F0018. The complete IDs,
+titles, report hashes and within-report order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
-The [earlier ordering](audrey-application-impact-order-2026-10-15.md)
-retains the initial report-level rationale. Other report hashes and internal
-orders are unchanged. This current ordering is updated as findings arrive or
-resolve; Git retains prior snapshots.
+Git retains previous rankings. Later arrivals remain in the active goal and
+need reconciliation before their blocks are changed.
 
-Priority combines ordinary-application reachability, frequency once reached,
-and scaling/allocation/lock costs. It is not a measured cost share or acceptance
-of unresolved audit claims. Work each report end to end; verify each finding
-against the current source and qualify its proposed change before resolution.
-Cold or small genuine costs remain included. None are moved to a backlog.
+Priority combines current application reach, frequency once reached, and
+scaling, allocation or lock costs. It is prospective ordering, not a measured
+cost share or acceptance of the audit's proposed fix. Cold and small genuine
+costs remain included. None are moved to a backlog. Preserve previous
+unresolved relative order within bands unless new reachability evidence changes
+it; work each report end to end before advancing to the next report.
 
-| Order | Report | Primary application reach |
+| Order | Report | Primary reach |
 | ---: | --- | --- |
-| 1 | dreamvm-sched | Slot/drain setup, messages, receives and runtime continuations |
-| 2 | dreamvm-interp | Calls, construction, receives, dispatch and guards |
-| 3 | dreamvm-process | Signal readiness, owned sends, mailboxes and relationships |
-| 4 | dreamvm-bif-traits | Shared result construction and boundary adaptation |
-| 5 | dreamvm-nif | Native container encoding and decoding |
-| 6 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
-| 7 | dreamvm-bif-lists | Ordinary list APIs and spine work |
-| 8 | dreamvm-persistent-term | Shared cache/config reads and mutation |
-| 9 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
-| 10 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
-| 11 | dreamvm-bif-zstd | Optional compression payloads |
-| 12 | dreamvm-bif-asn1 | Protocol/certificate encoding |
-| 13 | dreamvm-bif-os-mon | Periodic host sampling |
-| 14 | dreamvm-ir | Module preparation and loading |
-| 15 | dreamvm-native-statepoint | Native planning and proof consumers |
-| 16 | dreamvm-boot-image | Build/envelope work; production activation detached |
+| 1 | dreamvm-sched | Scheduling, messages, receives and runtime continuations |
+| 2 | dreamvm-interp | Calls, construction, receives, guards and ETS |
+| 3 | dreamvm-process | Signals, owned sends, mailboxes and relationships |
+| 4 | dreamvm-jit-cranelift | Admitted native entry/resume in the CLI composition |
+| 5 | dreamvm-bif-traits | Shared result construction and boundary adaptation |
+| 6 | dreamvm-nif-derive | Generated typed SDK encode operations at runtime |
+| 7 | dreamvm-nif | Native container encoding and decoding |
+| 8 | dreamvm-bif-maps | Ordinary map APIs and amplified enumeration |
+| 9 | dreamvm-bif-lists | Ordinary list APIs and spine work |
+| 10 | dreamvm-persistent-term | Shared cache/config reads and mutation |
+| 11 | dreamvm-bif-crypto | Crypto/TLS leaves and streaming payloads |
+| 12 | dreamvm-bif-jiffy | Service JSON encoding and decoding |
+| 13 | dreamvm-bif-zstd | Optional compression payloads |
+| 14 | dreamvm-bif-asn1 | Protocol/certificate encoding |
+| 15 | dreamvm-bif-os-mon | Periodic host sampling |
+| 16 | dreamvm-ir | Module preparation and loading |
+| 17 | dreamvm-native-statepoint | Native planning and proof consumers |
+| 18 | dreamvm-boot-image | Build/envelope work; production activation detached |
+| 19 | dreamvm-acceptance | Load-driver and harness overhead within measurements |
+| 20 | dreamvm-test | Test VM construction and toolchain path setup |
+| 21 | xtask | Maintainer compilation, oracle and integrity commands |
+| 22 | dreamvm-bif-macro | Attribute expansion during compilation |
 
-The additions are inserted into the existing five scheduler bands,
-preserving prior unresolved relative order. Reached result writers (F0126),
-ordinary send/receive identity borrowing (F0123/F0134), actual normal Rustler
-NIF/load environment setup (F0111), root-inventory/staging borrowing (F0114),
-and scalar ETS/persistent-term/flag/timer setup come first among the arrivals.
-Remote relationships and Port/control routing follow with their existing
-families. Gen-call/mailbox-await envelope and timeout work remains alongside
-parking; spawn names and retained trace-name work precede lifecycle setup.
+Scheduler root-map validation F0216 joins instruction preparation: actual
+producers supply increasing ordinal arrays, while the canonical constructor
+searches every preceding prefix. The proposed increasing-prefix shortcut adds
+a branch and needs small/unordered/error-precedence controls. It does not
+remove backing storage or qualify a new root authority. Port DOWN identity
+borrowing joins I/O; native child output/worker ownership joins lifecycle;
+scheduler-online acknowledgements remain infrequent control work.
 
-Linked-Port cohort deduplication (F0109) has scaling consequences but runs on
-process exit. Optional receive/custom tracing, NIF atom conversion, match-spec
-builds and saved-call capacity retirement stay conditional. Disabling saved
-calls can retire unused capacity without establishing an RSS decrease.
-Configuration, init-stop/logger replacement and exceptional result construction
-remain later. The five bands contain 39/38/34/19/35 unresolved findings.
+Custom-tracer descriptor lookup, argument-plan backing and completed-plan
+retirement stay conditional on tracing. Exact-module trace enumeration is a
+query, not every event. Code-status snapshots and mutex-held filesystem work,
+metadata-path copies, activation retries and queue partitioning remain loading
+or code-query work. Boot token/path/capacity changes, crashdump and break-menu
+rendering follow. Observer cancellation is absent from ordinary production.
+The five scheduler bands contain 38/46/42/24/57 entries in this snapshot.
 
-Source checks distinguish a method's own operations from the frequency of its
-callers. The ordinary-slot GC inventory caller is collection-dependent;
-other inventory-requiring build, detach and return transactions also use that
-helper without necessarily collecting. Active staging drains serve Port
-control, mailbox-await and terminal cleanup rather than every ordinary slot. Native NIF environment setup recurs per actual NIF call and load
-callback, not per pure-BEAM BIF. ETS scalar/point operations and timer setup can
-be frequent in relevant applications but are not unconditional scheduling work.
+New interpreter local-call owner borrowing, fitting-send target borrowing,
+tuple coordinate reuse, fun-register reuse and UTF16 operand qualification join
+ordinary calls and construction. ETS counter buffer transfer, result pins,
+one-limb staging, predicate ownership and pending hash captures stay alongside
+actual ETS operations. Immediate atom equality serves yielding list searches.
+System-info/module-info owner work is requested introspection; Rustler terminal
+encoding serves actual callbacks. Scoped native term directory lookup belongs
+to admitted default-off term-control execution, not ordinary dispatch. Trace
+literal/route work remains conditional. Loader paths, dispatch publication,
+virtual-file answers, shutdown and observer counters remain later.
 
-The next finding is pending-FIFO storage (F0039), whose scaling and small-queue
-costs require matched measurement. Result-writer atom-table borrowing (F0126)
-and run-lane head reuse (F0038) have been removed after qualification. Among newer entries, generic
-synchronous process-BIF settlement (F0155/F0154) is a broad reached join,
-including no-effect/scalar terminals, but excludes traps, earlier dedicated
-handlers and stateless BIFs outside that join. Dirty NIF accounting (F0162)
-belongs beside actual Rustler admission, not every lexical native call.
+The CLI explicitly depends on the Cranelift backend and installs its runtime
+native service. Its admitted default native entry/resume scan and cold-entry
+scratch precede default-off scoped term-control work and artifact compilation.
+The low-level VM facade alone has no production Cranelift dependency. Do not
+apply native costs to every interpreted instruction or assume every embedding
+installs that backend.
 
-Ordered canonical-map installation (F0167) serves successful maps:from_list
-builds after producer sorting/deduplication, even for initially shuffled or
-duplicate inputs. Source-order map permutation copying (F0166) instead serves
-Jiffy materialization. Both scale with map size; neither is ordinary map lookup
-or every bytecode map construction. Port command/fixed-result work includes
-tracing-disabled paths, while birth and registered-close costs remain lifecycle
-work. Allocator fanout and binding/system-flag configuration stay requested
-introspection or control operations.
+The NIF derive report describes generated runtime encoding, so it precedes
+cold macro expansion. Static atom caching adds retained state and must be
+measured. Sorting emission by field name must preserve encoder side effects
+and error order; those are not assumed unobservable. The test constructor must
+retain separate invalid-root diagnostics: a nonempty combined path does not
+prove both roots valid. Acceptance TLS writes belong to the measurement
+instrument; verify actual TLS/flush behavior before claiming transport savings.
 
-The latest additions separate actual native entry/return crossings (F0171)
-from instructions executed inside a native capsule, inet-transfer completion
-and retry (F0175) from ordinary socket traffic, and standalone kernel destruction
-(F0170) from steady-state scheduling. Their insertion preserves prior unresolved
-relative order.
+XtTask repeated compiler/VM launches precede population-scaled archive/corpus
+work and smaller repeated reads/formatting. Oracle batching must retain fixture
+isolation and attribution; caches must bind every required source/toolchain
+input. These tooling findings do not authorize a whole-suite sweep.
 
-Native-only arrival-front atom-table borrowing (F0173) joins message work,
-explicitly excluding BEAM-enabled kernels. Receive-trace runtime acquisition
-(F0174) is reached through BEAM-enabled staging, including untraced service;
-it is not unconditional slot work. Untagged cross-scheduler/distribution
-monitor-DOWN storage (F0175) joins relationship completion and retries, not
-ordinary sends. These additions retain prior unresolved relative order.
-
-Fresh-eyes review independently reads the new finding blocks and their callers,
-then checks complete ID coverage and placement. Snapshot counts are not deletion
-criteria: preserve later appended unresolved entries and refresh their order
-when encountered. Documentation effect is maintainer-only input identity and
-prospective ordering, with no public contract, performance claim or new branch.
-
-The latest arrivals through F0204 enter those same bands. Alias-reply registry lookup now leads. Native/RustHost sends, alias lookup scaling and source
-borrowing join message families. Port endpoints, per-codepoint Latin-1 output
-and blocked stdin queue scaling precede narrower parking/control work.
-Actual trap success, native timers and native call refusal follow their
-consumers. Exit owners and distributed startup work remain lifecycle tasks;
-optional trace restoration, introspection, failed-spawn staging and shell/IO
-configuration stay later. These are prospective reachability judgments, not
-measured application cost shares.
+The next scheduler findings are F0095, F0185, F0096, F0094 and F0123: ownership
+work on ordinary send preparation. The alias-reply scan F0189 is fixed and its
+block removed after correctness, matched experiments, final production replay
+and review. Its component measurements do not establish application throughput.
