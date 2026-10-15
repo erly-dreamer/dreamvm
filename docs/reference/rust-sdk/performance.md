@@ -204,9 +204,10 @@ cargo run --release -p dreamvm-native --example native_population -- --count 100
 At `baseline`, the receiving population, and `reclaimed_live_vm`, the child
 flushes a marker and waits for one stdin line. This lets the controller sample
 RSS/PSS before releasing each phase. The program verifies the original pids,
-empty mailboxes, Rust capture drops, no remaining live processes or occupied
-heap words after exit, and drained VM shutdown. Host readiness channels and
-process-handle storage are released before the relevant snapshots.
+empty mailboxes, Rust capture drops, restoration of baseline live-process and
+occupied heap totals after population exit, and drained VM shutdown. Host
+readiness channels and process-handle storage are released before the relevant
+snapshots.
 
 These are idle population and post-peak states, not active throughput or an
 allocation decomposition. Public `MemoryStats` excludes Rust allocations,

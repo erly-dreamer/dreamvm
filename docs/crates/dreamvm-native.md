@@ -488,9 +488,11 @@ runtime crates. The facade adds no execution authority.
 ## Idle population diagnostic
 
 The private `native_population` example uses the existing SDK process,
-introspection and same-pid apply boundaries. It reports an empty VM, a
+introspection and same-pid apply boundaries. It reports a baseline VM, a
 Rust-only or half-activated mixed receiving population, and the reclaimed
-population in the same live VM. Original pid and empty-mail observations,
+population in the same live VM. The receive future's Pending result proves
+the receiving cutoff independently of kernel lifecycle status. Original pid
+and empty-mail observations,
 Rust capture release and drained shutdown are checked. Host readiness and
 handle allocations are released before their relevant cutoffs.
 
