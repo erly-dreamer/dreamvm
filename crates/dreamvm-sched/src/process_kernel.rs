@@ -212,7 +212,7 @@ use dreamvm_process::{
 };
 
 use dreamvm_resources::RustPanicMessage;
-#[cfg(test)]
+#[cfg(all(test, feature = "beam"))]
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::{MigrationOverride, MigrationOverrideReservationError};
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
@@ -64180,8 +64180,7 @@ impl ProcessKernel {
             };
             let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
             let inventory = RustHostRootInventory::new(scope, root_plan);
-            match inventory.build_owned_plan(&mut heap_scope, term_lease, atom_table, owned, plan)
-            {
+            match inventory.build_owned_plan(&mut heap_scope, term_lease, atom_table, owned, plan) {
                 RustHostOwnedBuildOutcome::Ready {
                     source,
                     retirement_incident,
@@ -74294,8 +74293,10 @@ impl ProcessKernel {
         preclose_panic: Option<crate::host_attachment::HostPanic>,
         pending_work_overflow: Option<PendingWorkOverflowReason>,
         port_signal_terminal: bool,
-        mut cleanup_hint: Option<PreparedResidentTerminalCleanupOwner>,
+        cleanup_hint: Option<PreparedResidentTerminalCleanupOwner>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        #[cfg(feature = "beam")]
+        let mut cleanup_hint = cleanup_hint;
         let mut preclose_panic = preclose_panic;
         #[cfg(feature = "beam")]
         let mut reason = reason;

@@ -5516,9 +5516,12 @@ mod tests {
     #[test]
     fn plain_native_admission_has_no_dictionary_heap_words() {
         let (scheduler, receipt, _runtime) = pending_receipt();
-        assert_eq!(scheduler.kernel.resident_memory_stats().total_heap_words, 0);
-        scheduler
-            .kernel
+        #[cfg(feature = "beam")]
+        let kernel = &scheduler.kernel;
+        #[cfg(not(feature = "beam"))]
+        let kernel = &scheduler;
+        assert_eq!(kernel.resident_memory_stats().total_heap_words, 0);
+        kernel
             .with_resident(receipt.pid(), |process| {
                 assert!(process.native_process_dictionary().is_empty());
                 assert!(process.initial_call.is_some());

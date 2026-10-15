@@ -2179,7 +2179,8 @@ impl HostAttachmentStore {
                     Ok(()) => {
                         progressed = true;
                         if std::mem::take(&mut entry.pending_exit) {
-                            fatal_exits.push((host_pid.clone(), SelectedHostDriveExit::OwnerExitReady));
+                            fatal_exits
+                                .push((host_pid.clone(), SelectedHostDriveExit::OwnerExitReady));
                         }
                     }
                     Err(trace) => {

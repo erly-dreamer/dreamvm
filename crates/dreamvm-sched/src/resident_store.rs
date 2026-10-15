@@ -12953,9 +12953,11 @@ mod tests {
                 .expect("the fixture reservation belongs to the Store");
             let pid = candidate.pid().clone();
             let generation = candidate.directory_generation();
-            let (mut process, mut heap) = candidate
+            let (mut process, heap) = candidate
                 .into_process_parts(&publication)
                 .expect("the fixture retains its exact directory token");
+            #[cfg(feature = "beam")]
+            let mut heap = heap;
             process.flags.priority = priority;
             #[cfg(feature = "beam")]
             let execution = ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(
