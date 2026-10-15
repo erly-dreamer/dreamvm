@@ -1,8 +1,8 @@
 # Expanded application-impact order after initial scheduler fixes
 
-The current prospective inventory contains 332 unresolved findings across
+The current prospective inventory contains 329 unresolved findings across
 sixteen reports. The scheduler input now extends through F0204 and contains
-190 unresolved entries. The complete IDs, titles, input hashes and execution
+187 unresolved entries. The complete IDs, titles, input hashes and execution
 order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 The [earlier ordering](audrey-application-impact-order-2026-10-15.md)
@@ -95,8 +95,7 @@ criteria: preserve later appended unresolved entries and refresh their order
 when encountered. Documentation effect is maintainer-only input identity and
 prospective ordering, with no public contract, performance claim or new branch.
 
-The latest arrivals through F0204 enter those same bands. Duplicate signal-front snapshots
-and unconditional signal trace owners (F0191/F0190/F0176) now lead. Native/RustHost sends, alias lookup scaling and source
+The latest arrivals through F0204 enter those same bands. Resident liveness and borrowed PID validation now lead. Native/RustHost sends, alias lookup scaling and source
 borrowing join message families. Port endpoints, per-codepoint Latin-1 output
 and blocked stdin queue scaling precede narrower parking/control work.
 Actual trap success, native timers and native call refusal follow their

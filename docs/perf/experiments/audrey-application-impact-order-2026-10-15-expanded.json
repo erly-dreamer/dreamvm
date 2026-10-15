@@ -1,27 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "0f7700ade4c053563e22d654cc0202c8c9222fa5",
+  "base_source": "c14e304befaedc509d443ef63d5d79c54b4e4dc5",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 332,
+  "pending_findings": 329,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "eb625455d4fc312c913ea5d0d10b3810d6b6e9753b0f534d251c460ff3166d25",
+      "input_sha256": "c3dcc8ab7f1a60eb8a423d5c10dfd8ce71a8ce53fa5ff497253383b38e49ac4e",
       "findings": [
-        {
-          "id": "F-0191",
-          "title": "Signal drain snapshots the same unlink front twice before consuming it"
-        },
-        {
-          "id": "F-0190",
-          "title": "Signal folding retains trace registries even when the front has no relationship trace"
-        },
-        {
-          "id": "F-0176",
-          "title": "Trace preparation retains a context merely to read its scheduler number"
-        },
         {
           "id": "F-0090",
           "title": "Resident liveness predicates manufacture a PID owner and immediately discard it"
@@ -775,9 +763,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0191",
-            "F-0190",
-            "F-0176",
             "F-0090",
             "F-0084",
             "F-0177",
