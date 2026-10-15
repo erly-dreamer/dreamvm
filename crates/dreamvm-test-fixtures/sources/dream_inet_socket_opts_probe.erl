@@ -265,9 +265,12 @@ raw_driver_words(S) ->
 requested_snapshot_shapes(Tag, S) ->
     All = [recbuf,sndbuf,nodelay,keepalive,reuseaddr,linger,tos,priority,
            reuseport,broadcast,dontroute,ttl,recvtos,recvttl,keepidle,keepintvl,
-           keepcnt,ipv6_v6only,recvtclass,tclass,multicast_if,multicast_ttl,
+           keepcnt,ipv6_v6only,recvtclass,tclass,multicast_ttl,
            multicast_loop],
-    Ids = [7,6,10,1,0,3,9,8,17,4,2,46,43,47,52,53,51,16,44,41,11,12,13],
+    %% The shared IPv4/IPv6 multicast_if getter returns uninitialized bytes
+    %% in pinned OTP29 inet_drv (documented upstream-issues multicast-if-read).
+    %% Never freeze those bytes. Qualify its real descriptor through raw below.
+    Ids = [7,6,10,1,0,3,9,8,17,4,2,46,43,47,52,53,51,16,44,41,12,13],
     p(Tag ++ "_requested_shapes", fun() ->
         {inet:getopts(S, []), inet:getopts(S, [active,mode,packet]),
          inet:getopts(S, [recbuf,mode,recbuf]), inet:getopts(S, All)}
@@ -281,7 +284,9 @@ requested_snapshot_shapes(Tag, S) ->
             Error = <<34, 1:32, 4:32, 0, 4:32>>,
             Supplied = <<34, 1:32, 4:32, 1, 4:32, 0,10,7,11>>,
             p(Tag ++ "_raw_mixed_queries", fun() ->
-                {raw_control(S, 8, [Error,7]),
+                {inet:getopts(S, [{raw,0,32,4}]),
+                 raw_control(S, 8, [<<34, 0:32, 32:32, 0, 4:32>>]),
+                 raw_control(S, 8, [Error,7]),
                  raw_control(S, 8, [Supplied,6]),
                  raw_control(S, 8, [Error,255,7]),
                  raw_control(S, 8, [7,34,0])}

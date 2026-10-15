@@ -1349,11 +1349,13 @@ claims that the behavior is permanently out of scope.
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
   figures.
-- Pinned OTP's classic IPv6 `inet:getopts(Socket, [multicast_if])` path returns
-  bytes from an uninitialized output slot and is nondeterministic. DREAM does
-  not fabricate that value or claim an exact differential for the named
-  getter; raw `IPV6_MULTICAST_IF` reads are deterministic and cover the actual
-  descriptor state. The driver buffer defect is
+- Pinned OTP's shared classic IPv4/IPv6 `inet:getopts(Socket, [multicast_if])`
+  path returns bytes from an uninitialized output slot and is nondeterministic.
+  DREAM does not fabricate that value or claim an exact differential for the
+  named getter. Its canonical control reply uses the decoder's value word
+  followed by the family word, within the original reply bound. Raw
+  `IP_MULTICAST_IF` and `IPV6_MULTICAST_IF` reads are deterministic and cover
+  actual descriptor state. The driver buffer defect is
   [noted for upstream](../process/upstream-issues.md#otp-inet-ipv6-multicast-if-read).
 - Store-only option audit (classic inet `SoftOpts`). The kernel-backed options
   (`nodelay`, `keepalive`, `reuseaddr`, `linger`, `tos`/`ttl`/`tclass`,

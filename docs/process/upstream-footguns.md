@@ -634,10 +634,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   direct resource test verifies the same descriptor contract.
 - **Upstream status:** [noted for reporting](upstream-issues.md#otp-inet-ipv6-multicast-if-write).
 
-### The named IPv6 `multicast_if` getter is not usable as an oracle
+### The named IPv4/IPv6 `multicast_if` getter is not usable as an oracle
 
 - **Audit:** are you using `inet:getopts(Socket, [multicast_if])` to establish
-  expected IPv6 descriptor state or to generate a stable fixture?
+  expected IPv4/IPv6 descriptor state or to generate a stable fixture?
 - **What bit us:** the classic driver's special result shape needs both a
   family and an interface value. Its buffer-growth macro resets the write
   pointer, leaving the returned value slot untouched and writing the interface

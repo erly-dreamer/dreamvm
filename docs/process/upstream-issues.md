@@ -235,13 +235,13 @@ descriptor state. The behavior is pinned by the
 
 <a id="otp-inet-ipv6-multicast-if-read"></a>
 
-### Classic `inet_drv` writes the IPv6 `multicast_if` getter result outside its returned slot
+### Classic `inet_drv` writes the IPv4/IPv6 `multicast_if` getter result outside its returned slot
 
 - **Project / module:** `erlang/otp`,
   `erts/emulator/drivers/common/inet_drv.c`
 - **Found while:** adding classic IPv6 UDP multicast support.
 - **Status:** noted
-- **Reference release:** OTP 29.0.1
+- **Reference release:** OTP 29.0.1; shared IPv4/IPv6 branch rechecked against OTP 29.0.5
 
 `inet_fill_opts` initially reserves the normal five-byte option result. The
 special `UDP_OPT_MULTICAST_IF` branch needs nine bytes: the option tag, a
@@ -251,18 +251,20 @@ newly appended space, so the original four-byte value slot is left untouched.
 The branch then writes the interface value beyond `dest_used` and returns
 without advancing the cursor.
 
-The result contains untouched bytes where the decoder expects the family and
-omits the interface bytes that were written past the returned range. The
-public named getter is consequently not a reliable description of the socket:
+The result contains untouched bytes where `prim_inet:dec_value(mif, ...)`
+expects the interface value, followed by the family word. It omits the
+interface bytes written past the returned range. The same branch serves both
+IPv4 and IPv6, so neither named getter reliably describes its socket:
 
 ```erlang
 {ok, Socket} = gen_udp:open(0, [inet6, {active, false}]),
 inet:getopts(Socket, [multicast_if]).
 ```
 
-The likely fix is to write the family into the already reserved value slot,
-then reserve and advance across the additional four-byte interface slot.
-DREAM does not synthesize the corrupted result. Its compatibility differential
+The decoder requires the interface value in the original four-byte slot and
+its family in the additional four bytes. The driver must write both inside
+that returned range. DREAM uses that deterministic shape and does not
+synthesize the corrupted result. Its compatibility differential
 uses the raw socket option for deterministic descriptor evidence and documents
 the named-getter limitation in the
 [`dreamvm-bif-inet` scope](../crates/dreamvm-bif-inet.md#classic-inet-behavior).
