@@ -40,14 +40,14 @@ pub use nif_load_term::{
 pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
-    LexicalBoundedMapField, LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt,
-    NativeCall, NativeCallBackend, NativeCallBackendRejection, NativeCallBrand,
-    NativeCallInstallRejection, NativeCallRetirementIncidentRejection, NativeExitBuild,
-    NativeOutcome, NativePinned, RegionSetBoundedMapProjection, RegionTermRefPairVisitor,
-    RegionTermRefVisitor, RegisterCause, ResolvedBifCost, TermIntegerSignMagnitude, TermNumber,
-    TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
-    TermRefWalkEvent, TermRefWalkVisit, TermScope, TermScopeBackend, bif_cost_arg_len,
-    resolve_bif_cost, resolve_bif_cost_for_pole,
+    LexicalBoundedMapField, LexicalMagicRef, LexicalNodeContainer, MapLookupRejection, MapValueRef,
+    NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBackendRejection,
+    NativeCallBrand, NativeCallInstallRejection, NativeCallRetirementIncidentRejection,
+    NativeExitBuild, NativeOutcome, NativePinned, RegionSetBoundedMapProjection,
+    RegionTermRefPairVisitor, RegionTermRefVisitor, RegisterCause, ResolvedBifCost,
+    TermIntegerSignMagnitude, TermNumber, TermRef, TermRefListItem, TermRefListVisit,
+    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit, TermScope,
+    TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
 };
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.

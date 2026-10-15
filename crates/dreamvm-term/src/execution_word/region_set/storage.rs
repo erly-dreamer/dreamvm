@@ -14246,6 +14246,30 @@ impl RegionSetMapValueRef<'_> {
         }
     }
 
+    /// Project an exact signed 64-bit integer, including boxed word-boundary values.
+    ///
+    /// # Errors
+    /// Returns a malformed-source rejection if a canonical integer lacks its limb.
+    pub fn as_i64(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Scalar(SemanticScalar::BigInt(value)) = &self.value else {
+            return Ok(self.as_small());
+        };
+        if value.limb_count() != 1 {
+            return Ok(None);
+        }
+        let magnitude = value
+            .limb(0)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if value.negative() {
+            if magnitude == 1_u64 << 63 {
+                return Ok(Some(i64::MIN));
+            }
+            Ok(i64::try_from(magnitude).ok().and_then(i64::checked_neg))
+        } else {
+            Ok(i64::try_from(magnitude).ok())
+        }
+    }
+
     /// Project an atom without retaining the source backing.
     ///
     /// # Errors
@@ -77685,6 +77709,141 @@ mod tests {
             }
             owner.close();
         }
+    }
+
+    #[test]
+    fn lexical_map_fields_preserve_hybrid_resource_and_signed_integer_boundaries() {
+        let domain = Domain::new();
+        let base_name = Atom::known("base");
+        let overlay_name = Atom::known("updated");
+        let base = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(
+                    PersistentRoot::inline(PortableImmediate::atom(base_name.clone())),
+                    persistent_small(41),
+                )],
+            )
+            .unwrap(),
+        );
+        let overlay_key = PersistentRoot::inline(PortableImmediate::atom(overlay_name.clone()));
+        let hash = base.map_update_hash_for_test(&overlay_key).unwrap();
+        let (resource_ref, _, drops) = resource_fixture(None);
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(ResidentDescriptorInput::MapOrigin(
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::atom(atom_registry::intern_atom(&overlay_name).index())
+                                .unwrap(),
+                            external_word(2),
+                        ]),
+                    )),
+                    Some(resource(resource_ref)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                    base, 2, 1, hash,
+                )]
+                .into_boxed_slice(),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let mut roots = vec![external_word(3)];
+        for collect in [false, true] {
+            if collect {
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                    .unwrap();
+            }
+            owner
+                .with_term_ref(&domain.lease, roots[0], |map| {
+                    assert_eq!(
+                        map.with_atom_map_value(&base_name, 2, |value| value.as_small())
+                            .unwrap(),
+                        Some(Some(41))
+                    );
+                    assert_eq!(
+                        map.with_atom_map_value(&overlay_name, 2, |value| {
+                            assert!(!value.is_nil());
+                            assert_eq!(value.as_i64().unwrap(), None);
+                        })
+                        .unwrap(),
+                        Some(())
+                    );
+                    assert!(
+                        map.with_binary_map_value(overlay_name.as_str().as_bytes(), 2, |_| ())
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        map.with_atom_map_value(&Atom::known("absent"), 2, |_| ())
+                            .unwrap()
+                            .is_none()
+                    );
+                })
+                .unwrap();
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        }
+        owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let values = [
+            i64::MIN,
+            -(1_i64 << 60) - 1,
+            -(1_i64 << 60),
+            (1_i64 << 60) - 1,
+            1_i64 << 60,
+            i64::MAX,
+        ];
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let fields = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    builder.signed_integer(*value).map(|value| {
+                        (
+                            Atom::from_utf8(format!("n{index}").as_bytes()).unwrap(),
+                            value,
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let map = builder.ordered_atom_map(&fields)?;
+            builder.select_result(map)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_term_ref(&domain.lease, installed.exported_root, |map| {
+                for (index, expected) in values.iter().enumerate() {
+                    let key = Atom::from_utf8(format!("n{index}").as_bytes()).unwrap();
+                    assert_eq!(
+                        map.with_atom_map_value(&key, values.len(), |value| value.as_i64())
+                            .unwrap(),
+                        Some(Ok(Some(*expected)))
+                    );
+                }
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
