@@ -1042,3 +1042,63 @@ owner(Parent) ->
 "#,
     );
 }
+
+/// Option validation precedes target classification, and a port consumes the
+/// same original exit reason for both option-taking signal APIs. Priority is
+/// accepted without promoting the port's linked exit ahead of ordinary mail.
+#[test]
+fn option_taking_port_exits_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: option_taking_port_exits_match_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "exit-options",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    process_flag(trap_exit, true),
+    Reason = {port_reason, <<1, 2, 3>>, [original]},
+    true = close_with(exit, [], Reason, Reason),
+    true = close_with(exit_signal, [priority], Reason, Reason),
+    true = close_with(exit, [priority, priority], kill, killed),
+    true = close_with(exit_signal, [], normal, normal),
+    P = open(),
+    lists:foreach(fun(Operation) ->
+        lists:foreach(fun(Options) ->
+            badopt = failure(Operation, P, Options),
+            badopt = failure(Operation, invalid_target, Options)
+        end, [[unknown], [priority | improper], priority]),
+        badarg = failure(Operation, invalid_target, [])
+    end, [exit, exit_signal]),
+    true = port_command(P, <<"still open">>),
+    receive {P, {data, <<"still open">>}} -> ok after 2000 -> error(port_closed_on_badopt) end,
+    true = port_close(P),
+    io:format("port_exit_options=true~n"),
+    halt(0).
+open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+close_with(Operation, Options, Reason, Expected) ->
+    P = open(),
+    Ref = monitor(port, P),
+    self() ! ordinary_before_exit,
+    true = apply(erlang, Operation, [P, Reason, Options]),
+    receive ordinary_before_exit -> ok; Other -> error({priority_not_ignored, Other}) end,
+    receive {'EXIT', P, Expected} -> ok after 2000 -> error(missing_original_exit) end,
+    receive {'DOWN', Ref, port, P, Expected} -> ok after 2000 -> error(missing_original_down) end,
+    undefined = port_info(P),
+    receive {'EXIT', P, _} -> error(duplicate_exit); {'DOWN', Ref, _, _, _} -> error(duplicate_down) after 0 -> ok end,
+    true.
+failure(Operation, Target, Options) ->
+    try apply(erlang, Operation, [Target, rejected, Options]) of
+        Value -> error({unexpected_success, Value})
+    catch
+        error:badarg:[{erlang, Operation, _, Info} | _] ->
+            case proplists:get_value(error_info, Info, #{}) of
+                #{cause := badopt} -> badopt;
+                _ -> badarg
+            end
+    end.
+"#,
+    );
+}
