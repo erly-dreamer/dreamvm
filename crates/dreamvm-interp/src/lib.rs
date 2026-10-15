@@ -81519,7 +81519,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::SelectedSendRequested { request });
             }
             match &holder.target {
-                SelectedSendTarget::Pid(pid) => (pid.clone(), holder.policy.priority),
+                SelectedSendTarget::Pid(pid) => (pid, holder.policy.priority),
                 _ => return Err(InterpError::SelectedSendRequested { request }),
             }
         };
@@ -81537,7 +81537,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let message = self.process.selected_send_message_word(&request)?;
             let outcome = ctx
                 .resident_ops
-                .try_fitting_owner_local_send(&target, message, priority);
+                .try_fitting_owner_local_send(target, message, priority);
             (outcome, result)
         };
         match outcome {
