@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
+# Private normal-library consumer; the Interp decision is enabled directly.
+bif0-dispatch-bench = ["beam"]
 selected-owner-exit-bench = ["beam"]
 ets-fixation-exit-bench = ["beam"]
 default = ["beam"]
@@ -382,4 +384,9 @@ harness = false
 [[bench]]
 name = "lists_subtract_roots"
 required-features = ["lists-subtract-roots-bench"]
+harness = false
+
+[[bench]]
+name = "bif0_dispatch"
+required-features = ["bif0-dispatch-bench"]
 harness = false

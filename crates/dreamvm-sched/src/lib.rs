@@ -471,3 +471,16 @@ pub fn lists_subtract_roots_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::lists_subtract_roots_perf::run_from_env();
 }
+
+/// Run the private real-BEAM Bif0 dispatch consumer.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated instruction, result or retirement laws.
+#[cfg(all(feature = "bif0-dispatch-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn bif0_dispatch_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("Bif0 timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::bif0_dispatch_perf::run_from_env();
+}
