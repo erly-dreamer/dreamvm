@@ -713,31 +713,33 @@ impl NativeMailbox {
 
     async fn scope_closed(&self) {
         std::future::poll_fn(|context| {
-            let mut state = self.state.lock().expect("native receive endpoint poisoned");
-            if state.closed {
-                std::task::Poll::Ready(())
-            } else {
-                state.scope_waker = Some(context.waker().clone());
-                std::task::Poll::Pending
-            }
-        })
-        .await;
+            let waker = context.waker().clone();
+            let (poll, retired) = {
+                let mut state = self.state.lock().expect("native receive endpoint poisoned");
+                if state.closed {
+                    (std::task::Poll::Ready(()), Some(waker))
+                } else {
+                    (std::task::Poll::Pending, state.scope_waker.replace(waker))
+                }
+            };
+            retire_native_home_value(retired);
+            poll
+        }).await;
     }
 
     pub(crate) fn close(&self) {
         let (receive, scope) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
-            let receive = state
-                .request
-                .as_mut()
-                .and_then(|request| request.waker.take());
+            let receive = state.request.as_mut().and_then(|request| request.waker.take());
             (receive, state.scope_waker.take())
         };
         for waker in [receive, scope].into_iter().flatten() {
-            waker.wake();
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake()));
+            if let Err(incident) = outcome { retire_native_home_value(incident); }
         }
     }
+
 }
 
 /// One resident receive owner shared by native Rust execution homes.
@@ -1903,30 +1905,34 @@ pub enum ProcessScopeError {
     Panicked(String),
 }
 
-struct ExternalScopeCompletion {
+struct ExternalScopeCompletion<F, R> {
     mailbox: Arc<NativeMailbox>,
-    sender: Option<tokio::sync::oneshot::Sender<Result<(), SelectedNativeExitSource>>>,
+    sender: Option<tokio::sync::oneshot::Sender<Option<Result<(), SelectedNativeExitSource>>>>,
+    future: Option<crate::supervise::AccountedFuture<F>>,
+    outcome: Option<Result<R, ProcessScopeError>>,
 }
 
-impl ExternalScopeCompletion {
-    fn finish(&mut self, outcome: Result<(), SelectedNativeExitSource>) {
+impl<F, R> ExternalScopeCompletion<F, R> {
+    fn finish(&mut self, outcome: Option<Result<(), SelectedNativeExitSource>>) {
         if let Some(sender) = self.sender.take()
             && let Err(outcome) = sender.send(outcome)
-        {
-            retire_native_home_value(outcome);
-        }
+        { retire_native_home_value(outcome); }
     }
 }
 
-impl Drop for ExternalScopeCompletion {
+impl<F, R> Drop for ExternalScopeCompletion<F, R> {
     fn drop(&mut self) {
-        self.mailbox
-            .state
-            .lock()
-            .expect("native receive endpoint poisoned")
-            .scope_waker
-            .take();
-        self.finish(Err(SelectedNativeExitSource::kill()));
+        retire_native_home_value(self.future.take());
+        retire_native_home_value(self.outcome.take());
+        let retired = {
+            self.mailbox.state.lock().expect("native receive endpoint poisoned").scope_waker.take()
+        };
+        retire_native_home_value(retired);
+        self.finish(if self.mailbox.ensure_live().is_ok() {
+            Some(Err(SelectedNativeExitSource::kill()))
+        } else {
+            None
+        });
     }
 }
 
@@ -1947,19 +1953,17 @@ where
                 retire_native_home_value(context);
                 return Err(SelectedNativeExitSource::kill());
             }
-            receiver
-                .await
-                .unwrap_or_else(|_| Err(SelectedNativeExitSource::kill()))
+            match receiver.await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => raise_process_home_self_exit(),
+                Err(_) => Err(SelectedNativeExitSource::kill()),
+            }
         }))
         .await?;
     let mut context = context_receiver
         .await
         .map_err(|_| ProcessScopeError::Closed)?;
     let mailbox = Arc::clone(&context.mailbox);
-    let mut completion = ExternalScopeCompletion {
-        mailbox: Arc::clone(&mailbox),
-        sender: Some(sender),
-    };
     let accounting = context
         .ack
         .runtime
@@ -1967,27 +1971,36 @@ where
         .and_then(|runtime| runtime.allocation_context())
         .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Processes));
     let future = AssertUnwindSafe(async { body(&mut context).await }).catch_unwind();
-    let mut future = crate::supervise::AccountedFuture::new(future, accounting);
-    let outcome = tokio::select! {
+    let mut completion = ExternalScopeCompletion {
+        mailbox: Arc::clone(&mailbox),
+        sender: Some(sender),
+        future: Some(crate::supervise::AccountedFuture::new(future, accounting)),
+        outcome: None,
+    };
+    completion.outcome = Some(tokio::select! {
         biased;
         () = mailbox.scope_closed() => Err(ProcessScopeError::Closed),
-        outcome = &mut future => outcome.map_err(|payload| ProcessScopeError::Panicked(payload_string(payload))),
-    };
-    retire_native_home_value(future);
-    let outcome = if context.ensure_live().is_err() && outcome.is_ok() {
-        Err(ProcessScopeError::Closed)
-    } else {
-        outcome
-    };
-    match &outcome {
-        Ok(_) => completion.finish(Ok(())),
-        Err(ProcessScopeError::Panicked(message)) => {
-            completion.finish(Err(SelectedNativeExitSource::rust_panic(message)))
-        }
-        Err(_) => completion.finish(Err(SelectedNativeExitSource::kill())),
+        outcome = completion.future.as_mut().expect("one scope owns its original body") => outcome.map_err(|payload| ProcessScopeError::Panicked(payload_string(payload))),
+    });
+    retire_native_home_value(completion.future.take());
+    if mailbox.ensure_live().is_err() {
+        retire_native_home_value(completion.outcome.take());
+        completion.outcome = Some(Err(ProcessScopeError::Closed));
     }
-    retire_native_home_value(context);
+    let terminal = if mailbox.ensure_live().is_err() {
+        None
+    } else {
+        Some(match completion.outcome.as_ref().expect("body has one terminal") {
+            Ok(_) => Ok(()),
+            Err(ProcessScopeError::Panicked(message)) => Err(SelectedNativeExitSource::rust_panic(message)),
+            Err(_) => Err(SelectedNativeExitSource::kill()),
+        })
+    };
+    completion.finish(terminal);
     mailbox.scope_closed().await;
+    let outcome = completion.outcome.take().expect("one body outcome reaches its caller");
+    drop(completion);
+    retire_native_home_value(context);
     outcome
 }
 
@@ -2193,7 +2206,33 @@ impl AsyncCtx {
         }
         #[cfg(not(feature = "beam"))]
         {
-            let _ = (destination, request, timeout);
+            let _ = timeout;
+            let mut incident = None;
+            for retirement in [
+                std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
+                std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
+            ] {
+                if let Err(later) = retirement {
+                    if incident.is_none() {
+                        incident = Some(later);
+                    } else {
+                        retire_native_home_value(later);
+                    }
+                }
+            }
+            if let Some(incident) = incident {
+                self.mailbox.close();
+                if let Err(source) = self.host_op_tx.send_selected_native_exit_source(
+                    self.pid.clone(),
+                    SelectedNativeExitSource::system_limit(),
+                ) {
+                    crate::retire_selected_native_exit_source(source);
+                }
+                retire_native_home_value(incident);
+                return Err(crate::CallError::Apply(
+                    dreamvm_messaging::ProcessApplyError::Closed,
+                ));
+            }
             Err(crate::CallError::Apply(
                 dreamvm_messaging::ProcessApplyError::Unavailable,
             ))
@@ -2244,8 +2283,10 @@ impl AsyncCtx {
             }
             Err(incident) => (None, None, None, Some(incident)),
         };
+        let ProcessCallArguments { destination, request, timeout_millis: _ } = source;
         for retirement in [
-            std::panic::catch_unwind(AssertUnwindSafe(|| drop(source))),
+            std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
+            std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
             std::panic::catch_unwind(AssertUnwindSafe(|| drop(owned))),
         ] {
             if let Err(later) = retirement {
@@ -3789,13 +3830,15 @@ async fn drive_async(
 
 /// Render a caught panic payload to a `String` (mirrors `supervise::payload_string`).
 pub(crate) fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
+    let message = if let Some(value) = payload.downcast_ref::<&str>() {
+        (*value).to_owned()
+    } else if let Some(value) = payload.downcast_ref::<String>() {
+        value.clone()
     } else {
         "<non-string panic payload>".to_owned()
-    }
+    };
+    retire_native_home_value(payload);
+    message
 }
 
 // ---------------------------------------------------------------------------
@@ -4566,4 +4609,34 @@ pub(crate) fn prepare_fiber(
     })
     .map_err(|source| SpawnError::FiberStackAllocation { source })?;
     Ok(fiber)
+}
+
+#[cfg(test)]
+mod external_scope_retirement_tests {
+    use super::*;
+
+    #[test]
+    fn unpublished_scope_result_retires_under_containment() {
+        struct Value(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("unpublished scope result retirement");
+            }
+        }
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let completion = ExternalScopeCompletion {
+            mailbox: Arc::new(NativeMailbox::default()),
+            sender: Some(sender),
+            future: Some(crate::supervise::AccountedFuture::new(
+                std::future::pending::<()>(),
+                None,
+            )),
+            outcome: Some(Ok(Value(Arc::clone(&drops)))),
+        };
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| drop(completion))).is_ok());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Some(Err(_)))));
+    }
 }

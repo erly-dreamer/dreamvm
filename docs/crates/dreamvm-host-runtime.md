@@ -39,8 +39,7 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 caller-owned future. The body and its call inputs may borrow non-Send local
 values. Ordinary child admission, startup readiness and drive completion own
 its one PID and terminal; the existing mailbox closed state wakes the external
-body without a second receive queue. Normal return waits for original host
-retirement. Panic, future drop and VM stop retire the borrowed body on its
+body without a second receive queue. Normal return waits for the original mailbox closure receipt. Panic, future drop and VM stop retire the borrowed body on its
 external executor and revoke the same resource owner.
 
 Async typed calls seal their original destination and request on the caller's

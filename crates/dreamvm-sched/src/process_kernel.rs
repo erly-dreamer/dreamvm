@@ -105679,6 +105679,39 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn prepared_apply_validates_original_heap_list_arity_and_retains_owner() {
+        let mut kernel = claimed_kernel();
+        let (probe, _, exits, drops) = root_admission_probe(false);
+        let pid = kernel.admit_root_rust_host(
+            probe,
+            RootRustHostConfig::new(SpawnOpts::default(), "prepared_argument_shape"),
+        ).unwrap();
+        for (arity, values, accepted) in [
+            (2, vec![11_i64], false),
+            (1, vec![11_i64, 22], false),
+            (0, vec![], true),
+            (2, vec![11_i64, 22], true),
+        ] {
+            let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+                &values,
+                kernel.state.identity_domain(),
+            ).unwrap().into_transfer();
+            let result = kernel.prepare_process_prepared_apply_interp(&pid, arity, recipe, None);
+            if accepted { assert!(result.is_ok()); }
+            else { assert!(matches!(result, Err(ProcessApplyAdmissionFailure::Arguments))); }
+            assert!(kernel.host_attachments.contains(&pid));
+        }
+        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+            &(11_i64, 22_i64),
+            kernel.state.identity_domain(),
+        ).unwrap().into_transfer();
+        assert!(matches!(kernel.prepare_process_prepared_apply_interp(&pid, 2, recipe, None), Err(ProcessApplyAdmissionFailure::Arguments)));
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn encoded_apply_retires_source_and_formed_recipe_independently() {
         struct FormedResource {
             drops: Arc<AtomicUsize>,
