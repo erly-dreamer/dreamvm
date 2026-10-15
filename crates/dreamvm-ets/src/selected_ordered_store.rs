@@ -2032,6 +2032,142 @@ mod tests {
         OwnedTerm::portable_small(value).unwrap()
     }
 
+    fn small_node(key: i64, left: Link, right: Link) -> Arc<ResidentEtsOrderedNode> {
+        ResidentEtsOrderedNode::new(small(key), Arc::from(vec![small(key * 10)]), left, right)
+    }
+
+    fn small_shape(root: &Link) -> Vec<(i64, Option<i64>, Option<i64>, u16, usize)> {
+        fn visit(root: &Link, out: &mut Vec<(i64, Option<i64>, Option<i64>, u16, usize)>) {
+            if let Some(node) = root {
+                let key = |child: &Link| child.as_ref().map(|node| node.key.as_portable_small().unwrap());
+                out.push((node.key.as_portable_small().unwrap(), key(&node.left), key(&node.right), node.height, node.key_count));
+                visit(&node.left, out); visit(&node.right, out);
+            }
+        }
+        let mut result = Vec::new(); visit(root, &mut result); result
+    }
+
+    fn checked_small_tree(root: &Link) -> Vec<i64> {
+        fn visit(root: &Link, keys: &mut Vec<i64>) -> (u16, usize) {
+            let Some(node) = root else { return (0, 0) };
+            let (left_height, left_count) = visit(&node.left, keys);
+            let key = node.key.as_portable_small().unwrap();
+            if let Some(previous) = keys.last() { assert!(*previous < key); }
+            keys.push(key);
+            assert_eq!(node.objects.len(), 1);
+            assert_eq!(node.objects[0].as_portable_small(), Some(key * 10));
+            let (right_height, right_count) = visit(&node.right, keys);
+            assert!(left_height.abs_diff(right_height) <= 1);
+            assert_eq!(node.height, left_height.max(right_height) + 1);
+            assert_eq!(node.key_count, left_count + right_count + 1);
+            (node.height, node.key_count)
+        }
+        let mut keys = Vec::new(); visit(root, &mut keys); keys
+    }
+
+    fn small_put(version: &ResidentEtsOrderedStoreVersion, key: i64) -> ResidentEtsOrderedStoreVersion {
+        let mut step = version.query();
+        loop {
+            step = match step {
+                ResidentEtsOrderedQueryStep::Next(route) => {
+                    let current = route.candidate().unwrap().key.as_portable_small().unwrap();
+                    route.advance(key.cmp(&current)).unwrap_or_else(|_| panic!("small unit route advances"))
+                },
+                ResidentEtsOrderedQueryStep::Missing(route) => return route.prepare_insert(small(key), vec![small(key * 10)]).unwrap_or_else(|_| panic!("small insertion prepares")).version,
+                ResidentEtsOrderedQueryStep::Selected(_) => panic!("test keys are distinct"),
+            };
+        }
+    }
+
+    fn small_remove(version: &ResidentEtsOrderedStoreVersion, key: i64) -> ResidentEtsOrderedStoreVersion {
+        let mut step = version.query();
+        loop {
+            step = match step {
+                ResidentEtsOrderedQueryStep::Next(route) => {
+                    let current = route.candidate().unwrap().key.as_portable_small().unwrap();
+                    route.advance(key.cmp(&current)).unwrap_or_else(|_| panic!("small removal route advances"))
+                },
+                ResidentEtsOrderedQueryStep::Selected(route) => return route.prepare_remove().version,
+                ResidentEtsOrderedQueryStep::Missing(_) => panic!("test key exists"),
+            };
+        }
+    }
+
+    fn small_find(root: &Link, key: i64) -> &Arc<ResidentEtsOrderedNode> {
+        let node = root.as_ref().expect("test key exists");
+        match key.cmp(&node.key.as_portable_small().unwrap()) {
+            Ordering::Less => small_find(&node.left, key),
+            Ordering::Greater => small_find(&node.right, key),
+            Ordering::Equal => node,
+        }
+    }
+
+    #[test]
+    fn all_four_owned_part_rotations_keep_topology_and_old_versions() {
+        for keys in [[3, 2, 1], [1, 2, 3], [3, 1, 2], [1, 3, 2]] {
+            let mut version = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+            let mut retained = Vec::new();
+            for key in keys {
+                retained.push((version.clone(), small_shape(&version.root)));
+                version = small_put(&version, key);
+                assert_eq!(checked_small_tree(&version.root).len(), version.key_count());
+            }
+            assert_eq!(small_shape(&version.root), vec![(2, Some(1), Some(3), 2, 3), (1, None, None, 1, 1), (3, None, None, 1, 1)]);
+            for (old, shape) in retained { assert_eq!(small_shape(&old.root), shape); checked_small_tree(&old.root); }
+        }
+    }
+
+    #[test]
+    fn deletion_child_height_ties_keep_single_rotation_and_shared_subtrees() {
+        for (keys, deleted, expected_root, shared) in [
+            ([4, 2, 5, 1, 3], 5, 2, [1, 3]),
+            ([2, 1, 4, 3, 5], 1, 4, [3, 5]),
+        ] {
+            let mut version = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+            for key in keys { version = small_put(&version, key); }
+            let shape = small_shape(&version.root);
+            let removed = small_remove(&version, deleted);
+            assert_eq!(removed.root.as_ref().unwrap().key.as_portable_small(), Some(expected_root));
+            let expected = keys.into_iter().filter(|key| *key != deleted).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            assert_eq!(checked_small_tree(&removed.root), expected);
+            assert_eq!(removed.object_count(), 4);
+            for key in shared { assert!(Arc::ptr_eq(small_find(&version.root, key), small_find(&removed.root, key))); }
+            assert_eq!(small_shape(&version.root), shape);
+            assert_eq!(checked_small_tree(&version.root).len(), 5);
+        }
+    }
+
+    #[test]
+    fn deep_predecessor_removal_balances_path_without_changing_old_topology() {
+        for double in [false, true] {
+            let leaf = |key| Some(small_node(key, None, None));
+            let left_untouched = small_node(4, Some(small_node(2, leaf(1), leaf(3))), Some(small_node(6, leaf(5), leaf(7))));
+            let right_untouched = small_node(20, Some(small_node(18, leaf(17), leaf(19))), Some(small_node(22, leaf(21), leaf(23))));
+            // Removing maximum14 makes node12 left-heavy. Its child is either
+            // tied (single rotation) or right-heavy (left-right rotation).
+            let inner = if double { small_node(9, None, leaf(10)) } else { small_node(10, leaf(9), leaf(11)) };
+            let left = small_node(8, Some(Arc::clone(&left_untouched)), Some(small_node(12, Some(inner), leaf(14))));
+            let root = small_node(16, Some(Arc::clone(&left)), Some(Arc::clone(&right_untouched)));
+            let count = root.key_count;
+            let version = ResidentEtsOrderedStoreVersion { vm: VmIdentityDomain::new(), root: Some(root), key_count: count, object_count: count };
+            let before = small_shape(&version.root);
+            let old_keys = checked_small_tree(&version.root);
+            let (without_max, maximum) = remove_max(Arc::clone(&left));
+            assert!(Arc::ptr_eq(&maximum, small_find(&Some(Arc::clone(&left)), 14)));
+            assert_eq!(small_find(&without_max, 8).right.as_ref().unwrap().key.as_portable_small(), Some(10));
+            assert_eq!(checked_small_tree(&without_max), old_keys.iter().copied().filter(|key| *key < 16 && *key != 14).collect::<Vec<_>>());
+            let removed = small_remove(&version, 16);
+            assert_eq!(removed.root.as_ref().unwrap().key.as_portable_small(), Some(14), "left maximum remains physical replacement");
+            assert_eq!(checked_small_tree(&removed.root), old_keys.into_iter().filter(|key| *key != 16).collect::<Vec<_>>());
+            assert!(Arc::ptr_eq(small_find(&removed.root, 4), &left_untouched));
+            assert!(Arc::ptr_eq(small_find(&removed.root, 20), &right_untouched));
+            assert!(Arc::ptr_eq(&removed.root.as_ref().unwrap().objects, &maximum.objects));
+            assert_eq!((removed.key_count(), removed.object_count()), (count - 1, count - 1));
+            assert_eq!(small_shape(&version.root), before);
+            checked_small_tree(&version.root);
+        }
+    }
+
     fn insert(
         version: &ResidentEtsOrderedStoreVersion,
         relation_path: &[Ordering],
