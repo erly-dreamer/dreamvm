@@ -40113,18 +40113,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut force_yield = false;
         let (prior, prepared) = match flag {
             dreamvm_process::SelectedProcessFlag::Scheduler(binding) => {
-                let home = self.context.state.resident_home().ok_or(ResidentStatelessBifFailure::Dispatch)? + 1;
-                let total = self.vm_registries.map_or(1, |vm| vm.total_schedulers.load(Ordering::Relaxed));
+                let home = self
+                    .context
+                    .state
+                    .resident_home()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                    + 1;
+                let total = self
+                    .vm_registries
+                    .map_or(1, |vm| vm.total_schedulers.load(Ordering::Relaxed));
                 let moving = binding != 0 && binding != home;
                 // The complete ordinary BEAM owner can travel. A suspended
                 // Rust/Fiber/callback ancestor still belongs to its original
                 // executor and must not be partially migrated.
                 if binding > total || (moving && task.process_apply_parent.is_some()) {
+                    let spec = if binding > total {
+                        dreamvm_bif_traits::ExceptionSpec::Badarg
+                    } else {
+                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                    };
                     return Ok((
-                        ResidentStatelessBifStagedTerminal::Exception {
-                            spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
-                            value: None,
-                        },
+                        ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
                         None,
                         false,
                     ));
@@ -73346,13 +73355,15 @@ impl ProcessKernel {
         })
     }
 
-    /// Withdraw one exact unbound ordinary BEAM owner after admitting all
-    /// source inverse and transport storage. No worker lease leaves this home.
+    /// Withdraw one complete ordinary BEAM owner after admitting all source
+    /// inverse and transport storage. Explicit bindings must request the exact
+    /// destination; ordinary evacuation continues to select unbound owners.
+    /// No worker lease leaves this home.
     #[cfg(feature = "beam")]
-    fn begin_offline_owner_transfer(
+    fn begin_resident_owner_transfer(
         &mut self,
         home: &mut crate::offline_evacuation::MigrationHome,
-        pid: Pid,
+        pid: DreamPid,
         destination: usize,
         halt: &crate::environment::SharedHaltCell,
     ) -> Result<bool, ()> {
@@ -73907,10 +73918,11 @@ impl ProcessKernel {
             .as_ref()
             .map(|vm| vm.online_schedulers.load(Ordering::Acquire))
             .unwrap_or(1);
-        if allow_new_withdrawal && home.source.is_none()
+        if allow_new_withdrawal
+            && home.source.is_none()
             && let Ok(Some((pid, destination))) = self.residents.binding_migration_candidate()
         {
-            let _ = self.begin_offline_owner_transfer(&mut home, pid, destination, halt);
+            let _ = self.begin_resident_owner_transfer(&mut home, pid, destination, halt);
         }
         if allow_new_withdrawal
             && self.online_transitions.is_some()
@@ -73918,7 +73930,7 @@ impl ProcessKernel {
             && home.source.is_none()
         {
             if let Ok(Some(pid)) = self.residents.migration_candidate() {
-                let _ = self.begin_offline_owner_transfer(&mut home, pid, 0, halt);
+                let _ = self.begin_resident_owner_transfer(&mut home, pid, 0, halt);
             }
         }
         if !home.has_pending_custody()

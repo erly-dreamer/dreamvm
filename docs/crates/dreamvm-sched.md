@@ -6132,7 +6132,7 @@ source token retains the exact binding through refusal and restoration;
 destination admission requires its own requested home. No second pending
 binding or reply owner exists. A parked Rust, Fiber, or callback ancestor
 retains its original executor affinity, so a cross-home request fails with
-`badarg` before changing its binding; same-home and unbind requests are local.
+`system_limit` before changing its binding; same-home and unbind requests are local.
 
 ### Normal scheduler online completion custody
 

@@ -363,7 +363,7 @@ process. A valid offline scheduler delays continuation until it is online.
 
 A process with a parked Rust, Fiber, or linked callback ancestor retains that
 ancestor's original executor affinity. A request for another scheduler fails
-with `badarg` before changing its binding. Binding to its current scheduler or
+with `system_limit` before changing its binding. Binding to its current scheduler or
 clearing that binding remains supported.
 
 ## Keep caller-owned work in a BIF

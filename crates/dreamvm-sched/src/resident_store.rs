@@ -2769,7 +2769,11 @@ impl PreparedMigrationResidentSeat<'_> {
                 self.seat.address.route.expect("movement has a route epoch"),
                 self.seat.store.home,
             )
-            || flight.metadata.process.scheduler_binding().is_some_and(|binding| binding != self.seat.store.home + 1)
+            || flight
+                .metadata
+                .process
+                .scheduler_binding()
+                .is_some_and(|binding| binding != self.seat.store.home + 1)
             || !task_matches
         {
             return Err((
@@ -2845,7 +2849,10 @@ impl PreparedMigrationResidentSeat<'_> {
             &self.seat.store.identity_domain,
             &self.pid,
             self.seat.address.directory,
-        ) || body.process.scheduler_binding().is_some_and(|binding| binding != self.seat.store.home + 1)
+        ) || body
+            .process
+            .scheduler_binding()
+            .is_some_and(|binding| binding != self.seat.store.home + 1)
             || !body.execution.is_migratable_beam()
         {
             return Err((ResidentSeatError::AdmissionMismatch, self, body, activation));
@@ -3689,17 +3696,23 @@ impl ResidentStore {
     /// Find a complete BEAM owner whose explicit binding requests a handoff.
     /// Ordinary evacuation continues to select only unbound residents.
     #[cfg(feature = "beam")]
-    pub(crate) fn binding_migration_candidate(&self) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
+    pub(crate) fn binding_migration_candidate(
+        &self,
+    ) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
         for slot_id in self.index.values() {
             let slot = &self.arena[slot_id.index()];
-            if slot.migration_arrival_pending || matches!(slot.membership, Membership::Migrating { .. }) {
+            if slot.migration_arrival_pending
+                || matches!(slot.membership, Membership::Migrating { .. })
+            {
                 continue;
             }
-            let Some(body) = slot.body.as_ref() else { continue };
+            let Some(body) = slot.body.as_ref() else {
+                continue;
+            };
             if let Some(binding) = body.process.scheduler_binding()
                 && binding != self.home + 1
                 && body.execution.is_migratable_beam()
@@ -3739,7 +3752,9 @@ impl ResidentStore {
         if !body.execution.matches_migration_route(route, self.home) {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        if body.process.scheduler_binding() == Some(self.home + 1) || !body.execution.is_migratable_beam() {
+        if body.process.scheduler_binding() == Some(self.home + 1)
+            || !body.execution.is_migratable_beam()
+        {
             return Err(ResidentSeatError::AdmissionMismatch);
         }
         let origin = match slot.membership {
@@ -3852,7 +3867,8 @@ impl ResidentStore {
     > {
         let validate = || {
             let origin = self.migration_origin(&source)?;
-            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding {
+            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding
+            {
                 return Err(ResidentSeatError::ProcessIdentity);
             }
             let epoch = Some(restoration.epoch());
@@ -3908,7 +3924,8 @@ impl ResidentStore {
     > {
         let validate = || {
             let origin = self.migration_origin(&source)?;
-            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding {
+            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding
+            {
                 return Err(ResidentSeatError::ProcessIdentity);
             }
             let epoch = Some(restoration.epoch());
@@ -3957,7 +3974,8 @@ impl ResidentStore {
     > {
         let validate = || {
             let origin = self.migration_origin(&source)?;
-            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding {
+            if body.process.pid != source.pid || body.process.scheduler_binding() != source.binding
+            {
                 return Err(ResidentSeatError::ProcessIdentity);
             }
             if !body.execution.matches_migration_route(route, self.home)
@@ -4269,7 +4287,9 @@ impl ResidentStore {
 
     fn binding_requires_transfer(&self, slot: SlotId) -> bool {
         self.arena[slot.index()].body.as_ref().is_some_and(|body| {
-            body.process.scheduler_binding().is_some_and(|binding| binding != self.home + 1)
+            body.process
+                .scheduler_binding()
+                .is_some_and(|binding| binding != self.home + 1)
         })
     }
 
@@ -4278,7 +4298,8 @@ impl ResidentStore {
         let mut slot = self.lanes[lane.index()].head;
         while slot != SlotId::NONE {
             let membership = self.arena[slot.index()].membership;
-            if matches!(membership, Membership::Queued(_)) && !self.binding_requires_transfer(slot) {
+            if matches!(membership, Membership::Queued(_)) && !self.binding_requires_transfer(slot)
+            {
                 return Some(slot);
             }
             slot = membership
@@ -7791,7 +7812,9 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(slot, gap)?;
-                if matches!(membership, Membership::Migrating { .. }) || self.binding_requires_transfer(slot) {
+                if matches!(membership, Membership::Migrating { .. })
+                    || self.binding_requires_transfer(slot)
+                {
                     if gap.next == SlotId::NONE {
                         break;
                     }
@@ -13234,22 +13257,77 @@ mod tests {
     fn refused_binding_handoff_retains_original_binding_and_queue() {
         let mut fixture = Fixture::new();
         let moving = fixture.seat_bound(ProcessPriority::Low, 1);
-        fixture.store.with_resident_mut(&moving, |process| process.set_scheduler_binding(2)).unwrap();
+        fixture
+            .store
+            .with_resident_mut(&moving, |process| process.set_scheduler_binding(2))
+            .unwrap();
         let (neighbor, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let directory = route_fixture_residents(&mut fixture);
-        assert_eq!(fixture.store.migration_candidate().unwrap(), Some(neighbor.clone()));
-        assert_eq!(fixture.store.binding_migration_candidate().unwrap(), Some((moving.clone(), 1)));
+        assert_eq!(
+            fixture.store.migration_candidate().unwrap(),
+            Some(neighbor.clone())
+        );
+        assert_eq!(
+            fixture.store.binding_migration_candidate().unwrap(),
+            Some((moving.clone(), 1))
+        );
         let route = directory.resolve_route(&moving).unwrap();
         let original = fixture.store.observe(&moving).unwrap().unwrap();
         let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
-        fixture.store.abort_prepared_migration(source, body, &route)
+        fixture
+            .store
+            .abort_prepared_migration(source, body, &route)
             .unwrap_or_else(|_| panic!("unpublished movement retains its exact source"));
         assert_eq!(fixture.store.observe(&moving).unwrap(), Some(original));
-        assert_eq!(fixture.store.binding_migration_candidate().unwrap(), Some((moving, 1)));
+        assert_eq!(
+            fixture.store.binding_migration_candidate().unwrap(),
+            Some((moving, 1))
+        );
         let lease = fixture.store.dequeue().unwrap().unwrap();
         assert_eq!(lease.process().pid, neighbor);
         lease.finish_parked();
         assert!(fixture.store.dequeue().unwrap().is_none());
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn binding_handoff_preserves_low_priority_rotation_past_paused_neighbors() {
+        for position in 0..3 {
+            let mut fixture = Fixture::new();
+            let mut eligible = Vec::new();
+            for index in 0..3 {
+                let priority = if index == 2 {
+                    ProcessPriority::Normal
+                } else {
+                    ProcessPriority::Low
+                };
+                if index == position {
+                    let moving = fixture.seat_bound(priority, 1);
+                    fixture
+                        .store
+                        .with_resident_mut(&moving, |process| process.set_scheduler_binding(2))
+                        .unwrap();
+                } else {
+                    eligible.push((
+                        fixture.seat(priority, InitialMembership::Queued).0,
+                        priority,
+                    ));
+                }
+            }
+            eligible.sort_by_key(|(_, priority)| {
+                if *priority == ProcessPriority::Normal {
+                    0
+                } else {
+                    1
+                }
+            });
+            for (expected, _) in eligible {
+                let lease = fixture.store.dequeue().unwrap().unwrap();
+                assert_eq!(lease.process().pid, expected);
+                lease.finish_parked();
+            }
+            assert!(fixture.store.dequeue().unwrap().is_none());
+        }
     }
 
     #[cfg(feature = "beam")]

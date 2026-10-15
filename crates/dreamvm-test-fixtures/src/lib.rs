@@ -300,6 +300,8 @@ static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/statistics_profile_probe.beam");
 // Run-queue statistics shapes and invariants for run_queue_oracle.rs.
 static RUN_QUEUE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/run_queue_probe.beam");
+static SCHEDULER_BINDING_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/scheduler_binding_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 static NESTED_RECEIVE_SAVEPTR_BEAM: &[u8] =
@@ -2552,6 +2554,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "statistics_profile_probe" => STATISTICS_PROFILE_PROBE_BEAM,
         // Run-queue statistics shapes and invariants.
         "run_queue_probe" => RUN_QUEUE_PROBE_BEAM,
+        "scheduler_binding_probe" => SCHEDULER_BINDING_PROBE_BEAM,
         // system_monitor hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
@@ -3302,6 +3305,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "run_queue_probe",
         "runtime_authority_routes",
+        "scheduler_binding_probe",
         "select_arity_test",
         "selected_call_trace",
         "selected_call_trace_peer",

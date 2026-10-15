@@ -364,23 +364,33 @@ fn assert_binding_fixture(entry: &str) {
             if let RunResult::Exited(exited, reason, value) = scheduler.run_one()
                 && exited == pid
             {
-                assert_eq!(reason, dreamvm_process::ExitReason::Normal);
-                assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("true"));
+                assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
+                assert_eq!(
+                    value.as_portable_atom().map(|atom| atom.as_str()),
+                    Some("true")
+                );
                 return;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "binding fixture {entry} did not finish");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "binding fixture {entry} did not finish"
+        );
     }
 }
 
 #[test]
 fn selected_binding_moves_original_roots_and_continuation() {
-    on_beam_stack("selected-binding-roundtrip", || assert_binding_fixture("roundtrip"));
+    on_beam_stack("selected-binding-roundtrip", || {
+        assert_binding_fixture("roundtrip")
+    });
 }
 
 #[test]
 fn selected_binding_rejects_invalid_values_without_mutation() {
-    on_beam_stack("selected-binding-invalid", || assert_binding_fixture("invalid"));
+    on_beam_stack("selected-binding-invalid", || {
+        assert_binding_fixture("invalid")
+    });
 }
 
 #[test]
@@ -388,25 +398,44 @@ fn selected_binding_to_offline_home_waits_before_returning() {
     on_beam_stack("selected-binding-offline", || {
         let mut schedulers = build_schedulers(2);
         set_online(&schedulers[0], 1);
-        let pid = spawn_fixture(&mut schedulers[0], "scheduler_binding_probe", "offline", vec![]);
+        let pid = spawn_fixture(
+            &mut schedulers[0],
+            "scheduler_binding_probe",
+            "offline",
+            vec![],
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             for scheduler in &mut schedulers {
-                assert!(!matches!(scheduler.run_one(), RunResult::Exited(ref exited, _, _) if exited == &pid));
+                assert!(
+                    !matches!(scheduler.run_one(), RunResult::Exited(ref exited, _, _) if exited == &pid)
+                );
             }
-            if schedulers[1].test_with_resident(&pid, |process| process.scheduler_binding()) == Some(Some(2)) {
+            if schedulers[1].test_with_resident(&pid, |process| process.scheduler_binding())
+                == Some(Some(2))
+            {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "original caller never reached its offline home");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original caller never reached its offline home"
+            );
         }
         assert!(!schedulers[0].test_contains_resident(&pid));
-        let reductions = schedulers[1].test_with_resident(&pid, |process| process.reductions).unwrap();
+        let reductions = schedulers[1]
+            .test_with_resident(&pid, |process| process.reductions)
+            .unwrap();
         for _ in 0..16 {
             for scheduler in &mut schedulers {
-                assert!(!matches!(scheduler.run_one(), RunResult::Exited(ref exited, _, _) if exited == &pid));
+                assert!(
+                    !matches!(scheduler.run_one(), RunResult::Exited(ref exited, _, _) if exited == &pid)
+                );
             }
         }
-        assert_eq!(schedulers[1].test_with_resident(&pid, |process| process.reductions), Some(reductions));
+        assert_eq!(
+            schedulers[1].test_with_resident(&pid, |process| process.reductions),
+            Some(reductions)
+        );
         set_online(&schedulers[0], 2);
         loop {
             for (home, scheduler) in schedulers.iter_mut().enumerate() {
@@ -414,12 +443,79 @@ fn selected_binding_to_offline_home_waits_before_returning() {
                     && exited == pid
                 {
                     assert_eq!(home, 1);
-                    assert_eq!(reason, dreamvm_process::ExitReason::Normal);
+                    assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
                     assert_eq!(value.as_portable_small(), Some(2));
                     return;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "original bound continuation never resumed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original bound continuation never resumed"
+            );
+        }
+    });
+}
+
+#[test]
+fn selected_binding_refuses_cross_home_with_parked_fiber_ancestor() {
+    on_beam_stack("selected-binding-fiber-affinity", || {
+        let mut schedulers = build_schedulers(2);
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "scheduler_binding_probe",
+        ))
+        .unwrap();
+        let module = lower(
+            &repr,
+            schedulers[0].arc_environment().bifs.bif_table.as_ref(),
+        )
+        .unwrap();
+        schedulers[0]
+            .activate_portable_module(std::sync::Arc::new(module))
+            .unwrap();
+        let body = |fiber: &mut dreamvm_fiber::Fiber| {
+            let original = fiber.self_pid();
+            let thread = std::thread::current().id();
+            let result = fiber
+                .apply_caught(
+                    erly_symbols::Atom::known("scheduler_binding_probe"),
+                    erly_symbols::Atom::known("affinity"),
+                    vec![],
+                )
+                .expect("refusal preserves the original fiber continuation");
+            assert_eq!(
+                result.as_portable_atom().map(|atom| atom.as_str()),
+                Some("true")
+            );
+            assert_eq!(fiber.self_pid(), original);
+            assert_eq!(std::thread::current().id(), thread);
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_owned(result))
+        };
+        let future = dreamvm_fiber::FiberFuture::from_body(
+            dreamvm_fiber::FiberBuild {
+                label: "binding-affinity".into(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            body,
+        )
+        .unwrap();
+        let pid = dreamvm_sched::fiber::spawn_fiber(&mut schedulers[0], future);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            for (home, scheduler) in schedulers.iter_mut().enumerate() {
+                if let RunResult::Exited(exited, reason, _) = scheduler.run_one()
+                    && exited == pid
+                {
+                    assert_eq!(home, 0);
+                    assert!(matches!(reason, dreamvm_sched::SchedulerExitReason::Normal));
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original fiber did not retire"
+            );
         }
     });
 }

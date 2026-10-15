@@ -1,5 +1,5 @@
 -module(scheduler_binding_probe).
--export([roundtrip/0, offline/0, invalid/0]).
+-export([roundtrip/0, offline/0, invalid/0, affinity/0]).
 
 roundtrip() ->
     Identity = self(),
@@ -42,9 +42,21 @@ invalid() ->
     1 = process_flag(scheduler, 0),
     true.
 
+affinity() ->
+    Home = erlang:system_info(scheduler_id),
+    Other = case Home of 1 -> 2; _ -> 1 end,
+    0 = process_flag(scheduler, Home),
+    true = rejects(Other, system_limit),
+    Home = process_flag(scheduler, 0),
+    Home = erlang:system_info(scheduler_id),
+    true.
+
 rejects(Value) ->
+    rejects(Value, badarg).
+
+rejects(Value, Expected) ->
     try process_flag(scheduler, Value) of
         _ -> false
     catch
-        error:badarg -> true
+        error:Expected -> true
     end.
