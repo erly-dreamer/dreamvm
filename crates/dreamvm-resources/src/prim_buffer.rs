@@ -344,10 +344,7 @@ mod tests {
     fn owned_direct_preparation_keeps_one_backing_across_unpublished_retries() {
         let mut state = SelectedBufferState::default();
         let mut chunk = [OwnedBufferAppendChunk::Bytes(vec![7; 2048])];
-        let prepared = state
-            .prepare_append(&mut chunk, 2048)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 2048).unwrap().unwrap();
         assert!(prepared.direct);
         let OwnedBufferAppendChunk::Shared(first) = &chunk[0] else {
             panic!("direct backing")
@@ -355,10 +352,7 @@ mod tests {
         let witness = Arc::clone(first);
         drop(prepared);
         for _ in 0..3 {
-            let prepared = state
-                .prepare_append(&mut chunk, 2048)
-                .unwrap()
-                .unwrap();
+            let prepared = state.prepare_append(&mut chunk, 2048).unwrap().unwrap();
             let OwnedBufferAppendChunk::Shared(backing) = &chunk[0] else {
                 panic!("direct backing")
             };
@@ -368,10 +362,7 @@ mod tests {
             assert_eq!((state.len, state.generation), (0, 0));
             drop(prepared);
         }
-        let prepared = state
-            .prepare_append(&mut chunk, 2048)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 2048).unwrap().unwrap();
         state.commit_append(&chunk, prepared);
         assert!(Arc::ptr_eq(&witness, &state.queue[0].backing));
         assert_eq!(collected(&state), vec![7; 2048]);
@@ -382,24 +373,15 @@ mod tests {
     fn owned_retry_requalifies_direct_and_accumulator_geometry() {
         let mut state = SelectedBufferState::default();
         let mut chunk = [OwnedBufferAppendChunk::Bytes(vec![2; 1024])];
-        let prepared = state
-            .prepare_append(&mut chunk, 1024)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 1024).unwrap().unwrap();
         assert!(!prepared.direct);
         assert!(matches!(&chunk[0], OwnedBufferAppendChunk::Bytes(_)));
         drop(prepared);
         // Another accepted append makes this previously small write direct.
         let mut other = [OwnedBufferAppendChunk::Shared(vec![1; 1024].into())];
-        let prepared = state
-            .prepare_append(&mut other, 1024)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut other, 1024).unwrap().unwrap();
         state.commit_append(&other, prepared);
-        let prepared = state
-            .prepare_append(&mut chunk, 1024)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 1024).unwrap().unwrap();
         assert!(prepared.direct);
         let OwnedBufferAppendChunk::Shared(backing) = &chunk[0] else {
             panic!("direct backing")
@@ -408,10 +390,7 @@ mod tests {
         drop(prepared);
         // A reader removes that earlier append before the refused write retries.
         state.discard_prefix(1024);
-        let prepared = state
-            .prepare_append(&mut chunk, 1024)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 1024).unwrap().unwrap();
         assert!(!prepared.direct);
         let OwnedBufferAppendChunk::Shared(backing) = &chunk[0] else {
             panic!("retained backing")
@@ -434,10 +413,7 @@ mod tests {
                 OwnedBufferAppendChunk::Bytes(Vec::new()),
                 OwnedBufferAppendChunk::Bytes(vec![byte; 700]),
             ];
-            let prepared = state
-                .prepare_append(&mut chunk, 700)
-                .unwrap()
-                .unwrap();
+            let prepared = state.prepare_append(&mut chunk, 700).unwrap().unwrap();
             assert!(!prepared.direct);
             assert!(
                 chunk
@@ -459,10 +435,7 @@ mod tests {
                 OwnedBufferAppendChunk::Bytes(Vec::new()),
                 OwnedBufferAppendChunk::Bytes(vec![4; len]),
             ];
-            let prepared = state
-                .prepare_append(&mut chunk, len)
-                .unwrap()
-                .unwrap();
+            let prepared = state.prepare_append(&mut chunk, len).unwrap().unwrap();
             assert_eq!(prepared.direct, direct);
             state.commit_append(&chunk, prepared);
             assert_eq!(collected(&state), vec![4; len]);
@@ -497,19 +470,16 @@ mod tests {
     fn small_flush_reuses_accumulator_capacity_and_preserves_bytes() {
         let mut state = SelectedBufferState::default();
         for byte in [1, 2] {
-            let mut chunk = [OwnedBufferAppendChunk::from_collected_bytes(vec![byte; 700])];
-            let prepared = state
-                .prepare_append(&mut chunk, 700)
-                .unwrap()
-                .unwrap();
+            let mut chunk = [OwnedBufferAppendChunk::from_collected_bytes(vec![
+                byte;
+                700
+            ])];
+            let prepared = state.prepare_append(&mut chunk, 700).unwrap().unwrap();
             state.commit_append(&chunk, prepared);
         }
         let capacity = state.accumulator.capacity();
         let mut chunk = [OwnedBufferAppendChunk::from_collected_bytes(vec![3; 700])];
-        let prepared = state
-            .prepare_append(&mut chunk, 700)
-            .unwrap()
-            .unwrap();
+        let prepared = state.prepare_append(&mut chunk, 700).unwrap().unwrap();
         assert!(!prepared.direct);
         assert_eq!(state.accumulator.len(), 1400);
         assert!(state.queue.is_empty());
