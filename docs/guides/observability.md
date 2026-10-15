@@ -80,6 +80,18 @@ Native processes answer `process_info/2` like any other:
 process_info(NativePid, [status, message_queue_len, memory]).
 ```
 
+Use `priority_messages` to inspect whether the process currently accepts
+priority messages through a live priority alias, link or monitor:
+
+```erlang
+Alias = alias([priority]),
+{priority_messages, true} = process_info(self(), priority_messages),
+true = unalias(Alias).
+```
+
+The flag follows live owners. It can return `false` while an earlier priority
+message remains unread in the same mailbox.
+
 `memory` covers VM-managed storage such as the mailbox. A native process
 holding a large `Vec` looks small here, so instrument the Rust side for
 Rust-side allocation.

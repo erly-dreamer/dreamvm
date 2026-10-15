@@ -11381,6 +11381,18 @@ impl ProcessState {
                 .is_priority(alias)
     }
 
+    /// Whether this local owner has a published priority process alias.
+    /// The scalar observation releases the registry guard before returning.
+    #[doc(hidden)]
+    pub fn has_priority_aliases(&self, owner: &Pid) -> bool {
+        owner.local_parts(&self.identity_domain).is_some()
+            && self
+                .alias_table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_priority_aliases(owner)
+    }
+
     /// Resolve one local process alias.
     #[doc(hidden)]
     pub fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {

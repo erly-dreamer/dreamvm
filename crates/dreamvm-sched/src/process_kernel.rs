@@ -5058,11 +5058,18 @@ fn selected_process_info_fields(
     clippy::too_many_arguments,
     reason = "the parsed request, execution snapshot, process snapshot and pin ordinals remain separately validated inputs"
 )]
-fn append_selected_introspect_port_links(
+fn complete_selected_introspect_snapshot(
     snapshot: &mut dreamvm_process::SelectedProcessInfoSnapshot,
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
     table: Option<&dreamvm_port::PortTable>,
+    state: &ProcessState,
 ) -> Result<(), SelectedIntrospectTargetBuildFailure> {
+    if parsed.keys.iter().any(|key| {
+        matches!(key,
+        dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "priority_messages")
+    }) {
+        snapshot.priority_messages |= state.has_priority_aliases(&snapshot.pid);
+    }
     if !parsed.keys.iter().any(|key| {
         matches!(key,
         dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "links")
@@ -5366,7 +5373,7 @@ fn prepare_selected_introspect_plan(
                             }
                             None => builder.atom(erly_symbols::Atom::known("undefined"))?,
                         },
-                        "priority_messages" => selected_introspect_bool(builder, false)?,
+                        "priority_messages" => selected_introspect_bool(builder, process.priority_messages)?,
                         "max_heap_size" => {
                             let error_logger = selected_introspect_bool(builder, process.max_heap_size_error_logger)?;
                             let include_shared_binaries = selected_introspect_bool(
@@ -38295,7 +38302,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         process_snapshot.reductions = process_snapshot
             .reductions
             .saturating_add(current_slot_spent);
-        append_selected_introspect_port_links(&mut process_snapshot, &parsed, port_table)?;
+        complete_selected_introspect_snapshot(
+            &mut process_snapshot,
+            &parsed,
+            port_table,
+            self.context.state,
+        )?;
         let mut pins = std::mem::take(&mut parsed.pins);
         let mut execution_snapshot = task
             .interp
@@ -94289,7 +94301,7 @@ impl ProcessKernel {
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
                         heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
-                    append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         current: None,
@@ -94608,7 +94620,7 @@ impl ProcessKernel {
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
                         heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
-                    append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let dictionary = dreamvm_interp::prepare_process_dictionary_introspection(
                         process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,
@@ -94902,7 +94914,7 @@ impl ProcessKernel {
                     let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
                         heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
-                    append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     // A published direct-entry task can be inspected before its
                     // first dispatch. Use the same exact Task owner seeding as

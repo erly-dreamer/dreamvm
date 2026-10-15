@@ -1383,6 +1383,8 @@ pub struct SelectedProcessInfoSnapshot {
     pub port_monitors: Vec<PortMonitorOut>,
     pub suspending: Vec<(Pid, u32, u32)>,
     pub priority: ProcessPriority,
+    /// Captured priority link/monitor owners; the registry joins alias owners.
+    pub priority_messages: bool,
     pub trap_exit: bool,
     pub status: SelectedProcessInfoStatus,
     pub message_queue_len: usize,
@@ -3289,6 +3291,10 @@ impl RefRegistrySet {
         &self.domain
     }
 
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
@@ -5190,6 +5196,9 @@ impl Process {
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
+            priority_messages: rare.is_some_and(|rare| {
+                !rare.priority_links.is_empty() || !rare.priority_monitors_out.is_empty()
+            }),
             links: rare
                 .map(|rare| {
                     rare.links

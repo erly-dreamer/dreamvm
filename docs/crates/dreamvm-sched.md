@@ -6989,6 +6989,15 @@ signals wait behind Exclusive; terminal VM takeover revokes every later commit
 before the original input retires. This does not activate Port-domain enable or
 legacy all-domain enable.
 
+### Priority reception readback
+
+Selected process-info snapshots the original resident's priority links and
+monitors, then joins the canonical alias registry's live-owner query. Reserved
+aliases do not contribute. This scalar registry read ends before term planning
+and building. The result follows current priority owners even when an earlier
+priority message remains unread; no reception flag mirrors registry updates in
+the process record.
+
 ### Port links
 
 Selected `link(Port)` retains its authored caller trace prefix in the original
