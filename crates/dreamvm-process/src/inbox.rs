@@ -1221,7 +1221,7 @@ pub enum ResidentSystemTaskReplyRecipe {
     ProcessFlag {
         reference: dreamvm_term::Ref,
         previous: Option<usize>,
-        inputs: Option<dreamvm_term::OwnedTermCohort>,
+        inputs: Option<std::sync::Arc<dreamvm_term::OwnedTermCohort>>,
     },
 }
 
@@ -10746,7 +10746,10 @@ impl PreparedResidentSystemTaskReplyBatch {
         })
     }
 
-    pub(crate) fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+    pub(crate) fn retain_process_flag_inputs(
+        &mut self,
+        source: std::sync::Arc<dreamvm_term::OwnedTermCohort>,
+    ) {
         let Some(StagedEntry::ResidentSystemTaskReply(
             ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
         )) = self.entry.as_mut()
@@ -10757,7 +10760,9 @@ impl PreparedResidentSystemTaskReplyBatch {
         *inputs = Some(source);
     }
 
-    pub(crate) fn take_process_flag_inputs(&mut self) -> Option<dreamvm_term::OwnedTermCohort> {
+    pub(crate) fn take_process_flag_inputs(
+        &mut self,
+    ) -> Option<std::sync::Arc<dreamvm_term::OwnedTermCohort>> {
         match self.entry.as_mut() {
             Some(StagedEntry::ResidentSystemTaskReply(
                 ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
@@ -10900,7 +10905,10 @@ impl PreparedResidentSignalBatch {
         })
     }
 
-    pub(crate) fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+    pub(crate) fn retain_process_flag_inputs(
+        &mut self,
+        source: std::sync::Arc<dreamvm_term::OwnedTermCohort>,
+    ) {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
             unreachable!("flag inputs retain their original signal")
         };

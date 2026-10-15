@@ -3441,7 +3441,10 @@ impl PreparedResidentSignalDelivery {
 
     /// Attach the original flag/value cohort after request allocation completes.
     #[doc(hidden)]
-    pub fn retain_process_flag_inputs(&mut self, source: dreamvm_term::OwnedTermCohort) {
+    pub fn retain_process_flag_inputs(
+        &mut self,
+        source: std::sync::Arc<dreamvm_term::OwnedTermCohort>,
+    ) {
         match &mut self.batch {
             PreparedResidentDeliveryBatch::Signal(batch) => {
                 batch.retain_process_flag_inputs(source)

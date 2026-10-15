@@ -6,8 +6,11 @@ rootless reference result stays in the existing one-shot terminal while the
 original flag/value cohort detaches in bounded slices. The same running root
 inventory refreshes the session across collection. Replay consumes that
 terminal instead of invoking the provider or minting another reference.
-Cancellation moves the original source and inert detach cancellation into the
-holder's existing retirement owner before the resident lease ends.
+The holder shares the completed immutable cohort with the issued signal and
+retains its own share in the existing retirement owner until caller lease
+restoration. Preparation refusal and rejected publication therefore cannot
+perform the final resource drop under that lease. Cancellation moves the
+original source and inert detach cancellation into the same retirement owner.
 
 Exact-equality instructions complete only bounded Small/Atom/Nil probes and
 class mismatches lexically. These primitive guards charge no reductions, as

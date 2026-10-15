@@ -77858,7 +77858,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if remote_flag {
             let operands =
                 (0..argument_count).map(|index| Operand::Register(Register::X(index as u16)));
-            self.process.prepare_resident_stateless_operand_iter(
+            match self.process.prepare_resident_stateless_operand_iter(
                 ResidentBifTarget::InlineProcessBif(bif),
                 site,
                 destination,
@@ -77867,7 +77867,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 owner,
                 operands,
                 None,
-            )?;
+            ) {
+                Err(InterpError::StatelessBifDispatchRequested { request })
+                    if request.literal_slots.is_empty() => {}
+                result => result?,
+            }
             let call =
                 self.process
                     .materialized_inline_process_bif_call(bif, site, argument_count)?;

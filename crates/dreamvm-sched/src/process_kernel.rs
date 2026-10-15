@@ -38340,11 +38340,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(target) => target,
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
             };
-            let pending = match task.interp.remote_flag_source_pending(target) {
+            while match task.interp.remote_flag_source_pending(target) {
                 Ok(pending) => pending,
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
-            };
-            if pending {
+            } {
+                let installed = match task.interp.remote_flag_detach_installed(target) {
+                    Ok(installed) => installed,
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
                 use crate::root_inventory::{
                     ResidentCallSourceDetachPurpose,
                     RunningResidentCallSourceDetachFailure as Failure,
@@ -38367,17 +38370,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ResidentCallSourceDetachPurpose::RemoteFlag,
                         )
                     });
-                return match progress {
-                    Ok(Ok(
-                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
-                    )) => {
+                match progress {
+                    Ok(Ok(Outcome::SourcesReady { work_charged })) => {
                         task.interp.charge_resident_yielding_reductions(
                             u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
                         );
-                        RunningResidentMaterialization::Retry(request)
+                        break;
+                    }
+                    Ok(Ok(Outcome::Retry { work_charged: 0 })) if !installed => continue,
+                    Ok(Ok(Outcome::Retry { work_charged })) => {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                        return RunningResidentMaterialization::Retry(request);
                     }
                     Ok(Err(Failure::Request(failure))) => {
-                        RunningResidentMaterialization::Fatal(failure)
+                        return RunningResidentMaterialization::Fatal(failure);
                     }
                     Ok(Err(Failure::Source {
                         work_charged,
@@ -38388,15 +38396,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
                         );
                         if retry_safe {
-                            RunningResidentMaterialization::Retry(request)
+                            return RunningResidentMaterialization::Retry(request);
                         } else {
-                            RunningResidentMaterialization::Fatal(
+                            return RunningResidentMaterialization::Fatal(
                                 ResidentStatelessBifFailure::Dispatch,
-                            )
+                            );
                         }
                     }
-                    Err(_) => RunningResidentMaterialization::Retry(request),
-                };
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                }
             }
         }
 
@@ -48373,7 +48381,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .prepare_process_flag_request(save_calls, reply)
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         request.retain_process_flag_inputs(
-                            task.interp.take_remote_flag_source(&call)?,
+                            task.interp.share_remote_flag_source(&call)?,
                         );
                         let effect = PreparedSelectedProcessBifEffect {
                             request: Some(request),

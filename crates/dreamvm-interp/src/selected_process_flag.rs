@@ -19,7 +19,7 @@ pub(super) struct RemoteFlagRequest {
 pub(super) struct RemoteFlagInputs {
     pub(super) request: Option<RemoteFlagRequest>,
     pub(super) detach: Option<ProcessOwnedTermCohortDetachSession>,
-    pub(super) source: Option<OwnedTermCohort>,
+    pub(super) source: Option<std::sync::Arc<OwnedTermCohort>>,
 }
 
 pub(super) type RemoteFlagInputsOwner = Box<[RemoteFlagInputs; 1]>;
@@ -71,7 +71,7 @@ impl Drop for RemoteFlagInputs {
 pub(crate) struct RemoteFlagInputsFlight {
     request: Option<RemoteFlagRequest>,
     detach: Flight<Option<ProcessOwnedTermCohortDetachSession>>,
-    source: Option<OwnedTermCohort>,
+    source: Option<std::sync::Arc<OwnedTermCohort>>,
 }
 
 impl Custody for RemoteFlagInputs {
@@ -250,7 +250,7 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
         if call.detach.is_some() || call.source.is_some() || cohort.len() != 2 {
             return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
         }
-        call.source = Some(cohort);
+        call.source = Some(std::sync::Arc::new(cohort));
         Ok(())
     }
 }
@@ -350,18 +350,21 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
         )))
     }
 
-    /// Move the original detached flag/value roles into their issued signal.
+    /// Share the original immutable flag/value roles with their issued signal.
+    /// The original holder remains the nonfinal anchor through refusal and
+    /// caller lease restoration; no source graph is copied.
     #[doc(hidden)]
-    pub fn take_remote_flag_source(
+    pub fn share_remote_flag_source(
         &mut self,
         call: &super::ResidentProcessBifCall,
-    ) -> Result<OwnedTermCohort, ResidentStatelessBifFailure> {
+    ) -> Result<std::sync::Arc<OwnedTermCohort>, ResidentStatelessBifFailure> {
         let target = call
             .materialized_target
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         self.remote_flag_inputs_mut(target)?
             .source
-            .take()
+            .as_ref()
+            .map(std::sync::Arc::clone)
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
 }
@@ -377,7 +380,7 @@ pub(super) fn into_retirement(mut source: RemoteFlagInputsOwner) -> RemoteFlagIn
 }
 
 pub struct RemoteFlagInputRetirement {
-    source: Option<OwnedTermCohort>,
+    source: Option<std::sync::Arc<OwnedTermCohort>>,
     detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 }
 
