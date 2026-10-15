@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "finding": "dreamvm-sched F-0293",
+  "baseline_features": [
+    "host-op-capture-bench"
+  ],
+  "candidate_features": [
+    "host-op-capture-bench",
+    "host-op-capture-lazy"
+  ],
+  "build_class": "ordinary release library, cfg(test)=false, no test-observability",
+  "metric_scope": "whole-command userspace instructions and cycles; wait4 child user+system CPU; optional peak RSS",
+  "interpretation": [
+    "empty is the actual private drive_selected_beam with no resident and an asserted None, not whole run_one throughput",
+    "compute executes real jit_tailchain bytecode and checks its integer result",
+    "monitor checks the real large_heap fixture pass, including monitor receipt and heap property validation",
+    "port checks all seven real trace_port_lifecycle results, including open/control-send/close event receipts",
+    "four-owner effect rows have one actual producer and three fixed compute peers sharing the same VM; each reports a separate checked result digest",
+    "fixture activation, scheduler construction and destruction and local post-result child draining remain included in whole-command metrics",
+    "no application throughput, parked-owner latency or allocation-saving claim",
+    "all siblings stay attached through a terminal barrier; effect peers drive actual service after fixed compute until producer completion and local child retirement; variable slot/service-poll counts are reported separately from fixed result digests"
+  ],
+  "rows": [
+    {
+      "name": "empty-owners1",
+      "work": "empty",
+      "owners": 1,
+      "cpu": "2",
+      "total": 2097152,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "empty",
+        "DREAM_HOST_CAPTURE_TOTAL": "2097152",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2"
+      }
+    },
+    {
+      "name": "compute-owners1",
+      "work": "compute",
+      "owners": 1,
+      "cpu": "2",
+      "total": 4194304,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "compute",
+        "DREAM_HOST_CAPTURE_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2"
+      }
+    },
+    {
+      "name": "monitor-owners1",
+      "work": "monitor",
+      "owners": 1,
+      "cpu": "2",
+      "total": 4,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "monitor",
+        "DREAM_HOST_CAPTURE_TOTAL": "4",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2"
+      }
+    },
+    {
+      "name": "port-owners1",
+      "work": "port",
+      "owners": 1,
+      "cpu": "2",
+      "total": 16,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "port",
+        "DREAM_HOST_CAPTURE_TOTAL": "16",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2"
+      }
+    },
+    {
+      "name": "empty-owners4",
+      "work": "empty",
+      "owners": 4,
+      "cpu": "2,3,4,5",
+      "total": 2097152,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "empty",
+        "DREAM_HOST_CAPTURE_TOTAL": "2097152",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "compute-owners4",
+      "work": "compute",
+      "owners": 4,
+      "cpu": "2,3,4,5",
+      "total": 4194304,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "compute",
+        "DREAM_HOST_CAPTURE_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "monitor-owners4",
+      "work": "monitor",
+      "owners": 4,
+      "cpu": "2,3,4,5",
+      "total": 4,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "monitor",
+        "DREAM_HOST_CAPTURE_TOTAL": "4",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2,3,4,5"
+      }
+    },
+    {
+      "name": "port-owners4",
+      "work": "port",
+      "owners": 4,
+      "cpu": "2,3,4,5",
+      "total": 16,
+      "peer_total": 4194304,
+      "env": {
+        "DREAM_HOST_CAPTURE_WORK": "port",
+        "DREAM_HOST_CAPTURE_TOTAL": "16",
+        "DREAM_HOST_CAPTURE_PEER_TOTAL": "4194304",
+        "DREAM_HOST_CAPTURE_CPUS": "2,3,4,5"
+      }
+    }
+  ]
+}

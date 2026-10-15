@@ -1,0 +1,182 @@
+// Owning empty-drive and real bytecode controls. Four-owner effect rows run
+// one producer plus three fixed compute peers in the same VM, not four global
+// system-monitor setters that would replace one another's recipient.
+use super::*;
+use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const DEADLINE: Duration = Duration::from_secs(60);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work { Empty, Compute, Monitor, Port }
+#[derive(Debug, PartialEq, Eq)]
+enum Phase { Ready, Done }
+
+fn pin(cpu: usize) {
+    let mut affinity = rustix::thread::CpuSet::new();
+    affinity.set(cpu);
+    rustix::thread::sched_setaffinity(None, &affinity).unwrap();
+    assert_eq!(rustix::thread::sched_getaffinity(None).unwrap(), affinity);
+}
+
+fn activate(scheduler: &mut crate::Scheduler, name: &str) {
+    let bytes: &[u8] = match name {
+        "jit_tailchain" => include_bytes!("../../dreamvm-test-fixtures/fixtures/jit_tailchain.beam"),
+        "system_monitor_large_heap" => include_bytes!("../../dreamvm-test-fixtures/fixtures/system_monitor_large_heap.beam"),
+        "trace_port_lifecycle" => include_bytes!("../../dreamvm-test-fixtures/fixtures/trace_port_lifecycle.beam"),
+        "otp/erlang" => include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam"),
+        "otp/erts_internal" => include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam"),
+        "otp/lists" => include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam"),
+        _ => panic!("unknown frozen fixture"),
+    };
+    let parsed = dreamvm_loader::parse_beam(bytes).unwrap();
+    let module = dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+    scheduler.activate_portable_module(Arc::new(module)).unwrap();
+}
+
+fn run_fixture(scheduler: &mut crate::Scheduler, module: &str, count: Option<usize>, service_polls: &mut usize) -> erly_etf::Term {
+    let name = scheduler.atom_table().intern(module).unwrap();
+    let activated = scheduler.env.modules.acquire_current_dispatch(&name).unwrap();
+    let args = count.into_iter().map(|n| OwnedTerm::portable_small(n as i64).unwrap()).collect();
+    let entry = crate::EntryPoint { function: scheduler.atom_table().intern("run").unwrap(), args };
+    let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
+    let result = dreamvm_etf::owned_to_etf(scheduler.run_entry(&pid).unwrap()).unwrap();
+    // The monitor parent can return before its child finishes. Complete that
+    // original computation before installing another global monitor recipient.
+    let deadline = Instant::now() + DEADLINE;
+    while scheduler.kernel.has_beam_tasks() {
+        assert!(Instant::now() < deadline, "fixture child drain deadline");
+        let step = scheduler.run_one();
+        *service_polls += 1;
+        assert!(!matches!(step, crate::RunResult::Exception(..)), "{step:?}");
+    }
+    result
+}
+
+fn compute(scheduler: &mut crate::Scheduler, count: usize, service_polls: &mut usize) {
+    let result = run_fixture(scheduler, "jit_tailchain", Some(count), service_polls);
+    assert!(matches!(result, erly_etf::Term::Integer(n) if i64::from(n)==count as i64)
+        || matches!(result, erly_etf::Term::SmallInteger(n) if usize::from(n)==count));
+}
+
+pub(crate) fn run_from_env() {
+    let read = |key: &str| std::env::var(key).unwrap();
+    let work = match read("DREAM_HOST_CAPTURE_WORK").as_str() {
+        "empty" => Work::Empty, "compute" => Work::Compute,
+        "monitor" => Work::Monitor, "port" => Work::Port,
+        _ => panic!("unknown sender capture workload"),
+    };
+    let total: usize = read("DREAM_HOST_CAPTURE_TOTAL").parse().unwrap();
+    let peer_total: usize = read("DREAM_HOST_CAPTURE_PEER_TOTAL").parse().unwrap();
+    let cpus: Vec<usize> = read("DREAM_HOST_CAPTURE_CPUS").split(',').map(|cpu| cpu.parse().unwrap()).collect();
+    assert!(matches!(cpus.len(), 1 | 4));
+    assert!(total > 0 && total <= 16_777_216 && total.is_multiple_of(cpus.len()));
+    assert!(peer_total > 0 && peer_total <= 16_777_216);
+    if matches!(work, Work::Monitor | Work::Port) { assert!(total <= 64); }
+    let allowed = rustix::thread::sched_getaffinity(None).unwrap();
+    for (index, &cpu) in cpus.iter().enumerate() {
+        assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
+        assert!(!cpus[..index].contains(&cpu));
+    }
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+    if work != Work::Empty {
+        activate(&mut primary, "jit_tailchain");
+        if matches!(work, Work::Monitor | Work::Port) {
+            for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] { activate(&mut primary, name); }
+            activate(&mut primary, if work == Work::Monitor { "system_monitor_large_heap" } else { "trace_port_lifecycle" });
+        }
+    }
+    let schedulers = crate::SchedulerSet::build(primary, cpus.len()).into_schedulers();
+    let owners = cpus.len();
+    let producer_done = AtomicBool::new(false);
+    let (report, ready) = mpsc::channel();
+    let results = std::thread::scope(|scope| {
+        let mut commands = Vec::new();
+        let mut workers = Vec::new();
+        for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
+            let (send, start) = mpsc::channel(); commands.push(send);
+            let report = report.clone();
+            let producer_done = &producer_done;
+            workers.push(scope.spawn(move || {
+                pin(cpu);
+                scheduler.kernel.claim_resident_home().unwrap();
+                report.send(Phase::Ready).unwrap();
+                start.recv_timeout(DEADLINE).unwrap();
+                let before = scheduler.logical_slot_clock;
+                let mut service_polls = 0;
+                let digest = match work {
+                    Work::Empty => {
+                        let restore = Cell::new(false);
+                        let limit = std::sync::atomic::AtomicU64::new(u64::MAX);
+                        for _ in 0..total / owners {
+                            // The actual owning function captures before dequeue;
+                            // this control always reaches that named boundary.
+                            let driven: Option<DrivenBeam<()>> = scheduler.kernel.drive_selected_beam(
+                                None, owners, None, false, &restore, &limit, None,
+                                |_| panic!("an empty owner cannot enter a resident"),
+                                |_, _, _| panic!("an empty owner cannot close a resident"),
+                            ).unwrap();
+                            assert!(driven.is_none());
+                        }
+                        format!("owner={index}:empty-drives={}", total / owners)
+                    }
+                    Work::Compute => {
+                        compute(&mut scheduler, total / owners, &mut service_polls);
+                        format!("owner={index}:compute={}", total / owners)
+                    }
+                    Work::Monitor | Work::Port if index != 0 => {
+                        compute(&mut scheduler, peer_total, &mut service_polls);
+                        format!("owner={index}:peer-compute={peer_total}")
+                    }
+                    Work::Monitor => {
+                        for _ in 0..total {
+                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", None, &mut service_polls),
+                                erly_etf::Term::Atom(atom) if atom.as_str()=="pass"));
+                        }
+                        format!("owner=0:monitor-receipts={total}")
+                    }
+                    Work::Port => {
+                        for _ in 0..total {
+                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", None, &mut service_polls);
+                            assert!(matches!(result, erly_etf::Term::Tuple(items) if items.len()==7 && items.iter().all(|item|
+                                matches!(item, erly_etf::Term::Atom(atom) if atom.as_str()=="true"))));
+                        }
+                        format!("owner=0:port-open-control-close-receipts={total}")
+                    }
+                };
+                if matches!(work, Work::Monitor | Work::Port) {
+                    if index == 0 { producer_done.store(true, Ordering::Release); }
+                    // Spawn placement may put the real producer's child here.
+                    // Keep servicing this actual sibling after fixed compute,
+                    // then finish every admitted local child before the barrier.
+                    let deadline = Instant::now() + DEADLINE;
+                    while !producer_done.load(Ordering::Acquire) || scheduler.kernel.has_beam_tasks() {
+                        assert!(Instant::now() < deadline, "peer service deadline");
+                        let step = scheduler.run_one();
+                        service_polls += 1;
+                        assert!(!matches!(step, crate::RunResult::Exception(..)), "{step:?}");
+                    }
+                }
+                let slots = scheduler.logical_slot_clock.wrapping_sub(before);
+                report.send(Phase::Done).unwrap();
+                // No sibling drops its original routing receivers while another
+                // producer or peer is still completing actual service.
+                start.recv_timeout(DEADLINE).unwrap();
+                (digest, slots, service_polls)
+            }));
+        }
+        drop(report);
+        for _ in 0..commands.len() { assert_eq!(ready.recv_timeout(DEADLINE).unwrap(), Phase::Ready); }
+        for command in &commands { command.send(()).unwrap(); }
+        for _ in 0..commands.len() { assert_eq!(ready.recv_timeout(DEADLINE).unwrap(), Phase::Done); }
+        for command in commands { command.send(()).unwrap(); }
+        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+    });
+    println!("work={work:?} owners={} total={total} peer_total={peer_total}", cpus.len());
+    println!("slots_and_service_polls={:?}", results.iter().map(|(_, slots, polls)| (*slots, *polls)).collect::<Vec<_>>());
+    println!("work_digest={}", results.iter().map(|(digest, _, _)| digest.as_str()).collect::<Vec<_>>().join(";"));
+}

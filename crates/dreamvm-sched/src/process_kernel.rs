@@ -17821,6 +17821,58 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
     }
 }
 
+/// Borrow the original wiring while retaining its exact directory snapshot.
+#[cfg(feature = "host-op-capture-lazy")]
+#[derive(Clone)]
+struct HostOpSenderCapture<'scope> {
+    tx: &'scope std::sync::mpsc::Sender<HostOp>,
+    notify: &'scope Arc<tokio::sync::Notify>,
+    reply_scope: &'scope ReplyScope,
+    live_node: &'scope LiveNodeIdentity,
+    directory: Arc<dreamvm_process::PidDirectory>,
+    ingress_gate: &'scope dreamvm_node_substrate::SelectedIngressGate,
+    #[cfg(feature = "beam")]
+    vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
+}
+
+#[cfg(feature = "host-op-capture-lazy")]
+impl HostOpSenderCapture<'_> {
+    fn into_sender(self) -> dreamvm_node_substrate::HostOpSender {
+        let sender = dreamvm_node_substrate::HostOpSender::new(
+            self.tx.clone(),
+            Arc::clone(self.notify),
+            self.reply_scope.clone(),
+            self.live_node.clone(),
+        )
+        .with_pid_directory(self.directory);
+
+        #[cfg(feature = "beam")]
+        let sender = match self.vm_registries {
+            Some(vm) => sender.with_accounting_context(
+                vm.memory_accounting
+                    .context(dreamvm_alloc::AllocationCategory::Other),
+            ),
+            None => sender,
+        };
+
+        sender.with_selected_ingress_gate(self.ingress_gate.clone())
+    }
+}
+
+#[cfg(feature = "host-op-capture-lazy")]
+struct LazyHostOpSender<'scope> {
+    capture: HostOpSenderCapture<'scope>,
+    sender: std::cell::OnceCell<dreamvm_node_substrate::HostOpSender>,
+}
+
+#[cfg(feature = "host-op-capture-lazy")]
+impl LazyHostOpSender<'_> {
+    fn get(&self) -> &dreamvm_node_substrate::HostOpSender {
+        self.sender
+            .get_or_init(|| self.capture.clone().into_sender())
+    }
+}
+
 /// Callback-backed resident half of one exact BEAM production lease.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
@@ -17832,7 +17884,10 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     beam_birth_cursor: &'scope Cell<usize>,
     online_transitions: Option<&'scope Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
 
+    #[cfg(not(feature = "host-op-capture-lazy"))]
     classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
+    #[cfg(feature = "host-op-capture-lazy")]
+    classic_datagram_home: Option<LazyHostOpSender<'scope>>,
     monitor_ingress_active: Option<&'scope AtomicBool>,
     host_op_router: Option<&'scope HostOpRouter>,
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
@@ -17854,6 +17909,13 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    fn classic_datagram_home(&self) -> Option<&dreamvm_node_substrate::HostOpSender> {
+        #[cfg(not(feature = "host-op-capture-lazy"))]
+        { self.classic_datagram_home.as_ref() }
+        #[cfg(feature = "host-op-capture-lazy")]
+        { self.classic_datagram_home.as_ref().map(LazyHostOpSender::get) }
+    }
+
     pub(crate) fn prepare_emulator_report_message(
         &self,
         recipe: dreamvm_nif::SelectedEncodeRecipe,
@@ -17954,14 +18016,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Borrow the original current-home ingress for one monitor event.
-    /// The production drive already captured this exact sender before seating
-    /// the lease; no second sender or route observation is needed here.
+    /// Its original wiring and directory snapshot were selected before the
+    /// lease; no route observation is needed here.
     pub(crate) fn system_monitor_sender(&self) -> &dreamvm_node_substrate::HostOpSender {
         self.monitor_ingress_active
             .expect("an ordinary BEAM drive borrows its ingress activation")
             .store(true, Ordering::Relaxed);
-        self.classic_datagram_home
-            .as_ref()
+        self.classic_datagram_home()
             .expect("an ordinary BEAM drive captures its current-home ingress")
     }
 
@@ -17971,7 +18032,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &self,
         recipient: &DreamPid,
     ) -> Option<dreamvm_node_substrate::HostOpSender> {
-        let local = self.classic_datagram_home.as_ref()?;
+        let local = self.classic_datagram_home()?;
         let Some(router) = self.host_op_router else {
             return Some(local.clone());
         };
@@ -28031,7 +28092,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 SelectedPortHomeCall, SelectedPortHomeRequest,
             };
             let admitted = task.pending_resident_materialization.try_admit().is_ok();
-            let sender = self.classic_datagram_home.as_ref().cloned();
+            let sender = self.classic_datagram_home().cloned();
             let containment = if admitted && sender.is_some() {
                 self.prepare_running_process_bif_postpublication_containment()
                     .ok()
@@ -28411,9 +28472,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace,
                                 return_message,
                                 preparation: Some(preparation),
-                                home: self
-                                    .classic_datagram_home
-                                    .as_ref()
+                                home: self.classic_datagram_home()
                                     .expect("original BEAM scope captures its Port home")
                                     .clone(),
                                 runtime,
@@ -43948,8 +44007,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
             let resume_ip = task.interp.direct_process_bif_source_ip(&call)?;
             let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
-                self.classic_datagram_home
-                    .as_ref()
+                self.classic_datagram_home()
                     .expect("the original caller retains its ingress")
                     .clone(),
                 self.process().pid.clone(),
@@ -50239,8 +50297,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 _ => None,
             };
             let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
-                self.classic_datagram_home
-                    .as_ref()
+                self.classic_datagram_home()
                     .expect("production Port calls retain original caller ingress")
                     .clone(),
                 self.process().pid.clone(),
@@ -51138,9 +51195,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ),
                             ),
                             deliveries,
-                            home: self
-                                .classic_datagram_home
-                                .as_ref()
+                            home: self.classic_datagram_home()
                                 .expect("a production UDP command retains its original Port home")
                                 .clone(),
                             runtime,
@@ -51422,8 +51477,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         None,
                     )?;
                     let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
-                        self.classic_datagram_home
-                            .as_ref()
+                        self.classic_datagram_home()
                             .expect("production Port calls retain original caller ingress")
                             .clone(),
                         self.process().pid.clone(),
@@ -62799,14 +62853,17 @@ impl ProcessKernel {
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        #[cfg(not(feature = "host-op-capture-lazy"))]
         let classic_datagram_home = self.captured_host_op_sender();
+        #[cfg(feature = "host-op-capture-lazy")]
+        let capture_directory = self.state().pid_directory_handle();
         let Self {
             state,
             residents,
             shutdown_authority: _,
             services,
             atom_table: _,
-            host_op_tx: _,
+            host_op_tx,
             host_op_rx: _,
             host_op_router,
             bounded_tx: _,
@@ -62853,9 +62910,9 @@ impl ProcessKernel {
             #[cfg(test)]
                 native_gc_owner_proof_checks: _,
             eval_pending: _,
-            live_node: _,
+            live_node,
             external_ingress_notify,
-            reply_scope: _,
+            reply_scope,
             resource_owner_registry: _,
             #[cfg(feature = "beam")]
                 gc_accounting: _,
@@ -62865,8 +62922,23 @@ impl ProcessKernel {
             persistent_term_table,
 
             selected_tracer_runtime,
-            selected_ingress_gate: _,
+            selected_ingress_gate,
         } = self;
+        #[cfg(feature = "host-op-capture-lazy")]
+        let classic_datagram_home = LazyHostOpSender {
+            capture: HostOpSenderCapture {
+                tx: host_op_tx,
+                notify: external_ingress_notify,
+                reply_scope,
+                live_node,
+                directory: capture_directory,
+                ingress_gate: selected_ingress_gate,
+                vm_registries: vm_registries.as_deref(),
+            },
+            sender: std::cell::OnceCell::new(),
+        };
+        #[cfg(not(feature = "host-op-capture-lazy"))]
+        let _ = (host_op_tx, live_node, reply_scope, selected_ingress_gate);
         residents.claim_current_thread()?;
         let Some(mut lease) = (match exact {
             Some((pid, address)) => {
@@ -78672,6 +78744,7 @@ impl ProcessKernel {
     }
 
     /// Capture this home's sender without activating application ingress.
+    #[cfg(not(feature = "host-op-capture-lazy"))]
     fn captured_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         let sender = dreamvm_node_substrate::HostOpSender::new(
             self.host_op_tx.clone(),
@@ -78691,6 +78764,21 @@ impl ProcessKernel {
         };
 
         sender.with_selected_ingress_gate(self.selected_ingress_gate.clone())
+    }
+
+    #[cfg(feature = "host-op-capture-lazy")]
+    fn captured_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        HostOpSenderCapture {
+            tx: &self.host_op_tx,
+            notify: &self.external_ingress_notify,
+            reply_scope: &self.reply_scope,
+            live_node: &self.live_node,
+            directory: self.state().pid_directory_handle(),
+            ingress_gate: &self.selected_ingress_gate,
+            #[cfg(feature = "beam")]
+            vm_registries: self.vm_registries.as_deref(),
+        }
+        .into_sender()
     }
 
     /// Select the trusted ingress owned by one exact live resident.
@@ -111009,3 +111097,7 @@ impl PendingSelectedRevokedSpawn {
 ))]
 #[path = "process_kernel_alias_perf.rs"]
 pub(crate) mod alias_lookup_perf;
+
+#[cfg(all(feature = "host-op-capture-bench", target_os = "linux", not(loom), not(any(test, feature = "test-observability"))))]
+#[path = "process_kernel_host_op_capture_perf.rs"]
+pub(crate) mod host_op_capture_perf;
