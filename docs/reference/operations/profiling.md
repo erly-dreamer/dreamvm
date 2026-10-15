@@ -14,7 +14,7 @@ see [Operator observability](observability.md).
 | `tprof` | Supported | Call counts and time match OTP. `:call_memory` counts every call but only totals words allocated by bytecode; see [Allocation totals](#allocation-totals-under-call_memory). |
 | `cprof` | Supported | Call-count reports are covered by an OTP differential test. |
 | `eprof` | Supported | Per-process call counts and time are covered by an OTP differential test. |
-| `fprof` with a tracer process | Supported for covered workflows | Evaluated expressions, scripts, caller reports and both sort modes pass paired OTP controls; see [Report accuracy](#fprof-report-accuracy). |
+| `fprof` with a tracer process | Supported for covered workflows | Profile expressions or scripts, expand callers, and sort by accumulated or own time; see [Report accuracy](#fprof-report-accuracy). |
 | `fprof:apply/3` and file traces | Not yet supported | These require the `trace_file_drv` linked-in driver. |
 | `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
 | `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
@@ -127,8 +127,7 @@ MyModule.work()
 :ok = :fprof.analyse()
 ```
 
-The bundled Mix task uses a tracer process by default. For a small complete
-example, run:
+The bundled Mix task uses a tracer process by default. In a Mix project, run:
 
 ```console
 dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers
@@ -141,10 +140,11 @@ Consult the OTP `fprof` documentation for process and destination options.
 ### `fprof` report accuracy
 
 `fprof` reconstructs its call graph from call and return trace events.
-Public Mix evaluated-expression, script, callers and sort workflows pass the
-original MapSet call-count and nonnegative accounting assertions against the
-pinned OTP release. This does not establish complete trace-stream or callgraph
-parity for arbitrary workloads.
+For the example above, `CNT` is 5 and the `ACC` and `OWN` values are
+nonnegative. `ACC` includes time in callees; `OWN` covers the function's own
+execution. These values are measurements of the current run, not expected
+matches for OTP's elapsed times. Complete trace-stream and callgraph parity
+remain unqualified for arbitrary workloads.
 
 Missing helper calls, incorrect counts or mismatched returns are compatibility
 issues, including when native code implements the operation. A shorter report
