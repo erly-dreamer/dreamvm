@@ -12559,10 +12559,10 @@ impl Scheduler {
             return Err(event);
         }
 
-        if let Some(sender) = pending.senders.get(pending.next_sender).cloned() {
+        if let Some(sender) = pending.senders.get(pending.next_sender) {
             if self
                 .kernel
-                .settle_selected_dist_port_resume_sender(&sender, &pending.dist_port)
+                .settle_selected_dist_port_resume_sender(sender, &pending.dist_port)
                 .is_err()
             {
                 self.io.pending_selected_dist_port_resume = Some(pending);
