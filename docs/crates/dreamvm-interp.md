@@ -1104,10 +1104,17 @@ one-way canonical publication and does not remain as a second cache.
 The noninteractive synthetic `dreamvm_user_io` default is omitted when
 `-master` is present, because `-master` itself selects the OTP user relay and a
 later synthetic `-user` entry would silently override it.
-The selected direct call takes its snapshot from the same VM-owned `InitArgs`
-as `init:get_argument/1`, then builds the list in the caller's destination.
-This lets OTP modules such as `erl_features` query flags during a bare
-scheduler run without depending on an unstarted `init` request loop.
+With init registered, argument queries use the loaded OTP wrappers and their
+original request/reply mailbox. The boot relay's private projections read the
+same canonical `InitArgs`; only the original admitted boot PID can execute
+those projections, including after its name is removed. Raw plain-argument
+replies contain binaries, which the public wrapper converts to charlists.
+The admitted result holder precedes registration rechecks and retains its
+original answer through allocation retries.
+
+Without a registered init owner, bare and metadata-absent embeddings retain
+the direct canonical projection. This lets OTP modules such as `erl_features`
+query flags without depending on an unstarted init request loop.
 
 ## Dispatch
 

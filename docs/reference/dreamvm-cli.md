@@ -218,6 +218,13 @@ You can use `-args_file` in any of those sources. If more than one source uses
 produce an error when they come from an environment variable; they are not
 silently skipped.
 
+Argument queries through `init:get_argument/1`, `init:get_arguments/0`, and
+`init:get_plain_arguments/0` use the original init process mailbox. Suspending
+init delays the reply; removing its registered name still permits raw requests
+to that retained PID. Plain arguments returned by the public API are strings.
+Rust embeddings without a registered init process read their canonical launch
+arguments directly, including when no launch metadata was supplied.
+
 On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
 external EPMD before the VM starts. This is useful for an OTP-compatible custom
 launcher or wrapper; most applications should use `--epmd-mode` instead. The

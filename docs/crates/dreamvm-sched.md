@@ -4471,6 +4471,14 @@ in the complete inventory. Prepublication refusal retries without
 replaying callbacks; committed statistics and contained retirement are
 settled after the resident lease ends.
 
+The original boot init relay also serves argument queries through its BEAM
+mailbox. Public wrappers retain their ordinary sends and replies, so suspension
+of that process delays queries. Private projections read the canonical launch
+input under the already admitted boot identity; unregistering its name does
+not prevent raw requests to that PID. The same query handlers remain active
+during shutdown cleanup. Bare hosts without a registered init process retain
+the interpreter's direct projection instead.
+
 ## Shutdown
 
 Any scheduler may request a VM halt. `Environment::halt_cell` is the shared
