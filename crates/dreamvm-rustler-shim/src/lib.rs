@@ -4384,8 +4384,8 @@ mod tests {
     #[test]
     fn load_callback_resource_allocation_is_vetoed_without_leaking_attempt_state() {
         use dreamvm_resources::{
-            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceOpenMode,
-            NativeResourceRegistration, with_loaded_resource_call,
+            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceRegistration,
+            with_loaded_resource_call,
         };
 
         let mut outer_transaction =
@@ -4398,9 +4398,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(std::sync::Arc::new(NativeResourceDomain::new()), "mod"),
         );
-        outer_set
-            .open_resource_types(NativeResourceOpenMode::Create)
-            .unwrap();
+        outer_set.open_resource_types().unwrap();
         assert!(outer_set.lease_for::<InitAllocationProbe>().is_some());
         let outer_capability = LoadedResourceCallCapability::new(
             "mod",
@@ -4486,9 +4484,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(std::sync::Arc::new(NativeResourceDomain::new()), "mod"),
         );
-        subsequent
-            .open_resource_types(NativeResourceOpenMode::Create)
-            .unwrap();
+        subsequent.open_resource_types().unwrap();
         assert!(
             subsequent.is_resource_type_searchable(std::any::type_name::<InitAllocationProbe>())
         );
@@ -4498,8 +4494,8 @@ mod tests {
     #[test]
     fn initialization_env_accepts_same_vm_and_rejects_foreign_before_selector() {
         use dreamvm_resources::{
-            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceOpenMode,
-            NativeResourceRegistration, with_loaded_resource_call,
+            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceRegistration,
+            with_loaded_resource_call,
         };
 
         let outer_domain = std::sync::Arc::new(NativeResourceDomain::new());
@@ -4513,9 +4509,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(std::sync::Arc::clone(&outer_domain), "mod"),
         );
-        outer_set
-            .open_resource_types(NativeResourceOpenMode::Create)
-            .unwrap();
+        outer_set.open_resource_types().unwrap();
         let outer_capability = LoadedResourceCallCapability::new(
             "mod",
             std::sync::Arc::clone(&outer_set),
@@ -4538,9 +4532,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(foreign_domain, "mod"),
         );
-        foreign_set
-            .open_resource_types(NativeResourceOpenMode::Create)
-            .unwrap();
+        foreign_set.open_resource_types().unwrap();
         let foreign_capability = LoadedResourceCallCapability::new(
             "mod",
             foreign_set,

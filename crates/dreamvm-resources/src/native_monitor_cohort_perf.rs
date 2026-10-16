@@ -361,8 +361,7 @@ fn run<const CHECK: bool>(
             .finish()
             .bind_to_domain(Arc::clone(&domain), "cohort_perf"),
     );
-    set.open_resource_types(NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let barrier = Barrier::new(cpus.len());
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = cpus
@@ -474,8 +473,7 @@ fn cohort_exit_racing_final_release_retires_every_reservation() {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "cohort_race"),
         );
-        set.open_resource_types(NativeResourceOpenMode::Create)
-            .unwrap();
+        set.open_resource_types().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let resource = NativeResourceArc::new(
             Value {

@@ -9385,7 +9385,7 @@ mod tests {
             let types = Arc::new(transaction.finish().bind_to_domain(
                 Arc::clone(&domain), "chain_finalizer_module",
             ));
-            types.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create).unwrap();
+            types.open_resource_types().unwrap();
             let lease = types.lease_for::<Chain>().unwrap();
             let callbacks = Arc::new(AtomicUsize::new(0));
             let count = NATIVE_RESOURCE_FINALIZER_BATCH * 2 + 1;
@@ -9424,7 +9424,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
         );
-        set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        set.open_resource_types()
             .unwrap();
 
         let callbacks = Arc::new(AtomicUsize::new(0));
@@ -17959,7 +17959,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
         );
-        set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        set.open_resource_types()
             .unwrap();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));

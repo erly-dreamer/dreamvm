@@ -2199,7 +2199,7 @@ impl ModuleNifBinding {
         } = self
             && !*searchable
         {
-            resources.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)?;
+            resources.open_resource_types()?;
             *searchable = true;
             return Ok(true);
         }
@@ -5353,10 +5353,9 @@ impl CodeServer {
                     Arc::new(resources.bind_to_domain(resource_domain, interception.module));
                 attempt.cleanup_bound_resources = Some(Arc::clone(&resources));
                 let opened = if publish_now {
-                    resources.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+                    resources.open_resource_types()
                 } else {
-                    resources
-                        .preflight_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+                    resources.preflight_resource_types()
                 };
                 if let Err(source) = opened {
                     *binding = None;

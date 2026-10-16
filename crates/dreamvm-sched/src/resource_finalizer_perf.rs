@@ -83,9 +83,7 @@ pub(crate) fn run_from_env() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "finalizer_perf"),
     );
-    types
-        .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    types.open_resource_types().unwrap();
     let lease = types.lease_for::<Probe>().unwrap();
     let callbacks = Arc::new(AtomicUsize::new(0));
     let schedulers = SchedulerSet::build(primary, cpus.len()).into_schedulers();

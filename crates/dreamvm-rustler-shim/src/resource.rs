@@ -676,8 +676,7 @@ mod tests {
                     .finish()
                     .bind_to_domain(Arc::clone(&domain), module),
             );
-            set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-                .unwrap();
+            set.open_resource_types().unwrap();
             let call = LoadedResourceCallCapability::new(
                 module,
                 Arc::clone(&set),

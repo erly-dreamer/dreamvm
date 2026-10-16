@@ -445,8 +445,7 @@ fn final_owner_queues_callback_then_runs_ordinary_drop_once() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let reference = erly_symbols::Ref::new(
         erly_symbols::Atom::known("resource-callbacks@localhost"),
@@ -491,8 +490,7 @@ fn destructor_uses_one_selected_document_arena_for_the_callback_profile() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let resource = dreamvm_resources::NativeResourceArc::new(
         SemanticDestructor(Arc::clone(&events)),
@@ -583,8 +581,7 @@ fn resource_down_runs_in_the_same_selected_document_arena_without_a_caller() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let receiver = identity_domain.mint_pid(42, 0).unwrap();
@@ -653,8 +650,7 @@ fn callback_panic_is_contained_and_ordinary_drop_still_runs_once() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reference = erly_symbols::Ref::new(
         erly_symbols::Atom::known("resource-callbacks@localhost"),
@@ -691,8 +687,7 @@ fn drop_only_payload_uses_the_same_scheduler_owned_finalizer_path() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reference = erly_symbols::Ref::new(
         erly_symbols::Atom::known("resource-callbacks@localhost"),
@@ -733,8 +728,7 @@ fn callback_allocation_requires_its_retained_generation_to_remain_searchable() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let reference = |id| {
         dreamvm_term::Ref::external(
             erly_symbols::Ref::new(
@@ -791,8 +785,7 @@ fn callback_allocation_race(
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let checkpoint = Arc::new(std::sync::Barrier::new(2));
     let outcomes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reference = erly_symbols::Ref::new(
@@ -851,8 +844,7 @@ fn stopping_rejects_new_admission_but_drains_already_admitted_callbacks() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let reference = |id| {
         dreamvm_term::Ref::external(
             erly_symbols::Ref::new(
@@ -906,8 +898,7 @@ fn final_scheduler_detach_uses_drop_only_fallback_and_stops_admission() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let reference = |id| {
         dreamvm_term::Ref::external(
@@ -958,8 +949,7 @@ fn bounded_batch_keeps_pending_state_until_the_backlog_is_empty() {
             .finish()
             .bind_to_domain(Arc::clone(&domain), "module"),
     );
-    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
 
     for id in 10..75 {
@@ -1007,8 +997,7 @@ fn finalizer_queues_are_isolated_between_vms() {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), module),
         );
-        set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-            .unwrap();
+        set.open_resource_types().unwrap();
         (domain, scheduler, set)
     }
 

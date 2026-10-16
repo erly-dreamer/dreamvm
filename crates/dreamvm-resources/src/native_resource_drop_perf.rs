@@ -1,8 +1,8 @@
 //! Typed native-resource create/final-release and populated monitor controls.
 use super::*;
 use crate::native_registration::{
-    NativeResourceDomain, NativeResourceOpenMode, NativeResourceProcessLiveness,
-    NativeResourceRegistration, NativeResourceSet, NativeResourceTransaction,
+    NativeResourceDomain, NativeResourceProcessLiveness, NativeResourceRegistration,
+    NativeResourceSet, NativeResourceTransaction,
 };
 use dreamvm_bif_traits::LocalPidDomain;
 use dreamvm_term::{Pid, VmIdentityDomain};
@@ -89,8 +89,7 @@ fn registration_set(domain: &Arc<NativeResourceDomain>) -> Arc<NativeResourceSet
             .finish()
             .bind_to_domain(Arc::clone(domain), "drop_perf"),
     );
-    set.open_resource_types(NativeResourceOpenMode::Create)
-        .unwrap();
+    set.open_resource_types().unwrap();
     set
 }
 

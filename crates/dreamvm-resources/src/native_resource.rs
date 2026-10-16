@@ -1086,8 +1086,7 @@ mod tests {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "module"),
         );
-        set.open_resource_types(crate::native_registration::NativeResourceOpenMode::Create)
-            .unwrap();
+        set.open_resource_types().unwrap();
         let resource = NativeResourceArc::new(
             Value {
                 bytes: vec![1, 2, 3, 4],
