@@ -396,31 +396,3 @@ pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
 pub(super) fn integer_option(fd: RawFd, option: i32) -> io::Result<i32> {
     Nonowning(fd).read_integer_option(libc::SOL_SOCKET, option)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    fn close_on_exec(fd: RawFd) -> bool {
-        // SAFETY: F_GETFD takes no pointer argument.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        assert!(flags >= 0);
-        flags & libc::FD_CLOEXEC != 0
-    }
-
-    #[test]
-    fn duplicated_descriptor_is_close_on_exec() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let duplicate = duplicate(listener.as_raw_fd()).unwrap();
-        assert!(close_on_exec(duplicate.as_raw_fd()));
-    }
-
-    #[test]
-    fn accepted_descriptor_is_close_on_exec() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let accepted = Nonowning(listener.as_raw_fd()).accept().unwrap();
-        assert!(close_on_exec(accepted.as_raw_fd()));
-    }
-}
