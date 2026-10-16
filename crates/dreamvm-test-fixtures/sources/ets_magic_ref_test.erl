@@ -15,7 +15,7 @@
 %%
 %% Differential oracle: OTP 29.0.5 (mise-pinned).
 -module(ets_magic_ref_test).
--export([run/0]).
+-export([run/0, float_conversions/0]).
 
 run() ->
     %% --- unnamed tid is a reference ---
@@ -65,3 +65,13 @@ run() ->
     catch error:badarg -> true end,
 
     pass.
+
+%% Compiled match specs must retain exact integer results at the i64 edge.
+float_conversions() ->
+    Edge = 1 bsl 63,
+    Inputs = [float(Edge - 1024), float(Edge), float(Edge + 2048),
+              float(-Edge), float(-Edge - 2048),
+              -1.5, -0.5, 0.5, 1.5, 7],
+    [{Op, ets:match_spec_run(Inputs,
+              ets:match_spec_compile([{'$1', [], [{Op, '$1'}]}]))}
+     || Op <- [round, ceil, floor, trunc]].
