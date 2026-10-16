@@ -2,25 +2,34 @@
 %%! -noshell +S 1
 %% Fixed-work dynamic calls into the seven small-integer provider candidates.
 %% The outer wall measurement includes VM startup, apply, recursion, exact
-%% result checks, and the fixed boxed/error controls below.
+%% result checks, and the fixed promotion/error controls below. Both modes use
+%% the same call count and loop; only their fixed argument/result cases differ.
 -define(CYCLES, 16384).
 -define(PROVIDERS, 7).
+-define(PAYLOAD, (1 bsl 90)).
 
-main([]) ->
+main(["small"]) ->
     1 = erlang:system_info(schedulers),
-    Cases = small_cases(),
+    run(small, small_cases(), 50);
+main(["boxed"]) ->
+    1 = erlang:system_info(schedulers),
+    P = ?PAYLOAD,
+    run(boxed, boxed_cases(), P + (1 bsl 87) + 1).
+
+run(Mode, Cases, ExpectedSumPerCycle) ->
     {Completed, Sum} = repeat(?CYCLES, Cases, 0, 0),
     ExpectedCalls = ?CYCLES * ?PROVIDERS,
     ExpectedCalls = Completed,
-    ExpectedSum = ?CYCLES * 50,
+    ExpectedSum = ?CYCLES * ExpectedSumPerCycle,
     ExpectedSum = Sum,
     ControlsVerified = controls(),
-    12 = ControlsVerified,
+    9 = ControlsVerified,
     io:format(
-        "schema=dreamvm-perf-v1 workload=f1-small-integer-providers "
+        "schema=dreamvm-perf-v1 workload=f1-small-integer-providers mode=~s "
         "cycles=~B providers=~B requested=~B completed=~B result_sum=~B "
         "controls_verified=~B full_results_checked=true~n",
-        [?CYCLES, ?PROVIDERS, ExpectedCalls, Completed, Sum, ControlsVerified]
+        [atom_to_list(Mode), ?CYCLES, ?PROVIDERS, ExpectedCalls, Completed,
+         Sum, ControlsVerified]
     ).
 
 small_cases() ->
@@ -29,9 +38,21 @@ small_cases() ->
         {'rem', [-85, 7], -1},
         {'-', [17], -17},
         {abs, [-17], 17},
-        {bor, [16, 8], 24},
-        {bxor, [24, 8], 16},
+        {'bor', [16, 8], 24},
+        {'bxor', [24, 8], 16},
         {'bnot', [0], -1}
+    ].
+
+boxed_cases() ->
+    P = ?PAYLOAD,
+    [
+        {'div', [P, 8], (1 bsl 87)},
+        {'rem', [P, 7], 1},
+        {'-', [P], -P},
+        {abs, [-P], P},
+        {'bor', [P, 1], P + 1},
+        {'bxor', [P + 1, 1], P},
+        {'bnot', [P], -P - 1}
     ].
 
 repeat(0, _Cases, Completed, Sum) ->
@@ -48,21 +69,17 @@ run_cases([{Function, Arguments, Expected} | Rest], Completed, Sum) ->
     run_cases(Rest, Completed + 1, Sum + Result).
 
 controls() ->
-    Large = 1 bsl 90,
     Minimum = -(1 bsl 60),
     check('div', [Minimum, -1], -Minimum),
     check('rem', [Minimum, -1], 0),
     check('-', [Minimum], -Minimum),
     check(abs, [Minimum], -Minimum),
-    check('div', [Large, 3], Large div 3),
-    check(bor, [Large, 1], Large + 1),
-    check('bnot', [Large], -Large - 1),
     check_error('div', [1, 0], badarith),
     check_error('rem', [1, 0], badarith),
-    check_error(bor, [not_integer, 1], badarith),
+    check_error('bor', [not_integer, 1], badarith),
     check_error('bnot', [not_integer], badarith),
     check_error(abs, [not_integer], badarg),
-    12.
+    9.
 
 check(Function, Arguments, Expected) ->
     Expected = apply(erlang, Function, Arguments),
