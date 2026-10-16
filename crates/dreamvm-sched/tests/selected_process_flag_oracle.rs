@@ -1098,6 +1098,15 @@ fn selected_save_calls_preserves_mixed_events_and_sensitive_history() {
         ])
     };
     let mut scenario = Scenario::new();
+    let erlang = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse actual public process_flag wrapper");
+    let erlang = lower(&erlang, &fixture_bif_table()).expect("lower pinned erlang wrapper");
+    scenario
+        .scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate original public wrapper");
     assert_eq!(
         scenario.run("save_calls_events"),
         Value::tuple([
