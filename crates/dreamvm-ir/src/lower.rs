@@ -22,18 +22,6 @@ use crate::{
     PortableTermImageId, RecordDef, RecordFieldDef, Register, project_fact,
 };
 
-trait PortableValueLowerer {
-    fn intern_atom(&self, atom: &Atom) -> Result<ModuleAtomIndex, IrError>;
-
-    fn append_portable_term(&self, term: PortableModuleTerm) -> Result<ModuleTermIndex, IrError>;
-
-    fn exact_source_literal(
-        &self,
-        index: LiteralIndex,
-        value: &erly_etf::Term,
-    ) -> Result<ModuleValue, IrError>;
-}
-
 struct ModuleLoweringContext<'a> {
     atoms: PortableAtomImageBuilder,
     term_image_id: PortableTermImageId,
@@ -135,9 +123,7 @@ impl<'a> ModuleLoweringContext<'a> {
             ),
         )
     }
-}
 
-impl PortableValueLowerer for ModuleLoweringContext<'_> {
     fn intern_atom(&self, atom: &Atom) -> Result<ModuleAtomIndex, IrError> {
         self.atoms.intern(atom)
     }
@@ -307,7 +293,7 @@ impl<'a> ValidatedLocalFunPlan<'a> {
     fn lower(
         self,
         functions: &[erly_beam_disasm::Function],
-        portable: &impl PortableValueLowerer,
+        portable: &ModuleLoweringContext<'_>,
     ) -> Result<LocalFunDeclarations, IrError> {
         let mut rows = self.rows;
         for (ordinal, lambda) in self.source.iter().enumerate() {
@@ -719,7 +705,7 @@ pub(crate) fn type_chunk_version_trusted(version: Option<u32>) -> bool {
 /// Lower the loader's raw `"Recs"` definitions into portable module values.
 fn lower_record_defs(
     raw: &[dreamvm_loader::RawRecordDef],
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Vec<RecordDef>, IrError> {
     let mut out = Vec::with_capacity(raw.len());
     for def in raw {
@@ -989,7 +975,7 @@ fn record_operand_fact(
 /// `int_code_end` emits nothing.
 fn lower_instruction_into(
     instr: &erly_beam_disasm::Instruction,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     bif_resolver: &impl BifResolver,
     local_funs: &LocalFunLoweringContext<'_>,
     out: &mut Vec<Instruction>,
@@ -3751,7 +3737,7 @@ fn bs_flags(
 fn lower_bs_create_bin_segments(
     op: Opcode,
     items: &[DisasmOperand],
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Vec<BsConstructSegment>, IrError> {
     const GROUP: usize = 6;
     let mut segments = Vec::new();
@@ -3856,7 +3842,7 @@ fn bs_construct_size_or_all(
     op: Opcode,
     items: &[DisasmOperand],
     idx: usize,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Option<Operand>, IrError> {
     match &items[idx] {
         DisasmOperand::Atom(Some(a)) if a.as_str() == "all" => Ok(None),
@@ -3878,14 +3864,14 @@ fn portable_operand(value: ModuleValue) -> Operand {
 }
 
 fn portable_atom_value(
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     atom: &Atom,
 ) -> Result<ModuleValue, IrError> {
     atom_table.intern_atom(atom).map(ModuleValue::Atom)
 }
 
 fn append_etf_value(
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     value: erly_etf::Term,
 ) -> Result<ModuleValue, IrError> {
     atom_table
@@ -3894,7 +3880,7 @@ fn append_etf_value(
 }
 
 fn portable_integer(
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     value: i64,
 ) -> Result<ModuleValue, IrError> {
     if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&value) {
@@ -3916,7 +3902,7 @@ fn portable_integer(
 }
 
 fn portable_inline_etf(
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     value: &erly_etf::Term,
 ) -> Result<ModuleValue, IrError> {
     match value {
@@ -3973,7 +3959,7 @@ fn lower_operand(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Operand, IrError> {
     let raw = get_arg(op, args, pos, name)?;
     lower_operand_val(op, raw, name, atom_table)
@@ -3984,7 +3970,7 @@ fn lower_operand_val(
     op: Opcode,
     raw: &DisasmOperand,
     name: &'static str,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Operand, IrError> {
     match raw {
         DisasmOperand::XReg(n) => {
@@ -4270,7 +4256,7 @@ fn require_ext_func(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     bif_resolver: &impl BifResolver,
 ) -> Result<ExtFunc, IrError> {
     match get_arg(op, args, pos, name)? {
@@ -4312,7 +4298,7 @@ fn require_bif0_target(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     bif_resolver: &impl BifResolver,
 ) -> Result<ExtFunc, IrError> {
     let valid = matches!(
@@ -4345,7 +4331,7 @@ fn require_bif(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
     bif_resolver: &impl BifResolver,
 ) -> Result<BifRef, IrError> {
     match get_arg(op, args, pos, name)? {
@@ -4389,7 +4375,7 @@ fn lower_map_pair_list(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Vec<(Operand, Operand)>, IrError> {
     let items = require_pair_list(op, args, pos, "pairs", "map pair list")?;
     let mut pairs = Vec::with_capacity(items.len() / 2);
@@ -4409,7 +4395,7 @@ fn lower_select_list(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<Vec<(ModuleValue, Label)>, IrError> {
     let items = require_pair_list(op, args, pos, "cases", "select_val cases")?;
 
@@ -4442,7 +4428,7 @@ fn lower_to_module_value(
     op: Opcode,
     raw: &DisasmOperand,
     name: &'static str,
-    atom_table: &impl PortableValueLowerer,
+    atom_table: &ModuleLoweringContext<'_>,
 ) -> Result<ModuleValue, IrError> {
     match raw {
         DisasmOperand::Integer(n) => portable_integer(atom_table, *n),
