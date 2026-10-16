@@ -86814,6 +86814,109 @@ mod tests {
         }
     }
 
+    /// Abandoning a failed transaction must release its Rustler authority
+    /// before the replacement exception can enter an ordinary catch body.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn transaction_failure_retires_original_rustler_call() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let providers = ProcessBifTable::new();
+        let index = providers
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_normal_probe", 0)
+            .and_then(|index| providers.selected_index(index))
+            .expect("the original linked Rustler probe is selected");
+        let selected = providers.rustler_call(index.slot()).unwrap();
+        let module = activated_empty_test_module(
+            "abandoned_rustler_call",
+            vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        for waiting_worker in [false, true] {
+            let mut process = make_process();
+            let resources = Arc::new(
+                dreamvm_resources::NativeResourceSet::default().bind_to_domain(
+                    Arc::new(dreamvm_resources::NativeResourceDomain::new()),
+                    __DREAM_RUSTLER_MODULE,
+                ),
+            );
+            let capability = dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&resources),
+                dreamvm_term::VmIdentityDomain::new(),
+            );
+            let (call, invocation, reply) = {
+                let mut dispatcher =
+                    test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+                let owner = dispatcher.cur_module.owner().dispatch_borrow();
+                let call = dispatcher
+                    .process
+                    .prepare_direct_process_bif_call(
+                        index,
+                        ResidentStatelessBifSite::Bif,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        false,
+                        owner.shared_dispatch_borrow(),
+                        0,
+                    )
+                    .unwrap();
+                dispatcher
+                    .process
+                    .prepare_resident_rustler_call(&call, &owner, selected, capability)
+                    .unwrap();
+                dispatcher.save_dispatch_module();
+                let (invocation, reply) = if waiting_worker {
+                    let invocation = dispatcher
+                        .process
+                        .take_resident_rustler_call_invocation(&call)
+                        .unwrap();
+                    let (reply, receipt) = std::sync::mpsc::channel();
+                    dispatcher
+                        .process
+                        .install_resident_rustler_call_worker(&call, invocation.generation, receipt)
+                        .unwrap();
+                    (Some(invocation), Some(reply))
+                } else {
+                    (None, None)
+                };
+                (call, invocation, reply)
+            };
+            assert_eq!(
+                Arc::strong_count(&resources),
+                if waiting_worker { 3 } else { 2 }
+            );
+            let original_ip = process.ip;
+            let nil = process.nil_word;
+            let exception = dreamvm_error::ResidentExceptionInstallMetadata::resume_system_limit()
+                .finish_owner_minted_value(nil, nil);
+            process.finish_resident_transaction_failure(exception);
+            assert!(process.resident_rustler_call.is_none());
+            assert!(process.exception.is_some());
+            assert_eq!(process.ip, original_ip);
+            assert_eq!(
+                Arc::strong_count(&resources),
+                if waiting_worker { 2 } else { 1 }
+            );
+            if let (Some(invocation), Some(reply)) = (invocation, reply) {
+                // The admitted worker still owns its packet. Discarding the
+                // caller receipt cannot replay or prematurely retire that body.
+                let completion = ResidentRustlerCallCompletion::Callback {
+                    invocation,
+                    outcome: dreamvm_bif_traits::NifCallOutcome::BadArg,
+                };
+                drop(
+                    reply
+                        .send(Some(completion))
+                        .expect_err("the abandoned caller receipt is closed"),
+                );
+                assert_eq!(Arc::strong_count(&resources), 1);
+            }
+            drop(call);
+            process.exception = None;
+        }
+    }
+
     #[rustler::nif]
     fn rustler_consume_timeslice(env: rustler::Env<'_>, percent: i32) -> bool {
         observe_loaded_resource_route();
