@@ -816,3 +816,40 @@ pub enum SelectedPortDataPreparation<'table> {
     /// The live table slot and its exact source are allocation-complete.
     Prepared(PreparedPortDataSet<'table>),
 }
+
+/// Selected result of replacing one live port's opaque data owner.
+#[doc(hidden)]
+#[must_use = "the displaced selected port-data owner must retire under containment"]
+pub struct SelectedPortDataUpdate {
+    pub(super) previous: Option<OwnedTerm>,
+}
+
+impl SelectedPortDataUpdate {
+    /// Retire the displaced immutable owner outside port-table authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if the displaced owner's drop panics.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.previous)))
+    }
+}
+
+/// Selected outcome of one opaque port-data write attempt.
+#[doc(hidden)]
+#[must_use = "the exact selected port-data source must remain owned"]
+pub enum SelectedPortDataSet {
+    /// The local port is already absent; no table mutation occurred.
+    Missing(OwnedTerm),
+    /// The new owner is installed and the displaced owner must retire.
+    Stored(SelectedPortDataUpdate),
+}
+
+/// Selected snapshot of one live port's opaque data slot.
+#[doc(hidden)]
+pub enum SelectedPortDataSnapshot {
+    /// No value was installed, so the caller builds scalar `undefined`.
+    Undefined,
+    /// Exact immutable value retained independently of the table borrow.
+    Value(OwnedTerm),
+}
