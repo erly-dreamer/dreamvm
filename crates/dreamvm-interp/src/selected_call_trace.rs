@@ -831,5 +831,15 @@ mod tests {
             progress.is_ok(),
             "a terminal source rejection must retain its completed work in progress"
         );
+        assert!(
+            matches!(
+                progress,
+                Ok(Progress::Rejected {
+                    failure: Failure::Semantic,
+                    work_charged: 1,
+                })
+            ),
+            "the rejected owner retains exactly its completed path step"
+        );
     }
 }
