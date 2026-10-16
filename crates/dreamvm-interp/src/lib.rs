@@ -74591,8 +74591,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         )));
                     }
                 }
-                Some(ResidentEtsStage::Hash { table }) => {
-                    let table = Arc::clone(table);
+                Some(ResidentEtsStage::Hash { .. }) => {
                     let resident_key = self
                         .process
                         .resident_ets
@@ -74613,6 +74612,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     self.process.fcalls = fcalls;
+                    // The Hash stage retains this table across pending/refused hash slices.
+                    let Some(ResidentEtsStage::Hash { table }) = self
+                        .process
+                        .resident_ets
+                        .as_ref()
+                        .map(|holder| &holder.stage)
+                    else {
+                        return Some(Err(InterpError::EtsSettlementFailed(
+                            ResidentEtsFailure::StaleRequest,
+                        )));
+                    };
+                    let table = Arc::clone(table);
                     let Some(hash_table) = table.hash() else {
                         return Some(Err(InterpError::EtsSettlementFailed(
                             ResidentEtsFailure::Table,
