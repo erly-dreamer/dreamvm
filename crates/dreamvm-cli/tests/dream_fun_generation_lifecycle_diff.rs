@@ -379,12 +379,17 @@ fn local_fun_init_identity_survives_unregister_matching_otp() {
         return;
     };
     let expression = "io:format(\"init_identity|~w~n\", \
-                      [convergence_fun_identity:stable_init_identity()]), halt().";
+                      [convergence_fun_identity:stable_init_identity()]), \
+         io:format(\"external_pid|~w~n\", \
+                   [erlang:fun_info(fun convergence_fun_identity:exported/1, pid)]), halt().";
     let expected = eval_otp(&otp, expression);
     assert_eq!(expected.status, Some(0), "{}", expected.stderr);
     assert_eq!(
         expected.rows,
-        ["init_identity|{true,true,true,true,true,true,true}"]
+        [
+            "init_identity|{true,true,true,true,true,true,true}",
+            "external_pid|{pid,undefined}"
+        ]
     );
     let actual = eval_dream(&otp, expression);
     assert_eq!(actual.status, Some(0), "{}", actual.stderr);

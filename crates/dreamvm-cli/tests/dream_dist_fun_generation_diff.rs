@@ -18,19 +18,15 @@
 //!   thing carries no creator, and `fun_info_2`'s `am_pid` arm is
 //!   `is_local_fun(funp) ? erts_init_process_id : am_undefined`
 //!   (`erts/emulator/beam/erl_bif_info.c:3944`), so the same fun names a
-//!   different -- and always live -- init process on each node that reads it.
+//!   different live init process on each node that reads it.
 //!
 //! An external `fun M:F/A` rides alongside as the control that the fun really
 //! ran on the peer: it is invoked at the point where the two nodes' current
 //! generations DISAGREE, so its result names the node that executed it.
 //!
-//! # What this test asserts, and what it deliberately does not
-//!
-//! R1 freezes CONTRACTS and records CURRENT behaviour; it implements nothing.
-//! So the DREAM side asserts what DREAM does TODAY, not ADR 0045's endpoint. A
-//! row DREAM gets wrong is asserted to STILL be wrong, in the exact shape the
-//! parity register describes, so closing the gap fails this test and forces
-//! the register row to retire with the fix.
+//! Both engines compare the complete original transcript, including the
+//! receiving node's stable init identity. Module generation and callable
+//! ownership remain independently qualified by the same wire consumer.
 //!
 //! # Topology
 //!
@@ -152,16 +148,8 @@ fn strip_layout(row: &str) -> String {
     row.split_whitespace().collect()
 }
 
-/// The one row DREAM gets wrong today, registered in
-/// `docs/reference/otp-parity-gaps.md`: `erlang:fun_info(Fun, pid)` mints a
-/// literal `<0.0.0>` rather than resolving the reading node's init process,
-/// and DREAM's boot does not place `init` at `<0.0.0>`. The peer-side read is
-/// answered by OTP in both runs, so the divergence appears only on the side
-/// DREAM answers.
-const REGISTERED_DIVERGENCE: &str = "creator_read_on_node_under_test";
-
 #[test]
-fn received_fun_generation_and_creator_match_pinned_otp_except_the_registered_gap() {
+fn received_fun_generation_and_creator_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -254,48 +242,10 @@ fn received_fun_generation_and_creator_match_pinned_otp_except_the_registered_ga
         dream.stderr
     );
 
-    let split = |rows: &[String]| -> (Vec<String>, Option<String>) {
-        let mut kept = Vec::new();
-        let mut divergent = None;
-        for row in rows {
-            match row.split_once('|') {
-                Some((tag, _)) if tag == REGISTERED_DIVERGENCE => {
-                    divergent = Some(strip_layout(row));
-                }
-                _ => kept.push(row.clone()),
-            }
-        }
-        (kept, divergent)
-    };
-    let (otp_kept, otp_divergent) = split(&otp.rows);
-    let (dream_kept, dream_divergent) = split(&dream.rows);
-
     assert_result_lines_match(
-        &dream_kept,
-        &otp_kept,
+        &dream.rows,
+        &otp.rows,
         &dream.stderr,
-        "cross-node fun generation and creator (excluding the registered \
-         fun_info creator row)",
-    );
-
-    let otp_divergent =
-        otp_divergent.expect("OTP transcript must carry a creator_read_on_node_under_test row");
-    let dream_divergent =
-        dream_divergent.expect("DREAM transcript must carry a creator_read_on_node_under_test row");
-    assert_ne!(
-        dream_divergent, otp_divergent,
-        "DREAM now resolves `fun_info(Fun, pid)` to its live init process. That \
-         is good news: retire the `fun_info(Fun, pid)` row from \
-         docs/reference/otp-parity-gaps.md and fold \
-         `{REGISTERED_DIVERGENCE}` back into the row-for-row comparison above."
-    );
-    assert_eq!(
-        dream_divergent,
-        strip_layout(
-            "creator_read_on_node_under_test|{{is_reading_nodes_init,false},{alive,false}}"
-        ),
-        "DREAM's registered `fun_info(Fun, pid)` divergence changed shape. \
-         Re-characterise it before updating this expectation; the register row \
-         describes the previous shape."
+        "cross-node fun generation and stable init identity",
     );
 }

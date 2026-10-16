@@ -1087,11 +1087,13 @@ owner and argument count. The original holder retains the FunT answer;
 replay does not reconstruct module/function atoms or the creator anchor.
 Initial construction and terminal/root withdrawal remain unchanged.
 
-`MakeFun3` retains the current VM's init-pid provenance anchor, not the pid of
-the process executing the instruction. OTP uses `erts_init_process_id` for
-every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. The ETF layer
-normalizes the numeric fields and validates then discards an inbound wire
-creator. It also carries the canonical FunT projection through the boxed
+`MakeFun3` retains the current VM's reserved creator-domain anchor, not the
+pid of the process executing the instruction. OTP uses `erts_init_process_id`
+for every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. Those
+observable projections read the same write-once boot init identity even for
+closures formed before explicit boot. Name changes cannot replace it. The
+stored anchor and descriptor validation remain unchanged; the ETF layer
+validates then discards an inbound wire creator. It also carries the canonical FunT projection through the boxed
 `MakeFun3` payload. The first duplicate row supplies `FunClosure.old_index`
 and `old_uniq`; the final row supplies the function and label. A wire-decoded
 fun is normalized through the same projection only when its index, callable
