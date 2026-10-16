@@ -4874,7 +4874,7 @@ The crate's integration suites cover, among other things:
 Useful local commands:
 
 ```bash
-cargo nextest run -p dreamvm-sched
+cargo nextest run -p dreamvm-sched --features test-observability
 cargo test -p dreamvm-sched --doc
 cargo xtask check-layers
 ```

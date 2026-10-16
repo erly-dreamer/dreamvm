@@ -278,6 +278,126 @@ required-features = ["test-observability"]
 name = "dreamvm_native_get_state_mailbox_oracle"
 required-features = ["test-observability"]
 
+[[test]]
+name = "async_io_delivery"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_o2_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_sos_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_matchspec_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "fiber_effects"
+required-features = ["test-observability"]
+
+[[test]]
+name = "host_op_cross_scheduler"
+required-features = ["test-observability"]
+
+[[test]]
+name = "counters_magic_ref_etf_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "cross_sched_signal_routing"
+required-features = ["test-observability"]
+
+[[test]]
+name = "cross_sched_timer_delivery"
+required-features = ["test-observability"]
+
+[[test]]
+name = "fiber_integration"
+required-features = ["test-observability"]
+
+[[test]]
+name = "hibernate"
+required-features = ["test-observability"]
+
+[[test]]
+name = "multi_scheduler_stress"
+required-features = ["test-observability"]
+
+[[test]]
+name = "native_ho_native_callback"
+required-features = ["test-observability"]
+
+[[test]]
+name = "native_host_heap_residency"
+required-features = ["test-observability"]
+
+[[test]]
+name = "pinned_residency_delivery"
+required-features = ["test-observability"]
+
+[[test]]
+name = "runnable_procs_self_drop_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "scheduler_profile_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "selected_call_trace_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "selected_custom_tracer_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "selected_yield_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "shutdown_drain"
+required-features = ["test-observability"]
+
+[[test]]
+name = "shutdown_live_set"
+required-features = ["test-observability"]
+
+[[test]]
+name = "signal_drain"
+required-features = ["test-observability"]
+
+[[test]]
+name = "signal_message_arrival_order"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_hooks"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trace_spawn_link_oracle"
+required-features = ["test-observability"]
+
+[[test]]
+name = "trap_interrupt_signal_preservation"
+required-features = ["test-observability"]
+
+[[test]]
+name = "vm_environment_isolation"
+required-features = ["test-observability"]
+
+[[test]]
+name = "cross_sched_bare_receive_wakeup"
+required-features = ["test-observability"]
+
 # R3 drive-pass diagnostic bench (benches/drive_pass.rs).
 [[bench]]
 name = "drive_pass"
