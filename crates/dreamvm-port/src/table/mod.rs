@@ -22,6 +22,15 @@
 //! `PortTable::drain_port_messages` collects pending messages from all open
 //! ports and returns them as `(DreamPort, DreamPid, PortMessage)` triples. The
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
+//!
+//! ## Module layout
+//!
+//! This file holds `PortTable` itself and its registry accessors. The staged
+//! operations live in sibling modules, each with the `impl PortTable` methods
+//! that drive it: `open`, `close`, `accept` (classic admission and async
+//! accept), `command` (port commands and controls), `connect`,
+//! `relationships` (link and monitor), `owner_exit` (owner-exit receipts and
+//! monitor-down retention), `delivery` (guarded delivery queues), and `trace`.
 
 mod inet_async;
 mod linked_datagram_connect;
@@ -58,31 +67,24 @@ use crate::port_id::PortIdGenerator;
 use crate::port_id::SelectedPortLiveReservation;
 use crate::ram_file::RamFilePort;
 
-mod delivery;
-pub use self::delivery::*;
-
-mod owner_exit;
-pub use self::owner_exit::*;
-
-mod command;
-pub use self::command::*;
-
-mod connect;
-pub use self::connect::*;
-
-mod relationships;
-pub use self::relationships::*;
-
-mod open;
-pub use self::open::*;
-
-mod close;
-pub use self::close::*;
-
 mod accept;
-pub use self::accept::*;
-
+mod close;
+mod command;
+mod connect;
+mod delivery;
+mod open;
+mod owner_exit;
+mod relationships;
 mod trace;
+
+pub use self::accept::*;
+pub use self::close::*;
+pub use self::command::*;
+pub use self::connect::*;
+pub use self::delivery::*;
+pub use self::open::*;
+pub use self::owner_exit::*;
+pub use self::relationships::*;
 pub use self::trace::*;
 
 /// A port-table operation received an identity without authority in this VM.
