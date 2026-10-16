@@ -662,6 +662,38 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   still read them as live. Either wire the producers from the delivery paths or
   delete the counters, the wrappers, the CLI report lines, and the laws together.
 
+- **Collapse the per-event resident publication copies in `dreamvm-process`.**
+  One protocol is written once per trace/signal event kind and should become a
+  generic over the per-event parts:
+  - `inbox.rs`: eight `PrevalidatedResident*Publication::install_for_scheduler_terminal`
+    bodies and six `prepare_resident_*_publication` methods repeat the
+    guarded term build, the Inventory / RootScratchAllocation / TermDomain
+    retry-or-fatal mapping, and the postcommit construction. Replace them with
+    one `PrevalidatedResidentMessagePublication<Parts>` plus one install; the
+    twelve private `Retry`/`Fatal` preparation-failure enums become one
+    `PreparationFailure<T>`. The twin `PreparedResidentSignalCommit` and
+    `PreparedResidentEntryCommit` structs differ only in which counters they
+    bump.
+  - `inbox.rs`: `ResidentCallTraceRecipeKind` and `ResidentCallTraceShape` carry
+    the same variants (Shape swaps each `Option<OwnedTerm>` for a presence
+    flag); `into_prepared_parts` / `from_prepared_parts` copy between them
+    (about 300 lines). Store the shape plus `roots: Option<Vec<OwnedTerm>>` on
+    the recipe instead.
+  - `table.rs`: `PreparedResidentDeliveryRoute` has 41 `prepare_*` methods, about
+    24 of which are `Signal::X { .. }` -> `PreparedResidentSignalBatch::try_identity`
+    -> `PreparedResidentSignalDelivery { route, batch }`. Two constructors per
+    error shape (`prepare_identity`, `prepare_identity_recover`) replace them;
+    `dreamvm-sched` is the heavy consumer, so change the call sites with it.
+  - `tests/selected_owner_exit_replacement_source_guard.rs` greps `table.rs`
+    for `FixedRecipe(` / `OwnerReasonRecipe(` / `replace_deferred_reason(`
+    text and will veto the consolidation above. Replace
+    `deferred_replacement_excludes_fixed_and_consumed_roles` with a behavioural
+    test through the `prepare_selected_owner_exit` harness: call
+    `replace_deferred_reason` and assert fixed-recipe and noproc reasons stay
+    unchanged while owner-reason recipes adopt the replacement.
+  Land these together in one lane after the `inbox.rs` decomposition, since the
+  decomposition moves the same code.
+
 ### Acceptance and test infrastructure
 
 - **Durable worktree build isolation.** The local tracked Cargo-config override
