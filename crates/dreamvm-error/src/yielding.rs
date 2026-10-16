@@ -153,6 +153,7 @@ pub trait YieldingBifSeed: Send + 'static {
 #[must_use = "yielding admission custody must restore or retire"]
 pub struct YieldingBifStartTransfer {
     seed: Box<dyn YieldingBifSeed>,
+    trap_arity: Option<u32>,
 }
 
 impl YieldingBifStartTransfer {
@@ -162,6 +163,7 @@ impl YieldingBifStartTransfer {
     pub fn restore(self) -> YieldingBifStart {
         YieldingBifStart {
             seed: self.seed,
+            trap_arity: self.trap_arity,
             _thread_bound: core::marker::PhantomData,
         }
     }
@@ -172,6 +174,7 @@ impl YieldingBifStartTransfer {
 #[must_use = "a yielding admission must be installed or retired"]
 pub struct YieldingBifStart {
     seed: Box<dyn YieldingBifSeed>,
+    trap_arity: Option<u32>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -179,15 +182,33 @@ impl YieldingBifStart {
     /// Withdraw the exact rootless seed without creating binding authority.
     #[doc(hidden)]
     pub fn into_transfer(self) -> YieldingBifStartTransfer {
-        YieldingBifStartTransfer { seed: self.seed }
+        YieldingBifStartTransfer {
+            seed: self.seed,
+            trap_arity: self.trap_arity,
+        }
     }
 
     /// Wrap one scalar/host-owned admission recipe.
     pub fn new(seed: impl YieldingBifSeed) -> Self {
         Self {
             seed: Box::new(seed),
+            trap_arity: None,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    /// Author the arity of this recipe's OTP-private trap export.
+    /// The interpreter uses it only after a real nonterminal yielded slice,
+    /// preserving the original dispatch row for source and exception roles.
+    pub fn with_trap_arity(mut self, arity: u32) -> Self {
+        self.trap_arity = Some(arity);
+        self
+    }
+
+    /// Return the original recipe's scalar trap observation metadata.
+    #[must_use]
+    pub fn trap_arity(&self) -> Option<u32> {
+        self.trap_arity
     }
 
     /// Exact initial root count, used for fallible slab preparation.
@@ -2835,15 +2856,6 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// cannot cross that owner boundary. Shared concurrent access is not required.
 #[doc(hidden)]
 pub trait YieldingBifContinuation: Send + 'static {
-    /// Project the current trap export for a scheduling observation.
-    ///
-    /// The original owner supplies the validated public BIF identity only for
-    /// call admissions. A continuation with an OTP-private trap export can
-    /// project that identity without changing its source or exception origin.
-    fn scheduling_mfa(&self, original: erly_symbols::Mfa) -> erly_symbols::Mfa {
-        original
-    }
-
     /// Run one bounded selected slice under the exact resident destination.
     fn resume(
         &mut self,

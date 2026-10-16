@@ -14853,6 +14853,8 @@ impl ResidentYieldingPortableHash {
 struct ResidentYieldingBifOrigin {
     bif: BifRef,
     site: ResidentStatelessBifSite,
+    trap_arity: Option<u32>,
+    trapped: bool,
     arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
@@ -14972,6 +14974,7 @@ impl ResidentYieldingBif {
         let start = retained
             .as_ref()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let trap_arity = start.trap_arity();
         let (roots, ids, origin_arguments) = ResidentYieldingRootSlab::prepare(
             wrapper_generation,
             start,
@@ -14991,6 +14994,8 @@ impl ResidentYieldingBif {
             origin: origin_bif.map(|(bif, site)| ResidentYieldingBifOrigin {
                 bif,
                 site,
+                trap_arity,
+                trapped: false,
                 arguments: origin_arguments,
             }),
             map_snapshots,
@@ -51456,16 +51461,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .take_continuation()
     }
 
-    /// Restore one continuation after a nonterminal bounded slice.
+    /// Restore one continuation after the original `Yielded`/active result.
+    /// Publish its trap observation only after the exact restore succeeds.
     #[doc(hidden)]
     pub fn restore_resident_yielding_continuation(
         &mut self,
         continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        self.yielding_bif
+        let holder = self
+            .yielding_bif
             .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?
-            .restore_continuation(continuation)
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?;
+        holder.restore_continuation(continuation)?;
+        if let Some(origin) = holder.origin.as_mut() {
+            origin.trapped = true;
+        }
+        Ok(())
     }
 
     /// Borrow this exact yielding owner's source-free trace transaction.
@@ -54774,16 +54785,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_deref()
             .and_then(|table| table.entry_view(origin.bif))
             .expect("a resident yielding BIF retains its original dispatch row");
-        let original = erly_symbols::Mfa {
+        Some(erly_symbols::Mfa {
             module: erly_symbols::Atom::from_utf8(entry.module.as_bytes())
                 .expect("the registered BIF module is a canonical atom"),
             function: erly_symbols::Atom::from_utf8(entry.function.as_bytes())
                 .expect("the registered BIF function is a canonical atom"),
-            arity: entry.arity,
-        };
-        Some(match holder.continuation.as_ref() {
-            Some(continuation) => continuation.scheduling_mfa(original),
-            None => original,
+            arity: if origin.trapped {
+                origin.trap_arity.unwrap_or(entry.arity)
+            } else {
+                entry.arity
+            },
         })
     }
 

@@ -267,7 +267,9 @@ const LENGTH_CELLS_PER_SLICE: i64 = LENGTH_CELLS_PER_REDUCTION * LENGTH_REDUCTIO
 
 /// Intern one of the fixed atoms in `length/1`'s synthesised error frame.
 fn start_length() -> YieldingBifStart {
-    YieldingBifStart::new(LengthSeed)
+    // erl_bif_guard.c initializes the cursor/count/original-argument trap as
+    // erlang:length/3. Inline opcode admissions retain their caller instead.
+    YieldingBifStart::new(LengthSeed).with_trap_arity(3)
 }
 
 struct LengthSeed;
@@ -339,13 +341,6 @@ impl LengthContinuation {
 }
 
 impl YieldingBifContinuation for LengthContinuation {
-    fn scheduling_mfa(&self, mut original: erly_symbols::Mfa) -> erly_symbols::Mfa {
-        // erl_bif_guard.c::erlang_length_trap retains the cursor, count and
-        // original argument under the private erlang:length/3 trap export.
-        original.arity = 3;
-        original
-    }
-
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
