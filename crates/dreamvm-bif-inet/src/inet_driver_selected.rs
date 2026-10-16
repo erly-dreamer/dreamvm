@@ -835,16 +835,17 @@ impl InetDriverPort {
     }
 
     fn backing_soft_options(&self) -> crate::resource::SoftOpts {
-        let mut soft = crate::resource::SoftOpts::default();
-        soft.binary_mode = self.local_options.mode;
-        soft.header = self.local_options.header;
-        soft.deliver_term = self.local_options.deliver;
-        soft.buffer = self.local_options.buffer as u32;
-        soft.packet = crate::classic_setopts::packet_mode(self.local_options.packet);
-        soft.packet_size = self.local_options.packet_size;
-        soft.exit_on_close = self.local_options.exit_on_close;
-        soft.line_delimiter = self.local_options.line_delimiter;
-        soft
+        crate::resource::SoftOpts {
+            binary_mode: self.local_options.mode,
+            header: self.local_options.header,
+            deliver_term: self.local_options.deliver,
+            buffer: self.local_options.buffer as u32,
+            packet: crate::classic_setopts::packet_mode(self.local_options.packet),
+            packet_size: self.local_options.packet_size,
+            exit_on_close: self.local_options.exit_on_close,
+            line_delimiter: self.local_options.line_delimiter,
+            ..Default::default()
+        }
     }
 
     fn backing_active_mode(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
@@ -962,7 +963,7 @@ impl InetDriverPort {
         if self.state == InetDriverState::Connecting || data.len() < 6 {
             return Err(InetDriverBindError::Invalid);
         }
-        let timeout = u32::from_be_bytes(data[..4].try_into().expect("checked timeout bytes"));
+        let timeout = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         let address = self.prepare_bind_request(&data[4..])?.address;
         Ok(InetDriverConnectRequest {
             address,
@@ -1334,14 +1335,15 @@ impl InetDriverPort {
                     }
                 }
                 InetDriverSetoptsStep::Kernel(option) => {
-                    if let Some(socket) = self.socket.as_ref() {
-                        if option.apply(&**socket).is_err() && option.propagates_setopt_error() {
-                            // inet_set_opts propagates callback failure as
-                            // EINVAL, preserving the already applied prefix.
-                            return InetDriverBindEffectResult::Finished(Err(
-                                InetDriverBindError::Invalid,
-                            ));
-                        }
+                    if let Some(socket) = self.socket.as_ref()
+                        && option.apply(&**socket).is_err()
+                        && option.propagates_setopt_error()
+                    {
+                        // inet_set_opts propagates callback failure as
+                        // EINVAL, preserving the already applied prefix.
+                        return InetDriverBindEffectResult::Finished(Err(
+                            InetDriverBindError::Invalid,
+                        ));
                     }
                 }
             }
@@ -1351,37 +1353,6 @@ impl InetDriverPort {
         } else {
             Ok(0)
         })
-    }
-}
-
-#[cfg(test)]
-mod linked_setopts_tests {
-    use super::*;
-
-    #[test]
-    fn admitted_local_options_preserve_unrelated_live_descriptor_fields() {
-        let mut driver = InetDriverPort::new(InetDriverProtocol::Tcp, "tcp_inet".to_owned(), true);
-        let request = driver.prepare_setopts_request(&[21, 0, 0, 0, 4]).unwrap();
-        // Callback activity occurs without the table loan. An intervening
-        // local update must not be overwritten by a copied option snapshot.
-        driver
-            .prepare_local_setopts(&[23, 0, 0, 0, 2])
-            .unwrap()
-            .commit();
-        assert!(matches!(
-            driver.setopts_after_admission(request, || panic!("no numeric notice")),
-            InetDriverBindEffectResult::Finished(Ok(_))
-        ));
-        assert_eq!(driver.local_options.header, 4);
-        assert_eq!(driver.local_options.packet, 2);
-
-        let stale = driver.prepare_setopts_request(&[21, 0, 0, 0, 7]).unwrap();
-        driver.prepare_open(&[1, 1, 1]).unwrap().commit();
-        assert!(matches!(
-            driver.setopts_after_admission(stale, || panic!("stale source has no effect")),
-            InetDriverBindEffectResult::Stale
-        ));
-        assert_eq!(driver.local_options.header, 4);
     }
 }
 
@@ -1473,4 +1444,35 @@ pub(crate) fn linked_address(
         _ => return Err(Error::UnsupportedFamily),
     };
     Ok((address, requested_port))
+}
+
+#[cfg(test)]
+mod linked_setopts_tests {
+    use super::*;
+
+    #[test]
+    fn admitted_local_options_preserve_unrelated_live_descriptor_fields() {
+        let mut driver = InetDriverPort::new(InetDriverProtocol::Tcp, "tcp_inet".to_owned(), true);
+        let request = driver.prepare_setopts_request(&[21, 0, 0, 0, 4]).unwrap();
+        // Callback activity occurs without the table loan. An intervening
+        // local update must not be overwritten by a copied option snapshot.
+        driver
+            .prepare_local_setopts(&[23, 0, 0, 0, 2])
+            .unwrap()
+            .commit();
+        assert!(matches!(
+            driver.setopts_after_admission(request, || panic!("no numeric notice")),
+            InetDriverBindEffectResult::Finished(Ok(_))
+        ));
+        assert_eq!(driver.local_options.header, 4);
+        assert_eq!(driver.local_options.packet, 2);
+
+        let stale = driver.prepare_setopts_request(&[21, 0, 0, 0, 7]).unwrap();
+        driver.prepare_open(&[1, 1, 1]).unwrap().commit();
+        assert!(matches!(
+            driver.setopts_after_admission(stale, || panic!("stale source has no effect")),
+            InetDriverBindEffectResult::Stale
+        ));
+        assert_eq!(driver.local_options.header, 4);
+    }
 }

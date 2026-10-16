@@ -3208,6 +3208,9 @@ impl PreparedClassicDatagramReceive {
 
 impl ClassicDatagramRecvResult {
     /// Build the original encoded peer prefix and payload without consuming it.
+    ///
+    /// # Errors
+    /// Returns destination allocation or term preparation refusal.
     pub fn build_result<'build>(
         &self,
         builder: &mut dreamvm_term::TermBuilder<'build>,
