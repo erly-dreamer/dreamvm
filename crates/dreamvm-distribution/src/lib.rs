@@ -29,8 +29,7 @@
 //! let atoms = Arc::new(AtomTable::default());
 //! let mut client = DistClient::new("dream@localhost", "secret", atoms)?;
 //! let peer = NodeName::parse("peer@localhost").expect("valid node name");
-//! client.connect(&peer).await?;
-//! assert_eq!(client.connection_count(), 1);
+//! let _peer = client.connect_peer(&peer).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -103,7 +102,6 @@ pub use dist_link_table::{
     DistMonitorTable,
 };
 pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
-pub use dreamvm_process::DistSpawnReplyAction;
 pub use error::DistError;
 pub use router::{collect_dist_events, collect_dist_events_for_recipient};
 pub use server::DistServer;

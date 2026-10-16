@@ -67,21 +67,16 @@ async fn dream_connects_to_live_otp_node() {
 
     // The local node name is arbitrary in initiator-only mode.
     let local_node = format!("dream_test@{host}");
-    let mut client = dreamvm_distribution::DistClient::new(&local_node, &cookie, atom_table)
+    let client = dreamvm_distribution::DistClient::new(&local_node, &cookie, atom_table)
         .expect("local node name must parse");
 
     // Connecting drives the full EPMD port_please + dist handshake.  With the
     // mandatory OTP-26 flags (incl. DFLAG_V4_NC) advertised, an OTP 26+ peer
     // accepts the connection; without them it replies `not_allowed`.
-    client
-        .connect(&peer_name)
+    let peer = client
+        .connect_peer(&peer_name)
         .await
         .unwrap_or_else(|e| panic!("handshake to {peer_node} must complete: {e}"));
-
-    assert!(
-        client.is_connected(&peer_name),
-        "client must hold a live connection after a successful handshake"
-    );
 
     // Optional: exercise the post-handshake control channel with an outbound
     // SEND to a registered process on the peer.  We deliberately do not assert
@@ -99,9 +94,5 @@ async fn dream_connects_to_live_otp_node() {
         );
     }
 
-    client.disconnect(&peer_name).await;
-    assert!(
-        !client.is_connected(&peer_name),
-        "disconnect must drop the connection"
-    );
+    peer.close().await.expect("graceful close");
 }

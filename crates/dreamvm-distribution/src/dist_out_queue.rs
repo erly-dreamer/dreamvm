@@ -32,26 +32,20 @@
 //!   [`DistOutQueueShared::busy_edges`] generation counter: the send path
 //!   attributes exactly one suspend per false-to-true crossing.
 //!
-//! # DREAM architecture note (why the frame is enqueued *and* drained per send)
+//! # DREAM architecture note (accumulating producer)
 //!
-//! C BEAM's distribution port has a genuinely asynchronous output buffer
-//! (`dep->qsize`): the scheduler keeps running the sender while the port drains
-//! bytes to the socket in the background, so the queue accumulates across
-//! messages. DREAM's dist send path (`PeerConnection::send_term` ->
-//! `erly-erldist-tokio`) flushes each frame to the socket synchronously within
-//! the `.await`, so there is no persistent buffer that lingers between frames.
-//! [`DistOutQueueShared::observe_outbound`] therefore enqueues the frame's wire
-//! bytes and immediately drains them: a single frame at or above `+zdbbl` trips
-//! the busy edge (OTP's "one oversized message" case), and the
-//! `enqueue`/`drain` primitives remain separable so a future accumulating path
-//! (batched pipelining, or a persistent per-peer counter fed at
-//! `pending_dist_sends` enqueue time) can reuse the exact watermark logic
-//! without change.
+//! C BEAM's distribution port has an asynchronous output buffer (`dep->qsize`):
+//! the scheduler keeps running the sender while the port drains bytes to the
+//! socket in the background, so the queue accumulates across messages. DREAM
+//! models that the same way. [`crate::PeerConnection`] calls
+//! [`DistOutQueue::note_frame_queued`] when it admits a frame and
+//! [`DistOutQueue::note_frame_flushed`] (or `reconcile_flushed`) as the
+//! connection's pending write bytes drain, so the queue stays busy across sends
+//! until the socket catches up. A sender that crosses `+zdbbl` is parked and
+//! resumed at the half-limit edge.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-use tokio::sync::Notify;
 
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 
@@ -79,11 +73,6 @@ pub struct DistOutQueueShared {
     /// the frame that crossed the watermark. OTP fires
     /// `monitor_busy_dist_port` once per crossing (`dist.c:3746`).
     busy_edges: AtomicU64,
-    /// Resume wakeup for any sender parked on this busy connection. Fired on the
-    /// busy->non-busy edge. OTP: `erts_resume_processes(get_suspended_on_de(...))`
-    /// (`dist.c:4720`). Present for the async-park path; under DREAM's
-    /// synchronous flush the busy edge opens and closes within one send.
-    notify: Notify,
 }
 
 impl DistOutQueueShared {
@@ -94,7 +83,6 @@ impl DistOutQueueShared {
             busy: AtomicBool::new(false),
             limit: AtomicU64::new(limit),
             busy_edges: AtomicU64::new(0),
-            notify: Notify::new(),
         }
     }
 
@@ -148,7 +136,7 @@ impl DistOutQueueShared {
     }
 
     /// Drain `len` bytes (a flushed frame). Returns `true` if this drain
-    /// resumed the connection (busy true-to-false), which wakes any parked sender.
+    /// resumed the connection (busy true-to-false).
     pub fn drain(&self, len: u64) -> bool {
         if self.is_disabled() {
             return false;
@@ -158,29 +146,7 @@ impl DistOutQueueShared {
             .bytes
             .fetch_sub(len, Ordering::AcqRel)
             .saturating_sub(len);
-        if remaining < limit / 2 && self.busy.swap(false, Ordering::AcqRel) {
-            self.notify.notify_waiters();
-            return true;
-        }
-        false
-    }
-
-    /// Account one outbound wire frame under DREAM's synchronous-flush model:
-    /// enqueue the frame's bytes (recording the busy edge if it crosses `+zdbbl`)
-    /// and immediately drain them (the frame is already on the socket). Called
-    /// from the connection's `TrafficObserver` on every outbound message frame.
-    pub fn observe_outbound(&self, len: u64) {
-        if self.is_disabled() {
-            return;
-        }
-        self.enqueue(len);
-        self.drain(len);
-    }
-
-    /// Await a resume (the busy->non-busy edge). For an async-parked sender; not
-    /// used by the synchronous send path but part of the reusable model.
-    pub async fn resumed(&self) {
-        self.notify.notified().await;
+        remaining < limit / 2 && self.busy.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -209,10 +175,8 @@ pub struct DistOutQueue {
     /// [`crate::PeerConnection::take_busy_dist_parks`].
     ///
     /// Distinct from [`Self::suspends`] (monitor-only) because a real park is
-    /// only safe when the queue STAYS busy across sends. The synchronous-flush
-    /// producer that once fed `suspends` alone could never record a park: it
-    /// drained each frame within the same send, so no down-crossing would ever
-    /// arrive to resume the sender.
+    /// only safe when the queue STAYS busy across sends, so a down-crossing
+    /// arrives later to resume the sender.
     parks: Vec<(DreamPid, DreamPort)>,
     /// `DistPort`s recorded on each busy DOWN-crossing (queue drained below
     /// `+zdbbl / 2`) under the accumulating producer model
@@ -346,16 +310,13 @@ impl DistOutQueue {
     /// producer model (bytes buffered but NOT yet flushed), attributing the busy
     /// up-crossing to `from`.
     ///
-    /// The accumulating counterpart of the synchronous-flush
-    /// [`DistOutQueueShared::observe_outbound`] path: where that path enqueues
-    /// and immediately drains each frame (so the busy edge opens and closes
-    /// within one send), this ONLY enqueues: the bytes linger
-    /// in the peer's write buffer until a later [`Self::note_frame_flushed`]
-    /// drains what the (possibly slow) socket accepted. Because the queue can now
-    /// STAY busy across many sends, a busy up-crossing here records BOTH:
+    /// This ONLY enqueues: the bytes linger in the peer's write buffer until a
+    /// later [`Self::note_frame_flushed`] drains what the (possibly slow) socket
+    /// accepted. Because the queue can STAY busy across many sends, a busy
+    /// up-crossing here records BOTH:
     ///
     /// - a `system_monitor` crossing (`suspends`), the `busy_dist_port`
-    ///   monitor hook, same as the sync path; and
+    ///   monitor hook; and
     /// - a true park (`parks`), the sender the scheduler suspends off
     ///   the run queue until the queue drains.
     ///
@@ -510,21 +471,6 @@ mod tests {
         assert!(!z.is_busy());
     }
 
-    /// `observe_outbound` (synchronous flush) records the busy edge for an
-    /// oversized frame but leaves the queue drained (bytes back to 0).
-    #[test]
-    fn observe_outbound_records_edge_and_drains() {
-        let q = DistOutQueueShared::new(1000);
-        q.observe_outbound(1500);
-        assert_eq!(q.busy_edges(), 1, "an oversized frame is a busy crossing");
-        assert_eq!(
-            q.queue_size(),
-            0,
-            "synchronous flush leaves the queue empty"
-        );
-        assert!(!q.is_busy(), "the busy edge closes within the same send");
-    }
-
     // -----------------------------------------------------------------------
     // Accumulating producer: TRUE park (note_frame_queued) + resume
     // (note_frame_flushed). The queue STAYS busy across sends until drained.
@@ -636,8 +582,8 @@ mod tests {
     }
 
     /// Under the accumulating path a system-originated frame (no `from` pid) that
-    /// crosses the limit records neither a park nor a monitor crossing, matching
-    /// the synchronous-flush rule.
+    /// crosses the limit records neither a park nor a monitor crossing: OTP only
+    /// suspends a real caller process.
     #[test]
     fn accumulating_park_without_sender_records_nothing() {
         let mut q = DistOutQueue::new(1000, Some(dist_port()));
@@ -663,19 +609,5 @@ mod tests {
         assert!(q.take_resumes().is_empty());
         q.reserve_prepared_frame_notifications(Some(&sender))
             .expect("the exact retry can reserve after the injected failure");
-    }
-
-    /// The FAST-PEER path: a frame flushed within the same send (synchronous
-    /// `observe_outbound`, no accumulation) leaves the queue drained, so the
-    /// accumulating park log stays empty -- the fast peer never parks a sender.
-    #[test]
-    fn fast_peer_synchronous_flush_never_parks() {
-        let mut q = DistOutQueue::new(1000, Some(dist_port()));
-        // A big frame, but drained immediately (fast socket).
-        q.shared().observe_outbound(5000);
-        assert!(!q.is_busy(), "fast peer: busy edge closed within the send");
-        // The accumulating park log is untouched by the synchronous path.
-        assert!(q.take_parks().is_empty());
-        assert!(q.take_resumes().is_empty());
     }
 }

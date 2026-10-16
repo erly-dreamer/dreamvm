@@ -16,10 +16,9 @@
 //!   makes DREAM resolvable by `net_adm:ping` / `nodes/0`). The `DistListener`
 //!   *holds* the [`EpmdRegistration`](erly_epmd_tokio::EpmdRegistration) for its
 //!   lifetime; dropping it unregisters the node from EPMD.
-//! - `DistServer::accept_one` runs one acceptor handshake to completion,
-//!   producing a [`PeerConnection`] equivalent to `DistClient::connect`.
-//! - `DistServer::accept_peer` returns an established handle for the node
-//!   coordinator's selected inbox route.
+//! - `DistServer::accept_peer` runs one acceptor handshake to completion and
+//!   returns the established [`PeerConnection`] for the node coordinator's
+//!   selected inbox route.
 //!
 //! # Ownership
 //!
@@ -105,7 +104,7 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// let mut listener = server.bind(addr).await.unwrap();
 ///
 /// // Accept one inbound peer. The node scheduler owns message delivery.
-/// let _peer = server.accept_one(&mut listener).await.unwrap();
+/// let (_name, _peer) = server.accept_peer(&mut listener).await.unwrap();
 /// # }
 /// ```
 pub struct DistServer {
@@ -123,11 +122,6 @@ pub struct DistServer {
     epmd_addr: SocketAddr,
     /// How long an accepted peer may remain silent before the connection times out.
     net_ticktime: std::time::Duration,
-    /// Connections accepted by this server, keyed by peer node identity.
-    ///
-    /// Keyed the same way as `DistClient::connections` so a future unified pool
-    /// can merge inbound and outbound peers without a key-type mismatch.
-    accepted: std::collections::HashMap<NodeName, PeerConnection>,
     /// TLS material for the acceptor side. `None` selects plaintext;
     /// `Some` makes `bind` produce a TLS listener that requires the
     /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
@@ -246,7 +240,6 @@ impl DistServer {
             cookie: cookie.to_owned(),
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
-            accepted: std::collections::HashMap::new(),
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -272,14 +265,10 @@ impl DistServer {
         self
     }
 
-    /// Set the `+zdbbl` distribution buffer busy limit (bytes) for accepted
-    /// connections. Also updates every already-accepted connection so a live
-    /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect immediately.
+    /// Set the `+zdbbl` distribution buffer busy limit (bytes) for connections
+    /// accepted from now on.
     pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {
         self.dist_buf_busy_limit = limit;
-        for peer in self.accepted.values() {
-            peer.set_dist_buf_busy_limit(limit);
-        }
     }
 
     /// Enable TLS for the acceptor side.
@@ -402,79 +391,25 @@ impl DistServer {
         }
     }
 
-    /// Accept and complete the handshake for one inbound connection.
+    /// Accept and complete the handshake for one inbound connection, returning
+    /// the established `(node_name, PeerConnection)` pair.
     ///
     /// Runs the acceptor side of the dist handshake (`recv_name` ->
     /// `send_status` -> `send_challenge` -> validate the reply digest against
-    /// the cookie -> `send_challenge_ack`). A peer presenting the wrong cookie
-    /// fails the digest check inside erly and surfaces as
-    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; no
-    /// `PeerConnection` is recorded.
-    ///
-    /// On success the established `DistConnection` is wrapped in a
-    /// [`PeerConnection`] (identical to what `DistClient::connect` stores) and
-    /// registered under the peer's node name for the node coordinator to drive.
-    ///
-    /// This accepts exactly one connection and returns: the loop that
-    /// repeatedly accepts and folds peers into the cluster pool is the node
-    /// coordinator's responsibility, not this wire crate's.
+    /// the cookie -> `send_challenge_ack`), preceded by the TLS handshake when
+    /// configured. The node coordinator folds the returned peer into its
+    /// unified multi-peer pool alongside outbound-dialed peers, so a single
+    /// pool holds both directions and one drive-all step polls them all. This
+    /// accepts exactly one connection; the accept loop is the coordinator's
+    /// responsibility, not this wire crate's.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the TLS handshake (when configured), the dist
     /// acceptor handshake, or cookie authentication fails. A wrong-cookie peer
     /// fails the digest check inside erly and surfaces as
-    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; no
-    /// `PeerConnection` is recorded.
-    pub async fn accept_one(
-        &mut self,
-        listener: &mut DistListenerHandle,
-    ) -> Result<NodeName, DistError> {
-        let local_creation = listener.creation();
-        let conn = listener
-            .accept_with_io_accounting(Arc::clone(&self.io_accounting))
-            .await?;
-        Ok(self.register_with_creation(conn, local_creation))
-    }
-
-    /// Accept one inbound connection, waiting at most `timeout`.
-    ///
-    /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed.
-    ///
-    /// # Errors
-    ///
-    /// Same failure modes as [`accept_one`](Self::accept_one).
-    pub async fn accept_one_with_timeout(
-        &mut self,
-        listener: &mut DistListenerHandle,
-        timeout: Duration,
-    ) -> Result<Option<NodeName>, DistError> {
-        let local_creation = listener.creation();
-        match listener
-            .accept_with_timeout_and_io_accounting(timeout, Arc::clone(&self.io_accounting))
-            .await?
-        {
-            Some(conn) => Ok(Some(self.register_with_creation(conn, local_creation))),
-            None => Ok(None),
-        }
-    }
-
-    /// Accept and complete the handshake for one inbound connection, returning
-    /// the established connection *without* storing it in this server's map.
-    ///
-    /// The connection-producing half of [`DistServer::accept_one`]: it runs the
-    /// receiver-side handshake and hands back the `(node_name, PeerConnection)`
-    /// pair. The node coordinator uses this to fold an inbound-accepted peer
-    /// into its unified multi-peer pool alongside outbound-dialed peers, so a
-    /// single pool holds both directions and one drive-all step polls them all.
-    ///
-    /// A bad-cookie peer fails the digest check inside erly and surfaces as
     /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; nothing is
     /// returned and no peer is recorded anywhere.
-    ///
-    /// # Errors
-    ///
-    /// Same failure modes as [`accept_one`](Self::accept_one).
     pub async fn accept_peer(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -499,7 +434,7 @@ impl DistServer {
     ///
     /// # Errors
     ///
-    /// Same failure modes as [`accept_one`](Self::accept_one).
+    /// Same failure modes as [`accept_peer`](Self::accept_peer).
     pub async fn accept_peer_with_timeout(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -546,28 +481,6 @@ impl DistServer {
         )
     }
 
-    /// Wrap an established connection in a `PeerConnection` and record it in this
-    /// server's own `accepted` map, returning the peer's node-name key.
-    ///
-    /// `local_creation` must be sourced from `DistListenerHandle::creation()` (the
-    /// EPMD-assigned creation for this incarnation), not from `self.identity.creation()`
-    /// (which retains the pre-registration placeholder until the server is rebuilt).
-    fn register_with_creation(&mut self, conn: DistTransport, local_creation: u32) -> NodeName {
-        let (node_str, peer) = self.build_peer(conn, local_creation);
-        self.accepted.insert(node_str.clone(), peer);
-        node_str
-    }
-
-    /// Returns `true` if a connection has been accepted from the given node.
-    pub fn is_connected(&self, node: &NodeName) -> bool {
-        self.accepted.contains_key(node)
-    }
-
-    /// The number of accepted peer connections.
-    pub fn connection_count(&self) -> usize {
-        self.accepted.len()
-    }
-
     /// The local node's name.
     pub fn local_node_name(&self) -> &NodeName {
         &self.identity.node_name
@@ -596,7 +509,6 @@ mod tests {
             "DistServer::new must default to a hidden node (no DFLAG_PUBLISHED); \
              visible mode is opt-in via with_visibility(true)"
         );
-        assert_eq!(server.connection_count(), 0);
     }
 
     #[test]
@@ -655,7 +567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_server_releases_accepted_peer_identity_on_drop() {
+    async fn accepted_peer_releases_identity_on_drop() {
         use dreamvm_term::NodeIdentityReservation;
         use erly_erldist_tokio::{ConnectOptions, DFlags, connect_at};
 
@@ -691,12 +603,12 @@ mod tests {
             }
         });
 
-        let accepted = server.accept_one(&mut listener).await.unwrap();
+        let (accepted, peer) = server.accept_peer(&mut listener).await.unwrap();
         let client_connection = dial.await.unwrap();
         assert_eq!(accepted, client_name);
         assert!(NodeIdentityReservation::exact(client_name.clone(), 132).is_err());
 
-        drop(server);
+        drop(peer);
         assert!(NodeIdentityReservation::exact(client_name, 132).is_ok());
         drop(client_connection);
     }

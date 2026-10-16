@@ -544,7 +544,7 @@ async fn spawn_target(c2: &DaemonClient, tag: &'static str) -> Term {
 ///   * **nodedown:** n1 holds a dist link to a n2 pid; n2 is `kill -9`'d -> n1
 ///     receives `{'EXIT', Target, noconnection}`. Proves the outbound `DOP_LINK`
 ///     recorded the link in n1's connection `dist_links`, and the connection-
-///     down teardown (`nodedown_fanout` over `links_on_nodedown`) synthesises
+///     down teardown (`nodedown_fanout` over `links_on_nodedown_borrowed`) synthesises
 ///     the `noconnection` link-exit -- matching C BEAM.
 #[test]
 fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {

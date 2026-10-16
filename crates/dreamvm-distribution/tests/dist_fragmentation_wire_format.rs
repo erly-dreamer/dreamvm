@@ -1,55 +1,23 @@
-//! Outbound distribution-fragmentation wire-format regression.
+//! Outbound distribution-fragmentation wire format.
 //!
-//! Rationale
-//! ---------
-//! A `rpc:call` carrying a payload larger than the 64 KiB dist fragment
-//! threshold (`ERTS_DIST_FRAGMENT_SIZE`, `erts/emulator/beam/dist.h`) DROPS the
-//! connection against a real C BEAM peer with a "got a corrupted distribution
-//! header" warning, while a 32 KiB payload round-trips cleanly. Bisected to the
-//! exact 64 KiB boundary by the Class-3 `scripts/perf-dist-throughput.sh` rig.
-//!
-//! DREAM advertises `DFLAG_FRAGMENTS` (`dreamvm-distribution/src/client.rs`) and
-//! delegates the dist codec -- including fragment encode/reassembly -- to
-//! `erly-erldist`. The defect is therefore in the SHARED codec, not DREAM
-//! proper, but BEAM-compat (ADR 0008) is DREAM's contract: a `.beam` workload
-//! that sends a >64 KiB term must produce a wire frame C BEAM accepts.
-//!
-//! Root cause (`erly-erldist/src/connection.rs::encode_fragmented`)
-//! ---------------------------------------------------------------
-//! OTP's fragmented-message START frame (`erl_ext_dist.md` §Fragments;
-//! `external.c:448-460` `erts_encode_ext_dist_header_setup`) is a SINGLE header:
+//! A message larger than the 64 KiB dist fragment threshold
+//! (`ERTS_DIST_FRAGMENT_SIZE`, `erts/emulator/beam/dist.h`) is sent as
+//! fragments. OTP's fragmented-message START frame
+//! (`external.c` `erts_encode_ext_dist_header_setup`) is a SINGLE header:
 //!
 //!     VERSION_MAGIC(131) | DIST_FRAG_HEADER('E'=69) | SequenceId(8) |
 //!     FragmentId(8) | NumberOfAtomCacheRefs | Flags | AtomCacheRefs | ...
 //!
 //! The `DIST_FRAG_HEADER` tag *replaces* the normal `DIST_HEADER('D'=68)` tag
-//! (`external.c:456` vs `:458`, mutually exclusive). The atom-cache fields
-//! (`NumberOfAtomCacheRefs` ...) follow the 8-byte FragmentId DIRECTLY.
+//! (the two branches are mutually exclusive), so a first fragment never carries
+//! a nested `VERSION_MAGIC` / `DIST_HEADER` pair after the frag header, and
+//! continuation fragments are bare `DIST_FRAG_CONT` frames. C BEAM kills the
+//! connection with "corrupted distribution header" if the first fragment has a
+//! stray `131 'D'` after the 18-byte frag header.
 //!
-//! erly's `encode_fragmented` instead takes the already-assembled body, which
-//! `encode_dist_header` prefixes with `[131, 'D'(68), N, ...]`, and prepends
-//! `[131, 'E'(69), seq(8), frag(8)]` to the first chunk. The first fragment on
-//! the wire becomes:
-//!
-//!     131 'E' seq frag | 131 'D' N ...      <-- WRONG (spurious 131 'D')
-//!
-//! C BEAM reads the 18-byte frag header, then expects `NumberOfAtomCacheRefs`
-//! but hits the stray `131` -> "corrupted distribution header" ->
-//! `erts_kill_dist_connection`. (erly's own decoder is symmetrically wrong --
-//! `decode_reassembled` REQUIRES the `131 'D'` prefix -- so erly<->erly frag
-//! round-trips pass while erly<->C-BEAM is broken in both directions.)
-//!
-//! Fix (erly-owned -- route via erly agent-pool, do NOT edit erly from the
-//! dreamvm worktree): in `encode_fragmented`, strip the leading
-//! `VERSION_MAGIC + DIST_HEADER` (2 bytes) from `body` before chunking, since
-//! the FRAG_HEADER tag already carries the version magic and replaces the dist
-//! header tag. Symmetrically, `decode_reassembled` must NOT require / skip a
-//! `131 'D'` prefix on the reassembled body (the reassembled atom-cache header
-//! starts directly at `NumberOfAtomCacheRefs`).
-//!
-//! This test pins the OTP wire format and FAILS until erly lands the fix, hence
-//! `#[ignore]`. It drives the shared `erly-erldist` codec directly (no live
-//! `erl` node needed): the same encoder DREAM's outbound dist path uses.
+//! DREAM advertises `DFLAG_FRAGMENTS` and delegates the codec to `erly-erldist`;
+//! these tests drive that codec directly (no live `erl` node needed), the same
+//! encoder DREAM's outbound dist path uses, and pin the OTP layout.
 
 use erly_erldist::{Connection, DFlag, DFlags, FRAGMENT_SIZE};
 use erly_etf::Term;

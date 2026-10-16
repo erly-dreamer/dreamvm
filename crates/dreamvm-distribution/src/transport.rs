@@ -57,7 +57,6 @@ use erly_erldist_tokio::{
     TrafficObserver,
 };
 
-use crate::dist_out_queue::DistOutQueueShared;
 use crate::error::DistError;
 
 /// A live distribution transport to one peer: plaintext or TLS.
@@ -466,26 +465,11 @@ impl DistTransport {
 ///
 struct StatIoObserver {
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    out_queue: Option<Arc<DistOutQueueShared>>,
 }
 
 impl StatIoObserver {
-    /// Accounting-only observer (no output-queue back-pressure).
     fn accounting_only(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
-        Self {
-            io_accounting,
-            out_queue: None,
-        }
-    }
-
-    fn with_out_queue(
-        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-        out_queue: Arc<DistOutQueueShared>,
-    ) -> Self {
-        Self {
-            io_accounting,
-            out_queue: Some(out_queue),
-        }
+        Self { io_accounting }
     }
 }
 
@@ -496,16 +480,12 @@ impl TrafficObserver for StatIoObserver {
 
     fn on_outbound(&self, bytes: &[u8], _message: &DistMessage) {
         self.io_accounting.record_output(bytes.len());
-        if let Some(out_queue) = self.out_queue.as_ref() {
-            out_queue.observe_outbound(bytes.len() as u64);
-        }
     }
 
     fn on_outbound_prepared(&self, frame: &erly_erldist::PreparedDistFrame) {
         self.io_accounting.record_output(frame.remaining_len());
-        // Prepared send admission drives the output watermark explicitly via
-        // `note_frame_queued`. Feeding the observer into `out_queue` here would
-        // count the same frame twice and could erase a real busy crossing.
+        // The output watermark is driven by `PeerConnection` via
+        // `note_frame_queued`, not by this observer.
     }
 
     fn on_outbound_tick(&self, bytes: &[u8]) {
@@ -532,43 +512,6 @@ impl DistTransport {
             &io_accounting,
         ))));
         Self::Tls(Box::new(connection), io_accounting)
-    }
-
-    /// Attach a connection's output-queue watermark observer while preserving
-    /// this transport's VM accounting handle.
-    pub fn attach_out_queue(&mut self, out_queue: Arc<DistOutQueueShared>) {
-        match self {
-            DistTransport::Plain(connection, io_accounting) => {
-                connection.set_traffic_observer(Arc::new(StatIoObserver::with_out_queue(
-                    Arc::clone(io_accounting),
-                    out_queue,
-                )))
-            }
-            DistTransport::Tls(connection, io_accounting) => {
-                connection.set_traffic_observer(Arc::new(StatIoObserver::with_out_queue(
-                    Arc::clone(io_accounting),
-                    out_queue,
-                )))
-            }
-        }
-    }
-}
-
-impl From<DistConnection> for DistTransport {
-    fn from(c: DistConnection) -> Self {
-        Self::plain(
-            c,
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        )
-    }
-}
-
-impl From<TlsDistConnection> for DistTransport {
-    fn from(c: TlsDistConnection) -> Self {
-        Self::tls(
-            c,
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        )
     }
 }
 
@@ -693,24 +636,6 @@ impl DistListenerHandle {
         )
     }
 
-    /// Accept and fully establish the next inbound connection (TLS handshake,
-    /// if applicable, then the dist acceptor handshake).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` if the TCP/TLS accept, the TLS handshake, or the dist
-    /// acceptor handshake fails. A wrong-cookie peer fails the digest check
-    /// inside erly and surfaces as
-    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`.
-    pub async fn accept(&mut self) -> Result<DistTransport, DistError> {
-        match self {
-            DistListenerHandle::Plain(l) => Ok(l.accept().await?.into()),
-            DistListenerHandle::Tls(l) => Ok(l.accept().await?.into()),
-            DistListenerHandle::PlainNoEpmd(l) => Ok(l.accept().await?.into()),
-            DistListenerHandle::TlsNoEpmd(l) => Ok(l.accept().await?.into()),
-        }
-    }
-
     pub(crate) async fn accept_with_io_accounting(
         &mut self,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
@@ -725,40 +650,6 @@ impl DistListenerHandle {
             }
             DistListenerHandle::TlsNoEpmd(l) => {
                 Ok(DistTransport::tls(l.accept().await?, io_accounting))
-            }
-        }
-    }
-
-    /// Accept the next inbound connection, waiting at most `timeout`.
-    ///
-    /// `Ok(None)` if `timeout` elapses before a connection arrives.
-    ///
-    /// # Errors
-    ///
-    /// Same failure modes as [`accept`](Self::accept).
-    pub async fn accept_with_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<DistTransport>, DistError> {
-        match self {
-            DistListenerHandle::Plain(l) => {
-                Ok(l.accept_with_timeout(timeout).await?.map(Into::into))
-            }
-            DistListenerHandle::Tls(l) => Ok(l.accept_with_timeout(timeout).await?.map(Into::into)),
-            DistListenerHandle::PlainNoEpmd(l) => {
-                Ok(l.accept_with_timeout(timeout).await?.map(Into::into))
-            }
-            // TlsDistListenerNoEpmd does not expose `accept_with_timeout`;
-            // wrap the accept in a tokio timeout, the same pattern used in
-            // `DistTransport::poll_with_timeout` for the TLS poll path.
-            // The `accept` future is cancel-safe (no bytes are consumed until
-            // the full accept completes) so dropping an in-progress accept on
-            // timeout loses nothing.
-            DistListenerHandle::TlsNoEpmd(l) => {
-                match tokio::time::timeout(timeout, l.accept()).await {
-                    Ok(res) => Ok(Some(res.map_err(DistError::from)?.into())),
-                    Err(_elapsed) => Ok(None),
-                }
             }
         }
     }
@@ -821,14 +712,13 @@ impl From<TlsDistListenerNoEpmd> for DistListenerHandle {
 #[cfg(test)]
 mod selected_prepared_accounting_tests {
     use super::*;
-    use crate::DistOutQueue;
     use erly_erldist::{
         Connection, DFlags, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
     };
     use erly_symbols::{Atom, Pid};
 
     #[test]
-    fn prepared_frame_counts_io_once_without_driving_output_watermark() {
+    fn prepared_frame_counts_io_once() {
         let node = Atom::known("selected@localhost");
         let from = Pid::new(node.clone(), 1, 0, 1);
         let to = Pid::new(node, 2, 0, 1);
@@ -848,14 +738,10 @@ mod selected_prepared_accounting_tests {
             .expect("prepare selected frame");
         let wire_len = frame.remaining_len();
         let io = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
-        let queue = DistOutQueue::new(1, None);
-        let shared = queue.shared();
-        let observer = StatIoObserver::with_out_queue(Arc::clone(&io), shared.clone());
+        let observer = StatIoObserver::accounting_only(Arc::clone(&io));
 
         observer.on_outbound_prepared(&frame);
 
         assert_eq!(io.totals(), (0, wire_len as u64));
-        assert_eq!(shared.queue_size(), 0);
-        assert_eq!(shared.busy_edges(), 0);
     }
 }

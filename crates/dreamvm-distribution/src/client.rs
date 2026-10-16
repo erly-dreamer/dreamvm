@@ -6,7 +6,6 @@
 //! The caller may use the client's simple stored-connection API or place
 //! returned peers in the unified pool owned by `dreamvm-node`.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -558,17 +557,13 @@ impl PeerConnection {
         // handshaked but unadmitted transport has no controller notification.
         let _ = (local_node, local_creation);
         let out_queue = DistOutQueue::new(busy_limit, None);
-        // BOTH transports now use the accumulating producer (plaintext via erly's
-        // non-blocking `try_flush`, TLS via the rustls non-blocking flush), so
-        // neither attaches the watermark-driving traffic observer. Selected
-        // prepared sends drive the `+zdbbl` watermark explicitly via
+        // Both transports use the accumulating producer (plaintext via erly's
+        // non-blocking `try_flush`, TLS via the rustls non-blocking flush).
+        // Selected prepared sends drive the `+zdbbl` watermark explicitly via
         // `note_frame_queued` (up-crossing) and `reconcile_flushed`
-        // (down-crossing) off the transport's real pending bytes. Attaching the
-        // observer's per-frame `observe_outbound` would DOUBLE-drive it -- its
-        // per-frame drain clears the busy flag the accumulating crossing
-        // detection relies on, so a genuine crossing across sends would be missed.
-        // The accounting-only observer installed by the `From` conversion stays
-        // in place; it still feeds `statistics(io)`.
+        // (down-crossing) off the transport's real pending bytes. The
+        // accounting-only traffic observer installed with the transport still
+        // feeds `statistics(io)`.
         PeerConnection {
             conn,
             peer_creation,
@@ -1132,7 +1127,7 @@ impl PeerConnection {
                 &peer_node,
                 monitor_exit.clone(),
             ) {
-                Err(DistError::AtomCapExceeded { .. }) => {
+                Err(DistError::AtomCapExceeded) => {
                     return Ok((false, Some(NodeDownCause::ConnectionClosed)));
                 }
                 other => other?,
@@ -1546,7 +1541,7 @@ impl PeerConnection {
     /// so the peer registers the reverse link on its target process. The
     /// connection-level `dist_links` record `(local, remote)` drives the
     /// reverse `DOP_EXIT` (`notify_local_exit`) when the local linker later
-    /// exits, and the `noconnection` EXIT fan-out (`links_on_nodedown`) if the
+    /// exits, and the `noconnection` EXIT fan-out (`links_on_nodedown_borrowed`) if the
     /// peer drops first. The BIF has already recorded the local link half
     /// (`Process.links`) so an inbound `DOP_EXIT` from the peer propagates.
     ///
@@ -1582,7 +1577,7 @@ impl PeerConnection {
     /// The counterpart of [`Self::bind_spawn_reply_link`], and connection
     /// bookkeeping for the same reason: the target node installed its half
     /// before replying, so no `DOP_MONITOR_P` is sent. The entry exists so
-    /// [`DistLocalMonitorTable::entries_on_nodedown`] can resolve the monitor
+    /// [`DistLocalMonitorTable::entries_on_nodedown_borrowed`] can resolve the monitor
     /// with `noconnection` when this connection dies -- the only thing that
     /// ever ends the watcher's wait, because the child died with its node.
     pub fn bind_spawn_reply_monitor(
@@ -2117,7 +2112,7 @@ pub trait DistCookieResolver: Send + Sync {
 ///
 /// // Connect to a peer BEAM node.
 /// let peer = NodeName::parse("peer@localhost").unwrap();
-/// client.connect(&peer).await.unwrap();
+/// let _peer = client.connect_peer(&peer).await.unwrap();
 /// # }
 /// ```
 pub struct DistClient {
@@ -2130,8 +2125,6 @@ pub struct DistClient {
     /// Optional late binding for the outgoing cookie; see
     /// [`DistCookieResolver`].
     cookie_resolver: Option<Arc<dyn DistCookieResolver>>,
-    /// Active connections, keyed by canonical peer node identity.
-    connections: HashMap<NodeName, PeerConnection>,
     /// EPMD daemon address (default: 127.0.0.1:4369).
     epmd_addr: SocketAddr,
     /// How long a peer may remain silent before the connection times out.
@@ -2211,7 +2204,6 @@ impl DistClient {
             identity,
             cookie: cookie.to_owned(),
             cookie_resolver: None,
-            connections: HashMap::new(),
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
             tls: None,
@@ -2336,13 +2328,9 @@ impl DistClient {
     }
 
     /// Set the `+zdbbl` distribution buffer busy limit (bytes) for connections
-    /// this client dials. Also updates every already-open connection so a live
-    /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect immediately.
+    /// this client dials from now on.
     pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {
         self.dist_buf_busy_limit = limit;
-        for peer in self.connections.values() {
-            peer.set_dist_buf_busy_limit(limit);
-        }
     }
 
     /// Enable TLS for outbound distribution connections.
@@ -2506,32 +2494,10 @@ impl DistClient {
         .with_pending_local_activation(reservation))
     }
 
-    /// Connect to the named remote node.
-    ///
-    /// Performs:
-    /// 1. EPMD `port_please` lookup via `erly-epmd-tokio`.
-    /// 2. TCP connect + dist handshake via `erly-erldist-tokio`.
-    /// 3. Stores the connection in the registry for subsequent sends.
-    ///
-    /// If a connection already exists, it is replaced (the old socket is closed).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` if the EPMD lookup, TCP connect, or distribution handshake
-    /// fails. A cookie mismatch surfaces as
-    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`.
-    pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), DistError> {
-        let peer = self.connect_peer(peer_node).await?;
-        self.connections.insert(peer_node.clone(), peer);
-        Ok(())
-    }
-
     /// Dial the named remote node and return the established connection.
     ///
-    /// The connection-producing half of [`DistClient::connect`]: it performs the
-    /// EPMD lookup + initiator handshake and hands back the [`PeerConnection`]
-    /// *without* storing it in this client's own map. The node coordinator
-    /// uses this to fold an outbound peer into its unified multi-peer pool
+    /// Performs the EPMD `port_please` lookup and the initiator handshake. The
+    /// node coordinator folds the returned peer into its unified multi-peer pool
     /// alongside inbound-accepted peers, so a single pool holds both directions.
     ///
     /// When TLS is configured ([`with_tls`](Self::with_tls)) the dial runs over
@@ -2698,16 +2664,6 @@ impl DistClient {
         self.assemble_connected_peer(conn, pending)
     }
 
-    /// Returns `true` if there is an active connection to the given node.
-    pub fn is_connected(&self, node: &NodeName) -> bool {
-        self.connections.contains_key(node)
-    }
-
-    /// The number of active peer connections.
-    pub fn connection_count(&self) -> usize {
-        self.connections.len()
-    }
-
     /// The local node's name.
     pub fn local_node_name(&self) -> &NodeName {
         &self.identity.node_name
@@ -2716,15 +2672,6 @@ impl DistClient {
     /// The local creation advertised by this client.
     pub fn local_creation(&self) -> u32 {
         self.identity.creation()
-    }
-
-    /// Gracefully close the connection to the named peer.
-    ///
-    /// If no connection exists, this is a no-op.
-    pub async fn disconnect(&mut self, peer_node: &NodeName) {
-        if let Some(peer) = self.connections.remove(peer_node) {
-            let _ = peer.close().await;
-        }
     }
 }
 
@@ -2955,7 +2902,10 @@ mod tests {
             .expect("accept test distribution peer");
         let client_connection = connect.await.expect("client connect task");
         let peer = PeerConnection::assemble(
-            client_connection.into(),
+            DistTransport::plain(
+                client_connection,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            ),
             2,
             1,
             Some("client@127.0.0.1".parse().unwrap()),
@@ -3099,7 +3049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_client_releases_its_exact_peer_pair_on_disconnect() {
+    async fn dialed_peer_releases_its_exact_pair_on_drop() {
         use erly_erldist_tokio::{AcceptOptions, bind_without_epmd};
 
         let peer_node = NodeName::parse("lease-server@127.0.0.1").unwrap();
@@ -3142,23 +3092,19 @@ mod tests {
         let server_connection = listener.accept().await.unwrap();
         let client_connection = dial.await.unwrap();
         let peer = PeerConnection::assemble(
-            client_connection.into(),
+            DistTransport::plain(
+                client_connection,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            ),
             52,
             51,
             Some("lease-client@127.0.0.1".parse().unwrap()),
             DFlags::default(),
             crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
         );
-        let mut client = DistClient::new(
-            "lease-client@127.0.0.1",
-            "peer-lease-test",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
-        client.connections.insert(peer_node.clone(), peer);
 
         assert!(NodeIdentityReservation::exact(peer_node.clone(), 52).is_err());
-        client.disconnect(&peer_node).await;
+        drop(peer);
         assert!(NodeIdentityReservation::exact(peer_node, 52).is_ok());
         drop(server_connection);
     }

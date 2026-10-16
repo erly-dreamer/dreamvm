@@ -155,12 +155,11 @@ async fn peer_discovers_via_epmd_then_connects() {
             .expect("initiator must discover DREAM via EPMD and complete the handshake")
     });
 
-    let node_key = server
-        .accept_one(&mut listener)
+    let (node_key, _accepted_peer) = server
+        .accept_peer(&mut listener)
         .await
         .expect("DREAM acceptor handshake must complete");
     assert_eq!(node_key.as_str(), "peer_c2@127.0.0.1");
-    assert!(server.is_connected(&node_key));
 
     let peer_conn = initiator.await.expect("initiator task must not panic");
     assert_eq!(

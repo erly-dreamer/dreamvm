@@ -332,9 +332,7 @@ fn compile_selected_etf_recipe(
     match admission {
         Ok(()) => Ok(Some(recipe)),
         Err(AtomTableError::CapExceeded { .. })
-        | Err(AtomTableError::ProcessCapacityExceeded { .. }) => {
-            Err(DistError::AtomCapExceeded { cap: 0 })
-        }
+        | Err(AtomTableError::ProcessCapacityExceeded { .. }) => Err(DistError::AtomCapExceeded),
         Err(_) => Ok(None),
     }
 }
@@ -378,7 +376,7 @@ fn decode_selected_trace_token(
                 Ok(_) => {}
                 Err(AtomTableError::CapExceeded { .. })
                 | Err(AtomTableError::ProcessCapacityExceeded { .. }) => {
-                    return Err(DistError::AtomCapExceeded { cap: 0 });
+                    return Err(DistError::AtomCapExceeded);
                 }
                 Err(_) => return Ok(None),
             }
@@ -1466,7 +1464,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                             identity_domain,
                         ) {
                             Ok(Some(arguments)) => Some(arguments),
-                            Ok(None) | Err(DistError::AtomCapExceeded { .. }) => None,
+                            Ok(None) | Err(DistError::AtomCapExceeded) => None,
                             Err(error) => return Err(error),
                         };
                         match arguments {
@@ -1936,7 +1934,7 @@ mod tests {
         drop(rx);
 
         assert!(
-            matches!(result, Err(crate::error::DistError::AtomCapExceeded { .. })),
+            matches!(result, Err(crate::error::DistError::AtomCapExceeded)),
             "SEND with novel atom to a full atom table must return AtomCapExceeded, got: {result:?}"
         );
     }

@@ -1603,7 +1603,7 @@ pub struct PendingDistSpawnLink {
 /// replying -- so nothing records it in the connection's local-origin monitor
 /// table as a side effect the way [`PendingDistMonitor`] does. This queue is
 /// that record. Without it the node-down fan-out
-/// (`DistLocalMonitorTable::entries_on_nodedown`) cannot see the monitor and
+/// (`DistLocalMonitorTable::entries_on_nodedown_borrowed`) cannot see the monitor and
 /// the watcher never receives its `noconnection` DOWN, which is what left
 /// every `erpc:call` to a dying node waiting forever.
 ///

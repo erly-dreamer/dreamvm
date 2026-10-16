@@ -126,11 +126,8 @@ pub enum DistError {
     /// The distribution receive loop should close the connection cleanly when
     /// it sees this error, emitting a `tracing::warn!` with the peer name before
     /// doing so. This prevents a single flooded peer from bringing down the VM.
-    #[error("atom table cap exceeded during distribution frame decoding (cap: {cap})")]
-    AtomCapExceeded {
-        /// The atom table capacity that was hit.
-        cap: usize,
-    },
+    #[error("atom table cap exceeded during distribution frame decoding")]
+    AtomCapExceeded,
 
     /// Inbound event or relationship storage refused before publication.
     #[error("inbound distribution storage capacity exhausted")]

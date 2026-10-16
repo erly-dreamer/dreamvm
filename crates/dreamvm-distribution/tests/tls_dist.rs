@@ -1,4 +1,4 @@
-//! TLS distribution integration tests (v0.5 C5 + v0.6 CN/SAN pinning).
+//! TLS distribution integration tests (mutual auth + CN/SAN pinning).
 //!
 //! # What these prove
 //!
@@ -23,25 +23,14 @@
 //!    client certificate chains to the acceptor's CA, but its CN/SAN does not
 //!    cover the host claimed in `send_name`. The post-handshake acceptor pin
 //!    rejects it before a `PeerConnection` is admitted.
-//! 4. **`tls_cn_pin_matching_host_accepted`** (v0.6) -- an initiator whose cert
-//!    CN matches the acceptor's node host is accepted by the CN/SAN pin check.
-//!    CA gate + CN pin together prove both "issued by our CA" and "issued for
-//!    this specific node". OTP ref: `inet_tls_dist.erl verify_server/3`.
-//! 5. **`tls_cn_pin_mismatched_host_rejected`** (v0.6) -- an initiator whose
-//!    cert is valid (right CA) but carries a CN for a *different* host is
-//!    rejected by the pure CN/SAN policy check. This is the impersonation
-//!    hazard: any CA-issued cert must be rejected if not issued for the target
-//!    node.
-//! 6. **`tls_san_pin_matching_host_accepted`** (v0.6) -- cert has `127.0.0.1`
-//!    SAN DNS; the SAN check fires before the CN check and accepts the connection.
-//! 7. **`tls_dynamic_name_collision_rejects_before_challenge_reply`** -- a
+//! 4. **`tls_dynamic_name_collision_rejects_before_challenge_reply`** -- a
 //!    dynamic-name initiator refuses a local node/creation pair that is already
 //!    live in this process. The TLS acceptor observes EOF before the challenge
 //!    reply and the existing identity remains retained.
 //!
-//! Tests 1-3 run a private in-process `epmd` ([`EpmdGuard`]); tests 4-6 use
-//! `verify_node_name_pin` directly (pure cert logic, no network required).
-//! All generate fresh certs in-test via `rcgen`. The
+//! The CN/SAN pin policy itself (`verify_node_name_pin`) is unit-tested in
+//! `cn_san_verifier.rs`. Tests here run a private in-process `epmd`
+//! ([`EpmdGuard`]) and generate fresh certs in-test via `rcgen`. The
 //! in-process EPMD daemon needs no external OTP binary, so these tests always
 //! run (no self-skip).
 //!
@@ -442,11 +431,6 @@ async fn tls_wrong_ca_peer_is_rejected() {
         "the initiator must fail at the TLS layer connecting to an untrusted \
          acceptor (wrong-CA cert rejected), not succeed or fail for another reason"
     );
-    assert_eq!(
-        server.connection_count(),
-        0,
-        "no connection may be recorded for a rejected TLS peer"
-    );
 }
 
 /// A client certificate from the trusted CA cannot claim a distribution node
@@ -504,11 +488,6 @@ async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
         Ok(_) => panic!("a CA-valid certificate for another node must not be admitted"),
         Err(other) => panic!("expected typed client node-pin rejection, got {other:?}"),
     }
-    assert_eq!(
-        server.connection_count(),
-        0,
-        "the rejected identity must never enter the acceptor peer map"
-    );
 }
 
 /// A selected prepared TLS frame preserves the sender identity across the busy
@@ -832,168 +811,4 @@ async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
         cleanup_error,
         DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. })
     ));
-}
-
-// ---------------------------------------------------------------------------
-// v0.6 CN/SAN pinning tests
-//
-// These three tests exercise the `verify_node_name_pin` logic directly via
-// real DER-encoded certs built with `rcgen`. They do not require `epmd` --
-// the pin is pure cert logic independent of the network handshake.
-//
-// OTP ref: `inet_tls_dist.erl verify_server/3` (:530-540) -- the verify_fun
-// that OTP applies after chain validation to check that the server's cert
-// identity matches the expected peer host.
-// ---------------------------------------------------------------------------
-
-/// A cert whose CN matches the target acceptor host is accepted by the pin.
-///
-/// The node name is `dream_pin_acc@127.0.0.1`; the cert CN is `127.0.0.1`;
-/// CN/SAN pin checks the host portion of the node name against CN and SANs.
-///
-/// OTP ref: `inet_tls_dist.erl verify_server/3` -- OTP matches the cert to
-/// the expected node identity after chain validation passes.
-#[test]
-fn tls_cn_pin_matching_host_accepted() {
-    use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
-    use erly_symbols::NodeName;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
-    };
-    use rustls::pki_types::CertificateDer;
-
-    // Build a CA + leaf cert where CN = "127.0.0.1" (matching the target host).
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
-    let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "DREAM Pin Test CA");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
-
-    let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("node key");
-    // SAN = "127.0.0.1" (DNS), CN = "127.0.0.1".
-    let mut node_params =
-        CertificateParams::new(vec!["127.0.0.1".to_owned()]).expect("node params");
-    node_params
-        .distinguished_name
-        .push(DnType::CommonName, "127.0.0.1");
-    let node_cert = node_params
-        .signed_by(&node_key, &ca_cert, &ca_key)
-        .expect("sign node cert");
-
-    let der = CertificateDer::from(node_cert.der().to_vec());
-    // The target node host is "127.0.0.1".
-    assert!(
-        verify_node_name_pin(
-            &der,
-            &NodeName::parse("n1@127.0.0.1").expect("valid node name")
-        )
-        .is_ok(),
-        "a cert with CN matching the target host must be accepted by the CN/SAN pin"
-    );
-}
-
-/// A cert with valid CA chain but a mismatched CN/SAN is rejected by the pin.
-///
-/// This is the core impersonation hazard: node A holds a cert issued by the
-/// cluster CA for host "attacker.internal", then tries to connect to node B
-/// at "victim.internal". CA verification passes (same CA); the CN/SAN pin
-/// catches the mismatch and rejects the connection before the dist handshake.
-///
-/// OTP ref: `inet_tls_dist.erl verify_server/3` -- after chain validation the
-/// `verify_fun` checks the cert identity against the expected peer host;
-/// `{fail, Reason}` aborts the handshake.
-#[test]
-fn tls_cn_pin_mismatched_host_rejected() {
-    use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
-    use erly_symbols::NodeName;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
-    };
-    use rustls::pki_types::CertificateDer;
-
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
-    let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "DREAM Pin Test CA");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
-
-    // Leaf cert issued for "attacker.internal", not the expected "victim.internal".
-    let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("node key");
-    let mut node_params =
-        CertificateParams::new(vec!["attacker.internal".to_owned()]).expect("node params");
-    node_params
-        .distinguished_name
-        .push(DnType::CommonName, "attacker.internal");
-    let node_cert = node_params
-        .signed_by(&node_key, &ca_cert, &ca_key)
-        .expect("sign node cert");
-
-    let der = CertificateDer::from(node_cert.der().to_vec());
-    let result = verify_node_name_pin(
-        &der,
-        &NodeName::parse("victim@victim.internal").expect("valid node name"),
-    );
-
-    assert!(
-        result.is_err(),
-        "a cert with CN/SAN for a different host must be rejected by the pin \
-         (impersonation hazard: CA-issued but not for this node)"
-    );
-    let err = result.unwrap_err();
-    assert!(
-        err.reason.contains("victim.internal"),
-        "the rejection error must name the expected host so operators can diagnose it: {err:?}"
-    );
-}
-
-/// A cert whose DNS SAN matches the target host is accepted even when the CN
-/// does not match. SAN is checked first per the algorithm.
-///
-/// Scenario: a cert issued with CN = "ignored-cn" but DNS SAN =
-/// "127.0.0.1". The SAN check fires first and accepts the connection. This
-/// mirrors RFC 6125 identity checking where SANs override CN when present.
-///
-/// OTP ref: OTP's ssl library follows RFC 6125 for hostname matching.
-#[test]
-fn tls_san_pin_matching_host_accepted() {
-    use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
-    use erly_symbols::NodeName;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
-    };
-    use rustls::pki_types::CertificateDer;
-
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
-    let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "DREAM Pin Test CA");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
-
-    // Leaf cert with SAN DNS = "127.0.0.1", CN = "ignored-cn".
-    let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("node key");
-    let mut node_params =
-        CertificateParams::new(vec!["127.0.0.1".to_owned()]).expect("node params");
-    node_params
-        .distinguished_name
-        .push(DnType::CommonName, "ignored-cn");
-    let node_cert = node_params
-        .signed_by(&node_key, &ca_cert, &ca_key)
-        .expect("sign node cert");
-
-    let der = CertificateDer::from(node_cert.der().to_vec());
-    assert!(
-        verify_node_name_pin(
-            &der,
-            &NodeName::parse("n1@127.0.0.1").expect("valid node name")
-        )
-        .is_ok(),
-        "a cert with a DNS SAN matching the target host must be accepted \
-         even when the CN does not match (SAN takes precedence)"
-    );
 }

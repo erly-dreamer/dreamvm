@@ -267,15 +267,10 @@ impl DistLinkTable {
     /// Links are symmetric: every `(local, remote)` pair recorded over this
     /// connection means the local process is linked to a now-unreachable remote
     /// process, so each local pid must receive a local exit with reason
-    /// `noconnection`, whatever the connection-loss cause was. Returns
-    /// `(local_pid, remote_pid)`
-    /// pairs; the node coordinator turns each into a `Signal::Exit { from:
-    /// remote, reason }` for the local pid.
-    pub fn links_on_nodedown(&self) -> Vec<(DreamPid, ErlPid)> {
-        self.links.clone()
-    }
-
-    /// Borrow the dying connection's link cohort without allocating a snapshot.
+    /// `noconnection`, whatever the connection-loss cause was. Yields
+    /// `(local_pid, remote_pid)` pairs without allocating a snapshot; the node
+    /// coordinator turns each into a `Signal::Exit { from: remote, reason }`
+    /// for the local pid.
     #[doc(hidden)]
     pub fn links_on_nodedown_borrowed(
         &self,
@@ -508,25 +503,6 @@ impl DistMonitorTable {
         ))
     }
 
-    /// Snapshot local monitor relationships to remove when this connection
-    /// goes down.
-    ///
-    /// The remote watchers cannot receive a notification after their
-    /// connection is gone, but the watched local processes must still forget
-    /// those watchers. Otherwise `process_info(Pid, monitored_by)` remains
-    /// stale and a later local exit tries to notify a dead connection.
-    pub fn local_cleanup_on_nodedown(&self) -> Vec<(DreamPid, ErlRef)> {
-        self.monitors
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .local_target
-                    .as_ref()
-                    .map(|target| (target.clone(), entry.ref_.clone()))
-            })
-            .collect()
-    }
-
     /// Borrow each original inbound monitor's wire target and optional bound pid.
     ///
     /// Unresolved names remain cleanup subjects. Binding a name does not change
@@ -727,38 +703,13 @@ impl DistLocalMonitorTable {
         self.monitors.iter().any(|entry| &entry.ref_ == ref_)
     }
 
-    /// The local `DOWN` notifications to deliver when this connection drops.
+    /// The local `DOWN` notifications to deliver when this connection drops:
+    /// every connection-owned monitor, without an intermediate vector.
     ///
-    /// One per process-owned monitor placed across this connection. Channel
-    /// monitors are available through [`Self::entries_on_nodedown`] and must not
-    /// be projected to their synthetic wire pid as process signals.
-    pub fn downs_on_nodedown(&self) -> Vec<(DreamPid, DreamRef, MonitorTarget)> {
-        self.monitors
-            .iter()
-            .filter_map(|entry| {
-                let DistLocalMonitorRecipient::Process(watcher) = &entry.recipient else {
-                    return None;
-                };
-                Some((
-                    watcher.clone(),
-                    entry.ref_.clone(),
-                    entry.wire_target.clone(),
-                ))
-            })
-            .collect()
-    }
-
-    /// Snapshot every connection-owned monitor for node-down fan-out.
-    ///
-    /// Unlike [`Self::downs_on_nodedown`], this retains whether the local
-    /// recipient is a process or a channel alias. The node coordinator uses
-    /// this form when it can route channel refs through the dist-inbox
-    /// recipient registry.
-    pub fn entries_on_nodedown(&self) -> Vec<DistLocalMonitorEntry> {
-        self.monitors.clone()
-    }
-
-    /// Project the exact monitor cohort without allocating an intermediate vector.
+    /// Each entry retains whether the local recipient is a process or a channel
+    /// alias, so a channel monitor is never projected to its synthetic wire pid
+    /// as a process signal. The node coordinator routes channel refs through the
+    /// dist-inbox recipient registry.
     #[doc(hidden)]
     pub fn entries_on_nodedown_borrowed(
         &self,
@@ -1126,7 +1077,10 @@ mod tests {
         t.insert(l1.clone(), remote.clone());
         t.insert(l2.clone(), remote.clone());
 
-        let pairs = t.links_on_nodedown();
+        let pairs: Vec<_> = t
+            .links_on_nodedown_borrowed()
+            .map(|(local, remote)| (local.clone(), remote.clone()))
+            .collect();
         assert_eq!(
             pairs.len(),
             2,
@@ -1147,11 +1101,14 @@ mod tests {
         assert!(t.contains(&ref_));
         assert_eq!(t.len(), 1);
 
-        let downs = t.downs_on_nodedown();
-        assert_eq!(downs.len(), 1);
+        let entries: Vec<_> = t.entries_on_nodedown_borrowed().collect();
         assert_eq!(
-            downs[0],
-            (watcher, ref_.clone(), MonitorTarget::Pid(target.to_erly()))
+            entries,
+            vec![DistLocalMonitorEntry {
+                ref_: ref_.clone(),
+                recipient: DistLocalMonitorRecipient::Process(watcher),
+                wire_target: MonitorTarget::Pid(target.to_erly()),
+            }]
         );
 
         t.remove(&ref_);
@@ -1167,8 +1124,12 @@ mod tests {
         let name: ErlAtom = "worker".parse().unwrap();
         table.insert_named(ref_.clone(), watcher.clone(), name.clone());
         assert_eq!(
-            table.downs_on_nodedown(),
-            vec![(watcher, ref_, MonitorTarget::Name(name))]
+            table.entries_on_nodedown_borrowed().collect::<Vec<_>>(),
+            vec![DistLocalMonitorEntry {
+                ref_,
+                recipient: DistLocalMonitorRecipient::Process(watcher),
+                wire_target: MonitorTarget::Name(name),
+            }]
         );
     }
 
@@ -1186,7 +1147,7 @@ mod tests {
         table.insert_channel_named(name_ref.clone(), watcher.clone(), name.clone());
 
         assert_eq!(
-            table.entries_on_nodedown(),
+            table.entries_on_nodedown_borrowed().collect::<Vec<_>>(),
             vec![
                 DistLocalMonitorEntry {
                     ref_: pid_ref.clone(),
@@ -1203,10 +1164,6 @@ mod tests {
                     wire_target: MonitorTarget::Name(name),
                 },
             ]
-        );
-        assert!(
-            table.downs_on_nodedown().is_empty(),
-            "compatibility process fan-out must not target synthetic channel pids"
         );
 
         let removed = table
@@ -1233,7 +1190,11 @@ mod tests {
 
         assert_eq!(table.len(), 1);
         assert_eq!(
-            table.entries_on_nodedown()[0].recipient,
+            table
+                .entries_on_nodedown_borrowed()
+                .next()
+                .unwrap()
+                .recipient,
             DistLocalMonitorRecipient::ChannelAlias {
                 wire_watcher: channel
             }
@@ -1349,7 +1310,7 @@ mod tests {
         assert_eq!(t.len(), 1, "original entry untouched");
     }
 
-    /// After `drain_by_watcher`, the table reports no `downs_on_nodedown` for
+    /// After `drain_by_watcher`, the table reports no node-down entries for
     /// the drained watcher -- the entries are fully removed, not just hidden.
     #[test]
     fn drain_by_watcher_entries_absent_from_nodedown() {
@@ -1362,9 +1323,9 @@ mod tests {
 
         t.drain_by_watcher(&watcher);
 
-        let downs = t.downs_on_nodedown();
-        assert!(
-            downs.is_empty(),
+        assert_eq!(
+            t.entries_on_nodedown_borrowed().count(),
+            0,
             "drained entries must not appear in nodedown down list"
         );
     }
