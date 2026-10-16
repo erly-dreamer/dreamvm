@@ -4959,8 +4959,15 @@ mod tests {
         )
         .expect("write main");
 
+        // Use the same bundled dependency seed and preserving resolver as
+        // production. Fresh resolution discards pins, including yanked versions
+        // that Cargo deliberately permits in an existing lockfile.
+        let seed = std::fs::read(dir.path().join(".dreamvm/source/dreamvm/Cargo.lock"))
+            .expect("materialized runtime carries its dependency lock");
+        std::fs::write(dir.path().join("Cargo.lock"), &seed)
+            .expect("seed the generated dependency graph");
         let out = std::process::Command::new("cargo")
-            .arg("generate-lockfile")
+            .args(cargo_fetch_args("x86_64-unknown-linux-gnu", false))
             .current_dir(dir.path())
             .output()
             .expect("spawn cargo");
@@ -4968,11 +4975,34 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success(),
-            "the generated crate must resolve; `cargo generate-lockfile` failed:\n{stderr}"
+            "the generated crate must resolve; seeded `cargo fetch` failed:\n{stderr}"
         );
+        let resolved: toml::Value = toml::from_str(
+            &std::fs::read_to_string(dir.path().join("Cargo.lock")).expect("resolved lockfile"),
+        )
+        .expect("resolved lockfile is valid TOML");
         assert!(
-            dir.path().join("Cargo.lock").is_file(),
-            "a lockfile must be produced"
+            resolved["package"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|package| { package["name"].as_str() == Some("dreamvm-assembled") }),
+            "resolution must add the generated application to the bundled seed"
         );
+        let seeded: toml::Value = toml::from_str(std::str::from_utf8(&seed).unwrap())
+            .expect("bundled lock is valid TOML");
+        let seeded_zip = seeded["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|package| package["name"].as_str() == Some("zip"))
+            .expect("bundled dependency graph includes ZIP support");
+        let resolved_zip = resolved["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|package| package["name"].as_str() == Some("zip"))
+            .expect("generated application retains ZIP support");
+        assert_eq!(resolved_zip, seeded_zip, "resolution preserves the ZIP pin");
     }
 }
