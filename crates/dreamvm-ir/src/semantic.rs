@@ -1,6 +1,5 @@
 //! Owned per-function semantic facts for compiler consumers.
 
-use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem::size_of;
@@ -2035,22 +2034,10 @@ impl CollectorSafetyKnown {
 // bounded allocation. Boxing would turn each dataflow update into a fallible
 // allocation and make the peak-memory contract dependent on allocator shape.
 #[allow(clippy::large_enum_variant)]
-enum RawCollectorSafetyState {
-    Unreachable,
-    ProofUnavailable,
-    Known(CollectorSafetyKnown),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollectorSafetyState {
     Unreachable,
     ProofUnavailable,
-    Known(u32),
-}
-
-struct CollectorSafetyAnalysis {
-    states: Vec<CollectorSafetyState>,
-    known: Vec<CollectorSafetyKnown>,
+    Known(CollectorSafetyKnown),
 }
 
 /// Tracks actual retained capacities across every simultaneously-live buffer.
@@ -2140,19 +2127,17 @@ fn reserve_collector_safety_deque<T>(
     )
 }
 
-impl CollectorSafetyAnalysis {
-    fn state_at(&self, local: usize) -> CollectorSafetyState {
-        self.states
-            .get(local)
-            .copied()
-            .unwrap_or(CollectorSafetyState::Unreachable)
-    }
+/// Per-instruction fixed-point states, indexed by function-local offset.
+struct CollectorSafetyAnalysis {
+    states: Vec<CollectorSafetyState>,
+}
 
+impl CollectorSafetyAnalysis {
     fn known_at(&self, local: usize) -> Option<&CollectorSafetyKnown> {
-        let CollectorSafetyState::Known(index) = self.state_at(local) else {
-            return None;
-        };
-        self.known.get(usize::try_from(index).ok()?)
+        match self.states.get(local)? {
+            CollectorSafetyState::Known(known) => Some(known),
+            CollectorSafetyState::Unreachable | CollectorSafetyState::ProofUnavailable => None,
+        }
     }
 }
 
@@ -2252,42 +2237,6 @@ fn merge_exception_state(
     (marker, exceptional_y_safe)
 }
 
-fn collector_safety_cmp(left: &CollectorSafetyKnown, right: &CollectorSafetyKnown) -> Ordering {
-    left.x_safe
-        .cmp(&right.x_safe)
-        .then_with(|| left.y_safe.cmp(&right.y_safe))
-        .then_with(|| left.exceptional_y_safe.cmp(&right.exceptional_y_safe))
-        .then_with(|| {
-            exception_marker_key(left.exception_marker)
-                .cmp(&exception_marker_key(right.exception_marker))
-        })
-        .then_with(|| {
-            match_context_key(left.match_context).cmp(&match_context_key(right.match_context))
-        })
-}
-
-const fn exception_marker_key(marker: ExceptionMarker) -> u8 {
-    match marker {
-        ExceptionMarker::Never => 0,
-        ExceptionMarker::Always => 1,
-        ExceptionMarker::Maybe => 2,
-    }
-}
-
-fn match_context_key(context: Option<MatchContextFact>) -> (u8, u16, u32) {
-    match context {
-        None => (0, 0, 0),
-        Some(MatchContextFact {
-            register: Register::X(index),
-            tail_unit,
-        }) => (1, index, tail_unit.get()),
-        Some(MatchContextFact {
-            register: Register::Y(index),
-            tail_unit,
-        }) => (2, index, tail_unit.get()),
-    }
-}
-
 fn analyze_collector_safety(
     module: &DreamModule,
     range: &Range<usize>,
@@ -2299,7 +2248,7 @@ fn analyze_collector_safety(
 
     let mut states = Vec::new();
     reserve_collector_safety_vec(&mut states, length, &mut workspace)?;
-    states.resize(length, RawCollectorSafetyState::Unreachable);
+    states.resize(length, CollectorSafetyState::Unreachable);
     let mut queued = Vec::new();
     reserve_collector_safety_vec(&mut queued, length, &mut workspace)?;
     queued.resize(length, false);
@@ -2318,7 +2267,7 @@ fn analyze_collector_safety(
     while let Some(local) = queue.pop_front() {
         queued[local] = false;
         let state = states[local];
-        if matches!(state, RawCollectorSafetyState::Unreachable) {
+        if matches!(state, CollectorSafetyState::Unreachable) {
             continue;
         }
         let offset = range.start + local;
@@ -2337,13 +2286,11 @@ fn analyze_collector_safety(
                 .filter(|target| *target < length)
                 .ok_or(AnalysisError::IndexOverflow)?;
             let incoming = match state {
-                RawCollectorSafetyState::Known(state) => {
+                CollectorSafetyState::Known(state) => {
                     transfer_collector_safety(&module.instructions[offset], state, edge)
                 }
-                RawCollectorSafetyState::ProofUnavailable => {
-                    RawCollectorSafetyState::ProofUnavailable
-                }
-                RawCollectorSafetyState::Unreachable => {
+                CollectorSafetyState::ProofUnavailable => CollectorSafetyState::ProofUnavailable,
+                CollectorSafetyState::Unreachable => {
                     unreachable!("unreachable states do not queue")
                 }
             };
@@ -2359,64 +2306,14 @@ fn analyze_collector_safety(
         }
     }
 
-    // Final state values are interned only after the fixed point. This keeps
-    // the transfer loop simple while ensuring every consumer sees canonical
-    // proof values rather than one copy per instruction.
-    let mut known_locals = Vec::new();
-    reserve_collector_safety_vec(&mut known_locals, length, &mut workspace)?;
-    for (local, state) in states.iter().enumerate() {
-        if matches!(state, RawCollectorSafetyState::Known(_)) {
-            known_locals.push(local);
-        }
-    }
-    known_locals.sort_unstable_by(|left, right| {
-        let (RawCollectorSafetyState::Known(left), RawCollectorSafetyState::Known(right)) =
-            (states[*left], states[*right])
-        else {
-            unreachable!("known locals retain only known collector states");
-        };
-        collector_safety_cmp(&left, &right)
-    });
-    let mut known = Vec::new();
-    reserve_collector_safety_vec(&mut known, known_locals.len(), &mut workspace)?;
-    for &local in &known_locals {
-        let RawCollectorSafetyState::Known(value) = states[local] else {
-            unreachable!("known local state changed after the fixed point");
-        };
-        if known.last().copied() != Some(value) {
-            known.push(value);
-        }
-    }
-    let mut canonical = Vec::new();
-    reserve_collector_safety_vec(&mut canonical, length, &mut workspace)?;
-    for state in states.iter().copied() {
-        let state = match state {
-            RawCollectorSafetyState::Unreachable => CollectorSafetyState::Unreachable,
-            RawCollectorSafetyState::ProofUnavailable => CollectorSafetyState::ProofUnavailable,
-            RawCollectorSafetyState::Known(value) => {
-                let index = known
-                    .binary_search_by(|candidate| collector_safety_cmp(candidate, &value))
-                    .map_err(|_| AnalysisError::IndexOverflow)?;
-                CollectorSafetyState::Known(
-                    u32::try_from(index)
-                        .map_err(|_| AnalysisError::CollectorSafetyResourceLimit)?,
-                )
-            }
-        };
-        canonical.push(state);
-    }
-
-    Ok(CollectorSafetyAnalysis {
-        states: canonical,
-        known,
-    })
+    Ok(CollectorSafetyAnalysis { states })
 }
 
-fn collector_safety_entry_state(arity: u32) -> RawCollectorSafetyState {
+fn collector_safety_entry_state(arity: u32) -> CollectorSafetyState {
     if arity > u32::from(COLLECTOR_SAFETY_X_LIMIT) {
-        RawCollectorSafetyState::ProofUnavailable
+        CollectorSafetyState::ProofUnavailable
     } else {
-        RawCollectorSafetyState::Known(CollectorSafetyKnown::entry(arity))
+        CollectorSafetyState::Known(CollectorSafetyKnown::entry(arity))
     }
 }
 
@@ -2429,18 +2326,16 @@ fn consume_collector_safety_work(work: &mut usize, limit: usize) -> Result<(), A
 }
 
 fn merge_collector_safety_state(
-    existing: RawCollectorSafetyState,
-    incoming: RawCollectorSafetyState,
-) -> RawCollectorSafetyState {
+    existing: CollectorSafetyState,
+    incoming: CollectorSafetyState,
+) -> CollectorSafetyState {
     match (existing, incoming) {
-        (RawCollectorSafetyState::Unreachable, incoming) => incoming,
-        (existing, RawCollectorSafetyState::Unreachable) => existing,
-        (RawCollectorSafetyState::ProofUnavailable, _)
-        | (_, RawCollectorSafetyState::ProofUnavailable) => {
-            RawCollectorSafetyState::ProofUnavailable
-        }
-        (RawCollectorSafetyState::Known(existing), RawCollectorSafetyState::Known(incoming)) => {
-            RawCollectorSafetyState::Known(existing.merge(incoming))
+        (CollectorSafetyState::Unreachable, incoming) => incoming,
+        (existing, CollectorSafetyState::Unreachable) => existing,
+        (CollectorSafetyState::ProofUnavailable, _)
+        | (_, CollectorSafetyState::ProofUnavailable) => CollectorSafetyState::ProofUnavailable,
+        (CollectorSafetyState::Known(existing), CollectorSafetyState::Known(incoming)) => {
+            CollectorSafetyState::Known(existing.merge(incoming))
         }
     }
 }
@@ -2449,16 +2344,16 @@ fn transfer_collector_safety(
     instruction: &Instruction,
     state: CollectorSafetyKnown,
     edge: &ControlFlowEdge,
-) -> RawCollectorSafetyState {
+) -> CollectorSafetyState {
     if instruction_uses_out_of_range_register(instruction) {
-        return RawCollectorSafetyState::ProofUnavailable;
+        return CollectorSafetyState::ProofUnavailable;
     }
     let mut next = state;
     if let XRegisterClobber::From(first) = edge.transfer.x_clobber {
         next.clear_x_from(first);
     }
     if !next.apply_frame_transfer(&edge.transfer.frame) {
-        return RawCollectorSafetyState::ProofUnavailable;
+        return CollectorSafetyState::ProofUnavailable;
     }
 
     match instruction {
@@ -2472,10 +2367,10 @@ fn transfer_collector_safety(
         Instruction::Move { src, dst } => {
             let safe = operand_collector_safe(state, src);
             let Some(safe) = safe else {
-                return RawCollectorSafetyState::ProofUnavailable;
+                return CollectorSafetyState::ProofUnavailable;
             };
             if !set_collector_register_safe(&mut next, *dst, safe) {
-                return RawCollectorSafetyState::ProofUnavailable;
+                return CollectorSafetyState::ProofUnavailable;
             }
             move_match_context(&mut next, state, src, *dst);
             if matches!(dst, Register::X(0)) && !matches!(src, Operand::Register(Register::X(0))) {
@@ -2485,12 +2380,12 @@ fn transfer_collector_safety(
         Instruction::Swap { a, b } => {
             let (Some(a_safe), Some(b_safe)) = (state.register_safe(*a), state.register_safe(*b))
             else {
-                return RawCollectorSafetyState::ProofUnavailable;
+                return CollectorSafetyState::ProofUnavailable;
             };
             if !set_collector_register_safe(&mut next, *a, b_safe)
                 || !set_collector_register_safe(&mut next, *b, a_safe)
             {
-                return RawCollectorSafetyState::ProofUnavailable;
+                return CollectorSafetyState::ProofUnavailable;
             }
             swap_match_context(&mut next, state, *a, *b);
             if matches!(a, Register::X(0)) || matches!(b, Register::X(0)) {
@@ -2500,7 +2395,7 @@ fn transfer_collector_safety(
         _ => {
             for register in &edge.transfer.term_definitions {
                 if !set_collector_register_safe(&mut next, *register, true) {
-                    return RawCollectorSafetyState::ProofUnavailable;
+                    return CollectorSafetyState::ProofUnavailable;
                 }
                 overwrite_match_context(&mut next, *register);
                 if matches!(register, Register::X(0)) {
@@ -2519,7 +2414,7 @@ fn transfer_collector_safety(
         next.exceptional_y_safe = next.y_safe;
         next.match_context = None;
     }
-    RawCollectorSafetyState::Known(next)
+    CollectorSafetyState::Known(next)
 }
 
 fn instruction_uses_out_of_range_register(instruction: &Instruction) -> bool {
@@ -4578,7 +4473,7 @@ mod tests {
                 frame: FrameTransfer::Preserve,
             },
         };
-        let RawCollectorSafetyState::Known(state) =
+        let CollectorSafetyState::Known(state) =
             transfer_collector_safety(&Instruction::Send, state, &edge)
         else {
             panic!("known exception transfer remains collector-safe");
@@ -4607,7 +4502,7 @@ mod tests {
             CollectorSafetyKnown::entry(0),
             &edge,
         );
-        assert_eq!(result, RawCollectorSafetyState::ProofUnavailable);
+        assert_eq!(result, CollectorSafetyState::ProofUnavailable);
     }
 
     #[test]
@@ -4632,7 +4527,7 @@ mod tests {
             kind: ControlFlowEdgeKind::FallThrough,
             transfer: empty_transfer(),
         };
-        let RawCollectorSafetyState::Known(after_y1023) = transfer_collector_safety(
+        let CollectorSafetyState::Known(after_y1023) = transfer_collector_safety(
             &Instruction::Move {
                 src: Operand::Register(Register::Y(1023)),
                 dst: Register::X(0),
@@ -4651,18 +4546,18 @@ mod tests {
             state,
             &edge,
         );
-        assert_eq!(result, RawCollectorSafetyState::ProofUnavailable);
+        assert_eq!(result, CollectorSafetyState::ProofUnavailable);
     }
 
     #[test]
     fn collector_safety_entry_rejects_an_implicit_loader_scratch_argument() {
         assert!(matches!(
             collector_safety_entry_state(1023),
-            RawCollectorSafetyState::Known(_)
+            CollectorSafetyState::Known(_)
         ));
         assert_eq!(
             collector_safety_entry_state(1024),
-            RawCollectorSafetyState::ProofUnavailable
+            CollectorSafetyState::ProofUnavailable
         );
     }
 
@@ -4688,15 +4583,15 @@ mod tests {
 
     #[test]
     fn collector_safety_proof_unavailability_flows_through_joins() {
-        let known = RawCollectorSafetyState::Known(CollectorSafetyKnown::entry(0));
-        let unavailable = RawCollectorSafetyState::ProofUnavailable;
+        let known = CollectorSafetyState::Known(CollectorSafetyKnown::entry(0));
+        let unavailable = CollectorSafetyState::ProofUnavailable;
         assert_eq!(
             merge_collector_safety_state(known, unavailable),
-            RawCollectorSafetyState::ProofUnavailable
+            CollectorSafetyState::ProofUnavailable
         );
         assert_eq!(
             merge_collector_safety_state(unavailable, known),
-            RawCollectorSafetyState::ProofUnavailable
+            CollectorSafetyState::ProofUnavailable
         );
     }
 
@@ -4714,7 +4609,7 @@ mod tests {
                 frame: FrameTransfer::Open { slots: 2 },
             },
         };
-        let RawCollectorSafetyState::Known(mut state) = transfer_collector_safety(
+        let CollectorSafetyState::Known(mut state) = transfer_collector_safety(
             &Instruction::Allocate {
                 stack_need: 2,
                 live: 0,
@@ -4733,7 +4628,7 @@ mod tests {
             kind: ControlFlowEdgeKind::FallThrough,
             transfer: empty_transfer(),
         };
-        let RawCollectorSafetyState::Known(state_after_init) =
+        let CollectorSafetyState::Known(state_after_init) =
             transfer_collector_safety(&Instruction::InitYregs { regs: vec![0, 1] }, state, &init)
         else {
             panic!("initialization stays analyzable");
@@ -4742,7 +4637,7 @@ mod tests {
         assert_eq!(state.register_safe(Register::Y(0)), Some(true));
         assert_eq!(state.register_safe(Register::Y(1)), Some(true));
 
-        let RawCollectorSafetyState::Known(state_after_move) = transfer_collector_safety(
+        let CollectorSafetyState::Known(state_after_move) = transfer_collector_safety(
             &Instruction::Move {
                 src: Operand::Register(Register::Y(0)),
                 dst: Register::X(1),
@@ -4752,7 +4647,7 @@ mod tests {
         ) else {
             panic!("move stays analyzable");
         };
-        let RawCollectorSafetyState::Known(state_after_swap) = transfer_collector_safety(
+        let CollectorSafetyState::Known(state_after_swap) = transfer_collector_safety(
             &Instruction::Swap {
                 a: Register::X(0),
                 b: Register::X(1),
@@ -4771,7 +4666,7 @@ mod tests {
             kind: ControlFlowEdgeKind::FallThrough,
             transfer: success_transfer(&Instruction::Send),
         };
-        let RawCollectorSafetyState::Known(after_send) =
+        let CollectorSafetyState::Known(after_send) =
             transfer_collector_safety(&Instruction::Send, state_after_swap, &send)
         else {
             panic!("send result and invalidation are explicit");
@@ -4812,7 +4707,7 @@ mod tests {
                 dst: Register::X(0),
             }),
         };
-        let RawCollectorSafetyState::Known(after_overwrite) = transfer_collector_safety(
+        let CollectorSafetyState::Known(after_overwrite) = transfer_collector_safety(
             &Instruction::Move {
                 src: Operand::Register(Register::X(1)),
                 dst: Register::X(0),

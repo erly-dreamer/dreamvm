@@ -270,7 +270,7 @@ scratch and either out-of-range register makes the affected proof unavailable.
 Transfers explicitly model
 copies, swaps, overwrites, Y allocation and initialization, caller clobbers,
 exception setup, and exact frame restoration. Its workspace has fallible
-allocation plus fixed memory and work bounds, and interned final states.
+allocation plus fixed memory and work bounds.
 
 `catch_end` now derives its stacktrace and exit-tuple sites only when an
 exception-capable path reaches it with every restored Y slot collector-safe.
