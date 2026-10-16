@@ -2764,13 +2764,13 @@ bytes), which fit the resident small-integer projection path. It keeps the
 4096-byte scratch reservation and byte order, with tail-first construction,
 source and accumulator roots, cursor commit after successful root replacement,
 and byte-based reductions unchanged. The default build retains the original
-one-byte projection loop. This measured peer is unselected; qualification needs
-real fixture coverage for seven-byte and 4096-byte boundaries, all partial-tail
-widths, and order, plus an actual selected scheduler MatchContext law for every
-backing-bit offset with refusal/retry, root, cursor, and reduction assertions.
-The ordinary OTP differential covers reachable Erlang values; the constructed
-MatchContext law checks the internal retained-source boundary and is not an OTP
-oracle.
+one-byte projection loop. This measured peer is unselected. Its real fixture
+coverage exercises seven-byte and 4096-byte boundaries, all partial-tail
+widths, and byte order. Existing selected Scheduler retry coverage exercises a
+real unaligned retained source and root retirement; it does not demonstrate a
+live MatchContext entering this BIF continuation. The ordinary OTP differential
+covers reachable Erlang values, while term-level MatchContext tests cover the
+typed projection and cursor contracts separately.
 
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
