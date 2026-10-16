@@ -5029,7 +5029,26 @@ mod tests {
         );
         assert!(node.pool.contains_key(&peer_node));
         assert_eq!(node.connection_count(), 1);
-        assert!(NodeIdentityReservation::exact(assigned, 142).is_err());
+        assert!(NodeIdentityReservation::exact(assigned.clone(), 142).is_err());
+
+        // Configuration retains the identity already admitted by the real
+        // dynamic handshake. The builder does not open these TLS files.
+        let node = node.with_tls(DistTlsConfig::mutual_auth(
+            "unused-cert.pem",
+            "unused-key.pem",
+            "unused-ca.pem",
+        ));
+        assert_eq!(node.local_name(), &assigned);
+        assert_eq!(node.node_creation(), 142);
+        assert_eq!(node.dialer.local_node_name(), &assigned);
+        assert_eq!(node.dialer.local_creation(), 142);
+        assert!(!node.dialer.requests_dynamic_name());
+        assert_eq!(
+            node.identity_domain.wire_identity(),
+            dreamvm_term::VmWireIdentity::new(assigned, 142)
+        );
+        assert!(node.pool.contains_key(&peer_node));
+        assert_eq!(node.connection_count(), 1);
 
         drop(accepted);
     }
