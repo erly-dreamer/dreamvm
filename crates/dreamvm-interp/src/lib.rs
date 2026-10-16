@@ -50973,32 +50973,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         source: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
-        let wrapper = self
-            .yielding_bif
+        self.yielding_bif
             .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let head = wrapper.roots.retain(source)?;
-        let projected = {
-            let (source_slot, head_slot) = wrapper.roots.slots_mut(source, head)?;
-            scope.project_list_cell_into(source_slot, head_slot)
-        };
-        match projected {
-            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
-                Ok(dreamvm_error::YieldingListCell::Cons { head })
-            }
-            Ok(dreamvm_term::RegionSetResidentListCell::Nil) => {
-                wrapper.roots.release(head)?;
-                Ok(dreamvm_error::YieldingListCell::Nil)
-            }
-            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
-                wrapper.roots.release(head)?;
-                Ok(dreamvm_error::YieldingListCell::Improper)
-            }
-            Err(_) => {
-                wrapper.roots.release(head)?;
-                Err(dreamvm_error::YieldingResumeFailure::Projection)
-            }
-        }
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .pop_list_root(scope, source)
     }
 
     /// Return the arity of one retained tuple under the exact heap.
@@ -51008,16 +50987,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         tuple: dreamvm_error::YieldingRootId,
     ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
-        let word = self
-            .yielding_bif
+        self.yielding_bif
             .as_ref()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
             .roots
-            .word(tuple)?;
-        scope
-            .with_term_ref(word, |term| term.tuple_arity())
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .tuple_arity(scope, tuple)
     }
 
     /// Return the byte length of one retained whole-byte binary view.
@@ -51027,16 +51001,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         root: dreamvm_error::YieldingRootId,
     ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
-        let word = self
-            .yielding_bif
+        self.yielding_bif
             .as_ref()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
             .roots
-            .word(root)?;
-        scope
-            .with_term_ref(word, |term| term.binary_len())
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .binary_len(scope, root)
     }
 
     /// Reproject a retained binary root into one exact source-relative part.

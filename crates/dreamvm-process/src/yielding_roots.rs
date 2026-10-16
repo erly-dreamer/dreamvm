@@ -62,6 +62,59 @@ impl ResidentYieldingRootSlab {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
     }
 
+    pub fn pop_list_root(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
+        let head = self.retain(source)?;
+        let projected = {
+            let (source_slot, head_slot) = self.slots_mut(source, head)?;
+            scope.project_list_cell_into(source_slot, head_slot)
+        };
+        match projected {
+            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
+                Ok(dreamvm_error::YieldingListCell::Cons { head })
+            }
+            Ok(dreamvm_term::RegionSetResidentListCell::Nil) => {
+                self.release(head)?;
+                Ok(dreamvm_error::YieldingListCell::Nil)
+            }
+            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
+                self.release(head)?;
+                Ok(dreamvm_error::YieldingListCell::Improper)
+            }
+            Err(_) => {
+                self.release(head)?;
+                Err(dreamvm_error::YieldingResumeFailure::Projection)
+            }
+        }
+    }
+
+    pub fn tuple_arity(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        tuple: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        let word = self.word(tuple)?;
+        scope
+            .with_term_ref(word, |term| term.tuple_arity())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    pub fn binary_len(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        let word = self.word(root)?;
+        scope
+            .with_term_ref(word, |term| term.binary_len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     // Return the sole slab and its separately ordered seed and argument IDs
     // together without introducing another root owner or allocation.
     #[allow(clippy::type_complexity)]
