@@ -7,6 +7,16 @@ use dreamvm_loader::parse_beam;
 
 use super::*;
 
+use crate::value::{
+    STATEPOINT_SCHEMA_VERSION, StatepointActionRequirement, StatepointEffectProtocol,
+    StatepointExceptionRequirement, StatepointExecutionField, StatepointInterruptRule,
+    StatepointLocation, StatepointLocationMutability, StatepointReductionRule,
+    StatepointResidentField, StatepointResidentSlot, StatepointSyncInput,
+    StatepointSyncInputSource, StatepointSyncOutput, StatepointSyncOutputWriter, StatepointValue,
+    StatepointValueLocation, StatepointValueRepresentation, StaticActionId, StaticEffectId,
+    StaticStatepointId,
+};
+
 fn fixture_module(name: &str) -> DreamModule {
     let bifs = BifTable::new();
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
