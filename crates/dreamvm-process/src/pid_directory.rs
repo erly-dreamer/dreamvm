@@ -325,7 +325,6 @@ impl PidDirectory {
 
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
-    #[doc(hidden)]
     pub fn prepare_initial_route(
         &self,
         pid: &Pid,
@@ -351,7 +350,6 @@ impl PidDirectory {
     /// Returns [`PidRouteUpdateError`] when routing is disabled or the PID,
     /// generation, lifecycle phase, producer, or empty-route precondition does
     /// not match.
-    #[doc(hidden)]
     #[doc(hidden)]
     pub fn seed_initial_route(
         &self,

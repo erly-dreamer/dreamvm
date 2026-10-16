@@ -241,7 +241,7 @@ pub struct DistSpawnOptions {
 /// `print_process_info` (the writer that emits `=proc:<pid>` sections in OTP's
 /// text-format dump). The
 /// `spawned_as` maps to OTP's "Spawned as" line and `reductions` to
-/// "Reductions". `stack_heap_words` reports B5 live heap words under the
+/// "Reductions". `stack_heap_words` reports live heap words under the
 /// crashdump's "Stack+heap" field; DREAM accounts for its interpreter stack
 /// separately, so this is not OTP's allocated-area measure.
 #[derive(Debug, Clone)]
@@ -2768,7 +2768,7 @@ pub struct ProcessState {
 
     pub pending_dist_spawn_req_replies: OwnedBatchQueue<PendingDistSpawnReply>,
 
-    /// Node-global process alias table (K-A chunk 5e).
+    /// Node-global process alias table.
     ///
     /// Maps an alias `ErlRef` to the owning `ErlPid`. Aliases are created by
     /// `erlang:alias/0,1` and by `erlang:monitor/3` with the `{alias, ...}`
@@ -2783,11 +2783,11 @@ pub struct ProcessState {
     /// CALLER's scheduler view. At N>1 a process on scheduler B sending to an
     /// alias created on scheduler A read scheduler B's EMPTY table and dropped the
     /// message -- the Elixir `Task.async`/`Task.await` reply loss that crashed
-    /// parallel protocol consolidation in `mix compile` (the 5e blocker). The
-    /// table is now one shared `Arc<RwLock<AliasRegistry>>` installed into every
-    /// sibling, exactly like the node-global name registry (5c). Resolution then
-    /// routes the owner pid through the chunk-5d cross-scheduler send seam so a
-    /// sibling-owned owner still receives the message.
+    /// parallel protocol consolidation in `mix compile`. The table is one shared
+    /// `Arc<RwLock<AliasRegistry>>` installed into every sibling, exactly like
+    /// the node-global name registry. Resolution then routes the owner pid
+    /// through the cross-scheduler send seam so a sibling-owned owner still
+    /// receives the message.
     ///
     /// OTP: OTP's `erl_proc_sig_queue` alias handling; the
     /// `ERTS_ML_FLG_SPAWN_LINK` / `alias` flag in `ErtsMonLnkNode`. BEAM's alias
@@ -11062,8 +11062,6 @@ impl ProcessState {
             .collect()
     }
 
-    /// Read the newest parked exit trace token for one exact local process.
-    #[doc(hidden)]
     /// Remove duplicate remote demonitor work owned by one exiting watcher.
     #[doc(hidden)]
     pub fn discard_pending_dist_demonitors_for(&mut self, watcher: Option<&Pid>) {
@@ -14291,13 +14289,6 @@ impl ProcessState {
     /// Stage one process-alias signal after the resident store proved that the
     /// exact owner is not local to this scheduler.
     #[doc(hidden)]
-    /// Route one signal only after the scheduler-local resident store proved an
-    /// exact physical miss.
-    ///
-    /// This state-only half deliberately cannot inspect resident storage. The
-    /// concrete scheduler callback owns the residency-first decision and calls
-    /// this operation only for the absent branch.
-    #[doc(hidden)]
     /// Resolve the scheduler that owns coordination for a local pid.
     ///
     /// A generation-stamped `PendingSpawn` or `Active` PID-directory row wins
@@ -14764,15 +14755,6 @@ impl ProcessTable {
             .map(|process| process.pid.clone())
     }
 
-    /// Install this scheduler's native child-spawn seam (the reachability
-    /// unblock). The layer-7 scheduler delegates here from its capability
-    /// installer; higher runtime layers do not receive this storage surface.
-    ///
-    /// Per-table (not a process-wide static) for the same reason the export hook
-    /// is: the `SpawnChildRequest` sender belongs to ONE scheduler, and a BIF
-    /// must push to the scheduler it is running on. It also keeps two VMs in one
-    /// test process from spawning into each other.
-    #[doc(hidden)]
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
         self.pending_fiber_apply_cancels.drain().collect()
@@ -15434,8 +15416,7 @@ impl ProcessTable {
         let Some(proc) = self.get(pid) else {
             // Not in THIS scheduler's table. At N>1 a genuinely-live process may
             // be statically placed on a sibling, so its `Process` record is
-            // absent here. Consult the node-global live set for a LOCAL-node pid
-            // (K-A chunk 5f): it holds every created-not-yet-exited local pid
+            // absent here. Consult the node-global live set for a LOCAL-node pid: it holds every created-not-yet-exited local pid
             // regardless of home scheduler, and `is_process_alive` only needs the
             // boolean existence answer. A remote-node pid is never in the set
             // (it gates on local-node membership) -- it stays `false` here, which
@@ -15577,10 +15558,6 @@ impl ProcessTable {
     pub fn is_empty(&self) -> bool {
         self.processes.is_empty()
     }
-
-    // -----------------------------------------------------------------------
-    // Send
-    // -----------------------------------------------------------------------
 
     // -----------------------------------------------------------------------
     // Link / Unlink
@@ -15840,10 +15817,6 @@ impl ProcessTable {
             self.complete_resident_retirement(retirement);
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Hibernate
-    // -----------------------------------------------------------------------
 
     // -----------------------------------------------------------------------
     // Local name registry

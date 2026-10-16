@@ -603,13 +603,13 @@ pub enum FiberPark {
         /// Absolute monotonic-ms timeout, or `None` for an `infinity` recv.
         deadline_ms: Option<u64>,
     },
-    /// `recv_refs`: the watched-ref await. The legacy scan state retains the
-    /// refs, watermark, deadline, and timer ref; the migration build requires
-    /// the scheduler's destination-scoped continuation instead.
+    /// `recv_refs`: the watched-ref await. The scheduler's
+    /// destination-scoped continuation owns the refs, watermark, deadline,
+    /// and timer ref.
     RecvRefs,
     /// `call`: the gen_call reply await. Like
-    /// [`RecvRefs`](Self::RecvRefs) the legacy scan watches `reply_ref` from
-    /// wire-out, but the poll wrap interprets the matched term as a gen_call
+    /// [`RecvRefs`](Self::RecvRefs) it watches `reply_ref` from wire-out,
+    /// but the poll wrap interprets the matched term as a gen_call
     /// reply vs a monitor `DOWN` rather than delivering it bare: `reply_ref`
     /// (the correlation ref, both the reply tag AND the `DOWN` ref in OTP's
     /// local-infinity form) is how it tells the `{Ref, Reply}` reply from the
@@ -2133,38 +2133,6 @@ pub struct ProcessFlags {
     pub is_fiber: bool,
 }
 
-/// Sequential-trace event/wire token snapshot.
-///
-/// OTP's 5-tuple carries six component flags, a label, a serial pair, and a
-/// sender. The pair is a snapshot copied into trace events and distribution
-/// messages; it is not the process's clock state. DREAM keeps the producing
-/// counters on [`Process`] and retains this shape for event/wire propagation.
-///
-/// OTP: the `SEQ_TRACE_TOKEN_*` macros, `seq_trace_2`, and `seq_trace_info_1`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-
-/// Three-state seq_trace token carried on an inbox message, mirroring OTP's
-/// tri-state `ERL_MESSAGE_TOKEN`: a message's token is one of
-/// `am_undefined`, `NIL`, or a live 5-tuple. On receive, `remove_message`
-/// branches on that state:
-///
-/// - [`MsgToken::Undefined`] (`am_undefined`): PRESERVE the receiver's active
-///   token. This is the state of system-generated deliveries (monitor `DOWN`,
-///   `nodeup`/`nodedown`, io replies) via `erts_queue_message`.
-/// - [`MsgToken::Nil`] (`NIL`): RESET the receiver's active token to `[]`
-///   (`SEQ_TRACE_TOKEN(c_p) = NIL`). This is the state of an exit signal whose
-///   sender carried no token (a tokenless `exit/2`, and the port-exit hop whose
-///   token is hard-coded `NIL` with `c_p == NULL`, `io.c` `erts_deliver_port_exit`
-///   -> `send_gen_exit_signal`). No seq_trace RECEIVE event is emitted for a
-///   reset.
-/// - [`MsgToken::Token`] (a 5-tuple): INSTALL the token on the receiver and emit
-///   the seq_trace RECEIVE event. This is a send (or an exit signal) under an
-///   active sender token.
-///
-/// DREAM previously collapsed `am_undefined` and `NIL` into a single
-/// `Option::None`, so the interp receive path only ever preserved or installed
-/// and never performed OTP's reset branch. This enum restores the third state.
-///
 /// Result of admitting one exact message into a resident process.
 ///
 /// The I/O reply arm reports the monitor cleanup which must run only after the
@@ -2244,11 +2212,6 @@ impl ResidentIoReply {
     }
 }
 
-/// One synchronous I/O reply rendezvous cell.
-///
-/// The legacy cell retains the established heap-independent reply while the
-/// waiting trap is parked.
-#[doc(hidden)]
 /// One synchronous I/O reply rendezvous cell.
 ///
 /// The shared cell may outlive the resident call which registered it, but its
@@ -2980,53 +2943,6 @@ impl AliasMonitorMode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ProcessRareState -- the lazily-allocated cold cluster
-// ---------------------------------------------------------------------------
-
-/// The rarely-touched process state, hoisted off the hot `Process` record into
-/// a lazily-allocated box.
-///
-/// `Process` carries many fields that are empty for the overwhelming common
-/// case (a process that never suspends, never drives an async unlink, never
-/// calls `io:setopts`, never traps an io_reply, never serves a cross-scheduler
-/// introspect reply, never drives a `purge`, never enables `save_calls`, and
-/// never draws from `rand:*`, never parks cross-process introspection, and never
-/// queues a deferred process-dictionary write). Inlining empty
-/// `HashMap`/`HashSet`/`Vec`
-/// collections directly on `Process` taxed every spawn (zeroing the inline
-/// representations) and every `Process::drop` (running each empty collection's
-/// `Drop`) and pushed the hot `status`/`flags`/`reductions` reads across more
-/// cache lines. OTP keeps this kind of rare state off the PCB hot path; this
-/// box is DREAM's analogue.
-///
-/// The box is `None` until the first cold-field access. Access goes through
-/// [`Process::rare_mut`], which materialises the box on demand (one heap
-/// allocation, once per process lifetime, paid only by processes that actually
-/// use a rare feature). A process that never touches a rare field pays zero
-/// for this cluster at spawn, at every slot, and at exit.
-///
-/// ## What stays on `Process` (the hot path)
-///
-/// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
-/// the trap slot, and the receive-after timer state -- all touched on the
-/// per-slot hot path and kept inline. Higher-order callback continuations are
-/// interpreter execution state and therefore live on `ProcessImpl`, not this
-/// lifecycle record. The pdict/introspect bridge queues
-/// do not stay inline; they live on this cold state because they are almost
-/// always empty, and their hot checks use non-materialising helpers so a process
-/// that never uses them still pays nothing. The monitor/link machinery lives
-/// here too (see the
-/// `links` / `monitors_*` fields below): most processes have empty
-/// monitor/link sets, so the box is `None` and the per-exit walk degrades to a
-/// cheap `rare_opt` None-check; a process that actually holds monitors/links
-/// materialises the box and the exit walk processes them.
-///
-/// ## Layout guard
-///
-/// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
-/// `size_of::<Process>()` so a future field addition lands in the right
-/// cluster rather than silently re-inflating the hot record.
 /// The origin half of a port monitor placed by a process
 /// (`erlang:monitor(port, PortOrName)`).
 ///
@@ -3982,6 +3898,28 @@ type NativeDictionaryStorage = Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>;
 /// `priority_links` of `links`, and `priority_monitors_out` of
 /// `monitors_out`. Whatever removes the relationship removes its priority mark
 /// in the same step.
+///
+/// ## What stays on `Process` (the hot path)
+///
+/// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
+/// the trap slot, and the receive-after timer state -- all touched on the
+/// per-slot hot path and kept inline. Higher-order callback continuations are
+/// interpreter execution state and therefore live on `ProcessImpl`, not this
+/// lifecycle record. The pdict/introspect bridge queues
+/// do not stay inline; they live on this cold state because they are almost
+/// always empty, and their hot checks use non-materialising helpers so a process
+/// that never uses them still pays nothing. The monitor/link machinery lives
+/// here too (see the
+/// `links` / `monitors_*` fields below): most processes have empty
+/// monitor/link sets, so the box is `None` and the per-exit walk degrades to a
+/// cheap `rare_opt` None-check; a process that actually holds monitors/links
+/// materialises the box and the exit walk processes them.
+///
+/// ## Layout guard
+///
+/// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
+/// `size_of::<Process>()` so a future field addition lands in the right
+/// cluster rather than silently re-inflating the hot record.
 pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
