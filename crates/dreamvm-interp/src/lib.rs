@@ -98482,24 +98482,12 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingPortableHash {
     }
 }
 
-pub(crate) struct ResidentYieldingSemanticPairOwnerFlight {
-    identity: Option<(
-        dreamvm_error::YieldingRootId,
-        dreamvm_error::YieldingRootId,
-        dreamvm_error::YieldingSemanticPurpose,
-    )>,
-    semantic_roots: Vec<ProcessWord>,
-    semantic_root_admission: Option<usize>,
-    semantics: crate::resident_owner_transfer::Flight<PreparedMapUpdateCandidateSemanticWorkspace>,
-    postcollection_left_category_ordinal: Option<usize>,
-    postcollection_right_category_ordinal: Option<usize>,
-}
+pub(crate) type ResidentYieldingSemanticPairOwnerFlight =
+    dreamvm_process::yielding_roots::ResidentYieldingSemanticPairOwnerFlight;
 impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
     type Flight = ResidentYieldingSemanticPairOwnerFlight;
-    type Forward =
-        (crate::resident_owner_transfer::Forward<PreparedMapUpdateCandidateSemanticWorkspace>,);
-    type Inverse =
-        (crate::resident_owner_transfer::Inverse<PreparedMapUpdateCandidateSemanticWorkspace>,);
+    type Forward = (dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,);
+    type Inverse = (dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,);
     fn prepare(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -98508,48 +98496,28 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (semantics_forward, semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.semantics, scope, lease)?;
-        Ok(((semantics_forward,), (semantics_inverse,)))
+        let (forward, inverse) = self.prepare_owner_transfer_storage(scope, lease)?;
+        Ok(((forward,), (inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
-        Ok((semantics_storage,))
+        Ok((source.prepare_owner_restore_storage(scope, lease)?,))
     }
     fn validate_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::validate_restore(&source.semantics, scope, lease)?;
-        Ok(())
+        source.validate_owner_restore(scope, lease)
     }
-    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (semantics_storage,) = storage;
-        let ResidentYieldingSemanticPair {
-            identity,
-            semantic_roots,
-            semantic_root_admission,
-            semantics,
-            postcollection_left_category_ordinal,
-            postcollection_right_category_ordinal,
-        } = self;
-        ResidentYieldingSemanticPairOwnerFlight { identity, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage), postcollection_left_category_ordinal, postcollection_right_category_ordinal }
+    fn withdraw(self, (storage,): Self::Forward) -> Self::Flight {
+        self.into_prepared_owner_transfer(storage)
     }
-    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (semantics_storage,) = storage;
-        let ResidentYieldingSemanticPairOwnerFlight {
-            identity,
-            semantic_roots,
-            semantic_root_admission,
-            semantics,
-            postcollection_left_category_ordinal,
-            postcollection_right_category_ordinal,
-        } = source;
-        ResidentYieldingSemanticPair { identity, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage), postcollection_left_category_ordinal, postcollection_right_category_ordinal }
+    fn restore(source: Self::Flight, (storage,): Self::Inverse) -> Self {
+        source.into_prepared_owner_restore(storage)
     }
 }
 

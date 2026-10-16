@@ -711,3 +711,96 @@ mod tests {
         assert_eq!(slab.category_ordinal(fresh), Ok(0));
     }
 }
+
+pub struct ResidentYieldingSemanticPairOwnerFlight {
+    identity: Option<(
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingSemanticPurpose,
+    )>,
+    semantic_roots: Vec<ProcessWord>,
+    semantic_root_admission: Option<usize>,
+    semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
+    postcollection_left_category_ordinal: Option<usize>,
+    postcollection_right_category_ordinal: Option<usize>,
+}
+impl ResidentYieldingSemanticPair {
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (
+            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        ),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let forward = scope
+            .prepare_map_update_semantic_workspace_owner_transfer_storage(lease, &self.semantics)?;
+        let inverse = scope
+            .prepare_map_update_semantic_workspace_owner_rollback_storage(lease, &self.semantics)?;
+        Ok((forward, inverse))
+    }
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+    ) -> ResidentYieldingSemanticPairOwnerFlight {
+        let ResidentYieldingSemanticPair {
+            identity,
+            semantic_roots,
+            semantic_root_admission,
+            semantics,
+            postcollection_left_category_ordinal,
+            postcollection_right_category_ordinal,
+        } = self;
+        ResidentYieldingSemanticPairOwnerFlight {
+            identity,
+            semantic_roots,
+            semantic_root_admission,
+            semantics: semantics.into_prepared_owner_transfer(storage),
+            postcollection_left_category_ordinal,
+            postcollection_right_category_ordinal,
+        }
+    }
+}
+impl ResidentYieldingSemanticPairOwnerFlight {
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        scope.prepare_map_update_semantic_workspace_owner_restore_storage(lease, &self.semantics)
+    }
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        scope.validate_map_update_semantic_workspace_owner_restore(lease, &self.semantics)
+    }
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+    ) -> ResidentYieldingSemanticPair {
+        let ResidentYieldingSemanticPairOwnerFlight {
+            identity,
+            semantic_roots,
+            semantic_root_admission,
+            semantics,
+            postcollection_left_category_ordinal,
+            postcollection_right_category_ordinal,
+        } = self;
+        ResidentYieldingSemanticPair {
+            identity,
+            semantic_roots,
+            semantic_root_admission,
+            semantics: semantics.into_prepared_owner_restore(storage),
+            postcollection_left_category_ordinal,
+            postcollection_right_category_ordinal,
+        }
+    }
+}
