@@ -11,6 +11,7 @@ use crate::value::{
     StatepointStorageLayout, StatepointSyncInput, StatepointSyncOutput, StatepointValue,
     StatepointValueLocation, StaticActionId, StaticEffectId,
 };
+
 /// Exact backend-dataflow register result before instruction definitions and
 /// outcome commit at one whole-instruction semantic statepoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
