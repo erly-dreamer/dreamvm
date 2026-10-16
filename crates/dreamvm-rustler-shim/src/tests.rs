@@ -1,4 +1,5 @@
 use super::*;
+use std::hash::{Hash, Hasher};
 
 fn atom(s: &str) -> Arc<SelectedCallTerm> {
     Arc::new(SelectedCallTerm::Atom(
