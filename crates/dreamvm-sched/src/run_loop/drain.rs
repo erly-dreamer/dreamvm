@@ -918,6 +918,11 @@ impl Scheduler {
             if !self.service_selected_parked_system_tasks(pid) {
                 return Some(ParkedFoldOutcome::Yielded);
             }
+            if self.kernel.resident_has_pending_owner_exit(pid)
+                || !self.kernel.resident_is_alive(pid)
+            {
+                return Some(ParkedFoldOutcome::Terminated);
+            }
             let effect_ready = self
                 .kernel
                 .with_resident(pid, |process| {
