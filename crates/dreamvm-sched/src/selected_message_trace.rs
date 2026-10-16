@@ -72,6 +72,44 @@ pub(crate) fn import_message_trace_argument(
     Ok((built, incident))
 }
 
+/// Consume callback pins before leaving their original heap scope. The
+/// result becomes the bank's one existing result seat before bounded detach.
+pub(crate) fn build_message_trace_result(
+    plan: dreamvm_term::PreparedTermBuildPlan,
+    pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &SchedulerTermLease,
+    atoms: &AtomTable,
+    inventory: crate::root_inventory::RunningRootInventory<'_>,
+) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+    use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+
+    let mut retained_zero = None;
+    let prepared = scope
+        .prepare_term_build_with_pins(
+            lease,
+            plan,
+            pins,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                retained_zero = Some(zero);
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+            },
+        )
+        .map_err(|failure| match failure {
+            PreparationFailure::Inventory(_) => Failure::RootInventory,
+            _ => Failure::TerminalInstall,
+        })?;
+    let zero = retained_zero.expect("message result admits its complete owner inventory");
+    let commit = prepared.build().map_err(|_| Failure::TerminalInstall)?;
+    let (built, _objects, _words, incident) = commit.into_parts();
+    drop(zero);
+    Ok((built, incident))
+}
+
 pub(crate) struct PendingMessageTraceEvaluation {
     workspace: SelectedTraceMatchEvaluationWorkspace,
     arguments: OwnedTerm,
@@ -364,6 +402,7 @@ pub(crate) struct PendingMessageTracePrimitive {
     pub(crate) seed_arguments: Vec<(dreamvm_error::YieldingRootId, usize)>,
     pub(crate) ready: Option<Result<OwnedTerm, ()>>,
     pub(crate) build: Option<ExpressionBuild>,
+    pub(crate) awaiting_detach: bool,
 }
 
 impl PendingMessageTracePrimitive {
@@ -382,6 +421,7 @@ impl PendingMessageTracePrimitive {
             seed_arguments: Vec::new(),
             ready: None,
             build: None,
+            awaiting_detach: false,
         }
     }
 
@@ -453,6 +493,158 @@ impl PendingMessageTracePrimitive {
             scope,
             table,
         )
+    }
+
+    /// Settle the same invocation before callback pins leave this scope. A
+    /// build refusal is terminal, as it is for the original call consumer.
+    pub(crate) fn invoke_and_settle(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        fcalls: &mut i32,
+        build: impl FnOnce(
+            &mut dreamvm_process::Process,
+            &mut dreamvm_gc::ProcessTermScope<'_>,
+            dreamvm_term::PreparedTermBuildPlan,
+            Vec<dreamvm_term::RegionSetPinnedTerm>,
+        ) -> Result<
+            (dreamvm_gc::ProcessBuiltTerm, bool),
+            dreamvm_interp::ResidentStatelessBifFailure,
+        >,
+    ) -> Result<(), dreamvm_interp::SelectedCallTraceEmissionFailure> {
+        use dreamvm_interp::{
+            ResidentStatelessBifInvocation as Invocation,
+            ResidentStatelessBifStagedTerminal as Terminal,
+            SelectedCallTraceEmissionFailure as Failure,
+        };
+        let bank = process
+            .selected_message_trace_roots_mut(&self.roots)
+            .map_err(|_| Failure::StaleRequest)?;
+        let invocation = self
+            .invoke(bank, scope, table, fcalls)?
+            .ok_or(Failure::StaleRequest)?;
+        let (terminal, mut retained_pins) = match invocation {
+            Invocation::Yielding(start) => {
+                self.start = Some(start);
+                return Ok(());
+            }
+            Invocation::Synchronous {
+                terminal,
+                retained_pins,
+            } => (terminal, retained_pins),
+            Invocation::NotHandled
+            | Invocation::Trap(_)
+            | Invocation::MailboxAwait(_)
+            | Invocation::ExitBuild(_) => return Err(Failure::Publication),
+        };
+        let (plan, pins) = match terminal {
+            Terminal::GuardFailed | Terminal::UserRaise { .. } => {
+                self.ready = Some(Err(()));
+                return Ok(());
+            }
+            Terminal::Exception { spec, .. } => {
+                if matches!(spec, dreamvm_bif_traits::ExceptionSpec::SystemLimit) {
+                    return Err(Failure::Publication);
+                }
+                self.ready = Some(Err(()));
+                return Ok(());
+            }
+            Terminal::ReturnPreparedBuild(_) => return Err(Failure::Publication),
+            Terminal::ReturnArgument(index) => {
+                self.ready = Some(Ok(self
+                    .arguments
+                    .get(index)
+                    .ok_or(Failure::StaleRequest)?
+                    .clone()));
+                return Ok(());
+            }
+            Terminal::ReturnAtom(atom) => {
+                self.ready = Some(Ok(OwnedTerm::portable_atom(atom)));
+                return Ok(());
+            }
+            Terminal::ReturnSmall(value) => {
+                self.ready = Some(Ok(
+                    OwnedTerm::portable_small(value).map_err(|_| Failure::Publication)?
+                ));
+                return Ok(());
+            }
+            Terminal::ReturnNil => {
+                self.ready = Some(Ok(OwnedTerm::portable_nil()));
+                return Ok(());
+            }
+            Terminal::ReturnTerm(pin) => {
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value =
+                        builder.existing(roots.first().ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| Failure::Publication)?;
+                let mut pins = Vec::new();
+                pins.try_reserve_exact(1)
+                    .map_err(|_| Failure::Publication)?;
+                pins.push(pin);
+                (plan, pins)
+            }
+            Terminal::ReturnBuild {
+                arguments,
+                pins,
+                plan,
+            } => {
+                if arguments.is_empty() && pins.is_empty() {
+                    self.build = Some(ExpressionBuild {
+                        sources: Vec::new(),
+                        plan,
+                    });
+                    return Ok(());
+                }
+                let bank = process
+                    .selected_message_trace_roots_mut(&self.roots)
+                    .map_err(|_| Failure::StaleRequest)?;
+                let mut selected = Vec::new();
+                selected
+                    .try_reserve_exact(
+                        arguments
+                            .len()
+                            .checked_add(pins.len())
+                            .ok_or(Failure::Publication)?,
+                    )
+                    .map_err(|_| Failure::Publication)?;
+                for index in arguments.iter() {
+                    let word = *bank.arguments.get(index).ok_or(Failure::StaleRequest)?;
+                    selected.push(
+                        scope
+                            .with_term_ref(word, |value| {
+                                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                            })
+                            .map_err(|_| Failure::Publication)?
+                            .map_err(|_| Failure::Publication)?,
+                    );
+                }
+                for index in pins {
+                    selected.push(
+                        retained_pins
+                            .get_mut(index)
+                            .and_then(Option::take)
+                            .ok_or(Failure::Publication)?,
+                    );
+                }
+                (plan, selected)
+            }
+        };
+        let (built, incident) =
+            build(process, scope, plan, pins).map_err(|_| Failure::Publication)?;
+        if incident {
+            return Err(Failure::Publication);
+        }
+        let bank = process
+            .selected_message_trace_roots_mut(&self.roots)
+            .map_err(|_| Failure::StaleRequest)?;
+        built.publish_into(&mut bank.result);
+        self.awaiting_detach = true;
+        Ok(())
     }
 
     pub(crate) fn resume_yielding(

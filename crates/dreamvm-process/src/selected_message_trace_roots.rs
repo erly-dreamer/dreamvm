@@ -17,6 +17,7 @@ pub struct SelectedMessageTraceRoots {
     pub result: ExecutionWord,
     pub yielding: Option<ResidentYieldingRootSlab>,
     pub semantic_pair: ResidentYieldingSemanticPair,
+    pub detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
 }
 
 impl SelectedMessageTraceRoots {
@@ -34,6 +35,7 @@ impl SelectedMessageTraceRoots {
             result: nil,
             yielding: None,
             semantic_pair: ResidentYieldingSemanticPair::new(),
+            detach: None,
         })
     }
 
@@ -82,6 +84,9 @@ impl SelectedMessageTraceRoots {
                 )
             })
             .and_then(|count| count.checked_add(self.semantic_pair.semantic_roots.len()))
+            .and_then(|count| {
+                count.checked_add(self.detach.as_ref().map_or(0, |detach| detach.root_count()))
+            })
             .expect("message trace root count fits usize")
     }
 
@@ -155,6 +160,9 @@ impl SelectedMessageTraceRoots {
         } else {
             assert!(self.semantic_pair.semantic_roots.is_empty());
         }
+        if let Some(detach) = &mut self.detach {
+            detach.visit_roots_mut(visit);
+        }
     }
 }
 
@@ -164,6 +172,17 @@ pub struct SelectedMessageTraceRootsFlight {
     result: ExecutionWord,
     yielding: Option<ResidentYieldingRootSlab>,
     semantic_pair: crate::yielding_roots::ResidentYieldingSemanticPairOwnerFlight,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionTransfer>,
+}
+
+pub struct SelectedMessageTraceRootsForward {
+    pair: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerTransferStorage>,
+}
+
+pub struct SelectedMessageTraceRootsInverse {
+    pair: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage>,
 }
 
 impl SelectedMessageTraceRoots {
@@ -173,18 +192,39 @@ impl SelectedMessageTraceRoots {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<
         (
-            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
-            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+            SelectedMessageTraceRootsForward,
+            SelectedMessageTraceRootsInverse,
         ),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        self.semantic_pair
-            .prepare_owner_transfer_storage(scope, lease)
+        let (pair_forward, pair_inverse) = self
+            .semantic_pair
+            .prepare_owner_transfer_storage(scope, lease)?;
+        let detach_forward = self
+            .detach
+            .as_ref()
+            .map(|detach| detach.prepare_owner_transfer_storage(scope, lease))
+            .transpose()?;
+        let detach_inverse = self
+            .detach
+            .as_ref()
+            .map(|detach| detach.prepare_owner_rollback_storage(scope, lease))
+            .transpose()?;
+        Ok((
+            SelectedMessageTraceRootsForward {
+                pair: pair_forward,
+                detach: detach_forward,
+            },
+            SelectedMessageTraceRootsInverse {
+                pair: pair_inverse,
+                detach: detach_inverse,
+            },
+        ))
     }
 
     pub fn into_prepared_owner_transfer(
         self,
-        storage: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+        storage: SelectedMessageTraceRootsForward,
     ) -> SelectedMessageTraceRootsFlight {
         let Self {
             generation,
@@ -192,13 +232,20 @@ impl SelectedMessageTraceRoots {
             result,
             yielding,
             semantic_pair,
+            detach,
         } = self;
+        let detach = match (detach, storage.detach) {
+            (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_transfer(storage)),
+            (None, None) => None,
+            _ => panic!("the original message detach retains its prepared transfer"),
+        };
         SelectedMessageTraceRootsFlight {
             generation,
             arguments,
             result,
             yielding,
-            semantic_pair: semantic_pair.into_prepared_owner_transfer(storage),
+            semantic_pair: semantic_pair.into_prepared_owner_transfer(storage.pair),
+            detach,
         }
     }
 }
@@ -209,11 +256,19 @@ impl SelectedMessageTraceRootsFlight {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        SelectedMessageTraceRootsInverse,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        self.semantic_pair
-            .prepare_owner_restore_storage(scope, lease)
+        Ok(SelectedMessageTraceRootsInverse {
+            pair: self
+                .semantic_pair
+                .prepare_owner_restore_storage(scope, lease)?,
+            detach: self
+                .detach
+                .as_ref()
+                .map(|detach| detach.prepare_owner_restore_storage(scope, lease))
+                .transpose()?,
+        })
     }
 
     pub fn validate_owner_restore(
@@ -221,12 +276,16 @@ impl SelectedMessageTraceRootsFlight {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        self.semantic_pair.validate_owner_restore(scope, lease)
+        self.semantic_pair.validate_owner_restore(scope, lease)?;
+        if let Some(detach) = &self.detach {
+            detach.validate_owner_restore(scope, lease)?;
+        }
+        Ok(())
     }
 
     pub fn into_prepared_owner_restore(
         self,
-        storage: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        storage: SelectedMessageTraceRootsInverse,
     ) -> SelectedMessageTraceRoots {
         let Self {
             generation,
@@ -234,13 +293,20 @@ impl SelectedMessageTraceRootsFlight {
             result,
             yielding,
             semantic_pair,
+            detach,
         } = self;
+        let detach = match (detach, storage.detach) {
+            (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("the original message detach retains its prepared restoration"),
+        };
         SelectedMessageTraceRoots {
             generation,
             arguments,
             result,
             yielding,
-            semantic_pair: semantic_pair.into_prepared_owner_restore(storage),
+            semantic_pair: semantic_pair.into_prepared_owner_restore(storage.pair),
+            detach,
         }
     }
 }
@@ -352,14 +418,14 @@ impl SelectedMessageTraceRootBanksOwner {
 }
 
 pub struct SelectedMessageTraceRootBanksForward {
-    send: Option<dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage>,
-    receive: Option<dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage>,
+    send: Option<SelectedMessageTraceRootsForward>,
+    receive: Option<SelectedMessageTraceRootsForward>,
 }
 
 pub struct SelectedMessageTraceRootBanksInverse {
     original: Vec<SelectedMessageTraceRootBanks>,
-    send: Option<dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage>,
-    receive: Option<dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage>,
+    send: Option<SelectedMessageTraceRootsInverse>,
+    receive: Option<SelectedMessageTraceRootsInverse>,
 }
 
 pub struct SelectedMessageTraceRootBanksFlight {
