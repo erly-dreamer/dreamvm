@@ -3167,6 +3167,158 @@ pub fn bif_udp_recv_2_selected<'call>(
     selected_udp_recv_admit(call, args, resource, None)
 }
 
+/// Original UDP passive receive, retaining plain host data for raw receipts.
+#[doc(hidden)]
+pub struct PreparedClassicDatagramReceive {
+    permit: crate::passive_receive::PassiveReceivePermit,
+    inner: UdpInner,
+    timeout: Option<u64>,
+    binary_mode: bool,
+    header: u32,
+}
+
+/// Raw inet driver result over the same descriptor receive implementation.
+#[doc(hidden)]
+pub struct ClassicDatagramRecvResult {
+    io: Result<ReceivedDatagram, std::io::Error>,
+    binary_mode: bool,
+    header: u32,
+}
+
+impl PreparedClassicDatagramReceive {
+    /// Complete the host operation independently of the waiting caller.
+    pub async fn start(self) -> ClassicDatagramRecvResult {
+        let Self {
+            permit,
+            inner,
+            timeout,
+            binary_mode,
+            header,
+        } = self;
+        let io = classic_udp_receive_io(inner, timeout).await;
+        drop(permit);
+        ClassicDatagramRecvResult {
+            io,
+            binary_mode,
+            header,
+        }
+    }
+}
+
+impl ClassicDatagramRecvResult {
+    /// Build the original encoded peer prefix and payload without consuming it.
+    pub fn build_result<'build>(
+        &self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let (peer, ancillary, bytes) = match &self.io {
+            Ok(result) => result,
+            Err(error) => {
+                return crate::selected_build::error(
+                    builder,
+                    if error.kind() == std::io::ErrorKind::TimedOut {
+                        atom_timeout()
+                    } else {
+                        io_error_atom(error)
+                    },
+                );
+            }
+        };
+        let mut payload = if self.binary_mode {
+            let mut copied = Vec::new();
+            copied
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            copied.extend_from_slice(bytes);
+            crate::selected_build::binary_with_header(builder, copied, self.header)?
+        } else {
+            crate::selected_build::charlist(builder, bytes)?
+        };
+        for byte in encode_udp_port_peer(peer).into_iter().rev() {
+            let byte = builder.small(i64::from(byte))?;
+            payload = builder.cons(byte, payload)?;
+        }
+        if !ancillary.is_empty() {
+            let mut tail = builder.nil()?;
+            for item in ancillary.iter().rev() {
+                let (name, value) = match item {
+                    DatagramAncillary::Ttl(value) => ("ttl", value),
+                    DatagramAncillary::Tos(value) => ("tos", value),
+                    DatagramAncillary::TClass(value) => ("tclass", value),
+                };
+                let name = crate::selected_build::atom(builder, name)?;
+                let value = builder.small(i64::from(*value))?;
+                let item = builder.tuple(&[name, value])?;
+                tail = builder.cons(item, tail)?;
+            }
+            payload = builder.tuple(&[payload, tail])?;
+        }
+        crate::selected_build::ok_value(builder, payload)
+    }
+}
+
+pub(crate) fn prepare_classic_datagram_receive(
+    socket: &Resource<UdpSocketState>,
+    timeout: Option<u64>,
+) -> Result<PreparedClassicDatagramReceive, erly_symbols::Atom> {
+    if udp_is_active(socket) {
+        return Err(atom_einval());
+    }
+    let (inner, binary_mode, header) = socket
+        .with_value(|state| {
+            (
+                state.clone_inner(),
+                state.binary_mode(),
+                state.soft_opts().header,
+            )
+        })
+        .map_err(|_| atom_closed())?;
+    let permit = inner
+        .passive_receive
+        .acquire()
+        .ok_or_else(|| erly_symbols::Atom::known("ealready"))?;
+    Ok(PreparedClassicDatagramReceive {
+        permit,
+        inner,
+        timeout,
+        binary_mode,
+        header,
+    })
+}
+
+async fn classic_udp_receive_io(
+    inner: UdpInner,
+    timeout_ms: Option<u64>,
+) -> Result<ReceivedDatagram, std::io::Error> {
+    let closed = inner.shutdown.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    if inner.is_closed() {
+        return Err(socket_closed_error());
+    }
+    tokio::select! {
+        biased;
+        () = &mut closed => Err(socket_closed_error()),
+        received = async {
+            match timeout_ms {
+                None => udp_recv(&inner, None).await,
+                Some(milliseconds) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(milliseconds),
+                        udp_recv(&inner, None),
+                    ).await {
+                        Ok(received) => received,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timeout",
+                        )),
+                    }
+                }
+            }
+        } => received,
+    }
+}
+
 fn selected_udp_recv_admit<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -3193,35 +3345,7 @@ fn selected_udp_recv_admit<'call>(
     };
     match crate::passive_receive::trap_receive(
         permit,
-        async move {
-            let closed = inner.shutdown.notified();
-            tokio::pin!(closed);
-            closed.as_mut().enable();
-            if inner.is_closed() {
-                return Err(socket_closed_error());
-            }
-            tokio::select! {
-                biased;
-                () = &mut closed => Err(socket_closed_error()),
-                received = async {
-                    match timeout_ms {
-                        None => udp_recv(&inner, None).await,
-                        Some(milliseconds) => {
-                            match tokio::time::timeout(
-                                std::time::Duration::from_millis(milliseconds),
-                                udp_recv(&inner, None),
-                            ).await {
-                                Ok(received) => received,
-                                Err(_) => Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "timeout",
-                                )),
-                            }
-                        }
-                    }
-                } => received,
-            }
-        },
+        classic_udp_receive_io(inner, timeout_ms),
         || Err(socket_closed_error()),
         move |io| selected_udp_recv_resume(io, binary_mode),
         move || selected_udp_recv_resume(Err(socket_closed_error()), binary_mode),

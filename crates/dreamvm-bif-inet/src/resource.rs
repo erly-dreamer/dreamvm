@@ -670,12 +670,18 @@ impl DatagramSocket {
                     use nix::sys::socket::{SockaddrStorage, recvfrom};
                     let (length, address) = recvfrom::<SockaddrStorage>(socket.as_raw_fd(), buf)
                         .map_err(std::io::Error::from)?;
-                    let address = address.ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "datagram omitted sender",
-                        )
-                    })?;
+                    let address = match address {
+                        Some(address) => address,
+                        None if socket.local_addr().is_ok_and(|address| address.is_unix()) => {
+                            return Ok((length, Endpoint::Unix(Vec::new())));
+                        }
+                        None => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "datagram omitted sender",
+                            ));
+                        }
+                    };
                     let endpoint = if let Some(address) = address.as_sockaddr_in() {
                         Endpoint::Inet(std::net::SocketAddr::from(*address))
                     } else if let Some(address) = address.as_sockaddr_in6() {

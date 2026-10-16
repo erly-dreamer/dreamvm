@@ -211,6 +211,20 @@ impl PreparedClassicOutputSubscriptions {
 }
 
 impl ClassicPortResource {
+    /// Admit PACKET_REQ_RECV through the original datagram passive slot.
+    #[doc(hidden)]
+    pub fn prepare_datagram_receive(
+        &self,
+        timeout: Option<u64>,
+    ) -> Result<crate::udp::PreparedClassicDatagramReceive, erly_symbols::Atom> {
+        match &self.resource {
+            ClassicResource::Datagram(socket) => {
+                crate::udp::prepare_classic_datagram_receive(socket, timeout)
+            }
+            _ => Err(erly_symbols::Atom::known("einval")),
+        }
+    }
+
     /// Admit raw TCP RECV through the same original passive slot and framing.
     #[doc(hidden)]
     pub fn prepare_tcp_receive(

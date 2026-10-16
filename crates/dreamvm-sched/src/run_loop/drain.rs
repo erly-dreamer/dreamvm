@@ -5462,11 +5462,25 @@ impl Scheduler {
                 Err(error) => return Ok((terminal(Err(error), false), None)),
             }
         }
-        if operation == 0x03f1_a32a {
+        if operation == 0x03f1_a32a || operation == 0x03f1_a33c {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
-            match self.io.port_table.prepare_linked_tcp_receive(
+            match self.io.port_table.prepare_linked_receive(
+                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
+                if operation == 0x03f1_a32a { dreamvm_bif_inet::InetDriverProtocol::Tcp } else { dreamvm_bif_inet::InetDriverProtocol::Udp },
+            ) {
+                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
+                Ok(None) => {}
+                Err(Error::SystemLimit) => return Err(data),
+                Err(error) => return Ok((terminal(Err(error), false), None)),
+            }
+        }
+        if operation == 0x03f1_a306 {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return Ok((terminal(Err(Error::Badarg), false), None));
+            };
+            match self.io.port_table.prepare_linked_udp_bind(
                 port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
             ) {
                 Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
