@@ -7062,3 +7062,10 @@ outlives that caller. Completion never republishes options after an early exit.
 The yielding ETF destination delegates native-record ordinal projection to
 the original interpreter root owner. It performs no atom-name lookup, so
 repeated definition names cannot alias distinct value occurrences.
+
+The private direct `native-result-single-retry` feature compares retaining only
+native-result FIFO drain's outer retry wake with the ordinary inner and outer
+wakes. Removing a sleeper also changes idle notification cadence; source work
+removal alone does not establish end-to-end improvement. Both policies retain
+the same result head, bounded encoder, successor ordering and final delivery.
+The original policy remains the default pending ordinary-release comparison.

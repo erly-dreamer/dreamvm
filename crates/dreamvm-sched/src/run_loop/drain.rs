@@ -9968,6 +9968,7 @@ impl Scheduler {
                         .is_none(),
                     "one pending native result retains one route key"
                 );
+                #[cfg(not(feature = "native-result-single-retry"))]
                 self.arm_selected_native_continuation_retry();
             }
         }
@@ -17876,6 +17877,133 @@ mod selected_apply_route_fail_close_tests {
                 assert!(scheduler.io.apply_result_routes.is_empty());
             }
         }
+    }
+
+    // Owning result-FIFO law, not a BEAM callback-producer test. Real
+    // residents and reply channels enter the original encoding continuation;
+    // only production drain_host_ops may advance it or arm its retry wake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_multislice_result_drain_wakes_and_preserves_fifo() {
+        let mut scheduler = scheduler();
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        let first_key = scheduler.apply_result_route_key(&first).unwrap();
+        let second_key = scheduler.apply_result_route_key(&second).unwrap();
+        let (first_reply, mut first_receiver) = native_reply(&mut scheduler);
+        let (second_reply, mut second_receiver) = native_reply(&mut scheduler);
+        let notify = Arc::clone(&scheduler.io.sched_inbox_notify);
+
+        // native_reply has already taken the genuine one-shot sender. Drain
+        // its now-unclaimed request carriers before installing our result FIFO.
+        // No retry sleeper exists yet: these carriers cannot admit a callback.
+        scheduler.drain_host_ops();
+        assert!(scheduler.io.pending_selected_apply_mfa.is_none());
+        assert!(scheduler.io.pending_selected_native_apply_fun.is_none());
+        assert!(scheduler.io.native_apply_pending.lock().unwrap().is_empty());
+        assert!(scheduler.io.apply_result_routes.is_empty());
+        // Consume any coalesced request-arrival permit. This is not the retry
+        // wake tested below; setup must leave neither a permit nor a sleeper.
+        for _ in 0..4 {
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(1), notify.notified(),
+            ).await.is_err() { break; }
+        }
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(1), notify.notified(),
+        ).await.is_err(), "setup left an unexpected notification source");
+
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut list = builder.nil()?;
+            for index in (0..1024).rev() {
+                let value = builder.small(10_000 + index)?;
+                let pair = builder.tuple(&[value, value])?;
+                list = builder.cons(pair, list)?;
+            }
+            builder.select_result(list)
+        }).unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            scheduler.kernel.state().term_domain_lease(), plan,
+            |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
+        ).unwrap();
+        assert!(!incident);
+        let mut pending = crate::io::SelectedNativeApplyResult::awaiting(first_reply);
+        pending.state = Some(crate::io::SelectedNativeApplyResultState::Encoding {
+            kind: crate::io::SelectedNativeApplyResultKind::Return,
+            session: SelectedOwnedEtfEncodeSession::new(source),
+        });
+        scheduler.enqueue_selected_native_apply_result(first_key, pending, false);
+        let mut suffix = crate::io::SelectedNativeApplyResult::awaiting(second_reply);
+        suffix.state = Some(crate::io::SelectedNativeApplyResultState::Encoding {
+            kind: crate::io::SelectedNativeApplyResultKind::Return,
+            session: SelectedOwnedEtfEncodeSession::new(OwnedTerm::portable_atom(
+                Atom::known("fifo_suffix"),
+            )),
+        });
+        scheduler.enqueue_selected_native_apply_result(second_key, suffix, false);
+
+        let mut pending_head_passes = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // Exact work-stack growth can request capacity once per nesting
+            // level, independently of the 64-unit semantic slices. Bound both
+            // kinds of progress for the full original 1024-element graph.
+            for _ in 0..(8 * (1024 + 1)) {
+                scheduler.drain_host_ops();
+                match scheduler.io.pending_selected_native_apply_result_head {
+                    Some(key) if key == first_key => {
+                        pending_head_passes += 1;
+                        assert!(matches!(first_receiver.try_recv(),
+                            Err(dreamvm_node_substrate::NativeCallbackTryRecvError::Empty)));
+                        assert!(matches!(second_receiver.try_recv(),
+                            Err(dreamvm_node_substrate::NativeCallbackTryRecvError::Empty)),
+                            "the suffix cannot overtake the pending original head");
+                        let Some(crate::io::ApplyResultRoute::Native { pending }) =
+                            scheduler.io.apply_result_routes.get(&first_key)
+                        else { panic!("the original encoding head remains installed") };
+                        assert_eq!(pending.pending_next, Some(second_key));
+                    }
+                    Some(key) => assert_eq!(key, second_key),
+                    None => return,
+                }
+                // No run_one polling or direct continuation-helper call can
+                // make progress while this real runtime awaits its retry.
+                notify.notified().await;
+            }
+            panic!("the bounded scalar graph exceeded its result-FIFO budget after {pending_head_passes} pending head passes");
+        }).await.expect("production drain must wake and finish the retained FIFO");
+        assert!(pending_head_passes >= 2, "the actual encoder needed multiple slices");
+        let output = first_receiver.try_recv().unwrap();
+        let mut remaining = &output;
+        let mut index = 0;
+        // LIST_EXT segments may end in another list segment. Check the full
+        // proper-list value without requiring one particular wire segmentation.
+        loop {
+            match remaining {
+                erly_etf::Term::List { elements, tail } => {
+                    for pair in elements {
+                        assert!(index < 1024, "the original result has no extra entries");
+                        let value = erly_etf::Term::Integer(10_000 + index);
+                        assert_eq!(pair, &erly_etf::Term::Tuple(vec![value.clone(), value]));
+                        index += 1;
+                    }
+                    remaining = tail.as_ref();
+                }
+                erly_etf::Term::Nil => break,
+                _ => panic!("the original result is a proper list"),
+            }
+        }
+        assert_eq!(index, 1024);
+        assert_eq!(second_receiver.try_recv().unwrap(),
+            erly_etf::Term::Atom(Atom::known("fifo_suffix")));
+        assert!(matches!(first_receiver.try_recv(),
+            Err(dreamvm_node_substrate::NativeCallbackTryRecvError::Closed)));
+        assert!(matches!(second_receiver.try_recv(),
+            Err(dreamvm_node_substrate::NativeCallbackTryRecvError::Closed)));
+        assert!(scheduler.io.apply_result_routes.is_empty());
+        assert!(scheduler.io.pending_selected_native_apply_result_head.is_none());
+        assert!(scheduler.io.pending_selected_native_apply_result_tail.is_none());
+        scheduler.kernel.test_shutdown_residents_contained().unwrap();
+        assert!(!scheduler.kernel.contains_resident(&first));
+        assert!(!scheduler.kernel.contains_resident(&second));
     }
 
     #[test]
