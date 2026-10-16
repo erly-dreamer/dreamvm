@@ -1692,33 +1692,18 @@ impl DreamNode {
     /// announcing an existing pool peer to the host fails; either failure
     /// rolls attachment back (and shuts down the host) before returning.
     ///
-    /// # Panics
-    ///
-    /// Never panics in practice: the internal `expect` recovers `pg_host`
-    /// immediately after this method sets it to `Some`, and nothing between
-    /// that assignment and the recovery can clear it (this method holds the
-    /// only `&mut self` reference).
-    ///
     pub fn attach_pg_host(&mut self, handle: PgHostHandle) -> Result<(), NodeCoordError> {
         if self.pg_host.is_some() {
             return Err(NodeCoordError::PgHostAlreadyAttached);
         }
         handle.validate_identity_domain(&self.identity_domain)?;
-        let existing_peers: Vec<_> = self.pool.keys().cloned().collect();
-        self.pg_host = Some(handle);
-        for peer in existing_peers {
-            let result = self
-                .pg_host
-                .as_ref()
-                .expect("attachment stores the pg host before peer notification")
-                .peer_connected(&peer);
-            if let Err(error) = result {
-                if let Some(host) = self.pg_host.take() {
-                    host.shutdown();
-                }
+        for peer in self.pool.keys() {
+            if let Err(error) = handle.peer_connected(peer) {
+                handle.shutdown();
                 return Err(error.into());
             }
         }
+        self.pg_host = Some(handle);
         Ok(())
     }
 
