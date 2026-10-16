@@ -705,13 +705,6 @@ must identify the actual build profile and workload.
   [scheduler relationship owner](../crates/dreamvm-sched.md) and
   [link BIF owner](../crates/dreamvm-bif-erlang.md) retain that contract.
 
-  `dream_remote_gc_diff::remote_gc_waits_for_the_parked_targets_collection_like_otp`
-  reports `remote_gc|{true,false}` versus OTP's `{true,true}`. The collection
-  succeeds but its cumulative collection-count observation does not increase.
-  Trace the original [system-task owner](../crates/dreamvm-sched.md) and
-  [collection accounting](../crates/dreamvm-gc.md), without assuming a lost
-  collection or changing the numeric oracle.
-
   `gss_composed_stress_probe::gss_composed_gen_server_sys_proc_lib_stress`
   reaches its existing slot limit without a terminal result. Attribute its
   actual retained callback, mailbox, or reply boundary under the
