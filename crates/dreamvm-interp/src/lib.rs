@@ -9787,6 +9787,20 @@ fn build_module_info_mfa_list<'build>(
     Ok(list)
 }
 
+fn copy_module_info_md5_bytes(
+    digest: &[u8; 16],
+) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(digest.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if bytes.capacity() != digest.len() {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    bytes.extend_from_slice(digest);
+    Ok(bytes)
+}
+
 fn prepare_module_info_literals(
     owner: &ExecutionModuleDispatchBorrow,
     key: ModuleInfoKey,
@@ -9871,20 +9885,12 @@ fn prepare_module_info_term_build_plan(
     };
 
     let descriptors = owner.activated_module().nif_descriptors();
-    let mut md5 = Vec::new();
-    if matches!(key, ModuleInfoKey::All | ModuleInfoKey::Md5) {
-        md5.try_reserve_exact(module.metadata.md5.len())
-            .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-        if md5.capacity() != module.metadata.md5.len() {
-            return Err(ModuleInfoMaterializationFailure::HolderAllocation);
-        }
-        md5.extend_from_slice(&module.metadata.md5);
-    }
     let local_root_count =
         usize::from(attributes_role.is_some()) + usize::from(compile_role.is_some());
     let plan = PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
         let answer = match key {
             ModuleInfoKey::All => {
+                let md5 = copy_module_info_md5_bytes(&module.metadata.md5)?;
                 let module_value = builder.atom(module_atom.clone())?;
                 let exports_value = build_module_info_mfa_list(
                     builder,
@@ -9928,7 +9934,9 @@ fn prepare_module_info_term_build_plan(
                 list
             }
             ModuleInfoKey::Module => builder.atom(module_atom)?,
-            ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(md5))?,
+            ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(
+                copy_module_info_md5_bytes(&module.metadata.md5)?,
+            ))?,
             ModuleInfoKey::Exports => build_module_info_mfa_list(
                 builder,
                 module
