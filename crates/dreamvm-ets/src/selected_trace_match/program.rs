@@ -17,6 +17,7 @@ use super::{
     MAX_SELECTED_TRACE_PATTERN_NODES, SelectedTraceMatchCompileCapacity,
     SelectedTraceMatchCompileRejection,
 };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SourceNodeId(pub(crate) u32);
 
