@@ -7642,44 +7642,30 @@ impl BitstringToListContinuation {
                 return Ok(YieldingBifStep::Yielded { reductions });
             }
         }
-        // A declined window keeps the original scalar bitstring projection.
+        // A declined window is projected in small-integer-friendly chunks.
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(take)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
-        #[cfg(feature = "bitstring-list-small-chunk-fallback")]
-        {
-            // Seven unsigned bytes fit the resident small-integer projection path.
-            let mut byte_offset = 0_usize;
-            while byte_offset < take {
-                let byte_count = (take - byte_offset).min(7);
-                let bit_offset = start
-                    .checked_add(
-                        u64::try_from(byte_offset)
-                            .map_err(|_| YieldingResumeFailure::BackendInvariant)?,
-                    )
-                    .and_then(|offset| offset.checked_mul(8))
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                let width = u8::try_from(byte_count * 8)
-                    .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                let Some(bits) = context.etf_bitstring_chunk(self.source, bit_offset, width)?
-                else {
-                    return Err(YieldingResumeFailure::Projection);
-                };
-                let encoded = bits.to_be_bytes();
-                bytes.extend_from_slice(&encoded[8 - byte_count..]);
-                byte_offset += byte_count;
-            }
-        }
-        #[cfg(not(feature = "bitstring-list-small-chunk-fallback"))]
-        for index in 0..take {
-            let bit_offset = (start + index as u64)
-                .checked_mul(8)
+        // Seven unsigned bytes fit the resident small-integer projection path.
+        let mut byte_offset = 0_usize;
+        while byte_offset < take {
+            let byte_count = (take - byte_offset).min(7);
+            let bit_offset = start
+                .checked_add(
+                    u64::try_from(byte_offset)
+                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?,
+                )
+                .and_then(|offset| offset.checked_mul(8))
                 .ok_or(YieldingResumeFailure::BackendInvariant)?;
-            let Some(byte) = context.etf_bitstring_chunk(self.source, bit_offset, 8)? else {
+            let width = u8::try_from(byte_count * 8)
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            let Some(bits) = context.etf_bitstring_chunk(self.source, bit_offset, width)? else {
                 return Err(YieldingResumeFailure::Projection);
             };
-            bytes.push(u8::try_from(byte).map_err(|_| YieldingResumeFailure::BackendInvariant)?);
+            let encoded = bits.to_be_bytes();
+            bytes.extend_from_slice(&encoded[8 - byte_count..]);
+            byte_offset += byte_count;
         }
         let acc = self.acc;
         context.replace_root(acc, &[acc], move |builder, roots| {
