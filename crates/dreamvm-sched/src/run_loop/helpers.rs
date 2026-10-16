@@ -224,7 +224,7 @@ pub(super) fn selected_schedule_mfa(
     process: &dreamvm_interp::Process,
     fallback: &ActivatedExecutionModule,
 ) -> Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa> {
-    if let Some((bif, _)) = process.resident_yielding_bif_origin() {
+    if let Some(bif) = process.resident_yielding_bif_scheduling_origin() {
         let entry = process
             .bif_table
             .as_deref()

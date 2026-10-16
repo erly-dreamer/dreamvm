@@ -14852,6 +14852,7 @@ impl ResidentYieldingPortableHash {
 /// synthetic exception frame after one or more yielding slices.
 struct ResidentYieldingBifOrigin {
     bif: BifRef,
+    site: ResidentStatelessBifSite,
     arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
@@ -14946,7 +14947,7 @@ impl ResidentYieldingBif {
         wrapper_generation: core::num::NonZeroU64,
         start: dreamvm_error::YieldingBifStart,
         arguments: &[ProcessWord],
-        origin_bif: Option<BifRef>,
+        origin_bif: Option<(BifRef, ResidentStatelessBifSite)>,
         nil: ProcessWord,
     ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
         let mut retained = Some(start);
@@ -14965,7 +14966,7 @@ impl ResidentYieldingBif {
         wrapper_generation: core::num::NonZeroU64,
         retained: &mut Option<dreamvm_error::YieldingBifStart>,
         arguments: &[ProcessWord],
-        origin_bif: Option<BifRef>,
+        origin_bif: Option<(BifRef, ResidentStatelessBifSite)>,
         nil: ProcessWord,
     ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
         let start = retained
@@ -14987,8 +14988,9 @@ impl ResidentYieldingBif {
         Ok(Self {
             continuation: Some(continuation),
             roots,
-            origin: origin_bif.map(|bif| ResidentYieldingBifOrigin {
+            origin: origin_bif.map(|(bif, site)| ResidentYieldingBifOrigin {
                 bif,
+                site,
                 arguments: origin_arguments,
             }),
             map_snapshots,
@@ -51411,7 +51413,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         start: &mut Option<dreamvm_error::YieldingBifStart>,
         arguments: &[ProcessWord],
-        origin_bif: Option<BifRef>,
+        origin_bif: Option<(BifRef, ResidentStatelessBifSite)>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         if self.yielding_bif.is_some() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -54752,6 +54754,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .origin
             .as_ref()
             .map(|origin| (origin.bif, origin.arguments.as_ref()))
+    }
+
+    /// Return the original export identity only for a suspended BIF call.
+    /// Inline opcode origins still retain their exception arguments, but have
+    /// no export frame for scheduling traces.
+    #[doc(hidden)]
+    pub fn resident_yielding_bif_scheduling_origin(&self) -> Option<BifRef> {
+        let origin = self.yielding_bif.as_ref()?.origin.as_ref()?;
+        match origin.site {
+            ResidentStatelessBifSite::CallExt
+            | ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::NifStartBifIntercept => Some(origin.bif),
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => None,
+        }
     }
 
     /// Prepare OTP's private `erlang:memory_1/2` improper-tail trace.
@@ -78823,7 +78839,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
                 ResidentStatelessBifTerminal::Yielding(start) => {
                     let origin_bif = match holder.target {
-                        ResidentBifTarget::Stateless(bif) => Some(bif),
+                        ResidentBifTarget::Stateless(bif) => Some((bif, holder.site)),
                         _ => None,
                     };
                     let mut retained_start = Some(start);
