@@ -17816,7 +17816,17 @@ mod selected_apply_route_fail_close_tests {
                 .expect("the live destination accepts the same restored source after its prefix")
                 .is_none()
         );
-        assert!(scheduler.kernel.drain_native_process_signals(&observer));
+        // Port DOWN installs its selected mailbox plan directly. Only the
+        // preceding process DOWN needs the native signal-folding owner.
+        assert_eq!(
+            scheduler.test_with_resident(&observer, |process| {
+                (
+                    process.inbox.signal_len(),
+                    process.resident_signal_fold_request().is_none(),
+                )
+            }),
+            Some((0, true))
+        );
         let messages = take_mailbox_messages(&mut scheduler, &observer);
         assert_eq!(messages.len(), 2);
         let erly_etf::Term::Tuple(process_fields) = &messages[0] else {
