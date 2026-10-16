@@ -91,7 +91,7 @@ pub struct LiteralBuild {
     frames: Vec<Frame>,
     close: Option<Frame>,
     session: SelectedTermBuildSession,
-    atom_rewrite: Option<Arc<[(u32, Atom)]>>,
+    atom_rewrite: Option<Arc<Vec<(u32, Atom)>>>,
 }
 
 /// Inert exact custody of the current immutable literal build.
@@ -103,7 +103,7 @@ pub struct LiteralBuildTransfer {
     frames: Vec<Frame>,
     close: Option<Frame>,
     session: dreamvm_term::SelectedTermBuildSessionTransfer,
-    atom_rewrite: Option<Arc<[(u32, Atom)]>>,
+    atom_rewrite: Option<Arc<Vec<(u32, Atom)>>>,
 }
 
 impl LiteralBuild {
@@ -174,7 +174,7 @@ impl LiteralBuild {
 
     pub(crate) fn for_source_rewrite(
         cursor: SelectedTraceProgramLiteralCursor,
-        atoms: Arc<[(u32, Atom)]>,
+        atoms: Arc<Vec<(u32, Atom)>>,
     ) -> Self {
         let mut build = Self::new(cursor);
         build.atom_rewrite = Some(atoms);

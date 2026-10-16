@@ -17,6 +17,10 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
+#[path = "selected_source_normalization.rs"]
+mod selected_source_normalization;
+use selected_source_normalization::{SourceNormalization, SourceNormalizationProgress};
+
 #[path = "selected_match_spec_test.rs"]
 mod selected_match_spec_test;
 pub use selected_match_spec_test::{
@@ -353,6 +357,7 @@ struct SourceFrame {
 pub struct SelectedTraceMatchProgram {
     identity: u64,
     source: OwnedTerm,
+    original_source: Option<OwnedTerm>,
     target: TraceMatchSpecTarget,
     backtrace_depth: usize,
     nodes: Vec<SourceNode>,
@@ -507,7 +512,10 @@ impl SelectedTraceMatchProgram {
     /// The clone is a deliberate shared backing owner. No raw source extractor
     /// or storage coordinate is exposed.
     pub fn source_for_trace_info(&self) -> OwnedTerm {
-        self.source.clone()
+        self.original_source
+            .as_ref()
+            .unwrap_or(&self.source)
+            .clone()
     }
 
     /// Exact syntax-node count covered by the compile admission bound.
@@ -1141,6 +1149,11 @@ pub enum SelectedTraceMatchCompileProgress {
         /// Required total capacities.
         required: SelectedTraceMatchCompileCapacity,
     },
+    /// Materialize the prepared normalized source under the original caller.
+    NeedSourceBuild {
+        /// Exact work charged before yielding the prepared build.
+        work_charged: usize,
+    },
     /// The complete program now owns the sole source backing.
     Ready {
         /// Exact work charged in this continuation.
@@ -1297,20 +1310,27 @@ impl SelectedTraceMatchProgram {
         if node.program != self.identity || self.nodes.get(node.ordinal as usize).is_none() {
             return Err(SelectedTraceProgramLiteralRejection::InvalidProgramNode);
         }
-        Ok(SelectedTraceProgramLiteralCursor {
-            cursor: OwnedTermVisitCursor::new(self.source.clone()),
+        Ok(SelectedTraceProgramLiteralCursor::from_source(
+            self.source.clone(),
+            node.ordinal,
+        ))
+    }
+}
+
+impl SelectedTraceProgramLiteralCursor {
+    fn from_source(source: OwnedTerm, target: u32) -> Self {
+        Self {
+            cursor: OwnedTermVisitCursor::new(source),
             event: EventSlot(None, None, false),
-            target: node.ordinal,
+            target,
             next_node: 0,
             open_containers: 0,
             streaming: false,
             source_ready: false,
             terminal: false,
-        })
+        }
     }
-}
 
-impl SelectedTraceProgramLiteralCursor {
     /// Grow traversal scratch without observing the retained source.
     ///
     /// # Errors
@@ -1530,6 +1550,14 @@ impl SourceIndexBuilder {
             root: None,
             event_index: 0,
         }
+    }
+
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.edges.clear();
+        self.frames.clear();
+        self.root = None;
+        self.event_index = 0;
     }
 
     fn capacity(&self) -> SelectedTraceMatchCompileCapacity {
@@ -2409,6 +2437,9 @@ pub struct SelectedTraceMatchCompileWorkspace {
     validation_started: bool,
     state: CompileState,
     failed_source: Option<OwnedTerm>,
+    original_source: Option<OwnedTerm>,
+    normalization: Option<SourceNormalization>,
+    normalization_done: bool,
 }
 
 fn invalid(message: &'static str) -> SelectedTraceMatchCompileRejection {
@@ -2911,7 +2942,7 @@ fn validation_expansion(
                         true
                     }
                     SourceNodeKind::Atom(atom) => {
-                        atom.as_str() == "_" || parse_dollar_var(atom.as_str())?.is_some()
+                        atom.as_str() == "_" || parse_ets_dollar_var(atom.as_str())?.is_some()
                     }
                     _ => false,
                 };
@@ -3345,6 +3376,9 @@ impl SelectedTraceMatchCompileWorkspace {
             validation_started: false,
             state: CompileState::Reading,
             failed_source: None,
+            original_source: None,
+            normalization: None,
+            normalization_done: false,
         }
     }
 
@@ -3360,6 +3394,66 @@ impl SelectedTraceMatchCompileWorkspace {
         let mut workspace = Self::new(source, target);
         workspace.backtrace_depth = depth;
         workspace
+    }
+
+    pub(super) fn retain_original_source(&mut self, source: Option<OwnedTerm>) {
+        self.normalization_done = source.is_some();
+        self.original_source = source;
+    }
+
+    /// Withdraw the exact prepared normalization build, if one is ready.
+    #[doc(hidden)]
+    pub fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {
+        self.normalization.as_mut()?.take_build()
+    }
+
+    /// Restore a refused source build without replaying its projection.
+    ///
+    /// # Errors
+    /// Rejects a build outside its original pending normalization stage.
+    #[doc(hidden)]
+    pub fn restore_source_build(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        self.normalization
+            .as_mut()
+            .ok_or(SelectedTraceMatchCompileRejection::Terminal)?
+            .restore_build(plan)
+    }
+
+    /// Resume validation against the admitted canonical execution source.
+    ///
+    /// # Errors
+    /// Rejects completion outside the original taken-build stage.
+    #[doc(hidden)]
+    pub fn finish_source_build(
+        &mut self,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        let normalized = self
+            .normalization
+            .take()
+            .ok_or(SelectedTraceMatchCompileRejection::Terminal)?
+            .finish(source)?;
+        self.original_source = Some(normalized.original);
+        self.normalization_done = true;
+        self.cursor = Some(OwnedTermVisitCursor::new(normalized.source));
+        self.cursor_ready = false;
+        self.event.0 = None;
+        self.event.1 = None;
+        self.builder.reset();
+        self.validation.clear();
+        self.bound_variables.clear();
+        self.bound_generation = 0;
+        self.ets_variable_labels.clear();
+        self.ets_label_sort_next = None;
+        self.ordered_bounds_next = None;
+        self.validation_started = false;
+        self.ets_events.clear();
+        self.ets_node_owners.clear();
+        self.state = CompileState::Reading;
+        Ok(())
     }
 
     /// Compile one ETS object pattern with the same bounded structural
@@ -3560,6 +3654,11 @@ impl SelectedTraceMatchCompileWorkspace {
         self.failed_source
             .take()
             .or_else(|| self.cursor.take().map(OwnedTermVisitCursor::into_source))
+            .or_else(|| {
+                self.normalization
+                    .as_ref()
+                    .map(SourceNormalization::original)
+            })
     }
 
     fn fail(
@@ -3568,7 +3667,15 @@ impl SelectedTraceMatchCompileWorkspace {
         work_charged: usize,
     ) -> SelectedTraceMatchCompileFailure {
         if self.failed_source.is_none() {
-            self.failed_source = self.cursor.take().map(OwnedTermVisitCursor::into_source);
+            self.failed_source = self
+                .cursor
+                .take()
+                .map(OwnedTermVisitCursor::into_source)
+                .or_else(|| {
+                    self.normalization
+                        .as_ref()
+                        .map(SourceNormalization::original)
+                });
         }
         self.state = CompileState::Terminal;
         SelectedTraceMatchCompileFailure {
@@ -3623,6 +3730,23 @@ impl SelectedTraceMatchCompileWorkspace {
         }
         let mut work_charged = 0;
         while work_charged < work_budget {
+            if let Some(normalization) = self.normalization.as_mut() {
+                return match normalization.resume(&self.builder, work_budget - work_charged) {
+                    Ok(SourceNormalizationProgress::Pending { work_charged: work }) => {
+                        Ok(SelectedTraceMatchCompileProgress::Pending {
+                            work_charged: work_charged + work,
+                        })
+                    }
+                    Ok(SourceNormalizationProgress::NeedBuild { work_charged: work }) => {
+                        Ok(SelectedTraceMatchCompileProgress::NeedSourceBuild {
+                            work_charged: work_charged + work,
+                        })
+                    }
+                    Err(failure) => {
+                        Err(self.fail(failure.rejection, work_charged + failure.work_charged))
+                    }
+                };
+            }
             match self.state {
                 CompileState::Reading => {
                     if let Some(event) = self.event.0.take() {
@@ -3759,6 +3883,28 @@ impl SelectedTraceMatchCompileWorkspace {
                         self.validation_started = true;
                     }
                     if let Some(task) = self.validation.pop() {
+                        if !self.normalization_done
+                            && let ValidationTask::Pattern {
+                                node,
+                                ground_map_key: false,
+                            } = task
+                            && let Some(SourceNode {
+                                kind: SourceNodeKind::Atom(atom),
+                                ..
+                            }) = self.builder.node(node)
+                            && parse_ets_dollar_var(atom.as_str())
+                                .map_err(|rejection| self.fail(rejection, work_charged))?
+                                .is_some_and(|label| label >= 25)
+                        {
+                            let source = self
+                                .cursor
+                                .take()
+                                .expect("validated source cursor")
+                                .into_source();
+                            self.normalization = Some(SourceNormalization::new(source));
+                            work_charged += 1;
+                            continue;
+                        }
                         let expansion = match validation_expansion(
                             &self.builder,
                             self.target,
@@ -3907,6 +4053,7 @@ impl SelectedTraceMatchCompileWorkspace {
                     let program = Arc::new(SelectedTraceMatchProgram {
                         identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
                         source,
+                        original_source: self.original_source.take(),
                         target: self.target,
                         backtrace_depth: self.backtrace_depth,
                         nodes,
@@ -6347,6 +6494,7 @@ mod tests {
         Arc::new(SelectedTraceMatchProgram {
             identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             source: OwnedTerm::portable_nil(),
+            original_source: None,
             target: TraceMatchSpecTarget::Call,
             backtrace_depth: 8,
             nodes: builder.nodes,
