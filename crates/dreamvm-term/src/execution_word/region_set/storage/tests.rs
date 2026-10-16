@@ -28506,7 +28506,9 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let mut operation_only = PreparedLexicalSemanticWorkspace::new();
     operation_only.operation = Some(PreparedLexicalSemanticOperation {
         identity: owner.root_scan_identity(&domain.lease).unwrap(),
-        qualification: Arc::clone(&operation_qualification),
+        qualification: PreparedLexicalSemanticQualification::Activated(Arc::clone(
+            &operation_qualification,
+        )),
         purpose: PreparedLexicalSemanticPurpose::ExactHash,
     });
     operation_only.hash_returned = Some(991);
@@ -28541,10 +28543,12 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         .unwrap_or_else(|(rejection, _)| panic!("operation restore retry: {rejection:?}"));
     assert_eq!(operation_only.hash_returned, Some(991));
     assert!(operation_only.get_map_elements.is_none());
-    assert!(Arc::ptr_eq(
-        &operation_only.operation.as_ref().unwrap().qualification,
-        &operation_qualification
-    ));
+    let PreparedLexicalSemanticQualification::Activated(actual_qualification) =
+        &operation_only.operation.as_ref().unwrap().qualification
+    else {
+        panic!("the original activated qualification survives owner transfer");
+    };
+    assert!(Arc::ptr_eq(actual_qualification, &operation_qualification));
     drop(operation_only);
     let word = external_word(1);
     let pin = owner
@@ -39566,19 +39570,32 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
 
 #[test]
 fn yielding_semantic_pair_rebinds_distinct_children_after_collection() {
+    run_yielding_semantic_pair_rebinds_distinct_children_after_collection(false);
+}
+
+#[test]
+fn resident_semantic_pair_rebinds_distinct_children_without_module_activation() {
+    run_yielding_semantic_pair_rebinds_distinct_children_after_collection(true);
+}
+
+fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(resident_only: bool) {
     const GENERATION: u64 = 73;
     const WORK_BUDGET: usize = 1;
 
     let domain = Domain::new();
-    let qualification = domain
-        .lease
-        .activate_module_literal_image(
-            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
-            module_literal_activation_identity(),
-            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-        )
-        .unwrap();
-    let capability = qualification.lexical_semantic_capability();
+    let qualification = (!resident_only).then(|| {
+        domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap()
+    });
+    let capability = qualification
+        .as_ref()
+        .map(crate::ActivatedModuleLiteralCohort::lexical_semantic_capability);
 
     let mut young = FreshDirectInput::empty();
     let _unrooted_start = append_direct_object(
@@ -39719,13 +39736,25 @@ fn yielding_semantic_pair_rebinds_distinct_children_after_collection() {
         };
         let step = owner
             .with_yielding_semantic_pair_loan(|loan| {
+                let Some(capability) = capability.as_ref() else {
+                    return loan.advance_resident_with_root_bank(
+                        &domain.lease,
+                        GENERATION,
+                        &mut workspace,
+                        seed_roots,
+                        &mut semantic_roots,
+                        PreparedLexicalSemanticPurpose::ExactEquality,
+                        work_budget,
+                        |_| true,
+                    );
+                };
                 loan.advance_lexical_with_resident_root_bank(
                     &domain.lease,
                     GENERATION,
                     &mut workspace,
                     seed_roots,
                     &mut semantic_roots,
-                    &capability,
+                    capability,
                     PreparedLexicalSemanticPurpose::ExactEquality,
                     PreparedLexicalSemanticOperandRef::Resident(seed_roots[0]),
                     Some(0),

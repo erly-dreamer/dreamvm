@@ -48,7 +48,7 @@ preparation or the separate lexical reader's own workspace admission.
 Rooted semantic pair slices borrow the marker stamp qualified by the current
 invocation's exact lease. Marker generation, epoch and weak domain remain
 immutable under that owner loan; the matching lease keeps the domain alive.
-VM-capability qualification stays at the original observation point, after
+Activated VM-capability qualification stays at the original observation point, after
 budget, purpose and capacity refusals. Distinct-child projections and live
 marker checks are unchanged. Standalone semantic calls still capture their
 own stamp. This removes repeated marker reads and weak-domain upgrades within
@@ -502,6 +502,14 @@ VM identity, and its reader and projection cache drop before the slice returns
 Pending, Ready, or error. The caller may then collect and refresh the canonical
 seed and semantic roots. Exact hash keeps its separate rooted producer and does
 not use the comparison loan.
+
+The same loan admits entirely inventoried resident comparison seeds under their
+original scheduler term lease, without an activated-module substitute. Its
+operation retains explicit resident qualification together with exact owner
+publication, generation and source roles. The resident entry admits no separate
+activated operand. Literal-origin data imported into B5 remains under its
+original resident source and origin custody, including nested values. Existing
+activated-operand entries still require their exact literal-cohort capability.
 
 A Store snapshot key or value can classify its selected root through the
 borrowed representation selector before importing any immutable graph. Only

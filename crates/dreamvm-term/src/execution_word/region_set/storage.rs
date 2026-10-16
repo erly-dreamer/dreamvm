@@ -7328,7 +7328,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 (None, None) => {}
                 (Some(_), Some(qualification)) => {
                     if self.semantic.operation.as_ref().is_some_and(|operation| {
-                        !Arc::ptr_eq(&operation.qualification, qualification)
+                        !operation.qualification.matches_activated_key(qualification)
                     }) {
                         return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                     }
@@ -7704,7 +7704,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         owner: &RegionSetOwner,
         roots: PreparedMapUpdateResidentRootSet<'_>,
         update_generation: u64,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
         parent_role: usize,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
         let schedule_index = self
@@ -7762,12 +7762,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
             let midpoint = low + (high - low) / 2;
             let observed = owner
-                .lexical_root_scan_identity(capability.vm())
+                .lexical_root_scan_identity(&authority.vm())
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
             let semantic = &mut self.hybrid_schedules[schedule_index].order_semantic;
             semantic.operation = Some(PreparedLexicalSemanticOperation {
                 identity: observed,
-                qualification: Arc::clone(capability.qualification()),
+                qualification: authority.retain_qualification(),
                 purpose: PreparedLexicalSemanticPurpose::TotalOrder,
             });
             semantic
@@ -7792,7 +7792,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             owner,
             roots,
             update_generation,
-            capability,
+            authority,
             target,
             false,
             &mut open_source,
@@ -7860,7 +7860,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             owner
                 .start_or_resume_lexical_semantic_sources_inner(
                     &mut semantic,
-                    capability,
+                    authority,
                     PreparedLexicalSemanticPurpose::TotalOrder,
                     PreparedLexicalSemanticSource::RootedResident(left_source),
                     PreparedLexicalSemanticSource::RootedResident(right_source),
@@ -8180,7 +8180,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             owner,
             roots,
             update_generation,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             target,
             allow_root_pair,
             &mut source,
@@ -8198,7 +8198,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         owner: &'owner RegionSetOwner,
         roots: PreparedMapUpdateResidentRootSet<'_>,
         update_generation: u64,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
         target: PreparedMapUpdateSemanticTaskTarget,
         allow_root_pair: bool,
         source: &mut Option<LiveB5Source<'owner>>,
@@ -8363,7 +8363,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 owner,
                                 roots,
                                 update_generation,
-                                capability,
+                                authority,
                                 parent_role,
                             );
                         }
@@ -9553,9 +9553,67 @@ impl PreparedGetMapElementsSelectionBatch {
     }
 }
 
+// The retained operation distinguishes actual activated operands from an
+// entirely inventoried resident pair. Resident operations remain qualified by
+// the original owner publication, exact root roles and operation generation.
+enum PreparedLexicalSemanticQualification {
+    Activated(Arc<()>),
+    Resident,
+}
+
+#[derive(Clone, Copy)]
+enum PreparedLexicalSemanticAuthority<'borrow, 'activation> {
+    Activated(&'borrow ActivatedModuleLiteralSemanticCapability<'activation>),
+    Resident(&'borrow SchedulerTermLease),
+}
+
+impl PreparedLexicalSemanticAuthority<'_, '_> {
+    fn vm(&self) -> VmIdentityDomain {
+        match self {
+            Self::Activated(capability) => capability.vm().clone(),
+            Self::Resident(lease) => lease.vm_identity_domain(),
+        }
+    }
+
+    fn retain_qualification(&self) -> PreparedLexicalSemanticQualification {
+        match self {
+            Self::Activated(capability) => PreparedLexicalSemanticQualification::Activated(
+                Arc::clone(capability.qualification()),
+            ),
+            Self::Resident(_) => PreparedLexicalSemanticQualification::Resident,
+        }
+    }
+
+    fn activated(&self) -> Option<&ActivatedModuleLiteralSemanticCapability<'_>> {
+        match self {
+            Self::Activated(capability) => Some(capability),
+            Self::Resident(_) => None,
+        }
+    }
+}
+
+impl PreparedLexicalSemanticQualification {
+    fn matches_activated_key(&self, qualification: &Arc<()>) -> bool {
+        matches!(self, Self::Activated(retained) if Arc::ptr_eq(retained, qualification))
+    }
+
+    fn matches_activated(&self, capability: &ActivatedModuleLiteralSemanticCapability<'_>) -> bool {
+        self.matches_activated_key(capability.qualification())
+    }
+
+    fn matches_authority(&self, authority: PreparedLexicalSemanticAuthority<'_, '_>) -> bool {
+        match authority {
+            PreparedLexicalSemanticAuthority::Activated(capability) => {
+                self.matches_activated(capability)
+            }
+            PreparedLexicalSemanticAuthority::Resident(_) => matches!(self, Self::Resident),
+        }
+    }
+}
+
 struct PreparedLexicalSemanticOperation {
     identity: RegionRootScanIdentity,
-    qualification: Arc<()>,
+    qualification: PreparedLexicalSemanticQualification,
     purpose: PreparedLexicalSemanticPurpose,
 }
 
@@ -35168,7 +35226,7 @@ impl RegionSetOwner {
             let progress = self
                 .start_or_resume_lexical_semantic_sources_inner(
                     &mut workspace.semantic,
-                    capability,
+                    PreparedLexicalSemanticAuthority::Activated(capability),
                     PreparedLexicalSemanticPurpose::ExactEquality,
                     incoming_source,
                     candidate_source,
@@ -36012,7 +36070,7 @@ impl RegionSetOwner {
                     self,
                     roots,
                     snapshot_generation,
-                    capability,
+                    PreparedLexicalSemanticAuthority::Activated(capability),
                     source_role,
                 ) {
                     Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
@@ -36490,7 +36548,7 @@ impl RegionSetOwner {
             update_generation,
             workspace,
             roots,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             purpose,
             left,
             left_resident_role,
@@ -36535,7 +36593,7 @@ impl RegionSetOwner {
             update_generation,
             workspace,
             roots,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             purpose,
             left,
             left_resident_role,
@@ -36558,7 +36616,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         left_resident_role: Option<usize>,
@@ -36573,6 +36631,38 @@ impl RegionSetOwner {
         wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        if matches!(authority, PreparedLexicalSemanticAuthority::Resident(_))
+            && (!matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::ExactEquality
+                    | PreparedLexicalSemanticPurpose::EquivalentEquality
+                    | PreparedLexicalSemanticPurpose::ArithmeticOrder
+                    | PreparedLexicalSemanticPurpose::TotalOrder
+            ) || !matches!(
+                (left, left_resident_role, left_activated_ordinal),
+                (
+                    PreparedLexicalSemanticOperandRef::Resident(_),
+                    Some(_),
+                    None
+                )
+            ) || !matches!(
+                (right, right_resident_role, right_activated_ordinal),
+                (
+                    PreparedLexicalSemanticOperandRef::Resident(_),
+                    Some(_),
+                    None
+                )
+            ))
+        {
+            workspace.clear();
+            return Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                    PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                ),
+                work_charged: 0,
+            });
+        }
+
         if matches!(
             purpose,
             PreparedLexicalSemanticPurpose::MapMembership
@@ -36587,7 +36677,14 @@ impl RegionSetOwner {
                 update_generation,
                 workspace,
                 roots,
-                capability,
+                authority
+                    .activated()
+                    .ok_or_else(|| PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                        ),
+                        work_charged: 0,
+                    })?,
                 purpose,
                 map_role,
                 right,
@@ -37045,7 +37142,10 @@ impl RegionSetOwner {
                             workspace.resident_publication.as_ref().ok_or(
                                 PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
                             )?,
-                            capability.qualification(),
+                            authority
+                                .activated()
+                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
+                                .qualification(),
                         )?;
                     }
                     let operation = workspace
@@ -37064,7 +37164,7 @@ impl RegionSetOwner {
                     ) {
                         return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
                     }
-                    if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                    if !operation.qualification.matches_authority(authority) {
                         return Err(
                             PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
                         );
@@ -37202,7 +37302,10 @@ impl RegionSetOwner {
                             workspace.resident_publication.as_ref().ok_or(
                                 PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
                             )?,
-                            capability.qualification(),
+                            authority
+                                .activated()
+                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
+                                .qualification(),
                         )?;
                     }
                     let operation = workspace
@@ -37221,7 +37324,7 @@ impl RegionSetOwner {
                     ) {
                         return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
                     }
-                    if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                    if !operation.qualification.matches_authority(authority) {
                         return Err(
                             PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
                         );
@@ -37335,7 +37438,7 @@ impl RegionSetOwner {
             {
                 let initialized = (|| {
                     // Preserve the ordinary two source qualifications before
-                    // capability-bound operation admission. No source escapes.
+                    // authority-bound operation admission. No source escapes.
                     self.map_update_semantic_operand_source(
                         roots,
                         left,
@@ -37359,7 +37462,7 @@ impl RegionSetOwner {
                     )
                     .map_err(map_lexical_semantic_rejection)?;
                     let observed = self
-                        .lexical_root_scan_identity(capability.vm())
+                        .lexical_root_scan_identity(&authority.vm())
                         .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
                     if workspace.semantic.pair_tasks.capacity() == 0 {
                         return Err(
@@ -37369,7 +37472,7 @@ impl RegionSetOwner {
                     workspace.semantic.clear();
                     workspace.semantic.operation = Some(PreparedLexicalSemanticOperation {
                         identity: observed,
-                        qualification: Arc::clone(capability.qualification()),
+                        qualification: authority.retain_qualification(),
                         purpose,
                     });
                     workspace
@@ -37435,7 +37538,7 @@ impl RegionSetOwner {
                     if !operation.identity.same_publication(publication) {
                         return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
                     }
-                    if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                    if !operation.qualification.matches_authority(authority) {
                         return Err(
                             PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
                         );
@@ -37488,7 +37591,7 @@ impl RegionSetOwner {
                 self,
                 roots,
                 update_generation,
-                capability,
+                authority,
                 PreparedMapUpdateSemanticTaskTarget::Main,
                 allow_root_pair && work_budget >= work_charged.max(1).saturating_add(1),
                 open_source,
@@ -37677,7 +37780,7 @@ impl RegionSetOwner {
                     );
                 }
                 let identity = self
-                    .lexical_root_scan_identity(capability.vm())
+                    .lexical_root_scan_identity(&authority.vm())
                     .map_err(|_| {
                         workspace.clear();
                         PreparedMapUpdateCandidateSemanticFailure {
@@ -37689,7 +37792,7 @@ impl RegionSetOwner {
                     })?;
                 workspace.semantic.operation = Some(PreparedLexicalSemanticOperation {
                     identity,
-                    qualification: Arc::clone(capability.qualification()),
+                    qualification: authority.retain_qualification(),
                     purpose,
                 });
                 workspace.semantic.map_membership = Some(PreparedLexicalSemanticMapMembership {
@@ -37718,7 +37821,7 @@ impl RegionSetOwner {
             let progress = self
                 .start_or_resume_lexical_semantic_sources_inner(
                     &mut workspace.semantic,
-                    capability,
+                    authority,
                     purpose,
                     left_source,
                     right_source,
@@ -44944,7 +45047,7 @@ impl RegionSetSemanticPairLoan<'_> {
             update_generation,
             workspace,
             roots,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             purpose,
             left,
             left_resident_role,
@@ -44986,7 +45089,7 @@ impl RegionSetSemanticPairLoan<'_> {
             update_generation,
             workspace,
             roots,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             purpose,
             left,
             left_resident_role,
@@ -45030,12 +45133,117 @@ impl RegionSetSemanticPairLoan<'_> {
         right_resident_role: Option<usize>,
         right_activated_ordinal: Option<usize>,
         work_budget: usize,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticRootBankStep,
+        PreparedMapUpdateCandidateSemanticRootBankFailure,
+    > {
+        self.advance_with_resident_root_bank(
+            lease,
+            update_generation,
+            workspace,
+            seed_roots,
+            semantic_roots,
+            PreparedLexicalSemanticAuthority::Activated(capability),
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            allow_root_reservation,
+        )
+    }
+
+    /// Advance a comparison over this owner's inventoried resident seed roots.
+    /// Literal-origin payloads remain under their original B5 ownership. This
+    /// entry never admits a separately activated operand or module substitute.
+    ///
+    /// # Errors
+    /// Returns the original comparison, root-admission or source refusal.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn advance_resident_with_root_bank(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        seed_roots: [ExecutionWord; 2],
+        semantic_roots: &mut Vec<ExecutionWord>,
+        purpose: PreparedLexicalSemanticPurpose,
+        work_budget: usize,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticRootBankStep,
+        PreparedMapUpdateCandidateSemanticRootBankFailure,
+    > {
+        if !matches!(
+            purpose,
+            PreparedLexicalSemanticPurpose::ExactEquality
+                | PreparedLexicalSemanticPurpose::EquivalentEquality
+                | PreparedLexicalSemanticPurpose::ArithmeticOrder
+                | PreparedLexicalSemanticPurpose::TotalOrder
+        ) {
+            return Err(
+                PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate(
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                        ),
+                        work_charged: 0,
+                    },
+                ),
+            );
+        }
+        self.advance_with_resident_root_bank(
+            lease,
+            update_generation,
+            workspace,
+            seed_roots,
+            semantic_roots,
+            PreparedLexicalSemanticAuthority::Resident(lease),
+            purpose,
+            PreparedLexicalSemanticOperandRef::Resident(seed_roots[0]),
+            Some(0),
+            None,
+            PreparedLexicalSemanticOperandRef::Resident(seed_roots[1]),
+            Some(1),
+            None,
+            work_budget,
+            allow_root_reservation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_with_resident_root_bank(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        seed_roots: [ExecutionWord; 2],
+        semantic_roots: &mut Vec<ExecutionWord>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
         mut allow_root_reservation: impl FnMut(usize) -> bool,
     ) -> Result<
         PreparedMapUpdateCandidateSemanticRootBankStep,
         PreparedMapUpdateCandidateSemanticRootBankFailure,
     > {
-        if !lease.belongs_to_vm(capability.vm()) {
+        if matches!(authority, PreparedLexicalSemanticAuthority::Resident(_)) {
+            self.owner
+                .root_scan_identity(lease)
+                .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        }
+        if !lease.belongs_to_vm(&authority.vm()) {
             return Err(PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
                 PreparedMapUpdateSemanticPlanRejection::TermDomain(
                     TermDomainClockRejection::DomainMismatch,
@@ -45047,7 +45255,7 @@ impl RegionSetSemanticPairLoan<'_> {
             None => {
                 let identity = self
                     .owner
-                    .lexical_root_scan_identity(capability.vm())
+                    .lexical_root_scan_identity(&authority.vm())
                     .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
                 self.lexical_root_scan_identity = Some(identity.clone());
                 identity
@@ -45067,12 +45275,12 @@ impl RegionSetSemanticPairLoan<'_> {
                 });
             }
             let progress = self
-                .advance(
+                .advance_with_root_admission(
                     lease,
                     update_generation,
                     workspace,
                     PreparedMapUpdateResidentRootSet::new(&seed_roots, semantic_roots),
-                    capability,
+                    authority,
                     purpose,
                     left,
                     left_resident_role,
@@ -45081,6 +45289,7 @@ impl RegionSetSemanticPairLoan<'_> {
                     right_resident_role,
                     right_activated_ordinal,
                     remaining,
+                    true,
                 )
                 .map_err(PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate)?;
             match progress {
@@ -45387,7 +45596,7 @@ impl RegionSetSemanticPairLoan<'_> {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         left_resident_role: Option<usize>,
@@ -45405,7 +45614,7 @@ impl RegionSetSemanticPairLoan<'_> {
             update_generation,
             workspace,
             roots,
-            capability,
+            authority,
             purpose,
             left,
             left_resident_role,
@@ -48635,7 +48844,7 @@ impl RegionSetOwner {
                     workspace.clear();
                     return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
                 }
-                if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                if !operation.qualification.matches_activated(capability) {
                     workspace.clear();
                     return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
                 }
@@ -48665,7 +48874,9 @@ impl RegionSetOwner {
                 }
                 workspace.operation = Some(PreparedLexicalSemanticOperation {
                     identity: observed,
-                    qualification: Arc::clone(capability.qualification()),
+                    qualification: PreparedLexicalSemanticQualification::Activated(Arc::clone(
+                        capability.qualification(),
+                    )),
                     purpose: PreparedLexicalSemanticPurpose::ExactHash,
                 });
                 workspace
@@ -49050,7 +49261,7 @@ impl RegionSetOwner {
             .map_err(map_lexical_semantic_rejection)?;
         self.start_or_resume_lexical_semantic_sources_inner(
             workspace,
-            capability,
+            PreparedLexicalSemanticAuthority::Activated(capability),
             purpose,
             left_source,
             right_source,
@@ -49067,7 +49278,7 @@ impl RegionSetOwner {
     fn start_or_resume_lexical_semantic_sources_inner(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
         purpose: PreparedLexicalSemanticPurpose,
         left_source: PreparedLexicalSemanticSource<'_>,
         right_source: PreparedLexicalSemanticSource<'_>,
@@ -49076,6 +49287,14 @@ impl RegionSetOwner {
         lease_observation: Option<(&SchedulerTermLease, &RegionRootScanIdentity)>,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection>
     {
+        if matches!(authority, PreparedLexicalSemanticAuthority::Resident(_))
+            && (lease_observation.is_none()
+                || matches!(left_source, PreparedLexicalSemanticSource::Activated(_))
+                || matches!(right_source, PreparedLexicalSemanticSource::Activated(_)))
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
+        }
+
         if work_budget == 0 {
             return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
         }
@@ -49121,23 +49340,36 @@ impl RegionSetOwner {
                 // The held lease keeps that domain alive, so this comparison
                 // is equivalent to the marker's Weak upgrade and VM check.
                 // Its generation and epoch cannot change in this owner loan.
-                if !lease.belongs_to_vm(capability.vm()) {
+                if !lease.belongs_to_vm(&authority.vm()) {
                     return Err(PreparedLexicalSemanticWorkspaceRejection::TermDomain(
                         TermDomainClockRejection::DomainMismatch,
                     ));
+                }
+                if let PreparedLexicalSemanticAuthority::Resident(original_lease) = authority {
+                    let original = self
+                        .root_scan_identity(original_lease)
+                        .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+                    if !original.same_publication(observed) {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+                    }
                 }
                 observed
             }
             None => {
                 captured = self
-                    .lexical_root_scan_identity(capability.vm())
+                    .lexical_root_scan_identity(&authority.vm())
                     .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
                 &captured
             }
         };
         if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
-            workspace
-                .revalidate_get_map_elements_selection(observed, capability.qualification())?;
+            workspace.revalidate_get_map_elements_selection(
+                observed,
+                authority
+                    .activated()
+                    .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
+                    .qualification(),
+            )?;
         }
         let starting = if let Some(operation) = workspace.operation.as_ref() {
             if !operation.identity.same_publication(observed) {
@@ -49148,7 +49380,7 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
             }
-            if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+            if !operation.qualification.matches_authority(authority) {
                 workspace.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
             }
@@ -49160,7 +49392,7 @@ impl RegionSetOwner {
             workspace.clear();
             workspace.operation = Some(PreparedLexicalSemanticOperation {
                 identity: observed.clone(),
-                qualification: Arc::clone(capability.qualification()),
+                qualification: authority.retain_qualification(),
                 purpose,
             });
             if !matches!(
