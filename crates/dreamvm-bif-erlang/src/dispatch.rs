@@ -752,9 +752,9 @@ impl BifTable {
             ));
         }
         let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)? as usize;
-        let (module, function, arity) = self.process_symbols.get(offset)?;
+        let &(module, function, arity) = self.process_symbols.get(offset)?;
         let entry = crate::process::SELECTED_PROCESS_BIF_REGISTRY.get(offset)?;
-        if module != entry.module || function != entry.function || *arity != entry.arity {
+        if module != entry.module || function != entry.function || arity != entry.arity {
             return None;
         }
         Some(original_saved_call_dispatch(
