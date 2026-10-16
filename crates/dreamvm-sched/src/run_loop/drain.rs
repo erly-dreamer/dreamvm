@@ -12495,7 +12495,7 @@ impl Scheduler {
         }
     }
 
-    // Restore the original ingress owner on refusal without allocating.
+    // Retain cursor progress on refusal; the caller restores the original event.
     fn apply_selected_dist_port_resume(
         &mut self,
         dist_port: &dreamvm_term::Port,
@@ -12918,7 +12918,7 @@ impl Scheduler {
         })
     }
 
-    // Restore the original ingress owner on refusal without allocating.
+    // Retain cursor progress on refusal; the caller restores the original event.
     fn apply_selected_nodeup_event(
         &mut self,
         node: &NodeName,
@@ -13060,7 +13060,7 @@ impl Scheduler {
         Ok(())
     }
 
-    // Restore the original ingress owner on refusal without allocating.
+    // Retain cursor progress on refusal; the caller restores the original event.
     fn apply_selected_nodedown_event(
         &mut self,
         event: &DistEvent,
