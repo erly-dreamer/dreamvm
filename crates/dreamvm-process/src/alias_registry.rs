@@ -1656,8 +1656,8 @@ mod tests {
     }
 
     #[test]
-    fn priority_owner_credit_preserves_marker_after_channel_reuse() {
-        for publish in [false, true] {
+    fn priority_owner_credit_after_channel_reuse_follows_new_options() {
+        for (publish, priority) in [(false, false), (true, false), (false, true), (true, true)] {
             let domain = VmIdentityDomain::new();
             let first = pid(&domain, 240);
             let second = pid(&domain, 241);
@@ -1668,13 +1668,18 @@ mod tests {
                 aliases.insert_priority(alias.clone(), first.clone());
                 aliases.insert_channel(alias.clone(), CompletionSender::new_owned(drop));
                 assert!(!aliases.has_priority_aliases(&first));
+                assert!(
+                    !aliases
+                        .priority_aliases
+                        .contains(&aliases.alias_key(&alias).unwrap())
+                );
                 assert!(aliases.take_channel(&alias).is_some());
             }
             let reservation = reserve_selected_process_alias_options(
                 &registry,
                 alias.clone(),
                 second.clone(),
-                false,
+                priority,
                 false,
             )
             .unwrap();
@@ -1682,10 +1687,11 @@ mod tests {
             if publish {
                 assert!(reservation.commit());
                 let mut aliases = registry.write().unwrap();
-                // Total overwrite preserves this preexisting marker. Readback
-                // must agree with the actual live target and its marker.
-                assert!(aliases.is_priority(&alias));
-                assert!(aliases.has_priority_aliases(&second));
+                // Channel overwrite discards the old process options. The new
+                // process reservation supplies its own priority and owner credit.
+                assert_eq!(aliases.get(&alias), Some(second.clone()));
+                assert_eq!(aliases.is_priority(&alias), priority);
+                assert_eq!(aliases.has_priority_aliases(&second), priority);
                 aliases.remove(&alias);
             } else {
                 drop(reservation);

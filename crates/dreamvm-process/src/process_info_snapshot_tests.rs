@@ -85,7 +85,7 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(linked, [earlier.clone()]);
+    assert_eq!(linked.as_slice(), std::slice::from_ref(&earlier));
     assert!(full.suspending.contains(&(earlier, 2, 0)));
     assert!(full.suspending.contains(&(later.clone(), 0, 3)));
     assert_eq!(
