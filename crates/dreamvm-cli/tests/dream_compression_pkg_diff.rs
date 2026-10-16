@@ -74,14 +74,17 @@ zlib_wrapper_contracts() ->
     emit("deflate_term", hex(term_to_binary(Deflated))),
     ok = zlib:deflateEnd(Z),
     ok = zlib:close(Z),
-    emit("corrupt_uncompress", hex(term_to_binary(
-        failure(fun() -> zlib:uncompress(<<"gurka">>) end)))),
-    emit("corrupt_unzip", hex(term_to_binary(
-        failure(fun() -> zlib:unzip(<<"gurka">>) end)))),
+    {error, data_error} = UncompressError =
+        failure(fun() -> zlib:uncompress(<<"gurka">>) end),
+    emit("corrupt_uncompress", hex(term_to_binary(UncompressError))),
+    {error, data_error} = UnzipError =
+        failure(fun() -> zlib:unzip(<<"gurka">>) end),
+    emit("corrupt_unzip", hex(term_to_binary(UnzipError))),
     I = zlib:open(),
     ok = zlib:inflateInit(I),
-    emit("double_inflate_init", hex(term_to_binary(
-        failure(fun() -> zlib:inflateInit(I) end)))),
+    {error, already_initialized} = InitError =
+        failure(fun() -> zlib:inflateInit(I) end),
+    emit("double_inflate_init", hex(term_to_binary(InitError))),
     ok = zlib:close(I),
     First = zlib:gzip(<<"first member">>),
     Second = zlib:gzip(<<"second member">>),

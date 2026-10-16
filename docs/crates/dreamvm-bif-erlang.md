@@ -1761,7 +1761,11 @@ projection work retains its separate bounded slice limit. Unsettled visit
 debits and final-tail markers survive refused publication and are cleared
 only when a charged progress or terminal step succeeds. A `len(argN)`
 descriptor sees only the top-level spine of a nested iolist and cannot supply
-that count.
+that count. The real `fairness_length` Size entry retains its original yielding
+continuation across a scheduler slot boundary and returns the exact byte
+count. Direct owner controls cover deep nesting, visit charges and a late
+invalid element; the compression CLI differential compares the byte count
+against pinned OTP.
 
 Selected `erlang:iolist_to_binary/1`, `iolist_to_iovec/1`,
 `list_to_binary/1`, `list_to_bitstring/1`, and `binary:list_to_bin/1` share a
@@ -2276,7 +2280,10 @@ Selected stash, inflate, and end leaves hold their resource state and exact
 terminal across refusal. Together these private leaves run the preloaded
 `zlib.erl` one-shot `compress`, `uncompress`, `zip`, `unzip`, `gzip`, and
 `gunzip` wrappers. The same private leaves own the public streaming wrappers
-through the pinned preloaded BEAM code. The raw public callbacks, flate2
+through the pinned preloaded BEAM code. The compression differential compares
+whole deflate result terms, preserving the public iolist shape, and checks
+`data_error` for corrupt uncompress/unzip input, `already_initialized` on
+repeated inflate initialization, and all members of concatenated gzip input. The raw public callbacks, flate2
 decoder state, and direct-only callback tests are deleted.
 Selected `deflateReset_nif/1` and `inflateReset_nif/1` reset the live codecs,
 clear queued input and progress stash, and retain each libz result for retry.
