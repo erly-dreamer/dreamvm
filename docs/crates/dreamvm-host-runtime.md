@@ -1427,8 +1427,9 @@ runtime remains the embedder's responsibility.
 - The global host is local-node only. The net-kernel host implements a bounded
   subset and returns `{error, not_supported}` for mutation and control calls it
   cannot honor.
-- The installed erpc host is currently an inert supervised presence while
-  inbound erpc continues through the BEAM distribution path. The pg host is an
+- The daemon does not boot an erpc host: inbound erpc continues through the
+  BEAM distribution path, and `install_erpc_host` stays available until a
+  scheduler-side forward exists. The pg host is an
   optional compatibility path rather than the interpreter's live `pg:*`
   implementation.
 

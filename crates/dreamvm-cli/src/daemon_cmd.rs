@@ -4881,13 +4881,6 @@ async fn run_node(
     // registered the name. See `install_native_file_server_2`.
     install_native_file_server_2(&mut scheduler);
 
-    // K-C C-1: install the erpc spawn-request host as an INERT, registered
-    // presence. It is supervised + driven but wires NOTHING onto the scheduler's
-    // dist drain, so inbound `erpc:call` (a `DOP_SPAWN_REQUEST` of
-    // `erpc:execute_call/4`) keeps being served BEAM-natively -- the host cannot
-    // intercept-and-fail any MFA. See `install_erpc_host`.
-    install_native_erpc_host(&mut scheduler);
-
     // K-C C-2: install the group-leader io device as an ADDITIVE, non-rerouting
     // presence. It registers `group_leader` discovery-only (no process's GL field
     // changes) and renders to a discard sink, so the daemon's existing
@@ -10167,43 +10160,6 @@ fn install_native_file_server_2(scheduler: &mut Scheduler) {
     daemon_note!(
         "dreamvm daemon: installed native file_server_2 host (bare-VM path; \
          supervisor {supervisor_pid:?})"
-    );
-}
-
-/// Install the erpc spawn-request host (K-C C-1) as an INERT, registered presence.
-///
-/// # Why inert -- the fall-through contract
-///
-/// Inbound `erpc:call(Node, M, F, A)` lowers to a `DOP_SPAWN_REQUEST` of
-/// `erpc:execute_call/4`, which DREAM already serves BEAM-natively (the
-/// scheduler's inbound-spawn drain applies the MFA as loaded bytecode -- the full
-/// `rpc`/`erpc` surface round-trips today). [`install_erpc_host`] spawns the host
-/// supervised + driven but wires NOTHING onto the dist drain, so the BEAM-native
-/// path stays the front door for every MFA: the host cannot intercept-and-fail.
-/// The returned [`ErpcHostHandle`] is intentionally dropped here -- it is the
-/// producer a FUTURE scheduler-side forward would hold; until that lands, no
-/// inbound request reaches the host, which is exactly the safe inert state.
-///
-/// # Why this point in boot
-///
-/// Same window as `install_native_file_server_2`: after `run_start_apps`, inside
-/// the boot-SIGTERM-watchdog window. The host spawns a `RustProcess`; running one
-/// scheduler slot settles it.
-fn install_native_erpc_host(scheduler: &mut Scheduler) {
-    use dreamvm_host_runtime::install_erpc_host;
-
-    let runtime = tokio::runtime::Handle::current();
-    let Ok((supervisor_pid, _handle)) = install_erpc_host(scheduler, &runtime) else {
-        tracing::warn!("native erpc host skipped: VM process limit reached");
-        return;
-    };
-
-    // Settle the RustProcess spawn so the supervisor is live in the table.
-    let _ = scheduler.run_one();
-
-    daemon_note!(
-        "dreamvm daemon: installed inert erpc host (BEAM-native erpc:call \
-         fall-through preserved; supervisor {supervisor_pid:?})"
     );
 }
 
