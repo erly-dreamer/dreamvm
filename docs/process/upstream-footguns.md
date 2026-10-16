@@ -34,7 +34,7 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 
 ## ETS match-spec compaction
 
-### A global source rewrite can leave a large HAMT under its old hash
+### A global source rewrite can invalidate map invariants
 
 - **Audit:** does a match-spec implementation treat numbered variables as
   syntax only where they bind, or reproduce OTP's conditional rewrite of the
@@ -46,7 +46,14 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   body. The rewrite reaches `{const, T}` payloads and map keys and values even
   though those locations do not bind a variable. OTP performs the rewrite in
   place. In a sufficiently large HAMT, OTP can retain the pre-rewrite hash
-  after `select_replace` rewrites a key.
+  after `select_replace` rewrites a key. A small flatmap can also retain
+  duplicate keys when distinct source atoms normalize to the same label.
+  Under head `'$25'`, the constant map
+  `#{'$0' => zero, '$4294967296' => wrapped}` produces a map whose
+  `map_size/1` is 2 and whose `maps:to_list/1` contains both
+  `{'$0', zero}` and `{'$0', wrapped}`. Its ETF likewise contains the
+  duplicate keys. This is an observable malformed-map result, not merely
+  a formatting order difference.
 - **Mitigation:** do not approximate this with a binding-only AST remap, and do
   not copy the stale-hash result as an ordinary parity target. Keep DREAM's
   compaction difference explicit until a bounded source-wide transformation
@@ -57,7 +64,9 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `match_compact` implementation. A decisive probe uses head
   `'$2147483647'` and body `{const, '$4294967296'}`: compaction rewrites the
   body atom to `'$0'`. The large-HAMT observation is mechanism evidence, not a
-  precise result contract or a DREAM target.
+  precise result contract or a DREAM target. The small-map control additionally
+  checks `map_size/1`, `maps:to_list/1`, `maps:find/2`, and the complete ETF;
+  a canonical map must not silently collapse those entries and claim parity.
 
 ## Tracing a function that OTP's own trace plumbing calls
 
