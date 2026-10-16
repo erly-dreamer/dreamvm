@@ -2409,8 +2409,8 @@ providers require the host runtime for worker execution.
 Version-1 exported patterns still recover their program by compiling the
 original-source and original-options fields after header and CRC admission.
 OTP instead executes the serialized program when decoding succeeds, ignoring
-edits to those fallback fields. A same-bytecode control with an OTP-exported
-caseless pattern demonstrates this difference for both edited source and
+edits to those fallback fields. A control using the same OTP-exported bytes
+for a caseless pattern demonstrates this difference for both edited source and
 edited options. Portable unknown-version export headers do not close that
 import obligation. The current safe PCRE2 wrapper exposes no serialization
 API; exact imported-program execution requires a separate safety and ownership
