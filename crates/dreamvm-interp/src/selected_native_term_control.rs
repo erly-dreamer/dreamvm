@@ -101,7 +101,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         workspace: &PreparedLexicalSemanticWorkspace,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation as Operation};
         let TermControlFlow::Operation {
@@ -707,7 +707,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         workspace: &PreparedLexicalSemanticWorkspace,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         let site = *Self::qualify_site_parts(
             plan,

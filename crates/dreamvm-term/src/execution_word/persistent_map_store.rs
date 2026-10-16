@@ -17,9 +17,8 @@
 
 mod owned_comparison;
 pub use owned_comparison::{
-    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
-    OwnedTermValueProjectionProgress,
+    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareProgress,
+    OwnedTermExactCompareWorkspace, OwnedTermValueProjectionProgress,
 };
 
 use allocator_api2::{boxed::Box as ControlBox, vec::Vec as ControlVec};

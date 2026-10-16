@@ -12,6 +12,7 @@
 //! against its live allocation and recover provenance from the allocation's
 //! own pointer before any dereference.
 
+mod atom_resolver;
 mod ets_store;
 mod fragment_lifecycle;
 mod fragment_storage;
@@ -22,8 +23,7 @@ pub use persistent_map_store::{
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlData,
     LexicalSocketControlMessage, LexicalSocketControlValue, LexicalSocketField,
     LexicalSocketIovPrefix, LexicalSocketScalar, OwnedTermContainerShape,
-    OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure, OwnedTermExactCompareProgress,
-    OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
+    OwnedTermContainerShapeProgress, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
     OwnedTermValueProjectionProgress, RegionSetOwnerResourceMapFields,
 };
 mod persistent_term_store;
@@ -123,6 +123,7 @@ pub enum LexicalFunctionArityArgument {
     Invalid,
 }
 
+pub use atom_resolver::AtomResolver;
 pub use ets_store::{
     ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashKeyCursor,
     ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
@@ -132,53 +133,41 @@ pub use ets_store::{
     ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
     ResidentEtsObjectCursor, ResidentEtsSetStoreRejection,
 };
-#[cfg(any(test, feature = "test-observability"))]
-#[doc(hidden)]
-pub use fragment_lifecycle::FragmentLifecycleSnapshot;
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentOwnerGeneration, FragmentShareRejection,
     FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding, LocalFragmentManifest, OwnedTerm,
-    OwnedTermAtomResolver, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
-    OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
-    OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection, OwnedTermIter,
-    OwnedTermPublicationRejection, OwnedTermResourceProjectionRejection, OwnedTermRootGroup,
-    PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, RootGroup, RootId,
-    SealedUniqueFragment, SelectedUniqueFragmentRoot, SharedFragmentRoot, SharedFragmentRootGroup,
-    SharedImmutableFragment, SharedRootPublicationRejection, UniqueFragmentIdentity,
-    UniqueFragmentTransferRejection,
+    OwnedTermCohort, OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
+    OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
+    OwnedTermPublicationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermImportBatch, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
+    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
+    UniqueFragmentIdentity,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
-    FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
-    MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
+    FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, SegmentId, WordCount, WordOffset,
 };
 pub use owned_term_visit::{
     DeferredMagicReferenceSave, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
     OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermNodePublicationRejection,
-    OwnedTermNodeSource, OwnedTermRolePath, OwnedTermRolePathRejection, OwnedTermRoleSelection,
-    OwnedTermRoleSelectionFailure, OwnedTermRoleSelectionRejection, OwnedTermVisitCursor,
-    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorFailure,
+    OwnedTermNodeSource, OwnedTermRolePath, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
+    OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, OwnedTermVisitEvent,
     OwnedTermVisitFailure, OwnedTermVisitor,
 };
-pub use persistent_map::{
-    PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
-    PortableImmediateRejection,
-};
+pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};
 pub use persistent_term_store::{
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermErase,
-    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
-    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
-    ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure,
+    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
+    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
+    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
     ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
     ResidentPersistentTermStoreVersion,
 };
 pub use region_set::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
-    OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
-    OwnedTermTermBuildPreparationRejection, PreparedGetMapElementsSelectionBatch,
-    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection,
+    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
@@ -194,35 +183,31 @@ pub use region_set::{
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceTransfer, PreparedMapUpdateFlatPromotion,
     PreparedMapUpdatePointReceipt, PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticBindingCapacity,
-    PreparedMapUpdateSemanticPlanReceipt, PreparedMapUpdateSemanticPlanRejection,
-    PreparedMapUpdateSourceKind, PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild,
+    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
+    PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
+    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild,
     PreparedResidentBinaryMatchCompletion, PreparedResidentBinaryMatchSource,
     PreparedResidentBinaryMatchValue, PreparedResidentMapSnapshotEntry,
     PreparedResidentMapSnapshotOrder, PreparedResidentMapSnapshotProgress,
     PreparedResidentScalarOverlaySnapshotBatch, PreparedTermBuild, PreparedTermBuildCohortPlan,
     PreparedTermBuildPlan, PreparedTermBuildPlanTransfer, PreparedTermBuildTransfer,
-    RecoverableOwnedTermTermBuildPreparationFailure, RecoverablePreparedOwnedTermTermBuild,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
+    RegionSetBinarySizeInteger, RegionSetBoundedMapProjection,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
-    RegionSetCollectionReport, RegionSetCollectionRootRange, RegionSetConsBuildLoan,
-    RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
+    RegionSetCollectionRootRange, RegionSetConsBuildLoan, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCancellation,
-    RegionSetFragmentDetachCapacityNeed, RegionSetFragmentDetachCommit,
+    RegionSetFragmentDetachCancellation, RegionSetFragmentDetachCapacityNeed,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
     RegionSetFragmentDetachReport, RegionSetFragmentDetachSession,
     RegionSetFragmentDetachSessionOwnerRestoreStorage,
     RegionSetFragmentDetachSessionOwnerTransferStorage, RegionSetFragmentDetachSessionTransfer,
-    RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
-    RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
-    RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
-    RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
-    RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,
-    RegionSetMapUpdatePointRejection, RegionSetMapValueRef, RegionSetModuleLiteralTermBuildCommit,
-    RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
-    RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwnedTermCohortInstallCommit,
+    RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata,
+    RegionSetGraphCopyCommitLoan, RegionSetIntegerSignMagnitude, RegionSetListItem,
+    RegionSetListVisit, RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit,
+    RegionSetMapUpdatePointFailure, RegionSetMapUpdatePointRejection, RegionSetMapValueRef,
+    RegionSetModuleLiteralTermBuildCommit, RegionSetNativeRecordFieldIdentity,
+    RegionSetNativeRecordFieldProjection, RegionSetNativeRecordRef, RegionSetNumber,
     RegionSetOwnedTermTermBuildCommit, RegionSetOwner, RegionSetOwnerBuildRejection,
     RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
@@ -232,42 +217,39 @@ pub use region_set::{
     RegionSetPinnedTermRejection, RegionSetPinnedTermTransfer,
     RegionSetPinnedTermTransferRejection, RegionSetPortableHashAlgorithm,
     RegionSetPortableHashCapacityNeed, RegionSetPortableHashProgress,
-    RegionSetPortableHashRejection, RegionSetPortableHashSemanticRootAdmission,
-    RegionSetPortableHashSession, RegionSetPortableHashSessionOwnerRestoreStorage,
+    RegionSetPortableHashRejection, RegionSetPortableHashSession,
+    RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,
     RegionSetResidentListCell, RegionSetRootAdmissionView, RegionSetScalarBinaryMatch,
-    RegionSetScalarOverlaySnapshotBatchCommit, RegionSetSemanticPairLoan,
-    RegionSetSemanticWorkspaceTransferRejection, RegionSetTermBuildCommit,
+    RegionSetSemanticPairLoan, RegionSetSemanticWorkspaceTransferRejection,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermReadLoan,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, RegionSetTupleBuildLoan,
     ResidentBinaryMatchFlags, ResidentBinaryMatchSource, RetainedBinaryRange,
     SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
-    SelectedTermBuildStep, TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot,
-    TermBuildRootCohort, TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    SelectedTermBuildStep, TermBuildPlanPreparationRejection, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use region_set::{
-    RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
-    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection,
+    RegionSetWritableAppendMode, RegionSetWritableAppendRejection,
+    RegionSetWritableTailFinishRejection,
 };
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
     FragmentNumericPayloadRejection, FragmentObjectShape, FragmentObjectStart,
     FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
-    FragmentStorageSealCandidate, StructuralFragmentSealError, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
-    ValidatedFragmentStorageProof,
+    FragmentStorageSealCandidate, StructuralFragmentSealRejection, ValidatedFragmentStorageProof,
 };
+#[cfg(test)]
+pub use structural_fragment::{StructuralFragmentSealReport, StructuralFragmentSegment};
 pub use term_domain::{
-    ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
-    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralAtomResolver,
-    ModuleLiteralInput, ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    PreparedModuleLiteralValueBatch, PrimLoaderPersistentTermSeed,
-    PrimLoaderPersistentTermSeedRejection, RegionOwnerGeneration, RustPanicReasonBuildRejection,
+    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralInput,
+    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
+    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, RustPanicReasonBuildRejection,
     SchedulerTermLease, SchedulerTermLeaseRejection, TermDomainClockRejection,
     TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
-    TrapTuple2BuildRejection,
 };
 
 const TAG_BITS: u32 = 3;

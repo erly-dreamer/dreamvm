@@ -44,8 +44,7 @@ pub use term_build::{
 mod portable_hash;
 pub use portable_hash::{
     RegionSetPortableHashAlgorithm, RegionSetPortableHashCapacityNeed,
-    RegionSetPortableHashProgress, RegionSetPortableHashRejection,
-    RegionSetPortableHashSemanticRootAdmission, RegionSetPortableHashSession,
+    RegionSetPortableHashProgress, RegionSetPortableHashRejection, RegionSetPortableHashSession,
     RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,
 };
@@ -105,18 +104,18 @@ use self::fragment_copy::{
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
+use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
-    ModuleLiteralSourceOrigin, OwnedTerm, OwnedTermCohortAtomResolver,
-    OwnedTermImportBatchPreparationRejection, OwnedTermStorage, PreparedOwnedTerm,
-    PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
-    PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
-    PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
-    RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
-    SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
-    UniqueFragmentTransferRejection,
+    ModuleLiteralSourceOrigin, OwnedTerm, OwnedTermImportBatchPreparationRejection,
+    OwnedTermStorage, PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermCohortRole,
+    PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
+    PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
+    PreparedSharedOwnedTermImport, RegionSetDetachBinaryManifestEntry, SealedUniqueFragment,
+    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
+    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -2511,7 +2510,7 @@ impl RegionSetConsBuildLoan<'_> {
     /// # Errors
     /// Rejects resolver failure, identity mismatch, generation or reserved bits,
     /// and an index outside the canonical atom payload.
-    pub fn resolve_atom<R: TermBuildAtomResolver>(
+    pub fn resolve_atom<R: AtomResolver>(
         &self,
         original: Atom,
         resolver: &mut R,
@@ -3412,27 +3411,6 @@ impl TermBuildRootMap {
             complete_inventory_ordinals,
             _thread_bound: PhantomData,
         })
-    }
-}
-
-/// Canonical destination atom resolver for one prepared direct build.
-#[doc(hidden)]
-pub trait TermBuildAtomResolver {
-    /// Destination atom admission failure.
-    type Error;
-
-    /// Resolve or admit one canonical atom before heap mutation begins.
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error>;
-}
-
-impl<Resolve, ResolveError> TermBuildAtomResolver for Resolve
-where
-    Resolve: FnMut(Atom) -> Result<AtomIndex, ResolveError>,
-{
-    type Error = ResolveError;
-
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error> {
-        self(atom)
     }
 }
 
@@ -16611,7 +16589,7 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     pub fn prepare_rootless_scalar<ResolveError>(
         &self,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
         if !self.has_rootless_scalar_shape() {
             return Ok(None);
@@ -16683,7 +16661,7 @@ impl PreparedTermBuildPlan {
     /// and counter overflow.
     pub fn prepare_same_vm_process_term_build<ResolveError>(
         self,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_map: TermBuildRootMap,
     ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
         self.prepare_with_root_binding(
@@ -16705,7 +16683,7 @@ impl PreparedTermBuildPlan {
     /// mismatch, or invalid immediates.
     pub fn prepare_same_vm_process_term_build_with_transient_pins<ResolveError>(
         self,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         complete_root_count: usize,
         transient_pin_count: usize,
     ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
@@ -16728,7 +16706,7 @@ impl PreparedTermBuildPlan {
     )]
     pub fn prepare_same_vm_process_term_build_with_transient_pins_recovering<ResolveError>(
         self,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         complete_root_count: usize,
         transient_pin_count: usize,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
@@ -16755,7 +16733,7 @@ impl PreparedTermBuildPlan {
     pub fn prepare_same_vm_module_literal_term_build<ResolveError>(
         self,
         imported: PreparedModuleLiteralValueBatch,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<
         PreparedModuleLiteralTermBuild,
         ModuleLiteralTermBuildPreparationRejection<ResolveError>,
@@ -16802,7 +16780,7 @@ impl PreparedTermBuildPlan {
     pub fn prepare_same_vm_native_record_term_build<ResolveError>(
         self,
         imported: PreparedModuleLiteralValueBatch,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_map: TermBuildRootMap,
     ) -> Result<
         PreparedModuleLiteralTermBuild,
@@ -16854,15 +16832,14 @@ impl PreparedTermBuildPlan {
         mut resolve_atom: Resolve,
     ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
     where
-        Resolve: TermBuildAtomResolver<Error = ResolveError>
-            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        Resolve: AtomResolver<Error = ResolveError>,
     {
         let role_count = owned.len();
         let (roles, shared) = if owned.is_empty() {
             (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
         } else {
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, |atom| {
-                OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
+                AtomResolver::resolve(&mut resolve_atom, atom)
             })
             .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
             let (roles, shared) = prepared.into_import_parts();
@@ -16917,8 +16894,7 @@ impl PreparedTermBuildPlan {
         RecoverableOwnedTermTermBuildPreparationFailure<ResolveError>,
     >
     where
-        Resolve: TermBuildAtomResolver<Error = ResolveError>
-            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        Resolve: AtomResolver<Error = ResolveError>,
     {
         let reject = |owned, plan, rejection| RecoverableOwnedTermTermBuildPreparationFailure {
             owned,
@@ -16988,7 +16964,7 @@ impl PreparedTermBuildPlan {
             None
         } else {
             match OwnedTerm::prepare_same_vm_process_import_batch_borrowed(&selected, |atom| {
-                OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
+                AtomResolver::resolve(&mut resolve_atom, atom)
             }) {
                 Ok(prepared) => Some(prepared),
                 Err(rejection) => {
@@ -17047,7 +17023,7 @@ impl PreparedTermBuildPlan {
             }
         };
         let prepared_plan = match duplicate.prepare_with_root_binding_recovering(
-            |atom| TermBuildAtomResolver::resolve(&mut resolve_atom, atom),
+            |atom| AtomResolver::resolve(&mut resolve_atom, atom),
             PreparedTermBuildRootBinding::ImportedRoles(role_count),
         ) {
             Ok(plan) => plan,
@@ -17309,7 +17285,7 @@ impl PreparedTermBuildPlan {
 
     fn prepare_with_root_binding<ResolveError>(
         self,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
         self.prepare_with_root_binding_recovering(resolve_atom, root_binding)
@@ -17322,7 +17298,7 @@ impl PreparedTermBuildPlan {
     )]
     fn prepare_with_root_binding_recovering<ResolveError>(
         self,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
         if self.cohort_outputs.is_some()
@@ -23152,7 +23128,7 @@ impl RegionSetOwner {
         checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
         direction: RegionSetPersistentMapSnapshotDirection,
         role: RegionSetPersistentMapSnapshotRole,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<RegionSetPersistentMapSnapshotStep, RegionSetPersistentMapPairFailure<ResolveError>>
     {
@@ -23181,7 +23157,7 @@ impl RegionSetOwner {
         checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
         direction: RegionSetPersistentMapSnapshotDirection,
         role: RegionSetPersistentMapSnapshotRole,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         fault: FragmentHeapCopyFaultPoint,
     ) -> Result<RegionSetPersistentMapSnapshotStep, RegionSetPersistentMapPairFailure<ResolveError>>
@@ -23216,7 +23192,7 @@ impl RegionSetOwner {
         checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
         direction: RegionSetPersistentMapSnapshotDirection,
         role: RegionSetPersistentMapSnapshotRole,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: OwnedTermImportBatchFaultSelector,
     ) -> Result<RegionSetPersistentMapSnapshotStep, RegionSetPersistentMapPairFailure<ResolveError>>
@@ -23353,7 +23329,7 @@ impl RegionSetOwner {
         let prepare_root = |root: PersistentMapPairRoot,
                             fragment_terms: &mut Vec<OwnedTerm>,
                             nested_edges: &mut Vec<PersistentNestedStoreEdge>,
-                            resolve_atom: &mut dyn TermBuildAtomResolver<Error = ResolveError>|
+                            resolve_atom: &mut dyn AtomResolver<Error = ResolveError>|
          -> Result<
             PendingPersistentMapPairRoot,
             RegionSetPersistentMapPairFailure<ResolveError>,
@@ -26484,7 +26460,7 @@ impl RegionSetOwner {
         complete_root_count: usize,
         complete_roots: impl Iterator<Item = ExecutionWord>,
         selection: PreparedGetMapElementsSelectionBatch,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<
         RegionSetOwnedTermCohortInstallCommit,
@@ -27764,7 +27740,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         owned: &mut Option<Vec<OwnedTerm>>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<
         Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
@@ -27783,7 +27759,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         owned: &mut Option<Vec<OwnedTerm>>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         binary_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
     ) -> Result<

@@ -1379,20 +1379,19 @@ mod replacement_owner_exit_fanout_tests {
 }
 
 use dreamvm_term::{
-    AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
+    AtomIndex, AtomResolver, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
     ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
-    OwnedBitstringBytes, OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort,
-    OwnedTermCohortAtomResolver, OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
-    OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
-    OwnedTermPublicationRejection, OwnedTermTermBuildPreparationRejection,
-    PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,
-    PreparedMapUpdateCandidateSemanticWorkspace, PreparedMapUpdateResidentSemanticRootNeed,
-    PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch, PreparedOwnedTerm,
-    PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild,
-    PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetCollectionExcludedReachability,
-    RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionRootRange,
-    RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
+    OwnedBitstringBytes, OwnedTerm, OwnedTermCohort, OwnedTermCohortPreparationRejection,
+    OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
+    OwnedTermInstallPreparationRejection, OwnedTermPublicationRejection,
+    OwnedTermTermBuildPreparationRejection, PortableImmediateRejection,
+    PreparedGetMapElementsSelectionBatch, PreparedMapUpdateCandidateSemanticWorkspace,
+    PreparedMapUpdateResidentSemanticRootNeed, PreparedModuleLiteralTermBuild,
+    PreparedModuleLiteralValueBatch, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild, PreparedTermBuild,
+    PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
+    RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
     RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
@@ -1405,8 +1404,8 @@ use dreamvm_term::{
     RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
     RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
-    SealedUniqueFragment, TermBuildAtomResolver, TermBuildPlanPreparationRejection,
-    TermBuildRootMap, TermBuildRootMapRejection, TermDomainClockRejection,
+    SealedUniqueFragment, TermBuildPlanPreparationRejection, TermBuildRootMap,
+    TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 /// Irreversible production RegionSet collection outcome.
@@ -4820,7 +4819,7 @@ impl ProcessTermScope<'_> {
         lease: &'heap SchedulerTermLease,
         plan: PreparedTermBuildPlan,
         root_map: TermBuildRootMap,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -4935,7 +4934,7 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<
         ProcessRegionRootlessPidBuildAttempt,
         ProcessRegionRootlessPidBuildFailure<core::convert::Infallible, ResolveError>,
@@ -5154,7 +5153,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<ProcessRegionConsBuildAttempt, ProcessRegionConsBuildFailure<ResolveError>> {
         use ProcessRegionConsBuildFailure::{Build, Preparation};
         use ProcessRegionTermBuildPreparationFailure as Failure;
@@ -5340,7 +5339,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure<ResolveError>>
     {
         use ProcessRegionTermBuildPreparationFailure as Failure;
@@ -5534,7 +5533,7 @@ impl ProcessTermScope<'_> {
         lease: &'heap SchedulerTermLease,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -5605,7 +5604,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -5682,7 +5681,7 @@ impl ProcessTermScope<'_> {
         lease: &'heap SchedulerTermLease,
         imported: PreparedModuleLiteralValueBatch,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -5732,7 +5731,7 @@ impl ProcessTermScope<'_> {
         imported: PreparedModuleLiteralValueBatch,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         charge: impl FnMut(usize),
     ) -> Result<ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure<ResolveError>>
     {
@@ -5896,7 +5895,7 @@ impl ProcessTermScope<'_> {
         imported: PreparedModuleLiteralValueBatch,
         plan: PreparedTermBuildPlan,
         root_map: TermBuildRootMap,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -5963,8 +5962,7 @@ impl ProcessTermScope<'_> {
         ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
     >
     where
-        Resolve: TermBuildAtomResolver<Error = ResolveError>
-            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        Resolve: AtomResolver<Error = ResolveError>,
     {
         let identity = self
             .heap
@@ -6022,8 +6020,7 @@ impl ProcessTermScope<'_> {
         ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
     >
     where
-        Resolve: TermBuildAtomResolver<Error = ResolveError>
-            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        Resolve: AtomResolver<Error = ResolveError>,
     {
         let identity = self
             .heap
@@ -6106,7 +6103,7 @@ impl ProcessTermScope<'_> {
         checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
         direction: RegionSetPersistentMapSnapshotDirection,
         role: RegionSetPersistentMapSnapshotRole,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -6307,7 +6304,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         selection: PreparedGetMapElementsSelectionBatch,
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -6374,7 +6371,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         owned: OwnedTerm,
-        resolve_atom: impl OwnedTermAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<Rootset<'roots>, InventoryError>,
@@ -6587,7 +6584,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         owned: OwnedTermCohort,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         output_slots: &'outputs mut [ExecutionWord],
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -6653,7 +6650,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         owned: &mut Option<OwnedTermCohort>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         output_slots: &'outputs mut [ExecutionWord],
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -6731,7 +6728,7 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         owned: &mut Option<Vec<OwnedTerm>>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         output_slots: &mut [ExecutionWord],
     ) -> Result<
         Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
@@ -6778,7 +6775,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         owned: &mut Option<Vec<OwnedTerm>>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         output_slots: &'outputs mut [ExecutionWord],
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -6881,7 +6878,7 @@ impl ProcessTermScope<'_> {
         &'heap mut self,
         lease: &'heap SchedulerTermLease,
         owned: Vec<OwnedTerm>,
-        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
         output_slots: &'outputs mut [ExecutionWord],
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -9918,8 +9915,7 @@ impl ProcessHeap {
         lease: &SchedulerTermLease,
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>
-        + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<(OwnedTerm, bool), OffVmRecoverableOwnedTermBuildFailure> {
         Self::build_off_vm_owned_plan_qualified_recoverable(lease, owned, plan, resolve_atom)
             .map_err(|failure| failure.outcome)
@@ -9938,8 +9934,7 @@ impl ProcessHeap {
         lease: &SchedulerTermLease,
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>
-        + OwnedTermCohortAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<(OwnedTerm, bool), OffVmQualifiedOwnedTermBuildFailure<ResolveError>> {
         use core::convert::Infallible;
 
@@ -10063,7 +10058,7 @@ impl ProcessHeap {
     pub fn build_off_vm_owned_plan<ResolveError>(
         lease: &SchedulerTermLease,
         plan: PreparedTermBuildPlan,
-        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<(OwnedTerm, bool), OffVmOwnedTermBuildFailure<ResolveError>> {
         let mut heap =
             Self::new_in_term_domain(lease).map_err(OffVmOwnedTermBuildFailure::Owner)?;

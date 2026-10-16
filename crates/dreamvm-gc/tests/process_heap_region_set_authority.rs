@@ -1152,7 +1152,7 @@ fn same_vm_owned_term_install_resolves_atoms_and_preserves_shared_sources() {
         match scope.prepare_same_vm_owned_term_install(
             &lease,
             OwnedTerm::portable_atom(canonical),
-            |_| Ok::<_, Infallible>(wrong_atom),
+            |_| Ok::<_, Infallible>(wrong_atom.clone()),
             |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
         ) {
             Ok(_) => panic!("a mismatched atom identity must not prepare an installer"),

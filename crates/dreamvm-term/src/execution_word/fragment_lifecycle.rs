@@ -46,6 +46,7 @@ use crate::vm_identity::{
 };
 use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDomain};
 
+use super::AtomResolver;
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
@@ -1904,14 +1905,10 @@ impl std::error::Error for FragmentBuildRejection {}
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UniqueFragmentTransferRejection {
-    /// Historical attachment has no nonempty external-owner manifest authority.
-    NonEmptyManifestUnsupported,
     /// Cross-VM transfer requires a destination rebuild and lease reacquisition.
     DestinationVmMismatch,
     /// The intended destination VM is terminal.
     DestinationVmTerminal,
-    /// The historical 5c attachment proof cannot encode an exported root.
-    CompactAttachmentRootRequired,
 }
 
 /// Why the private B5 heap-copy admission rejected a consumed transfer.
@@ -1926,16 +1923,12 @@ pub(super) enum FragmentHeapCopyAdmissionRejection {
 impl fmt::Display for UniqueFragmentTransferRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonEmptyManifestUnsupported => formatter
-                .write_str("unique Fragment attachment rejects nonempty external-owner manifests"),
             Self::DestinationVmMismatch => {
                 formatter.write_str("unique Fragment transfer targets another VM")
             }
             Self::DestinationVmTerminal => {
                 formatter.write_str("unique Fragment transfer targets a terminal VM")
             }
-            Self::CompactAttachmentRootRequired => formatter
-                .write_str("unique Fragment attachment requires compact exported-root coordinates"),
         }
     }
 }
@@ -2082,48 +2075,6 @@ pub enum OwnedTermImportBatchPreparationRejection<ResolveError> {
     InvalidSharedRoot,
     /// Exact role, backing, or root preparation storage could not be reserved.
     Storage,
-}
-
-/// Destination-owned canonical atom resolution for one owned-term install.
-#[doc(hidden)]
-pub trait OwnedTermAtomResolver {
-    /// Destination resolution or admission failure.
-    type Error;
-
-    /// Join one canonical atom to the exact destination registry.
-    fn resolve(self, atom: Atom) -> Result<AtomIndex, Self::Error>;
-}
-
-impl<Resolve, ResolveError> OwnedTermAtomResolver for Resolve
-where
-    Resolve: FnOnce(Atom) -> Result<AtomIndex, ResolveError>,
-{
-    type Error = ResolveError;
-
-    fn resolve(self, atom: Atom) -> Result<AtomIndex, Self::Error> {
-        self(atom)
-    }
-}
-
-/// Destination-owned canonical atom resolution for one owned-term cohort.
-#[doc(hidden)]
-pub trait OwnedTermCohortAtomResolver {
-    /// Destination resolution or admission failure.
-    type Error;
-
-    /// Join one canonical atom to the exact destination registry.
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error>;
-}
-
-impl<Resolve, ResolveError> OwnedTermCohortAtomResolver for Resolve
-where
-    Resolve: FnMut(Atom) -> Result<AtomIndex, ResolveError>,
-{
-    type Error = ResolveError;
-
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error> {
-        self(atom)
-    }
 }
 
 /// Load-tolerant cold-path lifecycle and retained-storage observation.
@@ -4196,7 +4147,7 @@ impl OwnedTermCohort {
     /// retained root rejection before any source enters transfer.
     pub fn prepare_same_vm_process_cohort_install<ResolveError>(
         self,
-        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermCohort, OwnedTermCohortPreparationRejection<ResolveError>> {
         let owned = self.into_boxed_terms();
         let role_count = owned.len();
@@ -4433,11 +4384,11 @@ impl OwnedTerm {
     /// storage cannot be allocated.
     pub fn prepare_same_vm_process_import_batch<ResolveError>(
         terms: Vec<Self>,
-        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
     {
         let prepared = Self::prepare_same_vm_process_import_batch_borrowed(&terms, |atom| {
-            OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
+            AtomResolver::resolve(&mut resolve_atom, atom)
         })?;
         drop(terms);
         Ok(prepared)
@@ -4445,7 +4396,7 @@ impl OwnedTerm {
 
     pub(super) fn prepare_same_vm_process_import_batch_borrowed<ResolveError>(
         terms: &[Self],
-        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
     {
         struct SharedBuilder {
@@ -4594,7 +4545,7 @@ impl OwnedTerm {
     /// retained Fragment root rejection before destination mutation.
     pub fn prepare_same_vm_process_install<ResolveError>(
         self,
-        resolve_atom: impl OwnedTermAtomResolver<Error = ResolveError>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTerm, OwnedTermInstallPreparationRejection<ResolveError>> {
         let storage = match self.storage {
             OwnedTermStorage::Inline(value) => {

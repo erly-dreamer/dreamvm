@@ -24,6 +24,7 @@ use crate::{
 };
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
+use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
     PreparedSharedModuleLiteralImport,
@@ -63,27 +64,6 @@ use super::super::persistent_map_store::{
 
 const FRAGMENT_SEGMENT: u32 = 1;
 const FUN_METADATA_WORDS: usize = 14;
-
-/// Destination atom authority used while activating a portable module image.
-#[doc(hidden)]
-pub trait ModuleLiteralAtomResolver {
-    /// Caller-defined atom admission or lookup failure.
-    type Error;
-
-    /// Resolve one canonical atom into the exact destination registry.
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error>;
-}
-
-impl<Error, Resolve> ModuleLiteralAtomResolver for Resolve
-where
-    Resolve: FnMut(Atom) -> Result<AtomIndex, Error>,
-{
-    type Error = Error;
-
-    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error> {
-        self(atom)
-    }
-}
 
 /// Portable zero-environment local-fun metadata from one validated module row.
 #[doc(hidden)]
@@ -1724,7 +1704,7 @@ struct ModuleLiteralPlanner<'image, 'lease, Resolve> {
 
 impl<'image, 'lease, Resolve> ModuleLiteralPlanner<'image, 'lease, Resolve>
 where
-    Resolve: ModuleLiteralAtomResolver,
+    Resolve: AtomResolver,
 {
     fn new(lease: &'lease SchedulerTermLease, resolver: Resolve) -> Self {
         Self {
@@ -3010,7 +2990,7 @@ impl SchedulerTermLease {
         resolve_atom: Resolve,
     ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
     where
-        Resolve: ModuleLiteralAtomResolver,
+        Resolve: AtomResolver,
     {
         ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, activation)
     }

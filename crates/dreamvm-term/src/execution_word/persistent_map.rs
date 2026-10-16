@@ -177,6 +177,7 @@ pub enum PersistentRootPublicationRejection {
         index: usize,
     },
     /// Deterministic evidence failure after a validation progress boundary.
+    #[cfg(test)]
     FaultInjected {
         /// Number of roots validated before the injected failure.
         validated: usize,
@@ -201,6 +202,7 @@ impl fmt::Display for PersistentRootPublicationRejection {
                 formatter,
                 "persistent cohort root {index} belongs to a different Fragment backing"
             ),
+            #[cfg(test)]
             Self::FaultInjected { validated } => write!(
                 formatter,
                 "persistent cohort publication fault after {validated} validated roots"

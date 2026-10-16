@@ -32065,7 +32065,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         heap: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        mut resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
@@ -32176,7 +32176,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         let owner = self
             .dispatch_module
@@ -32240,7 +32240,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         heap: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        mut resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
@@ -32365,7 +32365,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         let owner = self
             .dispatch_module

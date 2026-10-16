@@ -14,10 +14,10 @@
 mod module_literal;
 
 pub use module_literal::{
-    ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
-    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralAtomResolver,
-    ModuleLiteralInput, ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
+    ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralInput,
+    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
     PreparedModuleLiteralValueBatch,
 };
 pub(in crate::execution_word) use module_literal::{
