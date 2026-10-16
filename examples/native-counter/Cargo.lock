@@ -151,7 +151,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
- "tokio",
 ]
 
 [[package]]

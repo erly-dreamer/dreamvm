@@ -10795,18 +10795,32 @@ pub enum RegionSetListItem<'owner> {
 
 /// How one bounded resident-list walk ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
 pub enum RegionSetListVisit {
     /// The list ended at nil.
-    Proper { elements: usize },
+    Proper {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
     /// The list ended at a non-list tail, which was lent once.
-    Improper { elements: usize },
+    Improper {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
     /// The visitor requested an early stop.
-    Stopped { elements: usize },
+    Stopped {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
     /// The caller-requested element bound was reached first.
-    Limit { elements: usize },
+    Limit {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
     /// One owner-validated cons cell repeated in the same spine.
-    Cycle { elements: usize },
+    Cycle {
+        /// Number of proper-list elements lent.
+        elements: usize,
+    },
 }
 
 /// Structural role through which one depth-first lexical walk reached a value.
@@ -10906,7 +10920,6 @@ pub enum RegionSetBinarySizeInteger {
 
 /// Allocation-free sign and magnitude classification of one resident integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
 pub enum RegionSetIntegerSignMagnitude {
     /// Zero or a positive integer representable by one machine word.
     Nonnegative(u64),
