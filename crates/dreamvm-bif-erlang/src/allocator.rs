@@ -84,10 +84,7 @@ pub(crate) fn selected<'call>(
                     .map_err(|_| ExceptionSpec::RustPanic)
             }))?
             .ok_or(ExceptionSpec::RustPanic)??;
-            if reference
-                .local_parts(process.identity_domain())
-                .is_none()
-            {
+            if reference.local_parts(process.identity_domain()).is_none() {
                 return Err(ExceptionSpec::Badarg);
             }
             let mut names = [0u8; 15];
