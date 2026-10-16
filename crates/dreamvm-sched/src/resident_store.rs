@@ -6834,7 +6834,6 @@ impl ResidentStore {
                     .is_ok()
                     && self.resident_body(*address).process.pid == *pid
             })?;
-        self.prevalidate_pending_owner_exit_address(address).ok()?;
         self.resident_body(address)
             .pending_owner_exit
             .as_ref()
@@ -6863,12 +6862,6 @@ impl ResidentStore {
         let Some(address) = address else {
             return;
         };
-        if self
-            .prevalidate_pending_owner_exit_address(address)
-            .is_err()
-        {
-            return;
-        }
         if let Some(pending) = self.resident_body_mut(address).pending_owner_exit.as_mut() {
             pending.set_schedule_exit_entry(published);
         }
