@@ -1793,7 +1793,7 @@ impl PendingResidentSend {
         }
     }
 
-    /// Retain one successful init callback effect until its owner commits it.
+    /// Retain one init callback effect until its owner commits it.
     pub(crate) fn nif_init(
         target: Pid,
         source: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,

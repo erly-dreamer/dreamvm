@@ -26,6 +26,8 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
   exact activation across wrapper replacement. Its held dirty-call control
   kills the original caller before releasing the admitted body, then retains
   the resource through an old-generation binary owner until final destruction.
+  Failed load callbacks preserve their accepted sends and the committed BEAM
+  fallback, then a valid retry admits registered resources.
 - `rustler-feature-default` proves the Rustler shim's default feature chain
   resolves for an external consumer.
 - `rustler-feature-requester` proves the supported explicit Rustler features
