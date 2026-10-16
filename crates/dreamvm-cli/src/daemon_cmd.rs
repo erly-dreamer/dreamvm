@@ -4330,7 +4330,7 @@ async fn run_node(
     let may_use_dynamic_remsh =
         config.node.is_none() && has_erl_remsh_arg(&args, effective_vm_args)?;
     let may_own_native_dist = config.node.is_some() || may_use_dynamic_remsh;
-    let mut deferred_remsh = configure_init_args(
+    let (mut deferred_remsh, deferred_custom_user) = configure_init_args(
         &mut scheduler,
         &args,
         effective_vm_args,
@@ -4677,7 +4677,7 @@ async fn run_node(
     // reads the `user` entry, which was never touched. The condition repeats
     // `configure_init_args`' -- an operator's OWN `-nouser` must survive, and
     // only the appended occurrence is popped.
-    if defers_custom_user_start(custom_user_mod(&scheduler).as_deref()) {
+    if deferred_custom_user {
         clear_deferred_user_nouser(&mut scheduler);
     }
 
@@ -4869,7 +4869,16 @@ async fn run_node(
     // the dist listener + sync_nodes barrier). The non-distributed standard_io
     // peer (`peer:start(#{connection => standard_io})`, no node name) has no
     // dist dependency, so it stays on the byte-identical synchronous path here.
-    if !native_dist_owns && let Some(user_mod) = custom_user_mod(&scheduler) {
+    // A real kernel boot has already evaluated user_sup's selected startup.
+    // Only the explicitly suppressed peer startup remains ours afterward.
+    let boot_owns_user = boot_script_ran
+        || !config.boot.start_apps.is_empty()
+        || !args.start.is_empty()
+        || args.shell;
+    if !native_dist_owns
+        && (!boot_owns_user || deferred_custom_user)
+        && let Some(user_mod) = custom_user_mod(&scheduler)
+    {
         start_custom_user_process(&mut scheduler, &user_mod)?;
     }
 
@@ -5066,6 +5075,7 @@ async fn run_node(
     // child's connect-back has a reachable origin the instant the serve loop
     // services its parked connect request.
     if !matches!(deferred_remsh.as_ref(), Some(DeferredRemoteShell::Iex(_)))
+        && (!boot_owns_user || deferred_custom_user)
         && let Some(user_mod) = custom_user_mod(&scheduler)
     {
         spawn_custom_user_process_concurrent(&mut scheduler, &user_mod)?;
@@ -6903,7 +6913,7 @@ fn configure_init_args(
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
     node_name_mode: Option<NodeNameMode>,
-) -> Result<Option<DeferredRemoteShell>, DaemonError> {
+) -> Result<(Option<DeferredRemoteShell>, bool), DaemonError> {
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
@@ -7145,12 +7155,13 @@ fn configure_init_args(
     // the entry would start `user_drv`, which registers `user` and collides
     // with DREAM's start just the same. `{nouser, []}` makes `user_sup:init/1`
     // return `ignore`, leaving the name free.
-    let custom_user = pairs
-        .iter()
-        .find(|(name, _)| name.trim_start_matches(['-', '+']) == "user")
-        .and_then(|(_, values)| values.first())
-        .map(String::as_str);
-    if defers_custom_user_start(custom_user) {
+    let custom_user = selected_custom_user(
+        pairs
+            .iter()
+            .map(|(name, values)| (name.trim_start_matches(['-', '+']), values.as_slice())),
+    );
+    let deferred_custom_user = defers_custom_user_start(custom_user);
+    if deferred_custom_user {
         pairs.push(("-nouser".to_owned(), Vec::new()));
     }
 
@@ -7165,7 +7176,7 @@ fn configure_init_args(
         .with_node_name_mode(node_name_mode)
         .with_config_descriptors(config_descriptors);
     scheduler.set_init_args(init_args);
-    Ok(deferred_remsh)
+    Ok((deferred_remsh, deferred_custom_user))
 }
 
 /// Resolve `init:script_name/0` before BEAM code reaches a scheduler thread.
@@ -10087,13 +10098,31 @@ fn pop_boot_only_init_flag(scheduler: &mut Scheduler, flag: &str) {
 /// args, if present. `None` for a default boot or an explicit
 /// `-user dreamvm_user_io` (both stay on the built-in non-interactive path).
 fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
-    scheduler
-        .init_args()
-        .get("user")
-        .and_then(|occ| occ.first())
-        .and_then(|vals| vals.first())
-        .filter(|m| m.as_str() != "dreamvm_user_io")
-        .cloned()
+    selected_custom_user(
+        scheduler
+            .init_args()
+            .ordered_flags
+            .iter()
+            .map(|(name, values)| (name.as_str(), values.as_slice())),
+    )
+    .filter(|module| *module != "dreamvm_user_io")
+    .map(str::to_owned)
+}
+
+/// Follow user_sup:check_flags/3: the last matching selector owns startup.
+fn selected_custom_user<'a>(
+    flags: impl DoubleEndedIterator<Item = (&'a str, &'a [String])> + Clone,
+) -> Option<&'a str> {
+    let detached = flags.clone().any(|(name, _)| name == "detached");
+    flags
+        .rev()
+        .find_map(|(name, values)| match (name, values) {
+            ("user", [module]) => Some(Some(module.as_str())),
+            ("oldshell", []) if !detached => Some(None),
+            ("nouser" | "noshell" | "noinput", []) | ("master", [_]) => Some(None),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// Whether the registered name `name` is free for a native host to claim.
@@ -17714,7 +17743,7 @@ mod tests {
         args.erl_flags = vec!["-remsh".to_owned(), "target@host".to_owned()];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true, None)
+        let (deferred, _) = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(
@@ -17744,7 +17773,7 @@ mod tests {
         ];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true, None)
+        let (deferred, _) = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(deferred, None);
@@ -17769,7 +17798,7 @@ mod tests {
         ];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true, None)
+        let (deferred, _) = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(
