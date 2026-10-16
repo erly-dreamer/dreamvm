@@ -1,0 +1,333 @@
+//! Original linked descriptor operations and their admitted reply receipts.
+#![forbid(unsafe_code)]
+
+use super::*;
+use dreamvm_bif_inet::{InetDriverConnectOutcome, InetDriverConnectStart};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
+
+pub(super) type ConnectWait = Pin<Box<dyn Future<Output = InetDriverConnectOutcome> + Send>>;
+
+/// One accepted operation in its original descriptor seat or delivery FIFO.
+/// The future has no process terms; only the reply retains caller identity.
+#[doc(hidden)]
+pub struct PendingClassicAsyncIo {
+    port: DreamPort,
+    caller: DreamPid,
+    reference: u16,
+    directory: Arc<dreamvm_process::PidDirectory>,
+    generation: dreamvm_process::DirectoryGeneration,
+    lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    future: Option<ConnectWait>,
+    outcome: Option<InetDriverConnectOutcome>,
+    status: Option<Result<(), erly_symbols::Atom>>,
+    delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    completion_credit: Option<PendingPortDeliveryCredit>,
+    runtime: tokio::runtime::Handle,
+    wake: Arc<ClassicAsyncAcceptWake>,
+}
+
+impl PendingClassicAsyncIo {
+    /// Poll only the accepted host operation, never a caller continuation.
+    pub fn poll_host(&mut self) -> Poll<()> {
+        if self.future.is_none() {
+            return Poll::Ready(());
+        }
+        if !self.wake.nominated.swap(false, Ordering::AcqRel) {
+            return Poll::Pending;
+        }
+        let _runtime = self.runtime.enter();
+        let waker = std::task::Waker::from(Arc::clone(&self.wake));
+        let mut context = std::task::Context::from_waker(&waker);
+        let result = self
+            .future
+            .as_mut()
+            .expect("same accepted wait")
+            .as_mut()
+            .poll(&mut context);
+        match result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                // Release its descriptor borrow before any canonical transition.
+                drop(self.future.take());
+                self.outcome = Some(result);
+                Poll::Ready(())
+            }
+        }
+    }
+
+    /// Original recipient, Port identity and driver token.
+    #[must_use]
+    pub fn destination(&self) -> (&DreamPid, &DreamPort, u16) {
+        (&self.caller, &self.port, self.reference)
+    }
+
+    /// The same original recipient generation must still own the reply.
+    #[must_use]
+    pub fn caller_is_live(&self) -> bool {
+        self.directory.directory_generation(&self.caller) == Some(self.generation)
+    }
+
+    /// Exact scalar result retained independently of destination refusal.
+    #[must_use]
+    pub fn status(&self) -> Option<&Result<(), erly_symbols::Atom>> {
+        self.status.as_ref()
+    }
+
+    /// Retain the original prepared recipient publication across refusal.
+    pub fn delivery_mut(&mut self) -> &mut Option<dreamvm_process::PreparedResidentSignalDelivery> {
+        &mut self.delivery
+    }
+
+    /// Retire every independent source outside table and resident loans.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            port,
+            caller,
+            reference: _,
+            directory,
+            generation: _,
+            lifecycle,
+            future,
+            outcome,
+            status,
+            delivery,
+            completion_credit,
+            runtime,
+            wake,
+        } = self;
+        let mut incident = None;
+        macro_rules! retire {
+            ($value:expr) => {
+                PortTable::retain_first_incident(
+                    &mut incident,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($value))),
+                );
+            };
+        }
+        retire!(future);
+        retire!(outcome);
+        retire!(delivery);
+        retire!(completion_credit);
+        retire!(lifecycle);
+        retire!(status);
+        retire!(runtime);
+        retire!(wake);
+        retire!(directory);
+        retire!(caller);
+        retire!(port);
+        incident.map_or(Ok(()), Err)
+    }
+}
+
+impl PortTable {
+    /// Admit a raw linked TCP CONNECT at the descriptor's original Home.
+    /// Reply and completion capacity precede the one host effect.
+    #[doc(hidden)]
+    pub fn prepare_linked_tcp_connect(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Option<Vec<u8>>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(&self.identity_domain)
+            || caller.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(Error::Badarg);
+        }
+        let Some((driver, actual, _, pending)) = self.inet_drivers.get(&key) else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        if driver.protocol() != dreamvm_bif_inet::InetDriverProtocol::Tcp {
+            return Ok(None);
+        }
+        if pending.is_some() {
+            return selected_inet_control_reply(Some(InetDriverOpenError::Invalid)).map(Some);
+        }
+        let request = match driver.prepare_connect_request(data) {
+            Ok(request) => request,
+            Err(error) => return selected_inet_bind_reply(Err(error)).map(Some),
+        };
+        let reference = driver.async_reference();
+        let generation = directory
+            .directory_generation(caller)
+            .ok_or(Error::Badarg)?;
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        self.reserve_pending_port_delivery_capacity(1)
+            .map_err(|_| Error::SystemLimit)?;
+        self.pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        let mut operation = PendingClassicAsyncIo {
+            port: port.clone(),
+            caller: caller.clone(),
+            reference,
+            directory,
+            generation,
+            lifecycle,
+            future: None,
+            outcome: None,
+            status: None,
+            delivery: None,
+            completion_credit: Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            }),
+            runtime,
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }),
+        };
+        let (driver, _, _, pending) = self.inet_drivers.get_mut(&key).expect("same admitted row");
+        let _runtime = operation.runtime.enter();
+        match driver.connect_after_admission(request) {
+            Ok(InetDriverConnectStart::Pending(future)) => {
+                operation.future = Some(future);
+                driver.commit_async_reference();
+                reply.push(1);
+                reply.extend_from_slice(&reference.to_be_bytes());
+                drop(_runtime);
+                *pending = Some(operation);
+                self.data_notify.notify_one();
+                Ok(Some(reply))
+            }
+            Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::Connected)) => {
+                reply.push(1);
+                Ok(Some(reply))
+            }
+            Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::Failed(error))) => {
+                let fixed =
+                    SelectedInetBindReply::from_result(Err(InetDriverBindError::Host(error)));
+                reply.extend_from_slice(fixed.as_bytes());
+                Ok(Some(reply))
+            }
+            Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::TimedOut)) => {
+                unreachable!("deadline requires an admitted wait")
+            }
+            Err(error) => {
+                let fixed = SelectedInetBindReply::from_result(Err(error));
+                reply.extend_from_slice(fixed.as_bytes());
+                Ok(Some(reply))
+            }
+        }
+    }
+
+    /// Advance one original nominated descriptor operation outside its row loan.
+    #[doc(hidden)]
+    pub fn advance_linked_tcp_connect(&mut self) {
+        let key = self
+            .inet_drivers
+            .iter()
+            .find_map(|(key, (_, _, _, pending))| {
+                pending
+                    .as_ref()
+                    .filter(|op| op.wake.nominated.load(Ordering::Acquire))
+                    .map(|_| *key)
+            });
+        let Some(key) = key else {
+            return;
+        };
+        let mut operation = self
+            .inet_drivers
+            .get_mut(&key)
+            .expect("same original row")
+            .3
+            .take()
+            .expect("same original operation");
+        if operation.poll_host().is_pending() {
+            self.inet_drivers
+                .get_mut(&key)
+                .expect("poll cannot withdraw the Port")
+                .3 = Some(operation);
+            return;
+        }
+        let result = operation.outcome.as_ref().expect("completed original wait");
+        self.inet_drivers
+            .get_mut(&key)
+            .expect("same original live descriptor")
+            .0
+            .finish_connect(result);
+        operation.status = Some(match result {
+            InetDriverConnectOutcome::Connected => Ok(()),
+            InetDriverConnectOutcome::TimedOut => Err(erly_symbols::Atom::known("timeout")),
+            InetDriverConnectOutcome::Failed(error) => Err(erly_symbols::Atom::known(
+                error
+                    .raw_os_error()
+                    .and_then(crate::errno::errno_name)
+                    .unwrap_or("eio"),
+            )),
+        });
+        operation
+            .completion_credit
+            .take()
+            .expect("original completion credit")
+            .consume(self);
+        self.pending_port_deliveries
+            .push_back(SelectedPortDeliveryEntry::AsyncIo(operation));
+        self.data_notify.notify_one();
+    }
+
+    pub(super) fn close_linked_async_io(
+        &mut self,
+        operation: Option<PendingClassicAsyncIo>,
+    ) -> Option<ConnectWait> {
+        let mut operation = operation?;
+        let future = operation.future.take();
+        operation.outcome = None;
+        operation.status = Some(Err(erly_symbols::Atom::known("closed")));
+        operation
+            .completion_credit
+            .take()
+            .expect("original close completion credit")
+            .consume(self);
+        self.pending_port_deliveries
+            .push_back(SelectedPortDeliveryEntry::AsyncIo(operation));
+        self.data_notify.notify_one();
+        future
+    }
+
+    /// Observe only the existing ready FIFO's original async IO front.
+    #[doc(hidden)]
+    pub fn classic_async_io_front(&self) -> Option<&PendingClassicAsyncIo> {
+        match self.pending_port_deliveries.front()? {
+            SelectedPortDeliveryEntry::AsyncIo(operation) => Some(operation),
+            _ => None,
+        }
+    }
+
+    /// Withdraw that original front for recipient preparation.
+    #[doc(hidden)]
+    pub fn take_classic_async_io_front(&mut self) -> Option<PendingClassicAsyncIo> {
+        self.classic_async_io_front()?;
+        match self.pending_port_deliveries.pop_front()? {
+            SelectedPortDeliveryEntry::AsyncIo(operation) => Some(operation),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Restore the same prepared source on destination refusal.
+    #[doc(hidden)]
+    pub fn restore_classic_async_io_front(&mut self, operation: PendingClassicAsyncIo) {
+        self.pending_port_deliveries
+            .push_front(SelectedPortDeliveryEntry::AsyncIo(operation));
+    }
+}

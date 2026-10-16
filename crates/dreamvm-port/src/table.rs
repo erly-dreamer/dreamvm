@@ -23,6 +23,10 @@
 //! ports and returns them as `(DreamPort, DreamPid, PortMessage)` triples. The
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
+#[path = "inet_async.rs"]
+mod inet_async;
+pub use inet_async::PendingClassicAsyncIo;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -1097,7 +1101,7 @@ impl PreparedSelectedTracePortBatch {
                 Some(SelectedTracePortCommitOutcome::uncommitted(entry))
             }
             entry @ PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
-                if let Some((driver, _, _)) = table.inet_drivers.get(&id) {
+                if let Some((driver, _, _, ..)) = table.inet_drivers.get(&id) {
                     assert!(
                         driver.selected_profile_output_is_unconnected(),
                         "connected inet profile output needs a prepared driver effect"
@@ -1636,7 +1640,7 @@ impl PreparedPortConnect {
                     port.connect(self.new_owner.clone());
                 } else if let Some((_, _, owner)) = table.ram_files.get_mut(&self.port_id) {
                     *owner = self.new_owner.clone();
-                } else if let Some((_, _, owner)) = table.inet_drivers.get_mut(&self.port_id) {
+                } else if let Some((_, _, owner, ..)) = table.inet_drivers.get_mut(&self.port_id) {
                     *owner = self.new_owner.clone();
                 } else if let Some((_, _, owner, _)) = table.ip_tracers.get_mut(&self.port_id) {
                     *owner = self.new_owner.clone();
@@ -1721,7 +1725,7 @@ impl PreparedPortConnect {
             port.connect(new_owner);
         } else if let Some((_, _, owner)) = table.ram_files.get_mut(&port_id) {
             *owner = new_owner;
-        } else if let Some((_, _, owner)) = table.inet_drivers.get_mut(&port_id) {
+        } else if let Some((_, _, owner, ..)) = table.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
         } else if let Some((_, _, owner, _)) = table.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
@@ -3112,7 +3116,7 @@ impl PreparedPortOpenCommit<'_> {
             PreparedPortOpenSlot::Inet(driver) => {
                 let displaced = table
                     .inet_drivers
-                    .insert(key, (driver, port.clone(), owner));
+                    .insert(key, (driver, port.clone(), owner, None));
                 debug_assert!(displaced.is_none());
             }
             PreparedPortOpenSlot::Tracer { tracer, name } => {
@@ -3222,7 +3226,7 @@ enum SelectedPortDriverRetirement {
     ClassicAcceptPreparation(ClassicAcceptPreparation),
     Os(Port),
     Ram(RamFilePort),
-    Inet(InetDriverPort),
+    Inet(InetDriverPort, Option<inet_async::ConnectWait>),
     Ip(IpTracerPort, String),
     TracerCommandFrame(PreparedTracerFrame),
     RefusedCommandStart(crate::port::SelectedPortWriteStart),
@@ -3257,8 +3261,14 @@ impl SelectedPortDriverRetirement {
             Self::Ram(port) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
             }
-            Self::Inet(port) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
+            Self::Inet(port, future) => {
+                let mut first =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))).err();
+                PortTable::retain_first_incident(
+                    &mut first,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))),
+                );
+                first.map_or(Ok(()), Err)
             }
             Self::Ip(port, name) => {
                 let mut first =
@@ -3900,7 +3910,15 @@ pub struct PortTable {
     /// `PortIdGenerator` so the ID spaces do not collide.
     ram_files: HashMap<u64, (RamFilePort, DreamPort, DreamPid)>,
     /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
-    inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
+    inet_drivers: HashMap<
+        u64,
+        (
+            InetDriverPort,
+            DreamPort,
+            DreamPid,
+            Option<PendingClassicAsyncIo>,
+        ),
+    >,
     classic_ports: HashMap<u64, ClassicPortSeat>,
     // Derived only from operations installed in original Live listener seats.
     // Detached polls, reserved capacity and completed FIFO work are excluded.
@@ -4345,18 +4363,19 @@ pub struct GuardedPortMonitorDowns<'table> {
 enum SelectedPortDeliveryEntry {
     Driver(SelectedPortDelivery),
     AsyncAccept(PreparedClassicAsyncAcceptWork),
+    AsyncIo(PendingClassicAsyncIo),
 }
 impl SelectedPortDeliveryEntry {
     fn driver(&self) -> Option<&SelectedPortDelivery> {
         match self {
             Self::Driver(value) => Some(value),
-            Self::AsyncAccept(_) => None,
+            Self::AsyncAccept(_) | Self::AsyncIo(_) => None,
         }
     }
     fn driver_mut(&mut self) -> Option<&mut SelectedPortDelivery> {
         match self {
             Self::Driver(value) => Some(value),
-            Self::AsyncAccept(_) => None,
+            Self::AsyncAccept(_) | Self::AsyncIo(_) => None,
         }
     }
 }
@@ -4991,7 +5010,7 @@ impl PortTable {
             });
         }
 
-        for (slot, (driver, id, owner)) in &self.inet_drivers {
+        for (slot, (driver, id, owner, ..)) in &self.inet_drivers {
             out.push(PortSnapshot {
                 id: id.to_string(),
                 slot: *slot,
@@ -6414,7 +6433,7 @@ impl PortTable {
                     )),
                     Err(()) => Err((SelectedTracePortBatchError::Storage, payload)),
                 }
-            } else if let Some((driver, _, _)) = self.inet_drivers.get(&id) {
+            } else if let Some((driver, _, _, ..)) = self.inet_drivers.get(&id) {
                 assert!(
                     driver.selected_profile_output_is_unconnected(),
                     "connected inet profile output needs a prepared driver effect"
@@ -6759,7 +6778,7 @@ impl PortTable {
             }));
         }
 
-        if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
+        if let Some((driver, port, owner, ..)) = self.inet_drivers.get(&id) {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
@@ -6947,7 +6966,7 @@ impl PortTable {
                 os_pid: None,
             }));
         }
-        if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
+        if let Some((driver, port, owner, ..)) = self.inet_drivers.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 parallelism,
                 id: port.clone(),
@@ -7018,7 +7037,7 @@ impl PortTable {
             return Ok(Some(owner.clone()));
         }
 
-        if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
+        if let Some((_driver, _port, owner, ..)) = self.inet_drivers.get(&id) {
             return Ok(Some(owner.clone()));
         }
         if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) {
@@ -7045,7 +7064,7 @@ impl PortTable {
             port.owner_pid.clone()
         } else if let Some((_ram, _port, owner)) = self.ram_files.get(&id) {
             owner.clone()
-        } else if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
+        } else if let Some((_driver, _port, owner, ..)) = self.inet_drivers.get(&id) {
             owner.clone()
         } else if let Some((_tracer, _port, owner, _name)) = self.ip_tracers.get(&id) {
             owner.clone()
@@ -7777,7 +7796,7 @@ impl PortTable {
         if !self.port_exists(port_id) {
             return Err(crate::ResidentPortControlError::Badarg);
         }
-        let Some((driver, _, _)) = self.inet_drivers.get_mut(&port_id) else {
+        let Some((driver, _, _, ..)) = self.inet_drivers.get_mut(&port_id) else {
             return Ok(None);
         };
         let active_workers = driver.profile_active_workers();
@@ -7922,7 +7941,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get(&port_id)
-            .map(|(driver, _, _)| driver.prepare_bind_request(data)))
+            .map(|(driver, _, _, ..)| driver.prepare_bind_request(data)))
     }
 
     /// Reserve both runnable-port edges for a BIND or LISTEN callback.
@@ -7941,7 +7960,7 @@ impl PortTable {
         if !self.port_exists(id) {
             return Err(crate::ResidentPortControlError::Badarg);
         }
-        let Some((driver, _, _)) = self.inet_drivers.get(&id) else {
+        let Some((driver, _, _, ..)) = self.inet_drivers.get(&id) else {
             return Ok(None);
         };
         let profile_activity = self
@@ -7972,7 +7991,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get_mut(&port_id)
-            .map(|(driver, _, _)| driver.bind_after_admission(request)))
+            .map(|(driver, _, _, ..)| driver.bind_after_admission(request)))
     }
 
     /// Parse one linked TCP LISTEN backlog without touching the socket.
@@ -7997,7 +8016,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get(&port_id)
-            .map(|(driver, _, _)| driver.prepare_listen_request(data)))
+            .map(|(driver, _, _, ..)| driver.prepare_listen_request(data)))
     }
 
     /// Run one source-free LISTEN request after the scheduler admits its trap.
@@ -8019,7 +8038,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get_mut(&port_id)
-            .map(|(driver, _, _)| driver.listen_after_admission(request)))
+            .map(|(driver, _, _, ..)| driver.listen_after_admission(request)))
     }
 
     /// Reserve the one possible selected busy-suspend record before writing.
@@ -8258,11 +8277,12 @@ impl PortTable {
                 observer_activity: None,
             };
         }
-        if let Some((driver, id, owner)) = self.inet_drivers.remove(&port_id) {
+        if let Some((driver, id, owner, operation)) = self.inet_drivers.remove(&port_id) {
+            let retired_future = self.close_linked_async_io(operation);
             let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
-                driver_retirement: Some(SelectedPortDriverRetirement::Inet(driver)),
+                driver_retirement: Some(SelectedPortDriverRetirement::Inet(driver, retired_future)),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -8360,17 +8380,17 @@ impl PortTable {
         if let Some(port) = self.ports.values().find(|port| matches(&port.owner_pid)) {
             return Ok(Some(port.id.clone()));
         }
-        if let Some((_, port, _)) = self
+        if let Some((_, port, _, ..)) = self
             .ram_files
             .values()
-            .find(|(_, _, actual)| matches(actual))
+            .find(|(_, _, actual, ..)| matches(actual))
         {
             return Ok(Some(port.clone()));
         }
-        if let Some((_, port, _)) = self
+        if let Some((_, port, _, ..)) = self
             .inet_drivers
             .values()
-            .find(|(_, _, actual)| matches(actual))
+            .find(|(_, _, actual, ..)| matches(actual))
         {
             return Ok(Some(port.clone()));
         }
@@ -8433,13 +8453,15 @@ impl PortTable {
             let (ram, _, _) = self.ram_files.remove(&key).expect("same original RAM seat");
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ram(ram));
-        } else if let Some((_, actual, _)) = self.inet_drivers.get(&key) {
+        } else if let Some((_, actual, _, ..)) = self.inet_drivers.get(&key) {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
-            let (driver, _, _) = self
+            let (driver, _, _, operation) = self
                 .inet_drivers
                 .remove(&key)
                 .expect("same original inet seat");
-            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Inet(driver));
+            let retired_future = self.close_linked_async_io(operation);
+            closed.sources.driver_retirement =
+                Some(SelectedPortDriverRetirement::Inet(driver, retired_future));
         } else if let Some((_, actual, _, _)) = self.ip_tracers.get(&key) {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
             let (tracer, _, _, name) = self.ip_tracers.remove(&key).expect("same original IP seat");
@@ -8509,7 +8531,7 @@ impl PortTable {
             return Ok(true);
         }
 
-        if let Some((_, _, owner)) = self.inet_drivers.get_mut(&port_id) {
+        if let Some((_, _, owner, ..)) = self.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
             link.commit();
             return Ok(true);
@@ -8536,7 +8558,7 @@ impl PortTable {
         if let Some((file, _, _)) = self.ram_files.get(&port_id) {
             return Arc::clone(&file.profile_active_workers);
         }
-        if let Some((driver, _, _)) = self.inet_drivers.get(&port_id) {
+        if let Some((driver, _, _, ..)) = self.inet_drivers.get(&port_id) {
             return driver.profile_active_workers();
         }
         if let Some((tracer, _, _, _)) = self.ip_tracers.get(&port_id) {
@@ -8907,8 +8929,9 @@ impl PortTable {
         } else if let Some((ram, _, _)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             Some(SelectedPortDriverRetirement::Ram(ram))
-        } else if let Some((driver, _, _)) = self.inet_drivers.remove(&port_id) {
-            Some(SelectedPortDriverRetirement::Inet(driver))
+        } else if let Some((driver, _, _, operation)) = self.inet_drivers.remove(&port_id) {
+            let retired_future = self.close_linked_async_io(operation);
+            Some(SelectedPortDriverRetirement::Inet(driver, retired_future))
         } else if let Some((tracer, _, _, name)) = self.ip_tracers.remove(&port_id) {
             Some(SelectedPortDriverRetirement::Ip(tracer, name))
         } else {
@@ -9569,7 +9592,7 @@ impl PortTable {
     }
 
     fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
-        self.inet_drivers.values().map(|(_, id, _)| id.clone())
+        self.inet_drivers.values().map(|(_, id, _, ..)| id.clone())
     }
 
     /// Number of committed ports across the VM's sibling tables.

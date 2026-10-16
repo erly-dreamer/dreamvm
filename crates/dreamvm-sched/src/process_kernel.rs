@@ -69529,6 +69529,120 @@ impl ProcessKernel {
         Ok(())
     }
 
+    /// Publish the original async IO receipt under its destination acceptance guard.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_classic_async_io(
+        &mut self,
+        operation: &mut dreamvm_port::PendingClassicAsyncIo,
+    ) -> bool {
+        if !operation.caller_is_live() {
+            return true;
+        }
+        if operation.delivery_mut().is_none() {
+            let (caller, listener, reference) = operation.destination();
+            let caller = caller.clone();
+            let listener = listener.clone();
+            let Some(result) = operation.status().cloned() else {
+                return false;
+            };
+            let from = dreamvm_resources::SelectedMessageFrom::Port(listener.clone());
+            let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let tag = builder.atom(erly_symbols::Atom::known("inet_async"))?;
+                let listener = builder.port(listener)?;
+                let reference = builder.small(i64::from(reference))?;
+                let result = match result {
+                    Ok(()) => builder.atom(erly_symbols::Atom::known("ok"))?,
+                    Err(reason) => {
+                        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                        let reason = builder.atom(reason)?;
+                        builder.tuple(&[error, reason])?
+                    }
+                };
+                let result = builder.tuple(&[tag, listener, reference, result])?;
+                builder.select_result(result)
+            }) {
+                Ok(plan) => plan,
+                Err(_) => return false,
+            };
+            let Some(route) = self
+                .state
+                .prepare_resident_delivery_route(&caller)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let (payload, retirement_incident) =
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    self.state.term_domain_lease(),
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok(value) => value,
+                    Err(_) => return false,
+                };
+            if retirement_incident {
+                tracing::error!(target: "dreamvm_sched::generated_message", "async accept payload build contained owner retirement panic");
+            }
+            let message =
+                match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                    payload, from,
+                ) {
+                    Ok(message) => message,
+                    Err(payload) => {
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return false;
+                    }
+                };
+            let delivery = match route.prepare_user_message_recover(message) {
+                Ok(delivery) => delivery,
+                Err((route, message)) => {
+                    for incident in [
+                        retire_selected_send_values(route),
+                        retire_selected_send_values(message),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return false;
+                }
+            };
+            *operation.delivery_mut() = Some(delivery);
+        }
+        let mut delivery = operation.delivery_mut().take();
+        let mut committed = false;
+        let result = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_message_delivery_with(
+                owner,
+                delivery.take().expect("same original async IO message"),
+                || {
+                    committed = true;
+                    true
+                },
+            )
+        });
+        let accepted = match result {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(original)) => {
+                delivery = Some(original);
+                false
+            }
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                committed
+            }
+        };
+        *operation.delivery_mut() = delivery;
+        accepted
+    }
+
     /// Publish one original async accept under its destination acceptance guard.
     #[cfg(feature = "beam")]
     pub(crate) fn publish_classic_async_accept(

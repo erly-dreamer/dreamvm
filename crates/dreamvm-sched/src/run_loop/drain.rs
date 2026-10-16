@@ -5449,6 +5449,19 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(payload);
             }
         }
+        if operation == 0x03f1_a303 {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return Ok((terminal(Err(Error::Badarg), false), None));
+            };
+            match self.io.port_table.prepare_linked_tcp_connect(
+                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
+            ) {
+                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
+                Ok(None) => {}
+                Err(Error::SystemLimit) => return Err(data),
+                Err(error) => return Ok((terminal(Err(error), false), None)),
+            }
+        }
         if operation == 0x03f1_a31a {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
@@ -14484,6 +14497,10 @@ impl Scheduler {
             }
         }
 
+        // The accepted CONNECT keeps its original descriptor operation even
+        // when its caller disappears. Only recipient publication is discarded.
+        self.io.port_table.advance_linked_tcp_connect();
+
         // Pending accepts live in their listener operation seats, not in the
         // completed delivery FIFO. Only this original source is detached while
         // the host future is polled outside the table loan. A Closing caller
@@ -14531,6 +14548,18 @@ impl Scheduler {
         {
             loop {
                 if self.kernel.selected_host_op_cutoff_active() {
+                    break;
+                }
+                if self.io.port_table.classic_async_io_front().is_some() {
+                    let mut operation = self.io.port_table.take_classic_async_io_front()
+                        .expect("same original async IO front");
+                    if self.kernel.publish_classic_async_io(&mut operation) {
+                        if let Err(incident) = operation.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        continue;
+                    }
+                    self.io.port_table.restore_classic_async_io_front(operation);
                     break;
                 }
                 if self.io.port_table.classic_async_accept_front().is_some() {

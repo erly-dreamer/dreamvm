@@ -33,6 +33,7 @@ pub struct InetDriverPort {
     socket_generation: u64,
     state: InetDriverState,
     local_options: InetDriverLocalOptions,
+    next_reference: u16,
 }
 
 /// Host socket state needed by linked-driver control and later accept.
@@ -335,6 +336,7 @@ impl InetDriverPort {
             socket_generation: 0,
             state: InetDriverState::Unopened,
             local_options: InetDriverLocalOptions::default(),
+            next_reference: 0,
         }
     }
 
@@ -707,6 +709,33 @@ impl InetDriverPort {
             type_tag: data[1],
             generation,
         })
+    }
+
+    /// Candidate original asynchronous operation token, before host admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn async_reference(&self) -> u16 {
+        self.next_reference
+    }
+
+    /// Commit the token only when inet_drv would enqueue an async operation.
+    #[doc(hidden)]
+    pub fn commit_async_reference(&mut self) {
+        self.next_reference = self.next_reference.wrapping_add(1);
+    }
+
+    /// Apply the accepted wait's terminal to the same original descriptor.
+    /// Timeout closes its unusable descriptor; host refusal preserves OPEN.
+    #[doc(hidden)]
+    pub fn finish_connect(&mut self, result: &InetDriverConnectOutcome) {
+        match result {
+            InetDriverConnectOutcome::Connected => self.state = InetDriverState::Connected,
+            InetDriverConnectOutcome::Failed(_) => self.state = InetDriverState::Open,
+            InetDriverConnectOutcome::TimedOut => {
+                self.state = InetDriverState::Unopened;
+                self.socket = None;
+            }
+        }
     }
 
     /// Parse the original CONNECT request before destination admission.
