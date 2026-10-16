@@ -4343,10 +4343,10 @@ mod selected_tests {
             expected.push((
                 requester.clone(),
                 Term::Tuple(vec![
-                    Term::Atom("spawn_reply".into()),
+                    Term::Atom(erly_symbols::Atom::known("spawn_reply")),
                     Term::Reference(request_ref.to_erly()),
-                    Term::Atom("error".into()),
-                    Term::Atom("noconnection".into()),
+                    Term::Atom(erly_symbols::Atom::known("error")),
+                    Term::Atom(erly_symbols::Atom::known("noconnection")),
                 ]),
             ));
             requests.push(PendingDistSpawnRequest {
