@@ -135,6 +135,58 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
 }
 
 #[test]
+fn distributed_spawn_binding_reaches_the_original_sibling_requester() {
+    const HOME: usize = 1;
+    let mut schedulers = fixed_schedulers(HOME);
+    let requester = spawn_parked_receiver(&mut schedulers[HOME], "dist_spawn_binding");
+    assert!(!schedulers[0].test_contains_resident(&requester));
+    assert!(schedulers[HOME].test_contains_resident(&requester));
+    let request_ref = schedulers[HOME]
+        .vm_identity_domain()
+        .mint_ref([805, 0, 0])
+        .expect("valid original spawn request ref");
+    let peer = erly_symbols::NodeName::parse("peer@host").unwrap();
+    let connection = schedulers[HOME]
+        .vm_identity_domain()
+        .prepare_node_entry(peer.as_atom().clone())
+        .unwrap()
+        .commit_pending()
+        .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+        .unwrap();
+    let epoch = connection.epoch();
+    schedulers[HOME].test_with_resident_ops(|residents| {
+        residents.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                connection_epoch: Some(epoch.clone()),
+                peer_node: peer,
+                reply_tag: OwnedTerm::portable_atom(erly_symbols::Atom::known("spawn_reply")),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+    });
+    assert_eq!(
+        schedulers[HOME].bind_selected_dist_spawn_connection_epoch(
+            &requester,
+            &request_ref,
+            &epoch
+        ),
+        dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound,
+        "the original requester retains the exact connection binding"
+    );
+    assert_eq!(
+        schedulers[0].bind_selected_dist_spawn_connection_epoch(&requester, &request_ref, &epoch),
+        dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound,
+        "the distribution primary must not classify a live sibling requester as retired"
+    );
+}
+
+#[test]
 fn exact_wake_for_closed_generation_terminalizes_without_action() {
     const HOME: usize = 0;
     let mut schedulers = fixed_schedulers(HOME);
