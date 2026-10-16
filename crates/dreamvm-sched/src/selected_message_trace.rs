@@ -18,6 +18,60 @@ use dreamvm_interp::selected_trace_expression::{
 };
 use dreamvm_term::{OwnedTerm, Pid, SchedulerTermLease};
 
+/// Import one immutable operand under the actual service caller's complete
+/// inventory. The caller publishes the returned word in its exact bank only
+/// after this inventory borrow ends, as the original call owner does.
+pub(crate) fn import_message_trace_argument(
+    source: OwnedTerm,
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &SchedulerTermLease,
+    atoms: &AtomTable,
+    inventory: crate::root_inventory::RunningRootInventory<'_>,
+) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+    use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+        let source = builder.existing(
+            roots
+                .first()
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        builder.select_result(source)
+    })
+    .map_err(|_| Failure::TerminalInstall)?;
+    let mut sources = Vec::new();
+    sources
+        .try_reserve_exact(1)
+        .map_err(|_| Failure::HolderAllocation)?;
+    sources.push(source);
+    let mut retained_zero = None;
+    let prepared = scope
+        .prepare_same_vm_owned_term_term_build(
+            lease,
+            sources,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                retained_zero = Some(zero);
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+            },
+        )
+        .map_err(|failure| match failure {
+            PreparationFailure::Inventory(_) => Failure::RootInventory,
+            PreparationFailure::Build(_)
+            | PreparationFailure::TermDomain(_)
+            | PreparationFailure::RootScratchAllocationFailure => Failure::TerminalInstall,
+        })?;
+    let zero = retained_zero.expect("message operand admits its complete owner inventory");
+    let commit = prepared.install().map_err(|_| Failure::TerminalInstall)?;
+    let (built, _objects, _words, incident) = commit.into_parts();
+    drop(zero);
+    Ok((built, incident))
+}
+
 pub(crate) struct PendingMessageTraceEvaluation {
     workspace: SelectedTraceMatchEvaluationWorkspace,
     arguments: OwnedTerm,
@@ -295,5 +349,144 @@ impl PendingMessageTraceEvaluation {
 
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// Canonical primitive progress beside its exact process-owned argument bank.
+pub(crate) struct PendingMessageTracePrimitive {
+    pub(crate) opcode: dreamvm_ets::SelectedTraceCallOpcode,
+    pub(crate) arguments: Vec<OwnedTerm>,
+    pub(crate) roots: dreamvm_process::SelectedMessageTraceRootRequest,
+    pub(crate) next_argument: usize,
+    pub(crate) invoked: bool,
+    pub(crate) start: Option<dreamvm_error::YieldingBifStart>,
+    pub(crate) continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
+    pub(crate) seed_arguments: Vec<(dreamvm_error::YieldingRootId, usize)>,
+    pub(crate) ready: Option<Result<OwnedTerm, ()>>,
+    pub(crate) build: Option<ExpressionBuild>,
+}
+
+impl PendingMessageTracePrimitive {
+    pub(crate) fn new(
+        primitive: ExpressionPrimitive,
+        roots: dreamvm_process::SelectedMessageTraceRootRequest,
+    ) -> Self {
+        Self {
+            opcode: primitive.opcode,
+            arguments: primitive.arguments,
+            roots,
+            next_argument: 0,
+            invoked: false,
+            start: None,
+            continuation: None,
+            seed_arguments: Vec::new(),
+            ready: None,
+            build: None,
+        }
+    }
+
+    pub(crate) fn bind_yielding(
+        &mut self,
+        bank: &mut dreamvm_process::SelectedMessageTraceRoots,
+        nil: dreamvm_term::ExecutionWord,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingResumeFailure, YieldingRootSeed};
+        let start = self
+            .start
+            .as_ref()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let count = start.root_seed_count();
+        self.seed_arguments
+            .try_reserve_exact(count)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(count)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        for index in 0..count {
+            arguments.push(match start.root_seed(index) {
+                Some(YieldingRootSeed::Argument(argument)) if argument < self.arguments.len() => {
+                    Some(argument)
+                }
+                Some(YieldingRootSeed::Nil) => None,
+                _ => return Err(YieldingResumeFailure::InvalidRoot),
+            });
+        }
+        let (continuation, roots) = bank.prepare_yielding(&mut self.start, nil)?;
+        assert_eq!(
+            roots.len(),
+            arguments.len(),
+            "the original binding retains every declared seed"
+        );
+        self.seed_arguments.clear();
+        for (root, argument) in roots.into_iter().zip(arguments) {
+            if let Some(argument) = argument {
+                self.seed_arguments.push((root, argument));
+            }
+        }
+        self.continuation = Some(continuation);
+        Ok(())
+    }
+
+    /// Invoke against the already imported seats. The returned terminal must
+    /// settle in this same lexical heap scope; retained pins cannot be parked.
+    pub(crate) fn invoke(
+        &mut self,
+        bank: &dreamvm_process::SelectedMessageTraceRoots,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        fcalls: &mut i32,
+    ) -> Result<
+        Option<dreamvm_interp::ResidentStatelessBifInvocation>,
+        dreamvm_interp::SelectedCallTraceEmissionFailure,
+    > {
+        if self.next_argument != self.arguments.len()
+            || bank.arguments.len() != self.arguments.len()
+        {
+            return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+            self.opcode,
+            &bank.arguments,
+            &mut self.invoked,
+            fcalls,
+            scope,
+            table,
+        )
+    }
+
+    pub(crate) fn resume_yielding(
+        &mut self,
+        bank: &mut dreamvm_process::SelectedMessageTraceRoots,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &AtomTable,
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let continuation = self
+            .continuation
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        let mut destination =
+            crate::selected_message_trace_primitive::MessageTracePrimitiveDestination {
+                bank,
+                scope,
+                lease,
+                atoms,
+                arguments: &self.arguments,
+                seed_arguments: &self.seed_arguments,
+                terminal: &mut self.ready,
+            };
+        let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+        match continuation.resume(&mut context)? {
+            dreamvm_error::YieldingBifStep::Yielded { reductions } => Ok(reductions as usize),
+            dreamvm_error::YieldingBifStep::Complete { reductions } => {
+                if self.ready.is_none() {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                self.continuation = None;
+                Ok(reductions as usize)
+            }
+            _ => Err(dreamvm_error::YieldingResumeFailure::BackendInvariant),
+        }
     }
 }

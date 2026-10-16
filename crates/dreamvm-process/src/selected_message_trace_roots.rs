@@ -43,7 +43,13 @@ impl SelectedMessageTraceRoots {
         &mut self,
         start: &mut Option<YieldingBifStart>,
         nil: ExecutionWord,
-    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+    ) -> Result<
+        (
+            Box<dyn YieldingBifContinuation>,
+            Vec<dreamvm_error::YieldingRootId>,
+        ),
+        YieldingResumeFailure,
+    > {
         if self.yielding.is_some() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
@@ -61,7 +67,7 @@ impl SelectedMessageTraceRoots {
             .bind(&ids, &[])?;
         self.yielding = Some(roots);
         self.arguments.clear();
-        Ok(continuation)
+        Ok((continuation, ids))
     }
 
     pub fn root_count(&self) -> usize {

@@ -1,0 +1,276 @@
+//! Canonical TRACE continuation destination for the original message bank.
+
+use dreamvm_error::{
+    YieldingBuildTarget, YieldingEquality, YieldingListCell, YieldingMapSnapshotId,
+    YieldingMapSnapshotStep, YieldingResumeDestination, YieldingResumeFailure as Failure,
+    YieldingRootId, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
+};
+use dreamvm_process::SelectedMessageTraceRoots;
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, SchedulerTermLease};
+
+pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
+    pub(crate) bank: &'a mut SelectedMessageTraceRoots,
+    pub(crate) scope: &'a mut dreamvm_gc::ProcessTermScope<'heap>,
+    pub(crate) lease: &'a SchedulerTermLease,
+    pub(crate) atoms: &'a dreamvm_atom_table::AtomTable,
+    pub(crate) arguments: &'a [OwnedTerm],
+    pub(crate) seed_arguments: &'a [(YieldingRootId, usize)],
+    pub(crate) terminal: &'a mut Option<Result<OwnedTerm, ()>>,
+}
+
+impl MessageTracePrimitiveDestination<'_, '_> {
+    fn roots(&mut self) -> Result<&mut dreamvm_process::ResidentYieldingRootSlab, Failure> {
+        self.bank.yielding.as_mut().ok_or(Failure::InvalidRoot)
+    }
+
+    fn complete(&mut self, value: Result<OwnedTerm, ()>) -> Result<(), Failure> {
+        if self.terminal.is_some() {
+            return Err(Failure::BackendInvariant);
+        }
+        *self.terminal = Some(value);
+        Ok(())
+    }
+}
+
+impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
+    fn pop_list_root(&mut self, source: YieldingRootId) -> Result<YieldingListCell, Failure> {
+        self.bank
+            .yielding
+            .as_mut()
+            .ok_or(Failure::InvalidRoot)?
+            .pop_list_root(self.scope, source)
+    }
+
+    fn tuple_arity(&mut self, root: YieldingRootId) -> Result<Option<usize>, Failure> {
+        self.bank
+            .yielding
+            .as_ref()
+            .ok_or(Failure::InvalidRoot)?
+            .tuple_arity(self.scope, root)
+    }
+
+    fn retain_tuple_element(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, Failure> {
+        let slab = self.bank.yielding.as_mut().ok_or(Failure::InvalidRoot)?;
+        let target = slab.retain(root)?;
+        let projected = {
+            let (source, target) = slab.slots_mut(root, target)?;
+            self.scope
+                .project_tuple_element_into(*source, index, target)
+        };
+        if matches!(projected, Ok(true)) {
+            Ok(target)
+        } else {
+            slab.release(target)?;
+            Err(Failure::Projection)
+        }
+    }
+
+    fn retain_root(&mut self, root: YieldingRootId) -> Result<YieldingRootId, Failure> {
+        self.roots()?.retain(root)
+    }
+
+    fn release_root(&mut self, root: YieldingRootId) -> Result<(), Failure> {
+        self.roots()?.release(root)
+    }
+
+    fn roots_equal(
+        &mut self,
+        _: YieldingRootId,
+        _: YieldingRootId,
+        _: YieldingEquality,
+    ) -> Result<bool, Failure> {
+        // The canonical TRACE comparison continuation uses its bounded pair.
+        Err(Failure::BackendInvariant)
+    }
+
+    fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: YieldingSemanticPurpose,
+        budget: u32,
+    ) -> Result<YieldingSemanticStep, Failure> {
+        use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+        let terms = dreamvm_process::ProcessTermContext::new(self.scope);
+        let step = terms
+            .with_yielding_semantic_pair_loan(|loan| {
+                self.bank.semantic_pair.advance_resident_comparison(
+                    self.bank.yielding.as_mut().ok_or(Failure::InvalidRoot)?,
+                    loan,
+                    self.lease,
+                    left,
+                    right,
+                    purpose,
+                    budget.max(1) as usize,
+                    |_| true,
+                )
+            })
+            .map_err(|_| Failure::Projection)??;
+        let reductions = u32::try_from(step.reductions).unwrap_or(u32::MAX);
+        let pending = || {
+            Ok(YieldingSemanticStep::Pending {
+                reductions: reductions.max(1),
+            })
+        };
+        let pair = &mut self.bank.semantic_pair;
+        let reserve = match step.progress {
+            Progress::Pending { .. } => return pending(),
+            Progress::NeedPairCapacity { .. } => pair.semantics.try_reserve_pending_pair_capacity(),
+            Progress::NeedBindingCapacity { .. } => {
+                pair.semantics.try_reserve_pending_binding_capacity()
+            }
+            Progress::NeedResidentIdentityCapacity { .. } => pair
+                .semantics
+                .try_reserve_pending_resident_identity_capacity(),
+            Progress::NeedHybridScheduleCapacity { .. } => pair
+                .semantics
+                .try_reserve_pending_hybrid_schedule_capacity(),
+            Progress::RetireDuplicateResidentRoot {
+                duplicate_role,
+                canonical_role,
+                ..
+            } => {
+                let expected = pair
+                    .semantic_roots
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Failure::InvalidRoot)?;
+                if duplicate_role != expected
+                    || duplicate_role < 2
+                    || canonical_role >= duplicate_role
+                    || pair.semantic_root_admission.is_some()
+                {
+                    return Err(Failure::InvalidRoot);
+                }
+                pair.semantic_roots.pop();
+                return pending();
+            }
+            Progress::Ready { equal, .. }
+                if matches!(
+                    purpose,
+                    YieldingSemanticPurpose::ExactEquality
+                        | YieldingSemanticPurpose::EquivalentEquality
+                ) =>
+            {
+                pair.clear();
+                return Ok(YieldingSemanticStep::Ready {
+                    result: YieldingSemanticResult::Equality(equal),
+                    reductions,
+                });
+            }
+            Progress::ReadyOrder { order, .. }
+                if matches!(
+                    purpose,
+                    YieldingSemanticPurpose::ArithmeticOrder | YieldingSemanticPurpose::TotalOrder
+                ) =>
+            {
+                pair.clear();
+                return Ok(YieldingSemanticStep::Ready {
+                    result: YieldingSemanticResult::Ordering(order),
+                    reductions,
+                });
+            }
+            _ => return Err(Failure::BackendInvariant),
+        };
+        match reserve {
+            Ok(()) | Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                pending()
+            }
+            Err(_) => Err(Failure::Projection),
+        }
+    }
+
+    fn root_hash(&mut self, _: YieldingRootId) -> Result<u64, Failure> {
+        Err(Failure::BackendInvariant)
+    }
+
+    fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, Failure> {
+        self.bank
+            .yielding
+            .as_ref()
+            .ok_or(Failure::InvalidRoot)?
+            .binary_len(self.scope, root)
+    }
+
+    fn copy_binary_window(
+        &mut self,
+        _: YieldingRootId,
+        _: usize,
+        _: &mut [u8],
+    ) -> Result<bool, Failure> {
+        Err(Failure::BackendInvariant)
+    }
+
+    fn small_integer(&mut self, root: YieldingRootId) -> Result<Option<i64>, Failure> {
+        let word = self.roots()?.word(root)?;
+        self.scope
+            .with_term_ref(word, |term| term.as_small())
+            .map_err(|_| Failure::Projection)
+    }
+
+    fn install_map_snapshot_step(
+        &mut self,
+        _: YieldingMapSnapshotId,
+        _: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, Failure> {
+        Err(Failure::BackendInvariant)
+    }
+
+    fn install_term_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        roots: &[YieldingRootId],
+        target: YieldingBuildTarget,
+    ) -> Result<(), Failure> {
+        // The catalog's canonical length and comparison continuations produce
+        // scalar plans. Min/max return their actual admitted argument instead.
+        if !roots.is_empty() || !matches!(target, YieldingBuildTarget::Return) {
+            return Err(Failure::BackendInvariant);
+        }
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.lease,
+            Vec::new(),
+            plan,
+            |atom: erly_symbols::Atom| self.atoms.intern(atom.as_str()),
+        ) {
+            Ok((value, false)) => self.complete(Ok(value)),
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                assert!(
+                    owned.is_empty(),
+                    "a scalar continuation has no owned inputs"
+                );
+                drop(plan);
+                Err(Failure::RootInventory)
+            }
+            _ => Err(Failure::Build),
+        }
+    }
+
+    fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), Failure> {
+        self.roots()?.validate(root)?;
+        let index = self
+            .seed_arguments
+            .iter()
+            .find_map(|(seed, index)| (*seed == root).then_some(*index))
+            .ok_or(Failure::InvalidRoot)?;
+        let value = self
+            .arguments
+            .get(index)
+            .ok_or(Failure::InvalidRoot)?
+            .clone();
+        self.complete(Ok(value))
+    }
+
+    fn install_badarg(&mut self) -> Result<(), Failure> {
+        self.complete(Err(()))
+    }
+
+    fn install_length_badarg(&mut self, original: YieldingRootId) -> Result<(), Failure> {
+        self.roots()?.validate(original)?;
+        self.complete(Err(()))
+    }
+}
