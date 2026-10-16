@@ -1325,7 +1325,12 @@ claims that the behavior is permanently out of scope.
   Resource adapters remain a separate typed boundary. This supported birth
   path does not complete direct `prim_inet:open/3,4`: the linked `tcp_inet`
   and `udp_inet` route now reuses the original descriptor for setup, connected
-  commands, receives and options. FDOPEN/IGNOREFD, UNRECV, address aliases,
+  commands, receives and options. Initial FDOPEN attaches an external TCP or
+  UDP descriptor without acquiring ownership of it. Wrapper close, owner exit
+  and automatic I/O termination leave the donor open and do not implicitly
+  shut it down; explicit shutdown still affects the shared descriptor.
+  Unconnected attachments retain OPEN until actual bind/connect/listen.
+  Repeated FDOPEN replacement, IGNOREFD, UNRECV, address aliases,
   legacy interface/service controls, UDP disconnect and remaining variable
   option records remain incomplete. These must close through the original
   descriptor protocol, rather than a Resource-returning replacement.

@@ -161,9 +161,20 @@ promotion, without duplicating or adopting it. Unopened or closed queries
 return EINVAL, and request bytes are ignored. TCP shutdown and UDP/TCP
 commands reuse the original socket owners.
 
-The remaining direct protocol includes FDOPEN/IGNOREFD, TCP UNRECV, fake
-address aliases, legacy interface/service controls, UDP disconnect and variable
-option tails. Canonical high-level socket support does not close these raw
+FDOPEN initially attaches an external descriptor through the same Port and
+Home backing-admission transaction. Its readiness queues own only their event
+sources, while the donor retains the socket descriptor. Original reply credit
+and the successful attachment remain at the Home head across backing refusal;
+retry does not repeat attachment. Connected, listener and datagram operations
+reuse canonical owners. Closing the wrapper or killing its controlling owner
+retires wrapper I/O without closing or implicitly shutting down the donor.
+Explicit shutdown retains its kernel effect. Passive read EOF preserves the
+independent write side, and passive write errors do not fabricate a closed
+read side or a disconnected descriptor on later writes.
+
+The remaining direct protocol includes repeated FDOPEN replacement, IGNOREFD,
+TCP UNRECV, fake address aliases, legacy interface/service controls, UDP
+disconnect and variable option tails. Canonical high-level socket support does not close these raw
 linked-driver operations.
 
 The selected lexical boundary represents each live operation with a
