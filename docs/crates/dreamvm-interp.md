@@ -1,12 +1,5 @@
 # dreamvm-interp
 
-A direct process-BIF settlement retains each enclosing dynamic `apply` input
-frame while the scheduler reads the expanded target X prefix. A same-IP
-preparation yield restores those original outer inputs at the next slot before
-reprojection. A completed call advances its IP and retires the outer frames
-without restoring them. Rustler detachment uses this same handoff; no early
-register restoration substitutes outer inputs for the scheduler's source.
-
 Fixed BIF opcodes resolved through a process-provider alias retain the original
 inline call owner during scheduler settlement. Exact replay validation precedes
 consumption of a completed terminal; only unfinished calls materialize and invoke
@@ -1422,10 +1415,13 @@ or process-owned scheduler services restore the original `Fun` and `Args`
 registers for same-IP replay. A pending callable purge first rebases its direct
 X0 sidecar to the outer fun. A committed resident exception keeps the expanded
 arguments rooted and proceeds directly to unwind instead of invoking `apply/2`
-again. For persistent-term and ETS settlement, lexical semantic workspace,
-root, and service stages, and the initial trace-pattern source request, the
+again. For direct process-BIF, persistent-term and ETS settlement, lexical
+semantic workspace, root, and service stages, and the initial trace-pattern
+source request, the
 interpreter keeps each enclosing `apply/2,3` input frame in process-owned
 `PendingApply` roots while the scheduler consumes expanded target registers.
+That target prefix remains unchanged until settlement consumes it; direct
+Rustler argument detachment follows this same handoff.
 Collection rewrites those frames. A same-IP replay restores the outermost
 frame once after settlement. Persistent-term and ETS ready terminals retain
 their already published X0 result in a separate inventoried process root while
