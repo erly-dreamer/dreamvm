@@ -2264,13 +2264,12 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             // retaining that holder could block its caller's later restoration.
             // BudgetBeforeInstruction retains its separate next-slot reoffer.
             let _ = self.loan.with_process(|process, request, _published| {
-                if process
-                    .validate_native_local_call_holder_for_owner(request, &request.owner)
-                    .is_err()
-                {
-                    return;
-                }
                 if let Some(state) = process.native_local_call.active.as_mut() {
+                    if state.generation != request.generation
+                        || !state.owner.same_dispatch_owner(&request.owner)
+                    {
+                        return;
+                    }
                     if state.paid.is_none() {
                         process.native_local_call.active = None;
                     } else {
