@@ -1356,17 +1356,7 @@ impl Instruction {
                 emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
             }
             Instruction::BsMatch { fail, commands, .. } => {
-                for (index, command) in commands.iter().enumerate() {
-                    if matches!(command, BsMatchCommand::NeverMatches) {
-                        break;
-                    }
-                    if bs_match_live(command).is_none() {
-                        continue;
-                    }
-                    let Ok(index) = u32::try_from(index) else {
-                        debug_assert!(false, "bs_match command index exceeds u32");
-                        break;
-                    };
+                for (index, _) in bs_match_live_commands(commands) {
                     visit(SemanticEffect {
                         subsite: InstructionSubsite::BsMatchCommand(index),
                         kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }),
@@ -1520,17 +1510,7 @@ impl Instruction {
                 StatepointRoots::LiveXPrefix(*live),
             )),
             Instruction::BsMatch { commands, .. } => {
-                for (index, command) in commands.iter().enumerate() {
-                    if matches!(command, BsMatchCommand::NeverMatches) {
-                        break;
-                    }
-                    let Some(live) = bs_match_live(command) else {
-                        continue;
-                    };
-                    let Ok(index) = u32::try_from(index) else {
-                        debug_assert!(false, "bs_match command index exceeds u32");
-                        break;
-                    };
+                for (index, live) in bs_match_live_commands(commands) {
                     visit(LivenessInput {
                         subsite: InstructionSubsite::BsMatchCommand(index),
                         reason: StatepointReason::GarbageCollection,
@@ -1700,6 +1680,23 @@ fn bs_match_live(command: &BsMatchCommand) -> Option<u32> {
         | BsMatchCommand::Eq { .. }
         | BsMatchCommand::Skip { .. } => None,
     }
+}
+
+/// `(command index, live)` for each command that has a live count, up to the
+/// first `NeverMatches` (later commands are unreachable).
+fn bs_match_live_commands(commands: &[BsMatchCommand]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    commands
+        .iter()
+        .enumerate()
+        .take_while(|(_, command)| !matches!(command, BsMatchCommand::NeverMatches))
+        .map_while(|(index, command)| match u32::try_from(index) {
+            Ok(index) => Some((index, command)),
+            Err(_) => {
+                debug_assert!(false, "bs_match command index exceeds u32");
+                None
+            }
+        })
+        .filter_map(|(index, command)| bs_match_live(command).map(|live| (index, live)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3161,13 +3158,17 @@ fn analyze_instruction(
 ) -> Result<Vec<Outcome>, AnalysisError> {
     let source = InstructionOffset::new(offset);
     let instruction = &module.instructions[offset];
-    validate_term_uses(instruction, state.frame, source)?;
+    validate_term_registers(state.frame, source, |check| {
+        instruction.visit_term_register_uses(&mut |register| check(register));
+    })?;
     validate_call_target(module, instruction, source, function)?;
     if let Some(outcome) = atomic_tail_call_dependency(module, range, offset, state, function)? {
         return Ok(vec![outcome]);
     }
     let post_state = structural_transition(module, range, instruction, state, source)?;
-    validate_term_definitions(instruction, post_state.frame, source)?;
+    validate_term_registers(post_state.frame, source, |check| {
+        instruction.visit_term_register_defs(&mut |register| check(register));
+    })?;
 
     match instruction.flow() {
         crate::InstructionFlow::FallThrough => {
@@ -3216,13 +3217,14 @@ fn analyze_instruction(
             if fail == Label::NO_FAIL {
                 outcomes.push(exception_outcome(instruction, source, state)?);
             } else {
-                outcomes.push(branch_failure_outcome(
+                outcomes.push(jump_outcome(
                     module,
                     range,
-                    instruction,
                     source,
                     fail,
-                    state,
+                    ControlFlowEdgeKind::BranchFailure,
+                    failure_transfer(instruction),
+                    state.clone(),
                 )?);
             }
             Ok(outcomes)
@@ -3379,48 +3381,6 @@ fn analyze_proof_dependent_instruction(
     }])
 }
 
-fn branch_failure_outcome(
-    module: &DreamModule,
-    range: &Range<usize>,
-    instruction: &Instruction,
-    source: InstructionOffset,
-    fail: Label,
-    state: &StructuralState,
-) -> Result<Outcome, AnalysisError> {
-    let target =
-        module
-            .label_offsets
-            .get(&fail)
-            .copied()
-            .ok_or(AnalysisError::NonLocalControlTarget {
-                instruction: source,
-                label: fail,
-            })?;
-    if range.contains(&target) {
-        return Ok(Outcome {
-            edge: ControlFlowEdge {
-                source,
-                target: Some(InstructionOffset::new(target)),
-                kind: ControlFlowEdgeKind::BranchFailure,
-                transfer: failure_transfer(instruction),
-            },
-            target_state: Some(state.clone().into()),
-        });
-    }
-    if is_function_clause_prologue(module, range, target) {
-        return exception_outcome_with_clobber(
-            source,
-            state,
-            failure_x_clobber(instruction),
-            FloatRegisterClobber::Preserve,
-        );
-    }
-    Err(AnalysisError::NonLocalControlTarget {
-        instruction: source,
-        label: fail,
-    })
-}
-
 fn is_function_clause_prologue(module: &DreamModule, range: &Range<usize>, target: usize) -> bool {
     target < range.start
         && module.instructions[target..range.start]
@@ -3448,52 +3408,22 @@ fn analyze_jump(
 ) -> Result<Vec<Outcome>, AnalysisError> {
     let mut outcomes = Vec::new();
     match instruction {
-        Instruction::SelectVal { fail, cases, .. } => {
-            for (index, (_, label)) in cases.iter().enumerate() {
-                let index = u32::try_from(index).map_err(|_| AnalysisError::IndexOverflow)?;
-                outcomes.push(jump_outcome(
-                    module,
-                    range,
-                    source,
-                    *label,
-                    ControlFlowEdgeKind::SelectCase { index },
-                    empty_transfer(),
-                    state.clone(),
-                )?);
-            }
-            outcomes.push(jump_outcome(
-                module,
-                range,
-                source,
-                *fail,
-                ControlFlowEdgeKind::SelectDefault,
-                empty_transfer(),
-                state.clone(),
-            )?);
-        }
-        Instruction::SelectTupleArity { fail, cases, .. } => {
-            for (index, (_, label)) in cases.iter().enumerate() {
-                let index = u32::try_from(index).map_err(|_| AnalysisError::IndexOverflow)?;
-                outcomes.push(jump_outcome(
-                    module,
-                    range,
-                    source,
-                    *label,
-                    ControlFlowEdgeKind::SelectCase { index },
-                    empty_transfer(),
-                    state.clone(),
-                )?);
-            }
-            outcomes.push(jump_outcome(
-                module,
-                range,
-                source,
-                *fail,
-                ControlFlowEdgeKind::SelectDefault,
-                empty_transfer(),
-                state.clone(),
-            )?);
-        }
+        Instruction::SelectVal { fail, cases, .. } => outcomes.extend(select_outcomes(
+            module,
+            range,
+            source,
+            cases.iter().map(|(_, label)| *label),
+            *fail,
+            state,
+        )?),
+        Instruction::SelectTupleArity { fail, cases, .. } => outcomes.extend(select_outcomes(
+            module,
+            range,
+            source,
+            cases.iter().map(|(_, label)| *label),
+            *fail,
+            state,
+        )?),
         Instruction::Jump { label } => outcomes.push(jump_outcome(
             module,
             range,
@@ -3520,18 +3450,53 @@ fn analyze_jump(
             if *fail == Label::NO_FAIL {
                 outcomes.push(exception_outcome(instruction, source, state)?);
             } else {
-                outcomes.push(branch_failure_outcome(
+                outcomes.push(jump_outcome(
                     module,
                     range,
-                    instruction,
                     source,
                     *fail,
-                    state,
+                    ControlFlowEdgeKind::BranchFailure,
+                    failure_transfer(instruction),
+                    state.clone(),
                 )?);
             }
         }
         _ => unreachable!("InstructionFlow::Jump must name a jump instruction"),
     }
+    Ok(outcomes)
+}
+
+/// One `SelectCase` edge per case label, in order, then the `SelectDefault` edge.
+fn select_outcomes(
+    module: &DreamModule,
+    range: &Range<usize>,
+    source: InstructionOffset,
+    case_labels: impl Iterator<Item = Label>,
+    fail: Label,
+    state: &StructuralState,
+) -> Result<Vec<Outcome>, AnalysisError> {
+    let mut outcomes = Vec::new();
+    for (index, label) in case_labels.enumerate() {
+        let index = u32::try_from(index).map_err(|_| AnalysisError::IndexOverflow)?;
+        outcomes.push(jump_outcome(
+            module,
+            range,
+            source,
+            label,
+            ControlFlowEdgeKind::SelectCase { index },
+            empty_transfer(),
+            state.clone(),
+        )?);
+    }
+    outcomes.push(jump_outcome(
+        module,
+        range,
+        source,
+        fail,
+        ControlFlowEdgeKind::SelectDefault,
+        empty_transfer(),
+        state.clone(),
+    )?);
     Ok(outcomes)
 }
 
@@ -3982,35 +3947,15 @@ fn require_no_handlers(
     }
 }
 
-fn validate_term_uses(
-    instruction: &Instruction,
+/// Reject the first `Y` register an instruction touches that the frame does
+/// not hold. `visit_registers` feeds the instruction's uses or definitions.
+fn validate_term_registers(
     frame: InternalFrameState,
     source: InstructionOffset,
+    visit_registers: impl FnOnce(&mut dyn FnMut(Register)),
 ) -> Result<(), AnalysisError> {
     let mut invalid = None;
-    instruction.visit_term_register_uses(&mut |register| {
-        if invalid.is_none() {
-            invalid = invalid_y(register, frame);
-        }
-    });
-    if let Some(register) = invalid {
-        Err(AnalysisError::InvalidYRegister {
-            instruction: source,
-            register,
-            frame: frame.public(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_term_definitions(
-    instruction: &Instruction,
-    frame: InternalFrameState,
-    source: InstructionOffset,
-) -> Result<(), AnalysisError> {
-    let mut invalid = None;
-    instruction.visit_term_register_defs(&mut |register| {
+    visit_registers(&mut |register| {
         if invalid.is_none() {
             invalid = invalid_y(register, frame);
         }
@@ -4201,20 +4146,7 @@ fn success_x_clobber(instruction: &Instruction) -> XRegisterClobber {
             .map_or(XRegisterClobber::Preserve, XRegisterClobber::From),
         Instruction::BuildStacktrace => XRegisterClobber::From(1),
         Instruction::TryCase { .. } => XRegisterClobber::From(3),
-        Instruction::Call { .. }
-        | Instruction::CallOnly { .. }
-        | Instruction::CallExt { .. }
-        | Instruction::CallExtOnly { .. }
-        | Instruction::CallFun { .. }
-        | Instruction::CallFun2 { .. }
-        | Instruction::CallFunLast { .. }
-        | Instruction::CallFun2Last { .. }
-        | Instruction::Apply { .. }
-        | Instruction::ApplyLast { .. }
-        | Instruction::NifStartBifIntercept { .. }
-        | Instruction::Send
-        | Instruction::BsInitWritable
-        | Instruction::RawRaise => XRegisterClobber::From(0),
+        _ if clobbers_caller_state(instruction) => XRegisterClobber::From(0),
         _ => XRegisterClobber::Preserve,
     }
 }
@@ -4230,23 +4162,32 @@ fn failure_x_clobber(instruction: &Instruction) -> XRegisterClobber {
 }
 
 fn success_float_clobber(instruction: &Instruction) -> FloatRegisterClobber {
-    match instruction {
-        Instruction::Call { .. }
-        | Instruction::CallOnly { .. }
-        | Instruction::CallExt { .. }
-        | Instruction::CallExtOnly { .. }
-        | Instruction::CallFun { .. }
-        | Instruction::CallFun2 { .. }
-        | Instruction::CallFunLast { .. }
-        | Instruction::CallFun2Last { .. }
-        | Instruction::Apply { .. }
-        | Instruction::ApplyLast { .. }
-        | Instruction::NifStartBifIntercept { .. }
-        | Instruction::Send
-        | Instruction::BsInitWritable
-        | Instruction::RawRaise => FloatRegisterClobber::All,
-        _ => FloatRegisterClobber::Preserve,
+    if clobbers_caller_state(instruction) {
+        FloatRegisterClobber::All
+    } else {
+        FloatRegisterClobber::Preserve
     }
+}
+
+/// Calls and other transfers that hand the callee every X and float register.
+fn clobbers_caller_state(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Call { .. }
+            | Instruction::CallOnly { .. }
+            | Instruction::CallExt { .. }
+            | Instruction::CallExtOnly { .. }
+            | Instruction::CallFun { .. }
+            | Instruction::CallFun2 { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. }
+            | Instruction::Apply { .. }
+            | Instruction::ApplyLast { .. }
+            | Instruction::NifStartBifIntercept { .. }
+            | Instruction::Send
+            | Instruction::BsInitWritable
+            | Instruction::RawRaise
+    )
 }
 
 fn exceptional_x_clobber(instruction: &Instruction) -> XRegisterClobber {
