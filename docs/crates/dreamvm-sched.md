@@ -661,7 +661,11 @@ A committed one-shot DOWN retires its monitor origin before fiber delivery;
 subsequent call cleanup retires the reserved demonitor without republishing it.
 A ready fiber effect installs its accepted signal prefix before polling the
 body again. A fatal self exit follows the ordinary trap interruption and
-owner signal fold; a retained arrival service keeps the body parked.
+owner signal fold; a retained arrival service keeps the body parked. The same
+Service folds its accepted prefix under explicit owner authority and retains
+its receipt while bounded work remains. It republishes the original ready
+effect only after that prefix settles; the effect poll rechecks later arrivals
+before entering the body.
 
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
@@ -3244,7 +3248,8 @@ candidate independently. An exit signal remains queued across both phases and
 is drained immediately after the final result, before a pending exception or
 post-load BEAM instruction. A nonfatal exit during an ordinary purge keeps its
 trap and services an accepted process-liveness reply through the FIFO signal
-prefix. Converting the earlier trapped exit does not resume bytecode or cancel
+prefix. That prefix can be folded before the reply itself is resident, so a
+trapped exit cannot hide the reply in the retained arrival suffix. Converting the earlier trapped exit does not resume bytecode or cancel
 the scan; folding its following reply releases the existing purge barrier.
 Fatal signals retain the hard-load candidate barrier above without this fold. Ordinary slot-entry
 signal nomination and parked Service wakeup also preserve this exact hard-load

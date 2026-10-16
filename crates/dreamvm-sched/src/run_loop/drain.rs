@@ -862,19 +862,29 @@ impl Scheduler {
     /// bytecode tail. Returns `true` when `pid` is a live fiber trap and the
     /// ordinary process-wakeup path must stop.
     pub(crate) fn route_fiber_trap_wake(&mut self, pid: &DreamPid) -> bool {
-        let (fiber_trap, wake_eligible, runnable, observable_exit) = self
+        self.route_fiber_trap_wake_with_service(pid, false, &mut false)
+            .is_some()
+    }
+
+    /// A Fiber wake owns its existing Service until its canonical prefix settles.
+    /// `None` leaves non-Fiber wake policy with the caller.
+    fn route_fiber_trap_wake_with_service(
+        &mut self,
+        pid: &DreamPid,
+        service_authority: bool,
+        trace_progress: &mut bool,
+    ) -> Option<ParkedFoldOutcome> {
+        let (fiber_trap, runnable) = self
             .kernel
             .with_resident(pid, |process| {
                 (
                     process.flags.is_fiber && process.pending_trap.is_some(),
-                    process.wake_eligible(),
                     process.status == ProcessStatus::Runnable,
-                    process.has_pending_observable_exit(),
                 )
             })
-            .unwrap_or((false, false, false, false));
+            .unwrap_or((false, false));
         if !fiber_trap {
-            return false;
+            return None;
         }
 
         if runnable
@@ -888,8 +898,56 @@ impl Scheduler {
             // parking it here would strand the effect, and publishing the
             // body trap could resume the coroutine before its result exists.
             // Arriving signals remain retained for their ordinary owner turn.
-            return true;
+            return Some(ParkedFoldOutcome::Drained);
         }
+
+        if service_authority {
+            if self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap_or(false)
+            {
+                match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                    ParkedFoldOutcome::Drained => {}
+                    outcome => return Some(outcome),
+                }
+                if self.kernel.resident_has_pending_relationship_trace(pid) {
+                    return Some(ParkedFoldOutcome::Yielded);
+                }
+            }
+            if !self.service_selected_parked_system_tasks(pid) {
+                return Some(ParkedFoldOutcome::Yielded);
+            }
+            let effect_ready = self
+                .kernel
+                .with_resident(pid, |process| {
+                    matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::Deliver(FiberDeliver::EffectDone))
+                    )
+                })
+                .unwrap_or(false);
+            if effect_ready {
+                // The original effect poll rechecks retained arrivals before
+                // consuming this delivery or entering the coroutine body.
+                assert!(
+                    self.kernel.publish_pending_trap(pid),
+                    "a retained fiber effect keeps its original notification"
+                );
+                return Some(ParkedFoldOutcome::Drained);
+            }
+        }
+
+        let (wake_eligible, runnable, observable_exit) = self
+            .kernel
+            .with_resident(pid, |process| {
+                (
+                    process.wake_eligible(),
+                    process.status == ProcessStatus::Runnable,
+                    process.has_pending_observable_exit(),
+                )
+            })
+            .unwrap_or((false, false, false));
 
         // A fiber's synthetic bytecode tail must never be scheduled while its
         // body trap is live. Events make the trap pollable; they do not make the
@@ -916,14 +974,14 @@ impl Scheduler {
             {
                 // Do not let the fiber inspect messages that arrived after the
                 // placeholder. The wrapper queued the next bounded build turn.
-                return true;
+                return Some(ParkedFoldOutcome::Drained);
             }
             if self.kernel.with_resident(pid, |_| ()).is_some() {
                 self.kernel
                     .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             }
         }
-        true
+        Some(ParkedFoldOutcome::Drained)
     }
 
     #[cfg(test)]
@@ -1147,8 +1205,10 @@ impl Scheduler {
         // Some delivery paths pre-flip a wake-eligible process to
         // `Runnable`; restore the fiber's authoritative `TrapWaiting`
         // state before publishing it.
-        if self.route_fiber_trap_wake(pid) {
-            return true;
+        if let Some(outcome) =
+            self.route_fiber_trap_wake_with_service(pid, service_authority, trace_progress)
+        {
+            return !matches!(outcome, ParkedFoldOutcome::Yielded);
         }
 
         // The accepted hard-load candidate owns publication independently of
@@ -2233,6 +2293,8 @@ impl Scheduler {
     /// before the barrier. It neither polls nor cancels a pending trap and it
     /// never enters bytecode. A bounded deferred-message build republishes its
     /// own wake, retaining the barrier for the next owner-service turn.
+    // An ordinary purge may first need to fold a nonfatal prefix so its
+    // following reply can enter from the original retained arrival suffix.
     fn service_parked_process_liveness(&mut self, pid: &DreamPid) {
         let should_serve = self
             .kernel
@@ -2240,7 +2302,17 @@ impl Scheduler {
                 matches!(
                     process.status,
                     ProcessStatus::TrapWaiting | ProcessStatus::Hibernated
-                ) && process.has_pending_process_liveness_barrier()
+                ) && (process.has_pending_process_liveness_barrier()
+                    || (process.has_pending_signals()
+                        && !process.has_pending_fatal_exit()
+                        && process
+                            .rare_opt()
+                            .and_then(|rare| rare.pending_purge_scan.as_ref())
+                            .is_some_and(|scan| {
+                                !(scan.is_hard
+                                    && scan.purpose
+                                        == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary)
+                            })))
             })
             .unwrap_or(false);
         if !should_serve {
