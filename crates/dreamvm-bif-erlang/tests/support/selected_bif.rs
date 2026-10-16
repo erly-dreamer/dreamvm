@@ -178,6 +178,8 @@ enum PendingTerminal {
 struct Terminal {
     pins: Vec<RegionSetPinnedTerm>,
     pending: Option<PendingTerminal>,
+    build_rejection: Option<NativeCallBackendRejection>,
+    build_attempts: usize,
 }
 impl NativeCallBackend for Terminal {
     fn retain_pin(
@@ -208,6 +210,10 @@ impl NativeCallBackend for Terminal {
         pins: Vec<usize>,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), NativeCallBackendRejection> {
+        self.build_attempts += 1;
+        if let Some(rejection) = self.build_rejection {
+            return Err(rejection);
+        }
         self.pending = Some(PendingTerminal::Build {
             arguments: arguments.to_vec(),
             pins,
@@ -311,6 +317,8 @@ fn dispatch_with_exception_value(
     let mut terminal = Terminal {
         pins: Vec::new(),
         pending: None,
+        build_rejection: None,
+        build_attempts: 0,
     };
     let outcome = {
         let backend = Arguments(&resident);
@@ -729,4 +737,71 @@ fn drive_with_reductions(
         }
     }
     panic!("unsigned codec exceeded bounded test slices")
+}
+
+/// Exercise the actual registered provider and existing resident fixture. The
+/// rejecting backend checks only the native admission transaction; it is not
+/// a VM, scheduler, root-bank model or automatic continuation retry.
+pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
+    let table = dreamvm_bif_erlang::BifTable::new();
+    for rejection in [
+        None,
+        Some(NativeCallBackendRejection::Allocation),
+        Some(NativeCallBackendRejection::Invariant),
+    ] {
+        let resident = RefCell::new(Resident::new(&[
+            Term::SmallInteger(1),
+            Term::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+        ]));
+        let original_words = resident.borrow().words.clone();
+        let brand = NativeCallBrand::new();
+        let mut terminal = Terminal {
+            pins: Vec::new(),
+            pending: None,
+            build_rejection: rejection,
+            build_attempts: 0,
+        };
+        let returned = {
+            let arguments = Arguments(&resident);
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+            let mut call = NativeCall::from_backend(&brand, &mut terminal);
+            let bif = table.lookup("erlang", function, 2).unwrap();
+            let outcome = table.dispatch(bif, &mut call, args).unwrap();
+            let returned = match outcome {
+                NativeOutcome::Return(_) => true,
+                NativeOutcome::YieldingBifStart(start) => {
+                    assert!(!call.terminal_installed());
+                    assert_eq!(start.root_seed_count(), 2);
+                    assert_eq!(start.map_snapshot_seed_count(), 0);
+                    assert!(matches!(
+                        start.root_seed(0),
+                        Some(YieldingRootSeed::Argument(0))
+                    ));
+                    assert!(matches!(
+                        start.root_seed(1),
+                        Some(YieldingRootSeed::Argument(1))
+                    ));
+                    false
+                }
+                other => panic!("unexpected inequality transaction: {other:?}"),
+            };
+            assert_eq!(call.take_extra_reductions(), u32::from(returned));
+            returned
+        };
+        let candidate = cfg!(feature = "scalar-inequality");
+        assert_eq!(returned, candidate && rejection.is_none());
+        assert_eq!(terminal.build_attempts, usize::from(candidate));
+        assert!(terminal.pins.is_empty());
+        assert_eq!(resident.borrow().words, original_words);
+        if returned {
+            let (result, exception_value) = terminal.finish(&mut resident.into_inner());
+            assert_eq!(
+                result.unwrap(),
+                atom(if expected { "true" } else { "false" })
+            );
+            assert!(exception_value.is_none());
+        } else {
+            assert!(terminal.pending.is_none());
+        }
+    }
 }

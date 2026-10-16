@@ -18,6 +18,17 @@ existing rooted comparison continuation with bounded semantic slices, including
 shared-word inputs. Whole-graph lexical equality does not establish scheduler
 fairness; map-key equivalence still requires the exact key relation.
 
+The private, default-off `scalar-inequality` peer tries the same bounded
+Small/Float/Atom/Nil equality for `/=` and `=/=` and negates an accepted
+answer. It records one semantic pair reduction only after a synchronous
+boolean terminal succeeds. A declined comparison or any refused speculative
+terminal retains the original two-argument comparison seed, continuation and
+result-install failure policy. The terminal API preserves the original call
+state on refusal; this is not a claim that speculative host allocation is
+invisible to memory accounting. Extra qualification, failed-attempt allocation
+and repeated comparison are measured costs on fallback controls. This peer
+is not the ordinary policy.
+
 `term_to_binary/1` enters the same resident encoding continuation as its
 option-taking form. Bounded semantic slices preserve reduction charging,
 same-home progress, and collection while the original source remains rooted.

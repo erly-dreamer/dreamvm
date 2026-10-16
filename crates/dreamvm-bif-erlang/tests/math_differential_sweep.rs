@@ -1,7 +1,7 @@
 //! Differential sweep of the `math:` module BIFs plus the `erlang`
 //! float/arith edge BIFs against OTP 29.0.5.
 //!
-//! Every expected value in this file was produced by an `escript` oracle
+//! The numerical sweep's expected values were produced by an `escript` oracle
 //! run under the `mise.toml`-pinned OTP (29.0.5), captured as the
 //! bit-exact IEEE-754 encoding (`<<F/float>>` -> u64) so the assertions
 //! catch ULP differences, not just `==`. Domain-error cases record the
@@ -14,6 +14,9 @@
 //! while `erlang:ceil`/`floor` return INTEGER; `erlang:round/1` rounds
 //! half AWAY FROM ZERO (not banker's). The selected float parsers have real
 //! BEAM coverage in the `erl_eval` differential.
+//!
+//! The inequality transaction and real-fixture controls below check independently
+//! authored semantic relations; they are not newly captured OTP oracle receipts.
 //!
 //! OTP source authority: `erts/emulator/beam/erl_math.c` (math module),
 //! `erl_bif_guard.c` / `erl_bif_misc.c` (float/round/trunc/ceil/floor),
@@ -778,4 +781,54 @@ fn real_registered_small_integer_providers_preserve_boundaries_and_promotion() {
         Class::Error,
         "badarg",
     );
+}
+
+#[test]
+fn scalar_inequality_keeps_native_refusal_transaction_and_charge() {
+    selected_bif::assert_inequality_terminal_transaction("/=", false);
+    selected_bif::assert_inequality_terminal_transaction("=/=", true);
+}
+
+#[test]
+fn real_registered_inequality_preserves_scalar_and_compound_relations() {
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness.load_fixture("fun_call_test").unwrap();
+    for (left, right, equivalent_ne, exact_ne) in [
+        (int(1), float(1.0), false, true),
+        (float(-0.0), float(0.0), false, false),
+        (atom("a"), atom("b"), true, true),
+        (nil(), nil(), false, false),
+        (list_of(&[int(1)]), list_of(&[float(1.0)]), false, true),
+        (
+            Term::Tuple(vec![int(1)]),
+            Term::Tuple(vec![int(1)]),
+            false,
+            false,
+        ),
+        (
+            bigint(num_bigint::BigInt::from(1_u8) << 80),
+            bigint(num_bigint::BigInt::from(1_u8) << 80),
+            false,
+            false,
+        ),
+    ] {
+        for (function, expected) in [("/=", equivalent_ne), ("=/=", exact_ne)] {
+            let result = harness
+                .call(
+                    "fun_call_test",
+                    "apply_local",
+                    &[
+                        Term::Export(erly_etf::Export {
+                            module: "erlang".parse().unwrap(),
+                            function: function.parse().unwrap(),
+                            arity: 2,
+                        }),
+                        list_of(&[left.clone(), right.clone()]),
+                    ],
+                )
+                .expect_ok();
+            let result = dreamvm_etf::owned_to_etf(result).unwrap();
+            assert_eq!(result, atom(if expected { "true" } else { "false" }));
+        }
+    }
 }
