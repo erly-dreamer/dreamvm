@@ -174,6 +174,26 @@ directly and the reader loads `packet_size`/`line_delimiter` inside its frame
 loops, so land this with the `resource.rs` split and re-measure the active
 receive path.
 
+### Remaining small-BIF-crate structure work
+
+- **`dreamvm-bif-crypto`.** The per-file failure-enum folds (projection,
+  access, install mappers in `cipher_selected`, `mac`, `generate_key`,
+  `mlkem`, `pkey_selected`, `rsa_crypt_selected`) still repeat the same map;
+  move the canonical map beside the rejection types in `dreamvm-bif-traits`
+  with `From` impls. Cipher resolution (`resolve_cipher`, key and IV length
+  tables, `aead_run`) is four name-keyed matches plus a `get_init_args`
+  sequence written twice; fold into one per-cipher descriptor table. Four
+  worker-result resume recipes share one shape. `Des3CbcState` duplicates the
+  legacy CBC loop for `des_ede3_cbc`; delete it only after a known-answer
+  test pins the `des_ede3_cbc`/`des3_cbc` output and reset behavior.
+- **`dreamvm-bif-zstd`.** The compress/decompress mirror arms in the
+  continuation dispatch can collapse over an owner-guarded context trait
+  (the guard accessor already did). The 2-symbol link anchor against crypto's
+  44-symbol list is a linker question: confirm with a build which shape keeps
+  the inventory submissions, then converge the BIF crates.
+- **`dreamvm-bif-file`.** `selected.rs` is a catch-all (about 3,700 lines)
+  whose header names only its smallest quarter; split it by operation family.
+
 ### Share the inert-transfer cohort ceremony across recipes
 
 `dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,

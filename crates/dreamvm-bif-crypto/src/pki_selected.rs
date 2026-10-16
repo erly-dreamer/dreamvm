@@ -12,10 +12,10 @@ use x509_parser::public_key::PublicKey;
 use crate::certificate_result::{
     AccessDescription, AlgorithmIdentifierResult, AlgorithmParameters, Asn1StringKind,
     AttributeTypeAndValueResult, AttributeValue, CertificateExtensionResult,
-    CertificateExtensionValue, CertificateProfile, CertificatePublicKey, CertificateResult,
-    CertificateValidity, CertificateVersion, DistinguishedName, GeneralName, KeyUsageFlag, Oid,
-    PolicyInformation, PolicyQualifier, PublicKeyAlgorithmResult, PublicKeyParameters,
-    SubjectPublicKeyInfoResult, TbsCertificateResult, TimeKind, TimeValue,
+    CertificateExtensionValue, CertificatePublicKey, CertificateResult, CertificateValidity,
+    CertificateVersion, DistinguishedName, GeneralName, KeyUsageFlag, Oid, PolicyInformation,
+    PolicyQualifier, PublicKeyAlgorithmResult, PublicKeyParameters, SubjectPublicKeyInfoResult,
+    TbsCertificateResult, TimeKind, TimeValue,
 };
 use crate::der::{
     DerErr, DerTlv, der_bit_str, der_int, der_oct_str, der_oid_bytes, der_seq, der_tlv,
@@ -439,10 +439,9 @@ fn deep_subject_public_key_result(spki_der: &[u8]) -> Option<SubjectPublicKeyInf
 
 fn decode_certificate_result(
     der: &[u8],
-    profile: CertificateProfile,
+    deep: bool,
 ) -> Result<CertificateResult, CertificateDecodeError> {
     let bad = || CertificateDecodeError;
-    let deep = profile == CertificateProfile::OtpDeep;
 
     let cert_body = der_seq(der).map_err(|_| bad())?;
 
@@ -588,7 +587,6 @@ fn decode_certificate_result(
     let (sig_bits, _) = der_bit_str(&cert_body[after_tbs..]).map_err(|_| bad())?;
 
     Ok(CertificateResult {
-        profile,
         tbs,
         signature_algorithm,
         signature: sig_bits.to_vec(),
@@ -862,15 +860,12 @@ fn extension_etf(value: &CertificateExtensionResult) -> EtfTerm {
 }
 
 fn certificate_etf(value: &CertificateResult) -> EtfTerm {
-    let profile = value.profile;
-    let (certificate_tag, tbs_tag, tbs_signature_tag, outer_signature_tag) = match profile {
-        CertificateProfile::OtpDeep => (
-            "OTPCertificate",
-            "OTPTBSCertificate",
-            "SignatureAlgorithm",
-            "SignatureAlgorithm",
-        ),
-    };
+    let (certificate_tag, tbs_tag, tbs_signature_tag, outer_signature_tag) = (
+        "OTPCertificate",
+        "OTPTBSCertificate",
+        "SignatureAlgorithm",
+        "SignatureAlgorithm",
+    );
     let version = atom(match value.tbs.version {
         CertificateVersion::V1 => "v1",
         CertificateVersion::V2 => "v2",
@@ -915,5 +910,5 @@ fn certificate_etf(value: &CertificateResult) -> EtfTerm {
 /// or its required fields cannot be represented by the deep OTP certificate
 /// schema. No VM term is allocated or published.
 pub fn decode_otp_certificate_deep_etf(der: &[u8]) -> Result<EtfTerm, CertificateDecodeError> {
-    decode_certificate_result(der, CertificateProfile::OtpDeep).map(|cert| certificate_etf(&cert))
+    decode_certificate_result(der, true).map(|cert| certificate_etf(&cert))
 }

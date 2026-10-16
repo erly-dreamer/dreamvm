@@ -10,11 +10,6 @@ use num_bigint::BigInt;
 #[cfg(test)]
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CertificateProfile {
-    OtpDeep,
-}
-
 #[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CombinedCertificateResult {
@@ -24,7 +19,6 @@ pub(crate) struct CombinedCertificateResult {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CertificateResult {
-    pub(crate) profile: CertificateProfile,
     pub(crate) tbs: TbsCertificateResult,
     pub(crate) signature_algorithm: AlgorithmIdentifierResult,
     pub(crate) signature: Vec<u8>,
@@ -246,33 +240,6 @@ impl KeyUsageFlag {
             Self::CrlSign => "cRLSign",
             Self::EncipherOnly => "encipherOnly",
             Self::DecipherOnly => "decipherOnly",
-        }
-    }
-}
-
-#[cfg(test)]
-impl CertificateProfile {
-    fn certificate_tag(self) -> &'static str {
-        match self {
-            Self::OtpDeep => "OTPCertificate",
-        }
-    }
-
-    fn tbs_tag(self) -> &'static str {
-        match self {
-            Self::OtpDeep => "OTPTBSCertificate",
-        }
-    }
-
-    fn tbs_signature_tag(self) -> &'static str {
-        match self {
-            Self::OtpDeep => "SignatureAlgorithm",
-        }
-    }
-
-    fn outer_signature_tag(self) -> &'static str {
-        match self {
-            Self::OtpDeep => "SignatureAlgorithm",
         }
     }
 }
@@ -715,10 +682,7 @@ impl CertificateResult {
             },
         )?;
         let serial = build_integer(builder, self.tbs.serial)?;
-        let tbs_signature = self
-            .tbs
-            .signature
-            .build(builder, self.profile.tbs_signature_tag())?;
+        let tbs_signature = self.tbs.signature.build(builder, "SignatureAlgorithm")?;
         let issuer = self.tbs.issuer.build(builder)?;
         let validity = self.tbs.validity.build(builder)?;
         let subject = self.tbs.subject.build(builder)?;
@@ -740,7 +704,7 @@ impl CertificateResult {
         };
         let tbs = build_record(
             builder,
-            self.profile.tbs_tag(),
+            "OTPTBSCertificate",
             &[
                 version,
                 serial,
@@ -756,11 +720,11 @@ impl CertificateResult {
         )?;
         let signature_algorithm = self
             .signature_algorithm
-            .build(builder, self.profile.outer_signature_tag())?;
+            .build(builder, "SignatureAlgorithm")?;
         let signature = build_binary(builder, self.signature)?;
         build_record(
             builder,
-            self.profile.certificate_tag(),
+            "OTPCertificate",
             &[tbs, signature_algorithm, signature],
         )
     }
@@ -891,7 +855,6 @@ mod selected_tests {
         CombinedCertificateResult {
             der: vec![0x30, 0x82, 0x01, 0x00],
             certificate: CertificateResult {
-                profile: CertificateProfile::OtpDeep,
                 tbs: TbsCertificateResult {
                     version: CertificateVersion::V3,
                     serial: huge.clone(),
@@ -1017,7 +980,6 @@ mod selected_tests {
         CombinedCertificateResult {
             der: vec![0x30, 0x01, 0x00],
             certificate: CertificateResult {
-                profile: CertificateProfile::OtpDeep,
                 tbs: TbsCertificateResult {
                     version: CertificateVersion::V1,
                     serial: BigInt::from(7_u8),
