@@ -532,33 +532,29 @@ fn resource<T: Send + Sync + 'static>(
     Ok(Ok(resource))
 }
 
-fn compress_context(
-    context: &mut YieldingResumeContext<'_>,
-    root: YieldingRootId,
-    owner: Option<&Pid>,
-) -> Result<Result<Resource<CompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
-    let resource: Resource<CompressCtx> = match resource(context, root)? {
-        Ok(resource) => resource,
-        Err(error) => return Ok(Err(error)),
-    };
-    let guarded = resource
-        .with_value(|value| match (value.owner(), owner) {
-            (Some(expected), Some(actual)) if expected != actual => {
-                Err(ResourceAccessFailure::NotOwner)
-            }
-            _ => Ok(()),
-        })
-        .map_err(|_| ResourceAccessFailure::Badarg)
-        .and_then(|result| result);
-    Ok(guarded.map(|()| resource))
+/// A backend context that records the process allowed to use it.
+trait OwnedContext {
+    fn owner(&self) -> Option<&Pid>;
 }
 
-fn decompress_context(
+impl OwnedContext for CompressCtx {
+    fn owner(&self) -> Option<&Pid> {
+        CompressCtx::owner(self)
+    }
+}
+
+impl OwnedContext for DecompressCtx {
+    fn owner(&self) -> Option<&Pid> {
+        DecompressCtx::owner(self)
+    }
+}
+
+fn guarded_context<C: OwnedContext + Send + Sync + 'static>(
     context: &mut YieldingResumeContext<'_>,
     root: YieldingRootId,
     owner: Option<&Pid>,
-) -> Result<Result<Resource<DecompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
-    let resource: Resource<DecompressCtx> = match resource(context, root)? {
+) -> Result<Result<Resource<C>, ResourceAccessFailure>, YieldingResumeFailure> {
+    let resource: Resource<C> = match resource(context, root)? {
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
     };
@@ -712,7 +708,7 @@ impl ZstdContinuation {
         context: &mut YieldingResumeContext<'_>,
         root: YieldingRootId,
     ) -> Result<Result<Resource<CompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
-        compress_context(context, root, self.owner.as_ref())
+        guarded_context(context, root, self.owner.as_ref())
     }
 
     fn decompress(
@@ -720,7 +716,7 @@ impl ZstdContinuation {
         context: &mut YieldingResumeContext<'_>,
         root: YieldingRootId,
     ) -> Result<Result<Resource<DecompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
-        decompress_context(context, root, self.owner.as_ref())
+        guarded_context(context, root, self.owner.as_ref())
     }
 
     fn finish_compress_result<T>(
