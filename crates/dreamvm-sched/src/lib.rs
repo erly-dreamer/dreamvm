@@ -195,6 +195,10 @@ pub use selected_native_execution::{
     SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
     SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
+#[cfg(feature = "beam")]
+mod selected_message_trace;
+#[cfg(feature = "beam")]
+mod selected_message_trace_primitive;
 mod selected_timer_arm;
 #[cfg(feature = "beam")]
 mod selected_tracer_callback;

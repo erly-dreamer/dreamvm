@@ -116,6 +116,7 @@ pub(crate) struct PendingMessageTraceEvaluation {
     source: Option<SourceRequest>,
     cache: SourceCache,
     result: Option<OwnedTerm>,
+    pub(crate) primitive: Option<PendingMessageTracePrimitive>,
 }
 
 pub(crate) enum MessageTraceEvaluationStep {
@@ -141,6 +142,23 @@ pub(crate) enum MessageTraceEvaluationStep {
     },
 }
 
+pub(crate) enum MessageTraceServiceStep {
+    Pending {
+        work: usize,
+    },
+    Import {
+        request: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRootRequest,
+        index: usize,
+        source: OwnedTerm,
+    },
+    Invoke,
+    Ready {
+        outcome: SelectedTraceBodyOutcome,
+        result: Option<OwnedTerm>,
+        work: usize,
+    },
+}
+
 impl PendingMessageTraceEvaluation {
     pub(crate) fn new(program: Arc<SelectedTraceMatchProgram>, arguments: OwnedTerm) -> Self {
         Self {
@@ -149,6 +167,7 @@ impl PendingMessageTraceEvaluation {
             source: None,
             cache: SourceCache::default(),
             result: None,
+            primitive: None,
         }
     }
 
@@ -167,6 +186,154 @@ impl PendingMessageTraceEvaluation {
             .as_mut()
             .ok_or(Failure::Semantic)?
             .finish_expression_primitive(result)
+    }
+
+    pub(crate) fn prepare_primitive(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+        kind: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind,
+        nil: dreamvm_term::ExecutionWord,
+        argument_count: usize,
+    ) -> Result<(), Failure> {
+        if self.primitive.is_some() {
+            return Ok(());
+        }
+        let roots = process
+            .prepare_selected_message_trace_roots(kind, argument_count, nil)
+            .map_err(|_| Failure::Storage)?;
+        let primitive = match self.take_primitive() {
+            Ok(primitive) if primitive.arguments.len() == argument_count => primitive,
+            _ => {
+                drop(process.finish_selected_message_trace_roots(&roots));
+                return Err(Failure::Semantic);
+            }
+        };
+        self.primitive = Some(PendingMessageTracePrimitive::new(primitive, roots));
+        Ok(())
+    }
+
+    pub(crate) fn finish_ready_primitive(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+    ) -> Result<bool, Failure> {
+        let Some(primitive) = self.primitive.as_mut() else {
+            return Ok(false);
+        };
+        process
+            .selected_message_trace_roots_mut(&primitive.roots)
+            .map_err(|_| Failure::Semantic)?;
+        let Some(result) = primitive.ready.take() else {
+            return Ok(false);
+        };
+        let roots = primitive.roots.clone();
+        self.finish_primitive(result)?;
+        let bank = process
+            .finish_selected_message_trace_roots(&roots)
+            .map_err(|_| Failure::Semantic)?;
+        let primitive = self
+            .primitive
+            .take()
+            .expect("one settled primitive retains its owner");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((primitive, bank))))
+            .map_err(|payload| {
+                crate::host_attachment::retire_panic_contained(payload);
+                Failure::Resource
+            })?;
+        Ok(true)
+    }
+
+    /// Advance one original evaluator or primitive stage. Heap growth stays
+    /// with the actual caller, which supplies its complete inventory for the
+    /// returned import or the immediate invocation terminal.
+    pub(crate) fn service(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &AtomTable,
+        kind: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind,
+        dump: &[u8],
+    ) -> Result<MessageTraceServiceStep, (Failure, usize)> {
+        use MessageTraceServiceStep as Step;
+        use dreamvm_error::YieldingResumeFailure;
+        if self
+            .finish_ready_primitive(process)
+            .map_err(|failure| (failure, 0))?
+        {
+            return Ok(Step::Pending { work: 0 });
+        }
+        if let Some(primitive) = &mut self.primitive {
+            let bank = process
+                .selected_message_trace_roots_mut(&primitive.roots)
+                .map_err(|_| (Failure::Semantic, 0))?;
+            if primitive.next_argument < primitive.arguments.len() {
+                return Ok(Step::Import {
+                    request: primitive.roots.clone(),
+                    index: primitive.next_argument,
+                    source: primitive.arguments[primitive.next_argument].clone(),
+                });
+            }
+            if primitive.build.is_some() {
+                return primitive
+                    .advance_build(lease, atoms)
+                    .map(|work| Step::Pending { work })
+                    .map_err(|(_, work)| (Failure::Resource, work));
+            }
+            if primitive.awaiting_detach {
+                return primitive
+                    .advance_detach(bank, scope, lease)
+                    .map(|work| Step::Pending { work })
+                    .map_err(|(_, work)| (Failure::Resource, work));
+            }
+            if primitive.start.is_some() {
+                return match primitive.bind_yielding(bank, scope.nil()) {
+                    Ok(()) => Ok(Step::Pending { work: 0 }),
+                    Err(YieldingResumeFailure::Allocation) if primitive.start.is_some() => {
+                        Ok(Step::Pending { work: 0 })
+                    }
+                    Err(_) => Err((Failure::Resource, 0)),
+                };
+            }
+            if primitive.continuation.is_some() {
+                return primitive
+                    .resume_yielding(bank, scope, lease, atoms)
+                    .map(|work| Step::Pending { work })
+                    .map_err(|_| (Failure::Resource, 0));
+            }
+            return Ok(Step::Invoke);
+        }
+        let tracee = process.pid.clone();
+        match self
+            .advance(lease, atoms, &tracee, dump, 64)
+            .map_err(|failure| (failure, 0))?
+        {
+            MessageTraceEvaluationStep::Pending { work_charged, .. } => {
+                Ok(Step::Pending { work: work_charged })
+            }
+            MessageTraceEvaluationStep::Primitive { argument_count } => {
+                self.prepare_primitive(process, kind, scope.nil(), argument_count)
+                    .map_err(|failure| (failure, 0))?;
+                Ok(Step::Pending { work: 0 })
+            }
+            MessageTraceEvaluationStep::Rejected {
+                failure,
+                work_charged,
+            } => Err((failure, work_charged)),
+            MessageTraceEvaluationStep::Ready {
+                outcome,
+                result,
+                work_charged,
+            } => Ok(Step::Ready {
+                outcome,
+                result,
+                work: work_charged,
+            }),
+            MessageTraceEvaluationStep::Rootless { work_charged, .. } => {
+                // Every message input role belongs to the captured argument
+                // list. A foreign role cannot borrow a fabricated call frame.
+                Err((Failure::Semantic, work_charged))
+            }
+        }
     }
 
     pub(crate) fn accept_rootless_reply(
@@ -394,7 +561,8 @@ impl PendingMessageTraceEvaluation {
 pub(crate) struct PendingMessageTracePrimitive {
     pub(crate) opcode: dreamvm_ets::SelectedTraceCallOpcode,
     pub(crate) arguments: Vec<OwnedTerm>,
-    pub(crate) roots: dreamvm_process::SelectedMessageTraceRootRequest,
+    pub(crate) roots:
+        dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRootRequest,
     pub(crate) next_argument: usize,
     pub(crate) invoked: bool,
     pub(crate) start: Option<dreamvm_error::YieldingBifStart>,
@@ -408,7 +576,7 @@ pub(crate) struct PendingMessageTracePrimitive {
 impl PendingMessageTracePrimitive {
     pub(crate) fn new(
         primitive: ExpressionPrimitive,
-        roots: dreamvm_process::SelectedMessageTraceRootRequest,
+        roots: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRootRequest,
     ) -> Self {
         Self {
             opcode: primitive.opcode,
@@ -425,9 +593,27 @@ impl PendingMessageTracePrimitive {
         }
     }
 
+    pub(crate) fn install_argument(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+        index: usize,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), Failure> {
+        if index != self.next_argument || self.invoked {
+            return Err(Failure::Semantic);
+        }
+        let bank = process
+            .selected_message_trace_roots_mut(&self.roots)
+            .map_err(|_| Failure::Semantic)?;
+        let target = bank.arguments.get_mut(index).ok_or(Failure::Semantic)?;
+        built.publish_into(target);
+        self.next_argument += 1;
+        Ok(())
+    }
+
     pub(crate) fn bind_yielding(
         &mut self,
-        bank: &mut dreamvm_process::SelectedMessageTraceRoots,
+        bank: &mut dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
         nil: dreamvm_term::ExecutionWord,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::{YieldingResumeFailure, YieldingRootSeed};
@@ -472,7 +658,7 @@ impl PendingMessageTracePrimitive {
     /// settle in this same lexical heap scope; retained pins cannot be parked.
     pub(crate) fn invoke(
         &mut self,
-        bank: &dreamvm_process::SelectedMessageTraceRoots,
+        bank: &dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
@@ -649,7 +835,7 @@ impl PendingMessageTracePrimitive {
 
     pub(crate) fn resume_yielding(
         &mut self,
-        bank: &mut dreamvm_process::SelectedMessageTraceRoots,
+        bank: &mut dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         atoms: &AtomTable,
@@ -679,6 +865,136 @@ impl PendingMessageTracePrimitive {
                 Ok(reductions as usize)
             }
             _ => Err(dreamvm_error::YieldingResumeFailure::BackendInvariant),
+        }
+    }
+
+    pub(crate) fn advance_detach(
+        &mut self,
+        bank: &mut dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<usize, (dreamvm_interp::SelectedCallTraceEmissionFailure, usize)> {
+        use dreamvm_gc::ProcessOwnedTermCohortDetachProgress as Progress;
+        use dreamvm_interp::SelectedCallTraceEmissionFailure as Failure;
+
+        if !self.awaiting_detach {
+            return Err((Failure::StaleRequest, 0));
+        }
+        if bank.detach.is_none() {
+            return match scope.start_owned_term_cohort_detach(lease, &[bank.result]) {
+                Ok(detach) => {
+                    bank.detach = Some(detach);
+                    bank.result = scope.nil();
+                    Ok(0)
+                }
+                Err(failure)
+                    if crate::root_inventory::cohort_detach_allocation_failure(&failure) =>
+                {
+                    Ok(0)
+                }
+                Err(_) => Err((Failure::Publication, 0)),
+            };
+        }
+        let detach = bank
+            .detach
+            .as_mut()
+            .expect("the original result detach is installed");
+        let refresh = match scope.refresh_owned_term_cohort_detach_after_collection(lease, detach) {
+            Ok(work) => work,
+            Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
+                return Ok(0);
+            }
+            Err(_) => return Err((Failure::Publication, 0)),
+        };
+        let progress = match scope.advance_owned_term_cohort_detach(lease, detach) {
+            Ok(progress) => progress,
+            Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
+                return Ok(refresh);
+            }
+            Err(_) => return Err((Failure::Publication, refresh)),
+        };
+        let charged = |work| {
+            refresh
+                .checked_add(work)
+                .expect("message detach work fits usize")
+        };
+        let (work, result) = match progress {
+            Progress::Pending { work_charged } | Progress::NeedEntryAllocation { work_charged } => {
+                return Ok(charged(work_charged));
+            }
+            Progress::NeedCapacity { work_charged, need } => (
+                charged(work_charged),
+                scope.reserve_owned_term_cohort_detach_capacity(detach, need),
+            ),
+            Progress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => (
+                charged(work_charged),
+                if placeholder_prepared {
+                    scope.fulfill_owned_term_cohort_detach_semantic_root(lease, detach, &need)
+                } else {
+                    scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                },
+            ),
+            Progress::Ready { work_charged } => {
+                let work = charged(work_charged);
+                let detach = bank
+                    .detach
+                    .take()
+                    .expect("one ready result retains its source");
+                let cohort = scope
+                    .finish_owned_term_cohort_detach(lease, detach)
+                    .map_err(|_| (Failure::Publication, work))?;
+                let mut terms = cohort.into_terms();
+                let result = terms.next().ok_or((Failure::Publication, work))?;
+                if terms.next().is_some() {
+                    return Err((Failure::Publication, work));
+                }
+                self.ready = Some(Ok(result));
+                self.awaiting_detach = false;
+                return Ok(work);
+            }
+        };
+        match result {
+            Ok(()) => Ok(work),
+            Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
+                Ok(work)
+            }
+            Err(_) => Err((Failure::Publication, work)),
+        }
+    }
+
+    pub(crate) fn advance_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        atoms: &AtomTable,
+    ) -> Result<usize, (dreamvm_interp::SelectedCallTraceEmissionFailure, usize)> {
+        use dreamvm_interp::SelectedCallTraceEmissionFailure as Failure;
+        let ExpressionBuild { sources, plan } =
+            self.build.take().ok_or((Failure::StaleRequest, 0))?;
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            lease,
+            sources,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok((result, false)) => {
+                self.ready = Some(Ok(result));
+                Ok(1)
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                self.build = Some(ExpressionBuild {
+                    sources: owned,
+                    plan,
+                });
+                Ok(1)
+            }
+            Ok((_, true))
+            | Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                Err((Failure::Publication, 1))
+            }
         }
     }
 }

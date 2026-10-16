@@ -5,7 +5,7 @@ use dreamvm_error::{
     YieldingMapSnapshotStep, YieldingResumeDestination, YieldingResumeFailure as Failure,
     YieldingRootId, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
 };
-use dreamvm_process::SelectedMessageTraceRoots;
+use dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots;
 use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, SchedulerTermLease};
 
 pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
@@ -19,7 +19,9 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {
-    fn roots(&mut self) -> Result<&mut dreamvm_process::ResidentYieldingRootSlab, Failure> {
+    fn roots(
+        &mut self,
+    ) -> Result<&mut dreamvm_process::yielding_roots::ResidentYieldingRootSlab, Failure> {
         self.bank.yielding.as_mut().ok_or(Failure::InvalidRoot)
     }
 
@@ -109,7 +111,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
                     |_| true,
                 )
             })
-            .map_err(|_| Failure::Projection)??;
+            .map_err(|_| Failure::Projection)?;
         let reductions = u32::try_from(step.reductions).unwrap_or(u32::MAX);
         let pending = || {
             Ok(YieldingSemanticStep::Pending {

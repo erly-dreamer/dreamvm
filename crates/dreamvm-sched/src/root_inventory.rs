@@ -3107,7 +3107,7 @@ pub(crate) enum RunningResidentPersistentTermDetachFailure {
     },
 }
 
-fn cohort_detach_allocation_failure(
+pub(crate) fn cohort_detach_allocation_failure(
     failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
 ) -> bool {
     matches!(
