@@ -186,9 +186,10 @@ The current default-off owning feature runs a real native gen_server callback
 through a process-aware Rust helper and an owned same-pid BEAM child. The child
 receives and collects while retaining dictionary and unread-mail state, then
 resumes one Rust continuation before the original native callback returns. The
-prebuilt control qualifies that handoff; ordinary-factory cold reentry remains
-pending qualification. This does not establish broader generated execution or
-shipping acceptance.
+prebuilt and ordinary-factory controls qualify that handoff. The cold ordinary
+factory permits natural Pending bytecode fallback and then requires original
+source-bound native callback completion. This does not establish default
+activation, broader generated execution, or shipping acceptance.
 
 This work can overlap earlier recovery when it improves an existing consumer.
 Broader generation coverage follows measured need, not an opcode checklist.
