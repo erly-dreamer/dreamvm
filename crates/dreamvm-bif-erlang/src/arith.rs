@@ -31,19 +31,12 @@ use dreamvm_term::{
 };
 use num_bigint::BigInt as NumBigInt;
 
-// Only the measured peer distinguishes an immediate integer from an owned
-// arbitrary-precision operand. The ordinary representation remains unchanged.
-#[cfg(not(feature = "small-integer-math-float"))]
-type SelectedFloatNumber = TermNumber;
-
-#[cfg(feature = "small-integer-math-float")]
 enum SelectedFloatNumber {
     Small(i64),
     Integer(NumBigInt),
     Float(f64),
 }
 
-#[cfg(feature = "small-integer-math-float")]
 fn selected_float_number(
     value: dreamvm_bif_traits::TermRef<'_>,
 ) -> Result<Option<SelectedFloatNumber>, RegionSetTermProjectionRejection> {
@@ -813,7 +806,6 @@ mod selected_test_support {
 /// results raise `badarith`.
 fn selected_division_operand(number: Option<SelectedFloatNumber>) -> Result<f64, ExceptionSpec> {
     match number {
-        #[cfg(feature = "small-integer-math-float")]
         Some(SelectedFloatNumber::Small(value)) => Ok(value as f64),
         Some(SelectedFloatNumber::Integer(value)) => {
             selected_bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith)
@@ -831,16 +823,11 @@ pub fn bif_float_div_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    #[cfg(feature = "small-integer-math-float")]
     let operands = args.with_term_ref_pair(0, 1, |left, right| {
         Ok::<_, RegionSetTermProjectionRejection>((
             selected_float_number(left)?,
             selected_float_number(right)?,
         ))
-    });
-    #[cfg(not(feature = "small-integer-math-float"))]
-    let operands = args.with_term_ref_pair(0, 1, |left, right| {
-        Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
     });
     let result = match operands {
         Ok(Ok((left, right))) => selected_division_operand(left)
@@ -1404,10 +1391,7 @@ pub fn bif_float_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    #[cfg(feature = "small-integer-math-float")]
     let projected = args.with_term_ref(0, selected_float_number);
-    #[cfg(not(feature = "small-integer-math-float"))]
-    let projected = args.with_term_ref(0, |value| value.as_number());
     let number = match projected {
         Ok(Ok(Some(number))) => number,
         Ok(Ok(None)) => return selected_float_exception(call, ExceptionSpec::Badarg),
@@ -1420,7 +1404,6 @@ pub fn bif_float_selected<'call>(
     };
 
     match number {
-        #[cfg(feature = "small-integer-math-float")]
         SelectedFloatNumber::Small(value) => {
             let result = value as f64;
             match call.return_built(args, &[], move |builder| {

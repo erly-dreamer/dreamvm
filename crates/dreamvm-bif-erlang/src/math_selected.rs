@@ -6,23 +6,6 @@
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber};
 
-#[cfg(not(feature = "small-integer-math-float"))]
-fn argument(args: BifArgs<'_>, index: usize) -> Result<f64, ExceptionSpec> {
-    let number = match args.with_term_ref(index, |value| value.as_number()) {
-        Ok(Ok(Some(number))) => number,
-        Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
-        Ok(Err(rejection)) => return Err(crate::arith::selected_projection_exception(rejection)),
-        Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
-    };
-    match number {
-        TermNumber::Integer(value) => {
-            crate::arith::selected_bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith)
-        }
-        TermNumber::Float(value) => Ok(value),
-    }
-}
-
-#[cfg(feature = "small-integer-math-float")]
 fn argument(args: BifArgs<'_>, index: usize) -> Result<f64, ExceptionSpec> {
     let number = match args.with_term_ref(index, |value| {
         if let Some(small) = value.as_small() {
