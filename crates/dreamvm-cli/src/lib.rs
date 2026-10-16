@@ -81,12 +81,13 @@ use std::process::ExitCode;
 mod native_costs;
 mod rustler_compatibility;
 
+use dreamvm_code_server::RuntimeBundleError;
+
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/reference/rust-sdk/assembly.md`.
 pub use dreamvm_code_server::{
-    ApplicationBundle, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-    RuntimeProfile,
+    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile,
 };
 pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 
