@@ -17687,7 +17687,6 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
             matches!(
                 (func_name, arity),
                 ("trace_pattern", 2)
-                    | ("trace_pattern", 3)
                     | ("get_module_info", 1)
                     | ("get_module_info", 2)
                     | ("finish_loading", 1)
@@ -70205,7 +70204,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         if func_name == "trace_pattern"
-            && ((module_name == "erlang" && matches!(arity, 2 | 3))
+            && ((module_name == "erlang" && arity == 2)
                 || (module_name == "erts_internal" && matches!(arity, 3 | 4)))
         {
             let module = if module_name == "erlang" {

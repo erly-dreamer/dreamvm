@@ -355,6 +355,7 @@ owning scheduling policy and records invocation before native dispatch; result
 settlement retains the original holder and cannot invoke the callback again.
 It does not require an interpreter instance or advance an instruction pointer.
 
+
 Call routes retain their admitted immutable programs through scheduler retry;
 a later provider publication cannot replay a preceding event. Not-yet-probed
 meta routes qualify their exact canonical session and row revision before the
@@ -716,9 +717,12 @@ The default-session `trace_pattern('receive', Source, [])` selects the receive
 match-spec target and publishes its immutable program to the receive event
 slot at one trace generation. The receive route snapshots that program at
 enqueue. Evaluation and destination-owned event publication remain separate.
+Public `erlang:trace_pattern/3` executes its loaded OTP wrapper, including
+`ensure_tracer_module_loaded(meta, Flags)` and inherited error normalization.
 Runtime interception admits both `erts_internal:trace_pattern/3` and `/4`
 before the loaded OTP NIF stubs. Both enter the existing retained source and
-publication protocol.
+publication protocol. Calls made by the actual public wrapper remain visible
+to ordinary call tracing and profiling.
 
 The session-scoped private `erts_internal:trace_pattern/4` preadmits the original
 compile holder and its cleanup backing before acquiring a live session handle.
