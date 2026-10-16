@@ -6940,15 +6940,14 @@ impl ResidentCallbackContext<'_, '_> {
             if let Some(result) = result {
                 return result;
             }
-            let peer = right.clone();
             return self.write_process(left, |process| {
                 let Some(process) = process else {
                     return false;
                 };
                 let rare = process.rare_mut();
-                rare.links.remove(&peer);
-                rare.priority_links.remove(&peer);
-                rare.links_unlinking.remove(&peer);
+                rare.links.remove(right);
+                rare.priority_links.remove(right);
+                rare.links_unlinking.remove(right);
                 true
             });
         }
@@ -6971,11 +6970,16 @@ impl ResidentCallbackContext<'_, '_> {
         let paired = self
             .residents
             .with_two_noncurrent_bodies_mut(left, right, |_current, left, right| {
-                let left_pid = left.process.pid.clone();
-                let right_pid = right.process.pid.clone();
                 SignalDispatch::unlink(&mut left.process, &mut right.process);
-                left.process.rare_mut().links_unlinking.remove(&right_pid);
-                right.process.rare_mut().links_unlinking.remove(&left_pid);
+                left.process
+                    .rare_mut()
+                    .links_unlinking
+                    .remove(&right.process.pid);
+                right
+                    .process
+                    .rare_mut()
+                    .links_unlinking
+                    .remove(&left.process.pid);
                 true
             })
             .expect("unlink endpoints retain coherent resident addresses");
@@ -6984,13 +6988,12 @@ impl ResidentCallbackContext<'_, '_> {
         }
         // One endpoint is gone. The table backend clears the surviving left
         // half and answers true; an absent left answers false.
-        let peer = right.clone();
         self.residents
             .with_noncurrent_body_mut(left, |_current, left| {
                 let rare = left.process.rare_mut();
-                rare.links.remove(&peer);
-                rare.priority_links.remove(&peer);
-                rare.links_unlinking.remove(&peer);
+                rare.links.remove(right);
+                rare.priority_links.remove(right);
+                rare.links_unlinking.remove(right);
                 ((), crate::resident_store::PeerDisposition::Restore)
             })
             .expect("unlink endpoints retain coherent resident addresses")
