@@ -361,7 +361,7 @@ fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
 // call and direct Rust computation. They are not interchangeable operations.
 // ===========================================================================
 
-/// Control 1: EXPLICIT ISOLATED HELPER (`Fiber::eval` -> `spawn_apply_trampoline`).
+/// Control 1: EXPLICIT ISOLATED EVALUATION (`Fiber::eval`).
 ///
 /// Semantics: real BEAM execution in a fresh transient process with its own
 /// pid, mailbox, dictionary, links and exit. Crash-isolated from the caller,
