@@ -132,7 +132,7 @@ coverage or change datagram custody and credit order.
 - Isolate the small POSIX FFI surface used for raw socket options, interface
   enumeration, and the `prim_net` host.
 
-TLS belongs to `dreamvm-bif-ssl`. Erlang distribution belongs to the
+TLS runs as OTP's `ssl` bytecode over this crate's sockets and the crypto provider. Erlang distribution belongs to the
 distribution crates. This crate does not implement the C NIF ABI. The selected
 runtime also owns a typed descriptor for OTP's linked `tcp_inet` and `udp_inet`
 drivers: pure BEAM `prim_inet` calls `open_port({spawn_driver, Drv}, [binary])`

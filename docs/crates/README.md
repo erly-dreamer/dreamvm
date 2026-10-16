@@ -95,8 +95,6 @@ own.
 ### Layer 7
 
 - [`dreamvm`](dreamvm.md) — `dreamvm` assembles the low-level bytecode VM.
-- [`dreamvm-bif-ssl`](dreamvm-bif-ssl.md) — the native operations used by OTP's
-  `ssl` application.
 - [`dreamvm-boot-image`](dreamvm-boot-image.md) — the deterministic, versioned
   envelope for pre-lowered modules paired with an exact embedded runtime
   archive.
