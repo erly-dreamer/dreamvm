@@ -9,6 +9,7 @@
          save_calls_consumer/0, save_calls_mark/1,
          save_calls_events/0, save_calls_sensitive/0, save_calls_target/2,
          save_calls_boundaries/0,
+         save_calls_activation/0, save_calls_activation_target/2,
          async_dist_consumer/0, async_dist_plain/0,
          remote_run/0, remote_target/1, remote_exit/0, remote_invalid/3]).
 
@@ -418,3 +419,59 @@ save_calls_target(Parent, Mode) ->
             process_info(self(), last_calls)
     end,
     Parent ! {self(), Result}.
+
+%% Record complete activation histories. Each case uses a fresh target, so the
+%% first call after self-enabling is not confused with an already enabled ring.
+save_calls_activation() ->
+    [{external, save_calls_activation_case(external)},
+     {bif, save_calls_activation_case(bif)},
+     {send, save_calls_activation_case(send)},
+     {'receive', save_calls_activation_case('receive')},
+     {timeout, save_calls_activation_case(timeout)},
+     {yield, save_calls_activation_case(yield)},
+     {remote, save_calls_activation_case(remote)}].
+
+save_calls_activation_case(Mode) ->
+    Target = spawn(?MODULE, save_calls_activation_target, [self(), Mode]),
+    receive {activation_ready, Target} -> ok end,
+    case Mode of
+        remote -> 0 = process_flag(Target, save_calls, 32);
+        'receive' -> Target ! token;
+        _ -> ok
+    end,
+    Target ! start,
+    receive {activation_result, Target, Result} -> Result end.
+
+save_calls_activation_target(Parent, Mode) ->
+    Parent ! {activation_ready, self()},
+    receive start -> ok end,
+    case Mode of
+        remote -> ok;
+        _ -> 0 = process_flag(save_calls, 32)
+    end,
+    case Mode of
+        external ->
+            one = ?MODULE:save_calls_mark(one),
+            two = ?MODULE:save_calls_mark(two);
+        bif ->
+            undefined = put(activation, enabled),
+            one = ?MODULE:save_calls_mark(one);
+        send ->
+            self() ! token,
+            receive token -> ok end,
+            one = ?MODULE:save_calls_mark(one);
+        'receive' ->
+            receive token -> ok end,
+            one = ?MODULE:save_calls_mark(one);
+        timeout ->
+            receive after 0 -> ok end,
+            one = ?MODULE:save_calls_mark(one);
+        yield ->
+            true = erlang:yield(),
+            one = ?MODULE:save_calls_mark(one);
+        remote ->
+            one = ?MODULE:save_calls_mark(one),
+            two = ?MODULE:save_calls_mark(two)
+    end,
+    Result = process_info(self(), last_calls),
+    Parent ! {activation_result, self(), Result}.
