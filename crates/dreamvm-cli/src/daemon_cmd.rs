@@ -4971,8 +4971,7 @@ async fn run_node(
         // (config `scheduler_count`); when unset it DEFAULTS to the logical-core
         // count, matching C BEAM (`resolve_scheduler_count`). At N>1 the
         // non-distributed daemon spawns N scheduler threads over the shared
-        // Arc<Environment>; the distributed path stays N=1 (the DistInboxRouter
-        // N-shard fan-out is the documented follow-on). See ADR 0014 /
+        // Arc<Environment>; the distributed path stays N=1. See ADR 0014 /
         // multi-scheduler-runtime.md (R6 / K-A).
         // `shim_siblings` carries the already-running sibling threads assembled
         // around `-eval`, `-run`, or `-s`. The drive loop reuses the exact

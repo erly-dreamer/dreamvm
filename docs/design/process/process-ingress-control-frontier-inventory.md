@@ -783,7 +783,7 @@ per-PID authority; the non-PID owner remains separate.
 
 - **Current entries:** `crates/dreamvm-resources/src/dist_inbox.rs`:
   `DistInbox`, `DistInboxSender::push`, `DistInboxReceiver::drain`,
-  `DistInboxRouter::route`, and `DistEvent` variants `Send`, `Exit`, `Link`,
+  and `DistEvent` variants `Send`, `Exit`, `Link`,
   `Unlink`, `UnlinkAck`, `MonitorP`, `DemonitorP`, `MonitorPExit`, `RegSend`,
   `NodeUp`, `NodeUpShard`, `SetGroupLeader`, `MonitorPName`, `RegExit`,
   `AliasExit`, `DemonitorPName`, `AliasSend`, `SpawnRequest`, `SpawnReply`,

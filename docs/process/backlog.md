@@ -996,7 +996,7 @@ must identify the actual build profile and workload.
   `cargo test -- --ignored` or `just acceptance`, and periodically prove each
   ignore still masks contention rather than a product bug.
 - Add loom harnesses for the cross-scheduler MPSC inbox, work-stealing deque,
-  `DistInboxRouter` sharding, `PortTable` notify race, `AsyncBifVmState`
+  dist inbox sharding, `PortTable` notify race, `AsyncBifVmState`
   isolation, and migration FIFO flush. Follow ADR 0014 and use the
   `SocketDeliveryRegistry` harness as the template.
 - Add a property differential xtask and expand proptest coverage for

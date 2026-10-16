@@ -187,8 +187,8 @@ pub use cross_sched::{
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};
 pub use dist_inbox::{
-    DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
-    DistInboxSender, DistMonitorObject, DistMonitorRecipient,
+    DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxSender,
+    DistMonitorObject, DistMonitorRecipient,
 };
 #[doc(hidden)]
 pub use dist_inbox::{

@@ -28,9 +28,9 @@
 //!   (each maps to an OTP `nodedown_reason` atom) and are reproduced here by
 //!   value.
 //!
-//! [`DistInboxRouter`] routes targeted events to a scheduler shard. `NodeDown`
-//! keeps its connection snapshot on the primary shard and sends a lightweight
-//! [`DistEvent::NodeDownShard`] to every sibling for scheduler-local cleanup.
+//! `NodeUp` and `NodeDown` keep their connection snapshot on the primary shard;
+//! the scheduler derives a lightweight [`DistEvent::NodeUpShard`] or
+//! [`DistEvent::NodeDownShard`] for every sibling's scheduler-local work.
 //!
 //! # Sans-IO
 //!
@@ -1214,79 +1214,6 @@ impl DistInboxReceiver {
     }
 }
 
-/// Routes dist events to per-scheduler [`DistInboxSender`] shards.
-///
-/// Targeted events currently enter the first shard. Node lifecycle events keep
-/// their coordinator-owned work there and send lightweight shard events to
-/// every sibling. The primary scheduler turns connection-owned relationships
-/// into migration-aware targeted events; channel-alias and `net_kernel`
-/// completion remain primary-owned.
-pub struct DistInboxRouter {
-    shards: Vec<DistInboxSender>,
-}
-
-impl DistInboxRouter {
-    /// Create a router over the given sender shards.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `shards` is empty. A router needs at least one scheduler
-    /// shard to route events to.
-    pub fn new(shards: Vec<DistInboxSender>) -> Self {
-        assert!(
-            !shards.is_empty(),
-            "DistInboxRouter requires at least one shard"
-        );
-        Self { shards }
-    }
-
-    /// Route one event to the appropriate shard.
-    ///
-    /// Targeted events currently go to `shards[0]`.
-    /// Node lifecycle events are exceptions: the complete event stays on
-    /// shard 0 and every sibling receives its scheduler-local shard event.
-    pub fn route(&self, event: DistEvent) {
-        if let DistEvent::NodeUp {
-            node,
-            connection_id,
-            is_hidden,
-        } = &event
-        {
-            let shard_event = DistEvent::NodeUpShard {
-                node: node.clone(),
-                connection_id: *connection_id,
-                is_hidden: *is_hidden,
-            };
-            self.shards[0].push(event);
-            for shard in self.shards.iter().skip(1) {
-                shard.push(shard_event.clone());
-            }
-        } else if let DistEvent::NodeDown {
-            node,
-            cause,
-            connection_epoch,
-            is_hidden,
-            notify_node_observers,
-            ..
-        } = &event
-        {
-            let shard_event = DistEvent::NodeDownShard {
-                node: node.clone(),
-                cause: *cause,
-                connection_epoch: connection_epoch.clone(),
-                is_hidden: *is_hidden,
-                notify_node_observers: *notify_node_observers,
-            };
-            self.shards[0].push(event);
-            for shard in self.shards.iter().skip(1) {
-                shard.push(shard_event.clone());
-            }
-        } else {
-            self.shards[0].push(event);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1398,104 +1325,6 @@ mod tests {
         handle.join().expect("thread panicked");
         let drained = rx.drain();
         assert_eq!(drained.len(), n as usize);
-    }
-
-    /// Router with one shard routes ordinary events to shard 0.
-    #[test]
-    fn router_single_shard_routes_to_shard0() {
-        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let router = DistInboxRouter::new(vec![tx]);
-        router.route(send_event(42));
-        let drained = rx.drain();
-        assert_eq!(drained.len(), 1);
-    }
-
-    /// Router fans NodeDown out to every shard.
-    #[test]
-    fn router_node_down_fans_out_to_all_shards() {
-        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let router = DistInboxRouter::new(vec![tx1, tx2]);
-        router.route(DistEvent::NodeDown {
-            connection_epoch: None,
-            node: erly_symbols::NodeName::parse("other@host").unwrap(),
-            cause: DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
-            notify_node_observers: true,
-            link_pairs: vec![],
-            local_monitors: vec![],
-        });
-        assert_eq!(rx1.drain().len(), 1, "shard 0 must receive NodeDown");
-        assert_eq!(rx2.drain().len(), 1, "shard 1 must receive NodeDown");
-    }
-
-    #[test]
-    fn router_node_up_keeps_primary_event_and_fans_out_observer_work() {
-        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let router = DistInboxRouter::new(vec![tx1, tx2]);
-        router.route(DistEvent::NodeUp {
-            node: erly_symbols::NodeName::parse("other@host").unwrap(),
-            connection_id: Some(17),
-            is_hidden: false,
-        });
-
-        assert!(matches!(rx1.drain().as_slice(), [DistEvent::NodeUp { .. }]));
-        assert!(matches!(
-            rx2.drain().as_slice(),
-            [DistEvent::NodeUpShard {
-                connection_id: Some(17),
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn router_keeps_the_connection_snapshot_on_shard_zero() {
-        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let router = DistInboxRouter::new(vec![tx1, tx2]);
-        let node = erly_symbols::Atom::from_utf8(b"other@host").expect("atom");
-        let ref_ = Ref::external(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
-        router.route(DistEvent::NodeDown {
-            connection_epoch: None,
-            node: erly_symbols::NodeName::parse("other@host").unwrap(),
-            cause: DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
-            notify_node_observers: true,
-            link_pairs: vec![],
-            local_monitors: vec![
-                (
-                    DistMonitorRecipient::ChannelAlias,
-                    ref_.clone(),
-                    DistMonitorObject::Name("server".to_string()),
-                ),
-                (
-                    DistMonitorRecipient::Process(pid(7)),
-                    ref_,
-                    DistMonitorObject::Name("server".to_string()),
-                ),
-            ],
-        });
-
-        let primary = rx1.drain();
-        let [DistEvent::NodeDown { local_monitors, .. }] = primary.as_slice() else {
-            panic!("shard 0 must receive one NodeDown")
-        };
-        assert_eq!(local_monitors.len(), 2);
-        let sibling = rx2.drain();
-        let [
-            DistEvent::NodeDownShard {
-                connection_epoch,
-                notify_node_observers,
-                ..
-            },
-        ] = sibling.as_slice()
-        else {
-            panic!("shard 1 must receive one NodeDownShard")
-        };
-        assert!(connection_epoch.is_none());
-        assert!(*notify_node_observers);
     }
 
     /// Flooding past the soft cap keeps the depth metric honest: the high-water
