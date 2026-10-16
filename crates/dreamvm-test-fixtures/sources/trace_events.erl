@@ -13,6 +13,7 @@
 -export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
+-export([message_process_dump/0, message_dump_worker/1]).
 
 -export([reject_bytecode_tracer/0, enabled/3, trace/5]).
 
@@ -155,3 +156,37 @@ enabled(Tag, Collector, _) ->
 trace(Tag, Collector, _, _, _) ->
     Collector ! {bytecode_tracer_callback, Tag},
     ok.
+
+%% process_dump observes the original send worker stack, not an empty context.
+%% Check only its binary/nonempty contract, not VM-specific frame formatting.
+message_process_dump() ->
+    Parent = self(),
+    {P, Watch} = spawn_monitor(?MODULE, message_dump_worker, [Parent]),
+    NonemptyDump = {'andalso',{is_binary,{process_dump}},
+        {'>',{byte_size,{process_dump}},0}},
+    Spec = [{['_','$1'],[{'=:=','$1',hit}],[{message,NonemptyDump}]}],
+    1 = erlang:trace_pattern(send, Spec, []),
+    1 = erlang:trace(P, true, [send]),
+    P ! send,
+    receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+    Events = message_dump_events(P, Parent),
+    1 = erlang:trace(P, false, [send]),
+    1 = erlang:trace_pattern(send, true, []),
+    P ! stop,
+    receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
+    io:format("PROCESS_DUMP=~0p~n", [Events]).
+
+message_dump_worker(Parent) ->
+    receive
+        send -> Parent ! hit, Parent ! {done,self()}, message_dump_worker(Parent);
+        stop -> ok
+    end.
+
+message_dump_events(P, Parent) ->
+    receive
+        {trace,P,send,Message,Parent} -> [{send,Message}|message_dump_events(P,Parent)];
+        {trace,P,send,Message,Parent,Result} -> [{send,Message,Result}|message_dump_events(P,Parent)]
+    after 0 -> []
+    end.

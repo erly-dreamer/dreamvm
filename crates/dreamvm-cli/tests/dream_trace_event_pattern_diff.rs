@@ -537,3 +537,54 @@ fn send_message_silent_actions_match_pinned_otp() {
         assert_eq!(dream, oracle);
     }
 }
+
+#[test]
+fn send_message_process_dump_uses_original_stack() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let directory = support::tempdir("trace-send-process-dump");
+    std::fs::write(
+        directory.join("trace_events.beam"),
+        dreamvm_test_fixtures::fixture_bytes("trace_events"),
+    )
+    .expect("stage committed trace event bytecode");
+    let run_checked = |command: &mut Command| {
+        let output = command
+            .output()
+            .expect("spawn bounded committed trace event control");
+        assert!(
+            output.status.success(),
+            "event control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("trace event output is UTF-8")
+    };
+    let oracle = run_checked(
+        Command::new("timeout")
+            .arg("30")
+            .arg(otp_root.join("bin/erl"))
+            .args(["-noshell", "-pa"])
+            .arg(&directory)
+            .args(["-eval", "trace_events:message_process_dump(), halt(0)."]),
+    );
+    assert_eq!(oracle, "PROCESS_DUMP=[{send,hit}]\n");
+    for schedulers in ["1", "2"] {
+        let dream = run_checked(
+            Command::new("timeout")
+                .arg("30")
+                .arg(dream_bin())
+                .arg("erl")
+                .args(["-noshell", "-pa"])
+                .arg(&directory)
+                .args(["-eval", "trace_events:message_process_dump(), halt(0)."])
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+        );
+        assert_eq!(dream, oracle);
+    }
+}
