@@ -78,8 +78,8 @@
 //!   integrity without decoding the opaque module payloads.
 //! - [`BootImage::lookup`] selects one module by locator and verifies only its
 //!   payload checksum.
-//! - [`BootImage::select_source_module`] and [`BootImage::select_module`] run
-//!   the non-mutating applicability and exact-source admission checks.
+//! - [`BootImage::select_source_module`] runs the non-mutating applicability
+//!   and exact-source admission checks.
 //!
 //! # Related crates
 //!
@@ -106,7 +106,7 @@ mod identity;
 
 pub use applicability::{
     ApplicabilityRejection, ImageApplicability, ImageRequirements, ModuleApplicability,
-    ModuleExpectation, ModuleRejection, SchemaDimension, SourceModuleExpectation,
+    ModuleRejection, SchemaDimension, SourceModuleExpectation,
 };
 pub use format::{
     ATOM_PLAN_SCHEMA_VERSION, BIF_BINDING_SCHEMA_VERSION, BOOT_IMAGE_SCHEMA_VERSION, BootImage,

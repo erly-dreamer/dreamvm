@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use dreamvm_boot_image::{
     ApplicabilityRejection, ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath,
-    FormatError, ImageApplicability, ImageRequirements, ModuleApplicability, ModuleExpectation,
-    ModuleInput, ModuleLocator, ModuleRejection, SchemaDimension, SchemaVersions, SourceIdentity,
-    SourceLocator, SourceModuleExpectation, SourceRole, VirtualRoot,
+    FormatError, ImageApplicability, ImageRequirements, ModuleApplicability, ModuleInput,
+    ModuleLocator, ModuleRejection, SchemaDimension, SchemaVersions, SourceIdentity, SourceLocator,
+    SourceModuleExpectation, SourceRole, VirtualRoot,
 };
 use dreamvm_ir::AtomAdmissionPlan;
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, RawBeamSha256, parse_beam};
@@ -294,56 +294,36 @@ fn applicability_is_distinct_from_format_failure() {
 
     let otp = source(SourceRole::OtpRuntime, "/otp", 0x11);
     let input = module(&otp, "lib/a/ebin/a.beam", "a", b"unused");
-    let mut expected = ModuleExpectation {
+    let mut expected = SourceModuleExpectation {
         source: input.source,
         entry: input.entry,
         raw_beam_sha256: input.raw_beam_sha256,
-        loaded: input.loaded,
-        type_chunk_version: input.type_chunk_version,
     };
     assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
-        ModuleApplicability::Applicable(selected) if selected.payload() == b"opaque-a"
-    ));
-
-    let source_expected = SourceModuleExpectation {
-        source: expected.source.clone(),
-        entry: expected.entry.clone(),
-        raw_beam_sha256: expected.raw_beam_sha256,
-    };
-    assert!(matches!(
-        image
-            .select_source_module(&requirements(), &source_expected)
-            .unwrap(),
+        image.select_source_module(&requirements(), &expected).unwrap(),
         ModuleApplicability::Applicable(selected) if selected.payload() == b"opaque-a"
     ));
 
     expected.source = source(SourceRole::OtpRuntime, "/otp", 0x99);
     assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
+        image
+            .select_source_module(&requirements(), &expected)
+            .unwrap(),
         ModuleApplicability::Rejected(ModuleRejection::SourceDigestMismatch(_))
     ));
     expected.source = otp;
     expected.raw_beam_sha256 = RawBeamSha256::new([0xff; 32]);
     assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
+        image
+            .select_source_module(&requirements(), &expected)
+            .unwrap(),
         ModuleApplicability::Rejected(ModuleRejection::RawBeamMismatch(_))
-    ));
-    expected.raw_beam_sha256 = RawBeamSha256::new([b'a'; 32]);
-    expected.loaded.md5[0] ^= 1;
-    assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
-        ModuleApplicability::Rejected(ModuleRejection::LoadedModuleInfoMismatch(_))
-    ));
-    expected.loaded.md5[0] ^= 1;
-    expected.type_chunk_version = None;
-    assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
-        ModuleApplicability::Rejected(ModuleRejection::TypeChunkVersionMismatch(_))
     ));
     expected.entry = EntryPath::new("lib/missing/ebin/a.beam").unwrap();
     assert!(matches!(
-        image.select_module(&requirements(), &expected).unwrap(),
+        image
+            .select_source_module(&requirements(), &expected)
+            .unwrap(),
         ModuleApplicability::Rejected(ModuleRejection::ModuleMissing(_))
     ));
 }
@@ -756,21 +736,20 @@ fn real_pinned_module_preserves_loader_owned_identity_and_metadata() {
         DecodeLimits::default(),
     )
     .unwrap();
-    let expected = ModuleExpectation {
+    let expected = SourceModuleExpectation {
         source: otp,
         entry: EntryPath::new("lib/test/ebin/factorial.beam").unwrap(),
         raw_beam_sha256,
-        loaded,
-        type_chunk_version,
     };
-    let ModuleApplicability::Applicable(selected) =
-        reparsed.select_module(&requirements(), &expected).unwrap()
+    let ModuleApplicability::Applicable(selected) = reparsed
+        .select_source_module(&requirements(), &expected)
+        .unwrap()
     else {
         panic!("pinned module should be applicable");
     };
     assert_eq!(selected.payload(), payload);
     assert_eq!(selected.metadata().raw_beam_sha256(), raw_beam_sha256);
-    assert_eq!(selected.metadata().loaded(), &expected.loaded);
+    assert_eq!(selected.metadata().loaded(), &loaded);
     assert_eq!(selected.metadata().type_chunk_version(), type_chunk_version);
     assert_eq!(
         selected

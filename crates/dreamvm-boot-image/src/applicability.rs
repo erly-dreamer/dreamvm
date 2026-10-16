@@ -1,4 +1,4 @@
-use dreamvm_loader::{LoadedModuleInfo, RawBeamSha256};
+use dreamvm_loader::RawBeamSha256;
 
 use crate::{
     BootImage, EntryPath, FormatError, ModuleLocator, SchemaVersions, SelectedModule,
@@ -63,21 +63,6 @@ pub enum ApplicabilityRejection {
     },
 }
 
-/// Exact selected-source and module metadata expected by ordinary raw loading.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleExpectation {
-    /// Exact selected compressed archive.
-    pub source: SourceIdentity,
-    /// Canonical selected archive entry.
-    pub entry: EntryPath,
-    /// Exact accepted raw BEAM digest.
-    pub raw_beam_sha256: RawBeamSha256,
-    /// Loader projection from those raw bytes.
-    pub loaded: LoadedModuleInfo,
-    /// Original source `Type` chunk version.
-    pub type_chunk_version: Option<u32>,
-}
-
 /// Exact selected source and raw module identity available before BEAM parsing.
 ///
 /// Runtime admission uses this narrower expectation so an applicable image can
@@ -98,21 +83,6 @@ impl SourceModuleExpectation {
     /// Stable source/path lookup key.
     pub fn locator(&self) -> ModuleLocator {
         ModuleLocator::new(self.source.locator().clone(), self.entry.clone())
-    }
-}
-
-impl ModuleExpectation {
-    /// Stable source/path lookup key.
-    pub fn locator(&self) -> ModuleLocator {
-        ModuleLocator::new(self.source.locator().clone(), self.entry.clone())
-    }
-
-    fn source_expectation(&self) -> SourceModuleExpectation {
-        SourceModuleExpectation {
-            source: self.source.clone(),
-            entry: self.entry.clone(),
-            raw_beam_sha256: self.raw_beam_sha256,
-        }
     }
 }
 
@@ -143,12 +113,6 @@ pub enum ModuleRejection {
     /// Exact accepted raw BEAM bytes differ.
     #[error("boot-image raw BEAM digest does not match selected module at {0:?}")]
     RawBeamMismatch(ModuleLocator),
-    /// Module name, OTP MD5, or `on_load` identity differs.
-    #[error("boot-image LoadedModuleInfo does not match selected module at {0:?}")]
-    LoadedModuleInfoMismatch(ModuleLocator),
-    /// Original `Type` chunk version differs.
-    #[error("boot-image Type chunk version does not match selected module at {0:?}")]
-    TypeChunkVersionMismatch(ModuleLocator),
 }
 
 impl BootImage {
@@ -251,39 +215,6 @@ impl BootImage {
         if metadata.raw_beam_sha256() != expected.raw_beam_sha256 {
             return Ok(ModuleApplicability::Rejected(
                 ModuleRejection::RawBeamMismatch(locator),
-            ));
-        }
-        Ok(ModuleApplicability::Applicable(selected))
-    }
-
-    /// Select and verify only one exact module after non-mutating applicability checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FormatError`](crate::FormatError) only if locating the selected
-    /// module's payload fails the structural and checksum checks of
-    /// [`BootImage::lookup`](crate::BootImage::lookup). A structurally valid
-    /// image whose loader metadata or `Type` chunk version differs is returned
-    /// as [`ModuleApplicability::Rejected`], not as an error.
-    pub fn select_module(
-        &self,
-        requirements: &ImageRequirements,
-        expected: &ModuleExpectation,
-    ) -> Result<ModuleApplicability<'_>, FormatError> {
-        let selected = self.select_source_module(requirements, &expected.source_expectation())?;
-        let ModuleApplicability::Applicable(selected) = selected else {
-            return Ok(selected);
-        };
-        let locator = expected.locator();
-        let metadata = selected.metadata();
-        if metadata.loaded() != &expected.loaded {
-            return Ok(ModuleApplicability::Rejected(
-                ModuleRejection::LoadedModuleInfoMismatch(locator),
-            ));
-        }
-        if metadata.type_chunk_version() != expected.type_chunk_version {
-            return Ok(ModuleApplicability::Rejected(
-                ModuleRejection::TypeChunkVersionMismatch(locator),
             ));
         }
         Ok(ModuleApplicability::Applicable(selected))
