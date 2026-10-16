@@ -40,7 +40,7 @@
 %%   - erts/emulator/beam/erl_trace.c           (per-session erts_call_trace / send / recv)
 -module(trace_session_smoke).
 -export([run/0, session_info_probe/0, session_handle_errors/0,
-         trace_pattern_option_errors/0,
+         trace_pattern_option_errors/0, prepared_send_cursor_workload/4,
          worker/0, compute/1, tracer_loop/1]).
 
 %% The traced function. Returns a list so the `call` event carries an
@@ -244,4 +244,242 @@ outcome(Fun) ->
     catch
         error:badarg -> badarg;
         Class:Reason -> {Class, Reason}
+    end.
+
+%% Fixed-work consumer for the Scheduler's prepared ordinary-send trace path.
+%% PayloadBytes counts the complete binary, including its eight-byte sequence
+%% header. The body is repeated 0x5a bytes and is compared in full at the
+%% receiver and, where selected, in the process tracer. Port trace output is
+%% flushed and closed by the caller before it reads every ETF frame to EOF.
+prepared_send_cursor_workload(Mode, Sends, PayloadBytes, TracePath)
+  when is_integer(Sends), Sends > 0, Sends =< 8192,
+       is_integer(PayloadBytes), PayloadBytes >= 8,
+       PayloadBytes =< 65536, Sends * PayloadBytes =< 67108864,
+       is_list(TracePath) ->
+    ProcessTrace = Mode =:= process orelse Mode =:= mixed,
+    PortTrace = Mode =:= port orelse Mode =:= mixed,
+    true = lists:member(Mode, [untraced, process, port, mixed]),
+    true = case PortTrace of
+        true -> TracePath =/= [];
+        false -> TracePath =:= []
+    end,
+    process_flag(trap_exit, PortTrace),
+    Owner = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 300000,
+    FillByte = 16#5a,
+    ExpectedBody = binary:copy(<<FillByte>>, PayloadBytes - 8),
+    Sink = spawn(fun() ->
+        prepared_send_cursor_sink(
+          Owner, Sends, PayloadBytes, ExpectedBody, Deadline, 0, 0)
+    end),
+    SinkRef = erlang:monitor(process, Sink),
+    Sender = spawn(fun prepared_send_cursor_sender/0),
+    SenderRef = erlang:monitor(process, Sender),
+    Tracer = case ProcessTrace of
+        true -> spawn(fun() ->
+            prepared_send_cursor_tracer(
+              Owner, Sender, Sink, Sends, PayloadBytes,
+              ExpectedBody, Deadline, 0, 0, 0)
+        end);
+        false -> undefined
+    end,
+    TracerRef = case Tracer of
+        undefined -> undefined;
+        _ -> erlang:monitor(process, Tracer)
+    end,
+    {Port, PortSession} = case PortTrace of
+        true ->
+            OpenPort = open_port(
+              {spawn, "trace_file_drv n " ++ TracePath}, [binary]),
+            Session = erts_internal:trace_session_create(
+                        prepared_send_cursor, OpenPort, []),
+            {OpenPort, Session};
+        false -> {undefined, undefined}
+    end,
+    case ProcessTrace of
+        true -> 1 = erlang:trace(Sender, true, [send, {tracer, Tracer}]);
+        false -> ok
+    end,
+    case PortTrace of
+        true -> 1 = erts_internal:trace(PortSession, Sender, true, [send]);
+        false -> ok
+    end,
+    Sender ! {prepared_send_cursor_run, Owner, Sink, Sends, PayloadBytes,
+              FillByte, ProcessTrace, PortSession},
+    AckDigest = prepared_send_cursor_collect_acks(Sends, 0, 0, Deadline),
+    prepared_send_cursor_wait_done(
+      Sender, Sink, Sends, AckDigest, false, false, Deadline),
+    TraceRef = case ProcessTrace orelse PortTrace of
+        true ->
+            Ref = erlang:trace_delivered(all),
+            prepared_send_cursor_wait_barrier(Ref, Deadline),
+            Ref;
+        false -> undefined
+    end,
+    {TraceCount, TraceDigest} = case Tracer of
+        undefined -> {0, 0};
+        _ ->
+            Tracer ! {prepared_send_cursor_drain, Owner, TraceRef},
+            receive
+                {prepared_send_cursor_summary, Tracer, Count, Digest,
+                 Errors, TraceRef} ->
+                    true = Errors =:= 0,
+                    {Count, Digest}
+            after prepared_send_cursor_timeout(Deadline) ->
+                erlang:error(prepared_send_cursor_tracer_timeout)
+            end
+    end,
+    case PortTrace of
+        true ->
+            [0] = erlang:port_control(Port, $f, []),
+            true = port_close(Port),
+            receive
+                {'EXIT', Port, normal} -> ok
+            after prepared_send_cursor_timeout(Deadline) ->
+                erlang:error(prepared_send_cursor_port_close_timeout)
+            end,
+            true = erts_internal:trace_session_destroy(PortSession);
+        false -> ok
+    end,
+    prepared_send_cursor_wait_down(SenderRef, Sender, Deadline),
+    prepared_send_cursor_wait_down(SinkRef, Sink, Deadline),
+    case TracerRef of
+        undefined -> ok;
+        _ -> prepared_send_cursor_wait_down(TracerRef, Tracer, Deadline)
+    end,
+    {Sends, AckDigest, TraceCount, TraceDigest, Sender, Sink};
+prepared_send_cursor_workload(_, _, _, _) ->
+    erlang:error(badarg).
+
+prepared_send_cursor_sender() ->
+    receive
+        {prepared_send_cursor_run, Owner, Sink, Sends, PayloadBytes,
+         FillByte, ProcessTrace, PortSession} ->
+            Body = binary:copy(<<FillByte>>, PayloadBytes - 8),
+            prepared_send_cursor_send(Sink, Sends, 0, Body),
+            case ProcessTrace of
+                true -> 1 = erlang:trace(self(), false, [send]);
+                false -> ok
+            end,
+            case PortSession of
+                undefined -> ok;
+                _ -> 1 = erts_internal:trace(PortSession, self(), false, [send])
+            end,
+            Owner ! {prepared_send_cursor_sender_done, self()}
+    end.
+
+prepared_send_cursor_send(_Sink, Sends, Sends, _Body) -> ok;
+prepared_send_cursor_send(Sink, Sends, Sequence, Body) ->
+    Payload = <<Sequence:64/unsigned-big, Body/binary>>,
+    Sink ! {prepared_send_cursor_payload, Payload},
+    prepared_send_cursor_send(Sink, Sends, Sequence + 1, Body).
+
+prepared_send_cursor_sink(Owner, Sends, _PayloadBytes, _ExpectedBody,
+                          _Deadline,
+                          Sequence, Digest) when Sequence =:= Sends ->
+    Owner ! {prepared_send_cursor_sink_done, self(), Sequence, Digest};
+prepared_send_cursor_sink(Owner, Sends, PayloadBytes, ExpectedBody, Deadline,
+                          Sequence, Digest) ->
+    receive
+        {prepared_send_cursor_payload, Payload} ->
+            true = prepared_send_cursor_payload_valid(
+                     Payload, Sequence, PayloadBytes, ExpectedBody),
+            Owner ! {prepared_send_cursor_ack, Sequence},
+            prepared_send_cursor_sink(
+              Owner, Sends, PayloadBytes, ExpectedBody, Deadline, Sequence + 1,
+              prepared_send_cursor_digest(Digest, Sequence))
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error(prepared_send_cursor_sink_timeout)
+    end.
+
+prepared_send_cursor_payload_valid(Payload, Sequence, PayloadBytes,
+                                   ExpectedBody)
+  when is_binary(Payload), byte_size(Payload) =:= PayloadBytes ->
+    case Payload of
+        <<ActualSequence:64/unsigned-big, Body/binary>> ->
+            ActualSequence =:= Sequence andalso Body =:= ExpectedBody;
+        _ -> false
+    end;
+prepared_send_cursor_payload_valid(_, _, _, _) -> false.
+
+prepared_send_cursor_collect_acks(Sends, Sends, Digest, _Deadline) -> Digest;
+prepared_send_cursor_collect_acks(Sends, Sequence, Digest, Deadline) ->
+    receive
+        {prepared_send_cursor_ack, Sequence} ->
+            prepared_send_cursor_collect_acks(
+              Sends, Sequence + 1,
+              prepared_send_cursor_digest(Digest, Sequence), Deadline);
+        {prepared_send_cursor_ack, Other} ->
+            erlang:error({prepared_send_cursor_ack_order, Sequence, Other})
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error(prepared_send_cursor_ack_timeout)
+    end.
+
+prepared_send_cursor_wait_done(_Sender, _Sink, _Sends, _Digest,
+                               true, true, _Deadline) -> ok;
+prepared_send_cursor_wait_done(Sender, Sink, Sends, Digest,
+                               SenderDone, SinkDone, Deadline) ->
+    receive
+        {prepared_send_cursor_sender_done, Sender} ->
+            prepared_send_cursor_wait_done(
+              Sender, Sink, Sends, Digest, true, SinkDone, Deadline);
+        {prepared_send_cursor_sink_done, Sink, Sends, Digest} ->
+            prepared_send_cursor_wait_done(
+              Sender, Sink, Sends, Digest, SenderDone, true, Deadline)
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error(prepared_send_cursor_work_timeout)
+    end.
+
+prepared_send_cursor_wait_barrier(TraceRef, Deadline) ->
+    receive
+        {trace_delivered, all, TraceRef} -> ok;
+        {trace_delivered, all, Other} ->
+            erlang:error({prepared_send_cursor_barrier_ref, TraceRef, Other})
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error(prepared_send_cursor_barrier_timeout)
+    end.
+
+prepared_send_cursor_tracer(Owner, Sender, Sink, Sends, PayloadBytes,
+                            ExpectedBody, Deadline, Sequence, Digest, Errors) ->
+    receive
+        {trace, Sender, send, {prepared_send_cursor_payload, Payload}, Sink} ->
+            Valid = prepared_send_cursor_payload_valid(
+                      Payload, Sequence, PayloadBytes, ExpectedBody),
+            NextDigest = case Valid of
+                true -> prepared_send_cursor_digest(Digest, Sequence);
+                false -> Digest
+            end,
+            prepared_send_cursor_tracer(
+              Owner, Sender, Sink, Sends, PayloadBytes, ExpectedBody,
+              Deadline, Sequence + 1, NextDigest,
+              case Valid of true -> Errors; false -> Errors + 1 end);
+        {prepared_send_cursor_drain, Owner, TraceRef} ->
+            FinalErrors = case Sequence =:= Sends of
+                true -> Errors;
+                false -> Errors + 1
+            end,
+            Owner ! {prepared_send_cursor_summary, self(), Sequence, Digest,
+                     FinalErrors, TraceRef};
+        _Other ->
+            prepared_send_cursor_tracer(
+              Owner, Sender, Sink, Sends, PayloadBytes, ExpectedBody,
+              Deadline, Sequence, Digest, Errors + 1)
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error(prepared_send_cursor_tracer_timeout)
+    end.
+
+prepared_send_cursor_digest(Digest, Sequence) ->
+    (Digest + (Sequence + 1) * 104729) rem 2147483647.
+
+prepared_send_cursor_timeout(Deadline) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case Remaining < 0 of true -> 0; false -> Remaining end.
+
+prepared_send_cursor_wait_down(Ref, Pid, Deadline) ->
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            erlang:error({prepared_send_cursor_process_exit, Pid, Reason})
+    after prepared_send_cursor_timeout(Deadline) ->
+        erlang:error({prepared_send_cursor_process_timeout, Pid})
     end.

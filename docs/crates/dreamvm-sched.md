@@ -6050,7 +6050,24 @@ existing completion validation, final scans, callback indices, root inventory,
 and publication order. It trades one scalar plus transfer/rollback
 bookkeeping for skipping already completed prefix visits, so it must be
 qualified against ordinary zero- and one-route sends as well as a later-route
-retry before adoption.
+retry before adoption. Its private owning-crate bench runs the committed
+`trace_session_smoke` fixture through `dreamvm-sched` with the same
+`prepared-send-trace-cursor-bench` feature in both peers; only the candidate
+peer also enables `prepared-send-trace-cursor`. Run it with
+`cargo bench -p dreamvm-sched --bench prepared_send_trace_cursor --features
+prepared-send-trace-cursor-bench`, adding the direct candidate feature only to
+the candidate leg. The fixture entry accepts a mode, send count, complete
+binary payload size, and trace-file path. Its payload size includes the
+eight-byte sequence header. N=8 with 8192-byte payloads is for functional
+controls; the fixed timed workload is N=2048 with the same payload size in all
+four modes and both peers. Process tracing uses the default Process route,
+Port tracing uses the explicit session route, and mixed tracing checks the
+Process prefix followed by the Port suffix. Every send result and every trace
+payload is checked, and Port output is flushed, closed, decoded one frame at a
+time, and required to end exactly at EOF. The workload retains only bounded
+counts and digests for comparison; it is a complete fixed-work Scheduler
+consumer, not isolated retry latency or application throughput. Regenerate the
+registered fixture bytes from its edited source before running the bench.
 
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a
