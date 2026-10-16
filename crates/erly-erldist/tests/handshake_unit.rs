@@ -3624,3 +3624,97 @@ fn published_can_be_set_explicitly() {
         "Published must be settable explicitly; got {flags:?}"
     );
 }
+
+#[test]
+fn accept_cookie_resolution_uses_final_peer_once_at_challenge() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Admission {
+        Ordinary,
+        Simultaneous,
+        Alive,
+        Dynamic,
+    }
+    for mode in [
+        Admission::Ordinary,
+        Admission::Simultaneous,
+        Admission::Alive,
+        Admission::Dynamic,
+    ] {
+        for selected in [None, Some("selected_cookie_secret"), Some("")] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let selection = Arc::new(Mutex::new(selected.map(str::to_owned)));
+            let callback_calls = Arc::clone(&calls);
+            let callback_selection = Arc::clone(&selection);
+            let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+            let mut hs = Handshake::with_accept_challenge(local, "fallback_cookie_secret", 77)
+                .with_accept_cookie_resolver(Arc::new(move |peer| {
+                    callback_calls.lock().unwrap().push(peer.clone());
+                    callback_selection.lock().unwrap().clone()
+                }));
+            match mode {
+                Admission::Simultaneous => hs.mark_allow_simultaneous(),
+                Admission::Alive => hs.mark_up_pending(),
+                Admission::Ordinary | Admission::Dynamic => {}
+            }
+            assert!(!format!("{hs:?}").contains("fallback_cookie_secret"));
+            let dynamic = matches!(mode, Admission::Dynamic);
+            let flags = if dynamic {
+                default_flags().set(DFlag::NameMe)
+            } else {
+                default_flags()
+            };
+            let name = if dynamic { "host" } else { "initiator@host" };
+            let name_frame = build_send_name(flags.bits(), 9, name);
+            assert!(hs.feed_bytes(&name_frame[..3]).is_empty());
+            assert!(calls.lock().unwrap().is_empty());
+            hs.feed_bytes(&name_frame[3..]);
+            let expected_peer = if dynamic {
+                assert!(calls.lock().unwrap().is_empty());
+                hs.assign_dynamic_peer(node("assigned@host"), 44);
+                node("assigned@host")
+            } else {
+                if matches!(mode, Admission::Alive) {
+                    assert!(calls.lock().unwrap().is_empty());
+                    hs.feed_bytes(&build_status(b"true"));
+                }
+                node("initiator@host")
+            };
+            assert_eq!(*calls.lock().unwrap(), [expected_peer], "{mode:?}");
+            assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
+            assert!(!format!("{hs:?}").contains("selected_cookie_secret"));
+
+            // A later store change cannot alter either half of this accepted
+            // handshake. The original callback has already been consumed.
+            *selection.lock().unwrap() = Some("changed_after_challenge".to_owned());
+            let cookie = selected.unwrap_or("fallback_cookie_secret");
+            let mut events = hs.feed_bytes(&build_challenge_reply(55, &test_digest(cookie, 77)));
+            if matches!(mode, Admission::Alive) {
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, HandshakeEvent::WaitPending { .. }))
+                );
+                events = hs.resolve_pending();
+            }
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, HandshakeEvent::HandshakeComplete { .. })),
+                "{mode:?}: {events:?}"
+            );
+            let ack = events
+                .iter()
+                .find_map(|event| match event {
+                    HandshakeEvent::WriteBytes(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .expect("accepted handshake ack");
+            assert_eq!(*ack, build_challenge_ack(&test_digest(cookie, 55)));
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert!(hs.feed_bytes(&[]).is_empty());
+            assert_eq!(calls.lock().unwrap().len(), 1);
+        }
+    }
+}

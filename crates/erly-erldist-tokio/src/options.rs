@@ -200,6 +200,10 @@ pub enum AcceptDecision {
 /// Options for [`crate::bind`].
 #[derive(Clone)]
 pub struct AcceptOptions {
+    /// Resolve the inbound peer's cookie immediately before its challenge.
+    /// `None` keeps the construction cookie; a resolver returning `Some("")`
+    /// selects ordinary authentication with the empty cookie.
+    pub cookie_resolver: Option<erly_erldist::AcceptCookieResolver>,
     /// Address of the EPMD daemon for registration.
     ///
     /// Default: `127.0.0.1:4369`.
@@ -246,6 +250,7 @@ pub struct AcceptOptions {
 impl Default for AcceptOptions {
     fn default() -> Self {
         Self {
+            cookie_resolver: None,
             epmd_address: SocketAddr::from(([127, 0, 0, 1], 4369)),
             handshake_timeout: Duration::from_secs(10),
             net_ticktime: Duration::from_secs(60),
@@ -263,6 +268,10 @@ impl Default for AcceptOptions {
 impl fmt::Debug for AcceptOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcceptOptions")
+            .field(
+                "cookie_resolver",
+                &self.cookie_resolver.as_ref().map(|_| "<resolver>"),
+            )
             .field("epmd_address", &self.epmd_address)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("net_ticktime", &self.net_ticktime)

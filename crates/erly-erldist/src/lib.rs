@@ -139,7 +139,7 @@ pub use dflags::{DFlag, DFlags};
 pub use erly_etf::EncodedEtfChunk;
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{
-    DFLAG_DIST_MANDATORY, Framing, Handshake, HandshakeEvent, HandshakeState,
+    AcceptCookieResolver, DFLAG_DIST_MANDATORY, Framing, Handshake, HandshakeEvent, HandshakeState,
     MAX_HANDSHAKE_FRAME_LEN, NAMED_MANDATORY_FLAGS, expand_mandatory_25_flag, gen_challenge,
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};

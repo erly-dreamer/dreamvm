@@ -30,7 +30,7 @@ the same sans-io distribution codec and rustls chain validation.
 
 ```rust
 pub use erly_erldist::{
-    DistMessage, DistEvent, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
+    AcceptCookieResolver, DistMessage, DistEvent, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
     Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
     LocalAsyncAdapter, MonitorTarget, PeerInfo,
 };
@@ -260,6 +260,7 @@ impl TlsDistListenerNoEpmd {
 }
 
 pub struct TlsAcceptOptions {
+    pub cookie_resolver: Option<AcceptCookieResolver>,
     pub epmd_address: SocketAddr,
     pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
@@ -349,6 +350,14 @@ list). The TLS adapter uses the same vocabulary so callers swapping
 transports pattern-match on identical stage names.
 
 ### What's in v0.1
+
+Inbound options accept the same `AcceptCookieResolver` as the plaintext Tokio
+adapter. The canonical distribution handshake resolves it once at its
+name-known challenge boundary, after dynamic-name assignment when needed.
+An absent answer retains the configured cookie, while an explicit empty answer
+still performs challenge authentication. The selected cookie remains fixed for
+reply and ack. TLS certificate policy and verification order are unchanged;
+Debug output never prints cookie material or the callback.
 
 - `tokio-rustls`-based TLS over tokio TCP.
 - Same handshake / verifier / cipher-suite semantics as

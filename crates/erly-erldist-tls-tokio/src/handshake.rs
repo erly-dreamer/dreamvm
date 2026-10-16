@@ -395,21 +395,22 @@ where
 
 /// Run the dist acceptor handshake over an already-established TLS stream.
 ///
-/// `initial_bytes` is the pre-read `send_name` frame (length prefix + body).
-/// `dynamic_name_assigner` is consulted when the initiator sends
-/// `DFLAG_NAME_ME`; pass `None` to reject all dynamic-name peers.
+/// The options' dynamic-name assigner is consulted when the initiator sends
+/// `DFLAG_NAME_ME`; an absent assigner rejects dynamic-name peers.
 pub(crate) async fn run_acceptor_dist_handshake<S>(
     mut stream: TlsStream<S>,
     local: &HandshakeIdentity,
     cookie: &str,
-    hs_timeout: std::time::Duration,
-    options: &TlsConnectOptions,
-    dynamic_name_assigner: Option<&DynamicNameAssigner>,
+    accept_options: &crate::TlsAcceptOptions,
     client_cert_verifier: Option<&dyn ClientCertVerifier>,
 ) -> Result<TlsDistConnection<S>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let hs_timeout = accept_options.handshake_timeout;
+    let connection_options = accept_opts_as_connect_opts(accept_options);
+    let options = &connection_options;
+    let dynamic_name_assigner = accept_options.dynamic_name_assigner.as_ref();
     // TLS dist uses Packet4 per inet_tls_dist.erl:367 (acceptor).
     let framing = Framing::Packet4;
     let prefix_len = framing.prefix_len();
@@ -437,6 +438,9 @@ where
     full_frame.extend_from_slice(&frame_body);
 
     let mut handshake = Handshake::accept(local.clone(), cookie, framing);
+    if let Some(resolver) = &accept_options.cookie_resolver {
+        handshake = handshake.with_accept_cookie_resolver(resolver.clone());
+    }
 
     // Feed the initial send_name frame.
     let events = handshake.feed_bytes(&full_frame);

@@ -21,11 +21,18 @@
 
 use erly_symbols::NodeName;
 use md5::{Digest, Md5};
+use std::{fmt, sync::Arc};
 
 use crate::{
     AuthStage, CloseReason, Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
     PeerInfo,
 };
+
+/// Select the cookie for an inbound peer immediately before its challenge.
+///
+/// `None` retains the construction cookie. `Some("")` selects the empty
+/// cookie and still performs ordinary challenge authentication.
+pub type AcceptCookieResolver = Arc<dyn Fn(&NodeName) -> Option<String> + Send + Sync>;
 
 /// Correctness-bound cap on the declared body length of a handshake frame.
 ///
@@ -554,11 +561,9 @@ pub enum HandshakeEvent {
 /// Reference: `dist_util.erl` `mark_pending/1` ~326-368, `do_alive/1`
 /// ~385-388, `recv_status_reply/1` ~1092-1110, `wait_pending/1` ~371-381,
 /// and the up_pending branch at ~237-240.
-#[derive(Debug)]
 pub struct Handshake {
     /// Initiator or acceptor. Stored for inspection / debugging; the state
     /// machine branches on `state`, not `role`.
-    #[allow(dead_code)]
     role: HandshakeRole,
     /// Current state of the handshake exchange.
     state: HandshakeState,
@@ -575,6 +580,7 @@ pub struct Handshake {
     peer_flags: Option<DFlags>,
     /// The cookie used for digest computation, owned per-handshake.
     cookie: String,
+    accept_cookie_resolver: Option<AcceptCookieResolver>,
     /// The challenge value this node generated (`gen_challenge()`).
     challenge_sent: Option<u32>,
     /// Packet framing for the handshake stage. Plaintext uses `Packet2`;
@@ -615,6 +621,20 @@ pub struct Handshake {
     /// path and transitions to [`HandshakeState::AwaitingPendingResolution`].
     /// Consumed and cleared by `resolve_pending`.
     pending_resolution: Option<PendingResolution>,
+}
+
+impl fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handshake")
+            .field("role", &self.role)
+            .field("state", &self.state)
+            .field("local", &self.local)
+            .field("peer_name", &self.peer_name)
+            .field("peer_creation", &self.peer_creation)
+            .field("peer_flags", &self.peer_flags)
+            .field("framing", &self.framing)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Data stashed when the up_pending path reaches `AwaitingPendingResolution`.
@@ -687,6 +707,18 @@ impl Handshake {
     pub fn accept(local: HandshakeIdentity, cookie: &str, framing: Framing) -> Handshake {
         let challenge = gen_challenge();
         Self::accept_with_challenge(local, cookie, challenge, framing)
+    }
+
+    /// Resolve an inbound cookie using the peer's validated full node name.
+    ///
+    /// The resolver runs once, immediately before emitting the acceptor's
+    /// challenge. This includes an assigned dynamic name and an accepted
+    /// `alive` exchange. Its selected cookie authenticates both reply and ack.
+    /// It does not change the initiator's construction cookie.
+    #[must_use]
+    pub fn with_accept_cookie_resolver(mut self, resolver: AcceptCookieResolver) -> Self {
+        self.accept_cookie_resolver = Some(resolver);
+        self
     }
 
     /// Feed bytes from the socket into the handshake state machine.
@@ -1070,6 +1102,7 @@ impl Handshake {
             peer_creation: None,
             peer_flags: None,
             cookie: cookie.to_owned(),
+            accept_cookie_resolver: None,
             challenge_sent: Some(challenge),
             framing,
             buffer: Vec::new(),
@@ -1098,6 +1131,7 @@ impl Handshake {
             peer_creation: None,
             peer_flags: None,
             cookie: cookie.to_owned(),
+            accept_cookie_resolver: None,
             challenge_sent: Some(challenge),
             framing,
             buffer: Vec::new(),
@@ -1649,6 +1683,8 @@ impl Handshake {
             return events;
         }
 
+        self.select_accept_cookie();
+
         let status_body = if dynamic_peer {
             encode_send_named_status_body(&peer_node, creation)
         } else if self.allow_simultaneous {
@@ -1796,6 +1832,7 @@ impl Handshake {
                 // Initiator accepted: continue with send_challenge.
                 // Reference: dist_util.erl do_alive/1 ~388: `true -> true`
                 // -> handshake resumes from send_challenge.
+                self.select_accept_cookie();
                 let our_challenge = self
                     .challenge_sent
                     .expect("challenge_sent set in accept_with_challenge");
@@ -1817,6 +1854,18 @@ impl Handshake {
             other => {
                 let got = other.to_vec();
                 self.fail_closed(|| DistError::BadAliveReply { got: got.clone() })
+            }
+        }
+    }
+
+    fn select_accept_cookie(&mut self) {
+        if let Some(resolver) = self.accept_cookie_resolver.take() {
+            let peer = self
+                .peer_name
+                .as_ref()
+                .expect("challenge follows a validated peer name");
+            if let Some(cookie) = resolver(peer) {
+                self.cookie = cookie;
             }
         }
     }

@@ -28,7 +28,7 @@ I/O driver.
 ```rust
 // Re-exports from erly-erldist.
 pub use erly_erldist::{
-    AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
+    AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
     DFlag, DFlags, DistError, DistEvent, DistMessage, EnqueueError,
     HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
     NodeDownReason, PeerInfo, TrafficObserver,
@@ -256,6 +256,7 @@ pub struct DistListenerNoEpmd { /* opaque; no EPMD registration */ }
 pub struct AcceptedDistHandshake { /* opaque */ }
 
 pub struct AcceptOptions {
+    pub cookie_resolver: Option<AcceptCookieResolver>,
     pub epmd_address: SocketAddr,
     pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
@@ -371,6 +372,13 @@ variant-for-variant: `Connect`, `Write`, `Read`, `HandshakeWrite`,
 so the type is defined locally rather than re-exported.
 
 ### What's in v0.1
+
+Inbound options can supply a cookie resolver. The original sans-io handshake
+calls it once with the final validated or assigned peer name immediately before
+its challenge, including simultaneous and accepted `alive` paths. `None` keeps
+the bind-time cookie; an explicit empty result retains ordinary authentication.
+All TCP listener and generic stream paths pass through that same owner. Debug
+output reports only whether a resolver is configured.
 
 - Async TCP connect with optional timeout.
 - EPMD lookup via `erly-epmd-tokio` (Wave 2 sibling).

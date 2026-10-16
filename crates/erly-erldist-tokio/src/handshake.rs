@@ -555,6 +555,9 @@ where
 {
     let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
+    if let Some(resolver) = &options.cookie_resolver {
+        handshake = handshake.with_accept_cookie_resolver(resolver.clone());
+    }
     match mode {
         AcceptorMode::Normal => {}
         AcceptorMode::AllowSimultaneous => handshake.mark_allow_simultaneous(),
