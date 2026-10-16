@@ -11347,7 +11347,7 @@ mod native_mailbox_tests {
         }
         process
             .inbox
-            .publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+            .publish_reserved_messages(reservation, roots.into_boxed_slice());
     }
 
     fn publish_monitor_down_message(
@@ -11371,7 +11371,7 @@ mod native_mailbox_tests {
         }
         process
             .inbox
-            .publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+            .publish_reserved_messages(reservation, roots.into_boxed_slice());
     }
 
     #[test]
@@ -12943,11 +12943,9 @@ mod native_mailbox_tests {
                 1,
             )
             .expect("fixture monitor DOWN reservation");
-        process.inbox.publish_reserved_messages(
-            reservation,
-            vec![payload].into_boxed_slice(),
-            None,
-        );
+        process
+            .inbox
+            .publish_reserved_messages(reservation, vec![payload].into_boxed_slice());
         let before_removals = process.inbox.removals();
 
         let callbacks = super::tests::table_callbacks();

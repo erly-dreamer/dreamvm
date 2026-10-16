@@ -13447,7 +13447,6 @@ impl Inbox {
         &mut self,
         reservation: InboxMessageInsertionReservation,
         roots: Box<[ExecutionWord]>,
-        _unused: Option<()>,
     ) {
         let InboxMessageInsertionReservation {
             credit,
@@ -17986,7 +17985,6 @@ mod migration_tests {
                     .expect("fixture small"),
             ]
             .into_boxed_slice(),
-            None,
         );
     }
 
@@ -18014,7 +18012,7 @@ mod migration_tests {
         if traced {
             roots.push(proof.small(value + 100).expect("fixture trace label"));
         }
-        inbox.publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+        inbox.publish_reserved_messages(reservation, roots.into_boxed_slice());
     }
 
     #[test]

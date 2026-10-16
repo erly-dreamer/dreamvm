@@ -18569,7 +18569,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             self.process_mut()
                 .inbox
-                .publish_reserved_messages(reservation, output, None);
+                .publish_reserved_messages(reservation, output);
             return if retirement_incident {
                 RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::TerminalInstall)
             } else {
@@ -35867,7 +35867,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 built.publish_into(&mut output[0]);
                 self.process_mut()
                     .inbox
-                    .publish_reserved_messages(reservation, output, None);
+                    .publish_reserved_messages(reservation, output);
                 task.interp
                     .finish_ets_all_reply(&request)
                     .expect("exact all-request progress advances only after committed publication");
@@ -41052,7 +41052,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             built.built.publish_into(&mut output[0]);
             self.process_mut()
                 .inbox
-                .publish_reserved_messages(reservation, output, None);
+                .publish_reserved_messages(reservation, output);
             task.interp
                 .finish_direct_process_bif_return_atom(heap_scope, call, &ok)
                 .expect("a leased async timer call retains its atom destination");
@@ -41446,7 +41446,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             message.publish_into(&mut output[0]);
             self.process_mut()
                 .inbox
-                .publish_reserved_messages(reservation, output, None);
+                .publish_reserved_messages(reservation, output);
         }
         task.interp
             .finish_direct_process_bif_return_build(
@@ -42815,11 +42815,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if let Some(label) = spawn_label.take() {
                         label.publish_into(&mut reply_output[1]);
                     }
-                    process.inbox.publish_reserved_messages(
-                        reservation,
-                        std::mem::take(&mut reply_output),
-                        None,
-                    );
+                    process
+                        .inbox
+                        .publish_reserved_messages(reservation, std::mem::take(&mut reply_output));
                 }
                 retired_associations = child_trace.take().map(|prepared| {
                     trace_sessions
@@ -69959,11 +69957,10 @@ impl ProcessKernel {
                                     };
                                 }
                             };
-                        resident.process_mut().inbox.publish_reserved_messages(
-                            reservation,
-                            output,
-                            None,
-                        );
+                        resident
+                            .process_mut()
+                            .inbox
+                            .publish_reserved_messages(reservation, output);
                         let target = resident.process().pid.clone();
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                             kind,
@@ -70058,9 +70055,7 @@ impl ProcessKernel {
                                     };
                                 }
                             };
-                        process
-                            .inbox
-                            .publish_reserved_messages(reservation, output, None);
+                        process.inbox.publish_reserved_messages(reservation, output);
                         let target = process.pid.clone();
                         let (wake, disposition) =
                             ResidentCallbackContext::classify_delivery_wake(kind, process, true);
@@ -70766,7 +70761,7 @@ impl ProcessKernel {
                 resident
                     .process_mut()
                     .inbox
-                    .publish_reserved_messages(reservation, output, None);
+                    .publish_reserved_messages(reservation, output);
                 let target = resident.process().pid.clone();
                 let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                     kind,
@@ -71026,9 +71021,7 @@ impl ProcessKernel {
                         return Err(error);
                     }
                 };
-                process
-                    .inbox
-                    .publish_reserved_messages(reservation, output, None);
+                process.inbox.publish_reserved_messages(reservation, output);
                 if let Some(receive_trace) = receive_trace {
                     process.install_selected_receive_trace_holder(receive_trace);
                 }
@@ -71276,11 +71269,10 @@ impl ProcessKernel {
                                 return Err(error);
                             }
                         };
-                        resident.process_mut().inbox.publish_reserved_messages(
-                            reservation,
-                            output,
-                            None,
-                        );
+                        resident
+                            .process_mut()
+                            .inbox
+                            .publish_reserved_messages(reservation, output);
                         if let Some(receive_trace) = receive_trace {
                             resident
                                 .process_mut()
@@ -71420,9 +71412,7 @@ impl ProcessKernel {
                                 return Err(error);
                             }
                         };
-                        process
-                            .inbox
-                            .publish_reserved_messages(reservation, output, None);
+                        process.inbox.publish_reserved_messages(reservation, output);
                         if let Some(receive_trace) = receive_trace {
                             process.install_selected_receive_trace_holder(receive_trace);
                         }
