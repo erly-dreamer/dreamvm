@@ -6062,8 +6062,8 @@ eight-byte sequence header. N=8 with 8192-byte payloads is for functional
 controls; the fixed timed workload is N=2048 with the same payload size in all
 four modes and both peers. Process tracing uses the default Process route,
 Port tracing uses the explicit session route, and mixed tracing checks the
-Process prefix followed by the Port suffix. Every send result and every trace
-payload is checked at the receiver and in each enabled trace stream. Port
+Process prefix followed by the Port suffix. Every payload is checked at the
+receiver and in each enabled trace stream. Port
 output is flushed, closed, decoded one frame at a time, and required to end
 exactly at EOF. The workload retains only bounded counts and digests for
 comparison. It runs through the standard `dreamvm-test-harness::Harness` and
