@@ -568,7 +568,9 @@ impl PendingClassicAsyncAccept {
 }
 
 #[derive(Default)]
-struct ClassicListenerAccepts {
+struct ClassicPortOperations {
+    io: Option<PendingClassicAsyncIo>,
+    retired_io: Option<inet_async::ClassicIoWait>,
     next_reference: u16,
     operations: Vec<PendingClassicAsyncAccept>,
     reserved: Arc<AtomicUsize>,
@@ -643,7 +645,7 @@ enum ClassicPortSeat {
     Live {
         port: DreamPort,
         resource: dreamvm_bif_inet::ClassicPortResource,
-        accepts: ClassicListenerAccepts,
+        accepts: ClassicPortOperations,
     },
 }
 
@@ -656,7 +658,7 @@ enum ClassicPortSeat {
 #[doc(hidden)]
 #[must_use = "classic admission must commit or roll back at its exact table"]
 pub struct PreparedClassicPortAdmission {
-    accepts: Option<ClassicListenerAccepts>,
+    accepts: Option<ClassicPortOperations>,
     table_identity: Arc<Notify>,
     key: u64,
     port: DreamPort,
@@ -3229,11 +3231,11 @@ impl ClassicAcceptPreparation {
 // box after canonical membership has already been removed.
 #[allow(clippy::large_enum_variant)]
 enum SelectedPortDriverRetirement {
-    ClassicAccepts(ClassicListenerAccepts, Vec<ClassicAsyncAcceptState>),
+    ClassicAccepts(ClassicPortOperations, Vec<ClassicAsyncAcceptState>),
     ClassicAcceptPreparation(ClassicAcceptPreparation),
     Os(Port),
     Ram(RamFilePort),
-    Inet(InetDriverPort, Option<inet_async::ConnectWait>),
+    Inet(InetDriverPort, Option<inet_async::ClassicIoWait>),
     Ip(IpTracerPort, String),
     TracerCommandFrame(PreparedTracerFrame),
     RefusedCommandStart(crate::port::SelectedPortWriteStart),
@@ -3246,7 +3248,13 @@ impl SelectedPortDriverRetirement {
         match self {
             Self::ClassicAcceptPreparation(source) => source.retire(),
             Self::ClassicAccepts(accepts, sources) => {
-                let mut first = None;
+                let mut first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(accepts.retired_io)
+                }))
+                .err();
+                if let Some(operation) = accepts.io {
+                    PortTable::retain_first_incident(&mut first, operation.retire());
+                }
                 for source in sources {
                     PortTable::retain_first_incident(
                         &mut first,
@@ -5162,7 +5170,7 @@ impl PortTable {
             },
         );
         Ok(PreparedClassicPortAdmission {
-            accepts: Some(ClassicListenerAccepts::default()),
+            accepts: Some(ClassicPortOperations::default()),
             activity_source,
             birth_activity,
             table_identity: Arc::clone(&self.data_notify),
@@ -5603,9 +5611,10 @@ impl PortTable {
     fn close_classic_accept_operations(
         &mut self,
         listener: &DreamPort,
-        accepts: &mut ClassicListenerAccepts,
+        accepts: &mut ClassicPortOperations,
         sources: &mut Vec<ClassicAsyncAcceptState>,
     ) {
+        accepts.retired_io = self.close_linked_async_io(accepts.io.take());
         let mut index = 0;
         while index < accepts.operations.len() {
             if !accepts.operations[index].caller_is_live() {

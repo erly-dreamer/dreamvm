@@ -69542,25 +69542,15 @@ impl ProcessKernel {
             let (caller, listener, reference) = operation.destination();
             let caller = caller.clone();
             let listener = listener.clone();
-            let Some(result) = operation.status().cloned() else {
-                return false;
-            };
             let from = dreamvm_resources::SelectedMessageFrom::Port(listener.clone());
-            let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
+            let plan = match PreparedTermBuildPlan::build(0, |builder, roots| {
                 if !roots.is_empty() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 let tag = builder.atom(erly_symbols::Atom::known("inet_async"))?;
                 let listener = builder.port(listener)?;
                 let reference = builder.small(i64::from(reference))?;
-                let result = match result {
-                    Ok(()) => builder.atom(erly_symbols::Atom::known("ok"))?,
-                    Err(reason) => {
-                        let error = builder.atom(erly_symbols::Atom::known("error"))?;
-                        let reason = builder.atom(reason)?;
-                        builder.tuple(&[error, reason])?
-                    }
-                };
+                let result = operation.build_result(builder)?;
                 let result = builder.tuple(&[tag, listener, reference, result])?;
                 builder.select_result(result)
             }) {

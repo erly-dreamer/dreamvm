@@ -7,7 +7,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
-pub(super) type ConnectWait = Pin<Box<dyn Future<Output = InetDriverConnectOutcome> + Send>>;
+pub(super) type ClassicIoWait = Pin<Box<dyn Future<Output = ClassicIoOutcome> + Send>>;
+
+pub(super) enum ClassicIoOutcome {
+    Connect(InetDriverConnectOutcome),
+    TcpReceive(dreamvm_bif_inet::ClassicTcpRecvResult),
+}
 
 /// One accepted operation in its original descriptor seat or delivery FIFO.
 /// The future has no process terms; only the reply retains caller identity.
@@ -19,8 +24,8 @@ pub struct PendingClassicAsyncIo {
     directory: Arc<dreamvm_process::PidDirectory>,
     generation: dreamvm_process::DirectoryGeneration,
     lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
-    future: Option<ConnectWait>,
-    outcome: Option<InetDriverConnectOutcome>,
+    future: Option<ClassicIoWait>,
+    outcome: Option<ClassicIoOutcome>,
     status: Option<Result<(), erly_symbols::Atom>>,
     delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     completion_credit: Option<PendingPortDeliveryCredit>,
@@ -96,6 +101,28 @@ impl PendingClassicAsyncIo {
     #[must_use]
     pub fn status(&self) -> Option<&Result<(), erly_symbols::Atom>> {
         self.status.as_ref()
+    }
+
+    /// Build the retained host result under the original destination builder.
+    pub fn build_result<'build>(
+        &self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        if let Some(ClassicIoOutcome::TcpReceive(result)) = &self.outcome {
+            return result.build_result(builder);
+        }
+        match self
+            .status
+            .as_ref()
+            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        {
+            Ok(()) => builder.atom(erly_symbols::Atom::known("ok")),
+            Err(reason) => {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let reason = builder.atom(reason.clone())?;
+                builder.tuple(&[error, reason])
+            }
+        }
     }
 
     /// Retain the original prepared recipient publication across refusal.
@@ -247,7 +274,10 @@ impl PortTable {
         let _runtime = operation.runtime.enter();
         match driver.connect_after_admission(request) {
             Ok(InetDriverConnectStart::Pending(future)) => {
-                operation.future = Some(future);
+                operation.future =
+                    Some(Box::pin(
+                        async move { ClassicIoOutcome::Connect(future.await) },
+                    ));
                 driver.commit_async_reference();
                 reply.push(1);
                 reply.extend_from_slice(&reference.to_be_bytes());
@@ -259,7 +289,9 @@ impl PortTable {
             Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::Connected)) => {
                 reply.push(1);
                 operation.reference = None;
-                operation.outcome = Some(InetDriverConnectOutcome::Connected);
+                operation.outcome = Some(ClassicIoOutcome::Connect(
+                    InetDriverConnectOutcome::Connected,
+                ));
                 drop(_runtime);
                 *pending = Some(operation);
                 self.data_notify.notify_one();
@@ -282,6 +314,128 @@ impl PortTable {
         }
     }
 
+    /// Admit TCP_REQ_RECV at the original connected descriptor's Home.
+    #[doc(hidden)]
+    pub fn prepare_linked_tcp_receive(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Option<Vec<u8>>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(&self.identity_domain)
+            || caller.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(Error::Badarg);
+        }
+        let Some(ClassicPortSeat::Live {
+            port: actual,
+            accepts,
+            ..
+        }) = self.classic_ports.get(&key)
+        else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        if data.len() != 8 {
+            return selected_inet_control_reply(Some(InetDriverOpenError::Invalid)).map(Some);
+        }
+        if accepts.io.is_some() {
+            let mut reply = Vec::new();
+            reply.try_reserve_exact(9).map_err(|_| Error::SystemLimit)?;
+            reply.push(0);
+            reply.extend_from_slice(b"ealready");
+            return Ok(Some(reply));
+        }
+        let reference = accepts.next_reference;
+        let timeout = u32::from_be_bytes(data[..4].try_into().expect("timeout width"));
+        let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
+        let length = u32::from_be_bytes(data[4..].try_into().expect("length width")) as usize;
+        let registry = dreamvm_bif_inet::snapshot_current_tcp_registry().ok_or(Error::Badarg)?;
+        let monitors =
+            dreamvm_bif_inet::snapshot_current_monitor_registry().ok_or(Error::Badarg)?;
+        let context =
+            dreamvm_bif_inet::ClassicBirthContext::capture().map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(context.deliveries().identity_domain())
+            || !directory.belongs_to_vm(monitors.identity_domain())
+        {
+            return Err(Error::Badarg);
+        }
+        let deliveries = Arc::clone(context.deliveries());
+        let generation = directory
+            .directory_generation(caller)
+            .ok_or(Error::Badarg)?;
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        self.reserve_pending_port_delivery_capacity(1)
+            .map_err(|_| Error::SystemLimit)?;
+        self.pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        let mut operation = PendingClassicAsyncIo {
+            port: port.clone(),
+            caller: caller.clone(),
+            reference: Some(reference),
+            directory,
+            generation,
+            lifecycle,
+            registry,
+            monitors,
+            deliveries,
+            future: None,
+            outcome: None,
+            status: None,
+            delivery: None,
+            prepared: None,
+            completion_credit: Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            }),
+            runtime,
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }),
+        };
+        let Some(ClassicPortSeat::Live {
+            resource, accepts, ..
+        }) = self.classic_ports.get_mut(&key)
+        else {
+            unreachable!("same admitted descriptor");
+        };
+        let prepared = match resource.prepare_tcp_receive(length, timeout) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                reply.push(0);
+                reply.extend_from_slice(reason.as_str().as_bytes());
+                return Ok(Some(reply));
+            }
+        };
+        operation.future = Some(Box::pin(async move {
+            ClassicIoOutcome::TcpReceive(prepared.start().await)
+        }));
+        accepts.next_reference = accepts.next_reference.wrapping_add(1);
+        accepts.io = Some(operation);
+        reply.push(1);
+        reply.extend_from_slice(&reference.to_be_bytes());
+        self.data_notify.notify_one();
+        Ok(Some(reply))
+    }
+
     /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {
@@ -292,7 +446,10 @@ impl PortTable {
             .inet_drivers
             .values()
             .filter(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
-            .count();
+            .count()
+            + self.classic_ports.values().filter(|seat| {
+                matches!(seat, ClassicPortSeat::Live { accepts, .. } if accepts.io.as_ref().is_some_and(&ready))
+            }).count();
         if count == 0 {
             return;
         }
@@ -304,27 +461,56 @@ impl PortTable {
         // is needed to poll each original nominated seat once.
         for (key, (_, _, _, pending)) in &mut self.inet_drivers {
             if pending.as_ref().is_some_and(&ready) {
-                cohort.push((*key, pending.take().expect("same nominated operation")));
+                cohort.push((
+                    *key,
+                    false,
+                    pending.take().expect("same nominated operation"),
+                ));
             }
         }
-        for (key, operation) in cohort {
-            self.advance_linked_tcp_connect_operation(key, operation);
+        for (key, seat) in &mut self.classic_ports {
+            if let ClassicPortSeat::Live { accepts, .. } = seat {
+                if accepts.io.as_ref().is_some_and(&ready) {
+                    cohort.push((
+                        *key,
+                        true,
+                        accepts.io.take().expect("same nominated operation"),
+                    ));
+                }
+            }
+        }
+        for (key, classic, operation) in cohort {
+            self.advance_linked_tcp_connect_operation(key, classic, operation);
         }
     }
 
     fn advance_linked_tcp_connect_operation(
         &mut self,
         key: u64,
+        classic: bool,
         mut operation: PendingClassicAsyncIo,
     ) {
         if operation.poll_host().is_pending() {
-            self.inet_drivers
-                .get_mut(&key)
-                .expect("poll cannot withdraw the Port")
-                .3 = Some(operation);
+            if classic {
+                let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get_mut(&key)
+                else {
+                    unreachable!("poll cannot withdraw the Port");
+                };
+                accepts.io = Some(operation);
+            } else {
+                self.inet_drivers
+                    .get_mut(&key)
+                    .expect("poll cannot withdraw the Port")
+                    .3 = Some(operation);
+            }
             return;
         }
-        if matches!(operation.outcome, Some(InetDriverConnectOutcome::Connected)) {
+        if matches!(
+            operation.outcome,
+            Some(ClassicIoOutcome::Connect(
+                InetDriverConnectOutcome::Connected
+            ))
+        ) {
             if self.classic_ports.try_reserve(1).is_err() {
                 self.inet_drivers
                     .get_mut(&key)
@@ -375,29 +561,36 @@ impl PortTable {
                 ClassicPortSeat::Live {
                     port,
                     resource,
-                    accepts: ClassicListenerAccepts::default(),
+                    accepts: ClassicPortOperations::default(),
                 },
             );
             drop(old);
             operation.prepared = Some(prepared);
         } else {
             let result = operation.outcome.as_ref().expect("completed original wait");
-            self.inet_drivers
-                .get_mut(&key)
-                .expect("same original live descriptor")
-                .0
-                .finish_connect(result);
+            if let ClassicIoOutcome::Connect(result) = result {
+                self.inet_drivers
+                    .get_mut(&key)
+                    .expect("same original live descriptor")
+                    .0
+                    .finish_connect(result);
+            }
         }
         let result = operation.outcome.as_ref().expect("completed original wait");
         operation.status = Some(match result {
-            InetDriverConnectOutcome::Connected => Ok(()),
-            InetDriverConnectOutcome::TimedOut => Err(erly_symbols::Atom::known("timeout")),
-            InetDriverConnectOutcome::Failed(error) => Err(erly_symbols::Atom::known(
-                error
-                    .raw_os_error()
-                    .and_then(crate::errno::errno_name)
-                    .unwrap_or("eio"),
-            )),
+            ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)
+            | ClassicIoOutcome::TcpReceive(_) => Ok(()),
+            ClassicIoOutcome::Connect(InetDriverConnectOutcome::TimedOut) => {
+                Err(erly_symbols::Atom::known("timeout"))
+            }
+            ClassicIoOutcome::Connect(InetDriverConnectOutcome::Failed(error)) => {
+                Err(erly_symbols::Atom::known(
+                    error
+                        .raw_os_error()
+                        .and_then(crate::errno::errno_name)
+                        .unwrap_or("eio"),
+                ))
+            }
         });
         operation
             .completion_credit
@@ -412,7 +605,7 @@ impl PortTable {
     pub(super) fn close_linked_async_io(
         &mut self,
         operation: Option<PendingClassicAsyncIo>,
-    ) -> Option<ConnectWait> {
+    ) -> Option<ClassicIoWait> {
         let mut operation = operation?;
         let future = operation.future.take();
         operation.outcome = None;

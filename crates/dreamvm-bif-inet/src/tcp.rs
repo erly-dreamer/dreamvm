@@ -3481,6 +3481,177 @@ fn selected_tcp_native_recv<'build>(
     builder.select(result)
 }
 
+/// Plain result of the original descriptor's accepted passive receive.
+#[doc(hidden)]
+pub struct ClassicTcpRecvResult {
+    io: RecvIo,
+    binary_mode: bool,
+    header: u32,
+}
+
+impl ClassicTcpRecvResult {
+    /// Build a retryable raw inet_async result without consuming its host data.
+    #[doc(hidden)]
+    pub fn build_result<'build>(
+        &self,
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let payload = match &self.io {
+            RecvIo::Http {
+                binary,
+                parsed: Ok(parsed),
+            } => crate::selected_build::http(builder, parsed.clone(), *binary)?,
+            RecvIo::Http {
+                parsed: Err(error), ..
+            }
+            | RecvIo::Data(Err(error)) => {
+                let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                    atom_timeout()
+                } else {
+                    io_error_atom(error)
+                };
+                return crate::selected_build::error(builder, reason);
+            }
+            RecvIo::Data(Ok(data)) => {
+                if self.binary_mode {
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(data.len())
+                        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                    bytes.extend_from_slice(data);
+                    crate::selected_build::binary_with_header(builder, bytes, self.header)?
+                } else {
+                    crate::selected_build::charlist(builder, data)?
+                }
+            }
+        };
+        crate::selected_build::ok_value(builder, payload)
+    }
+}
+
+/// Original passive slot and current framing captured before host effects.
+#[doc(hidden)]
+pub struct PreparedClassicTcpReceive {
+    permit: crate::passive_receive::PassiveReceivePermit,
+    inner: crate::resource::SocketInner,
+    frame_mode: Option<FrameMode>,
+    length: usize,
+    timeout: Option<u64>,
+    binary_mode: bool,
+    header: u32,
+}
+
+impl PreparedClassicTcpReceive {
+    async fn receive(self) -> ClassicTcpRecvResult {
+        let Self {
+            permit,
+            inner,
+            frame_mode,
+            length,
+            timeout,
+            binary_mode,
+            header,
+        } = self;
+        let io = classic_tcp_receive_io(inner, frame_mode, length, timeout).await;
+        // The descriptor slot follows actual I/O, not the waiting caller.
+        drop(permit);
+        ClassicTcpRecvResult {
+            io,
+            binary_mode,
+            header,
+        }
+    }
+
+    /// Drive only the original descriptor operation, with no caller heap roots.
+    pub fn start(self) -> impl std::future::Future<Output = ClassicTcpRecvResult> + Send {
+        self.receive()
+    }
+}
+
+async fn classic_tcp_receive_io(
+    inner: crate::resource::SocketInner,
+    frame_mode: Option<FrameMode>,
+    length: usize,
+    timeout: Option<u64>,
+) -> RecvIo {
+    let receive = async {
+        if let Some(frame) = frame_mode
+            .as_ref()
+            .and_then(|mode| crate::resource::try_buffered_frame(&inner, mode))
+        {
+            return RecvIo::Data(Ok(frame));
+        }
+        let io = async {
+            match frame_mode {
+                Some(FrameMode::Http { binary }) => RecvIo::Http {
+                    binary,
+                    parsed: socket_recv_http(&inner).await,
+                },
+                Some(mode) => RecvIo::Data(socket_recv_framed(&inner, mode).await),
+                None => RecvIo::Data(socket_recv(&inner, length).await),
+            }
+        };
+        tokio::select! {
+            io = io => io,
+            () = crate::resource::socket_closed_signal(&inner) => {
+                RecvIo::Data(Err(crate::resource::socket_closed_error()))
+            }
+        }
+    };
+    match timeout {
+        None => receive.await,
+        Some(ms) => {
+            match tokio::time::timeout(std::time::Duration::from_millis(ms), receive).await {
+                Ok(io) => io,
+                Err(_) => RecvIo::Data(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timeout",
+                ))),
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_classic_tcp_receive(
+    socket: &Resource<SocketState>,
+    length: usize,
+    timeout: Option<u64>,
+) -> Result<PreparedClassicTcpReceive, erly_symbols::Atom> {
+    let (inner, packet, binary_mode, header) = socket
+        .with_value(|state| {
+            let soft = state.soft_opts();
+            (
+                state.clone_inner(),
+                soft.packet,
+                soft.binary_mode != 0,
+                soft.header,
+            )
+        })
+        .map_err(|_| atom_closed())?;
+    let frame_mode = FrameMode::from_packet_mode(&packet);
+    if inner
+        .active_budget
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != 0
+        || (length > 0 && frame_mode.is_some())
+    {
+        return Err(atom_einval());
+    }
+    let permit = inner
+        .passive_receive
+        .acquire()
+        .ok_or_else(|| erly_symbols::Atom::known("ealready"))?;
+    Ok(PreparedClassicTcpReceive {
+        permit,
+        inner,
+        frame_mode,
+        length,
+        timeout,
+        binary_mode,
+        header,
+    })
+}
+
 fn selected_tcp_recv_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -3525,29 +3696,17 @@ fn selected_tcp_recv<'call>(
     let Some(socket) = lookup_socket(&resource) else {
         return selected_tcp_data_path_terminal(call, args, &resource);
     };
-    let (inner, packet, binary_mode, header) = match socket.with_value(|state| {
-        let soft = state.soft_opts();
-        (
-            state.clone_inner(),
-            soft.packet,
-            soft.binary_mode != 0,
-            soft.header,
-        )
-    }) {
-        Ok(parts) => parts,
-        Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
-    };
-    let frame_mode = FrameMode::from_packet_mode(&packet);
-    if inner
-        .active_budget
-        .load(std::sync::atomic::Ordering::SeqCst)
-        != 0
-        || (length > 0 && frame_mode.is_some())
-    {
-        return selected_tcp_error(call, args, atom_einval());
-    }
-    let Some(permit) = inner.passive_receive.acquire() else {
-        return selected_tcp_error(call, args, erly_symbols::Atom::known("ealready"));
+    let PreparedClassicTcpReceive {
+        permit,
+        inner,
+        frame_mode,
+        length,
+        timeout,
+        binary_mode,
+        header,
+    } = match prepare_classic_tcp_receive(&socket, length, timeout) {
+        Ok(prepared) => prepared,
+        Err(reason) => return selected_tcp_error(call, args, reason),
     };
     if let Some(frame) = frame_mode
         .as_ref()
@@ -3563,39 +3722,7 @@ fn selected_tcp_recv<'call>(
     }
     match crate::passive_receive::trap_receive(
         permit,
-        async move {
-            let receive = async {
-                let io = async {
-                    match frame_mode {
-                        Some(FrameMode::Http { binary }) => RecvIo::Http {
-                            binary,
-                            parsed: socket_recv_http(&inner).await,
-                        },
-                        Some(mode) => RecvIo::Data(socket_recv_framed(&inner, mode).await),
-                        None => RecvIo::Data(socket_recv(&inner, length).await),
-                    }
-                };
-                tokio::select! {
-                    io = io => io,
-                    () = crate::resource::socket_closed_signal(&inner) => {
-                        RecvIo::Data(Err(crate::resource::socket_closed_error()))
-                    }
-                }
-            };
-            match timeout {
-                None => receive.await,
-                Some(ms) => {
-                    match tokio::time::timeout(std::time::Duration::from_millis(ms), receive).await
-                    {
-                        Ok(io) => io,
-                        Err(_) => RecvIo::Data(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "timeout",
-                        ))),
-                    }
-                }
-            }
-        },
+        classic_tcp_receive_io(inner, frame_mode, length, timeout),
         || RecvIo::Data(Err(crate::resource::socket_closed_error())),
         move |io| {
             Box::new(SelectedTcpRecvResume {

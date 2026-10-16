@@ -246,3 +246,6 @@ pub use tcp::{
 pub use udp::{
     ClassicUdpCommandDisposition, PreparedClassicUdpCommand, prepare_classic_udp_command,
 };
+
+#[doc(hidden)]
+pub use tcp::{ClassicTcpRecvResult, PreparedClassicTcpReceive};

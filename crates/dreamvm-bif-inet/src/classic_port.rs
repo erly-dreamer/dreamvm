@@ -211,6 +211,21 @@ impl PreparedClassicOutputSubscriptions {
 }
 
 impl ClassicPortResource {
+    /// Admit raw TCP RECV through the same original passive slot and framing.
+    #[doc(hidden)]
+    pub fn prepare_tcp_receive(
+        &self,
+        length: usize,
+        timeout: Option<u64>,
+    ) -> Result<crate::tcp::PreparedClassicTcpReceive, erly_symbols::Atom> {
+        match &self.resource {
+            ClassicResource::Connected(socket) => {
+                crate::tcp::prepare_classic_tcp_receive(socket, length, timeout)
+            }
+            _ => Err(erly_symbols::Atom::known("enotconn")),
+        }
+    }
+
     /// Clone only the original canonical driver's existing notice route.
     #[doc(hidden)]
     #[must_use]

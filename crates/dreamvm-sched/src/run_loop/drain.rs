@@ -5462,6 +5462,19 @@ impl Scheduler {
                 Err(error) => return Ok((terminal(Err(error), false), None)),
             }
         }
+        if operation == 0x03f1_a32a {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return Ok((terminal(Err(Error::Badarg), false), None));
+            };
+            match self.io.port_table.prepare_linked_tcp_receive(
+                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
+            ) {
+                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
+                Ok(None) => {}
+                Err(Error::SystemLimit) => return Err(data),
+                Err(error) => return Ok((terminal(Err(error), false), None)),
+            }
+        }
         if operation == 0x03f1_a31a {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
