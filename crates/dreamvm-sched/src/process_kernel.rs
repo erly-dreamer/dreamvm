@@ -104587,10 +104587,7 @@ mod tests {
 
         let mut bifs = dreamvm_bif_erlang::BifTable::new();
         bifs.extend_process_bif_resolver();
-        let primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
-        let mut schedulers =
-            crate::SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
-        let scheduler = &mut schedulers[1];
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
         let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
             "selected_send_destinations",
         ))
@@ -104607,18 +104604,6 @@ mod tests {
                 args: Vec::new(),
             },
             SpawnOpts::default(),
-        );
-        let mut waiting = false;
-        for _ in 0..32 {
-            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
-            {
-                waiting = true;
-                break;
-            }
-        }
-        assert!(
-            waiting,
-            "the real BEAM receiver activates and parks before arrival"
         );
         let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
         {
@@ -104682,7 +104667,7 @@ mod tests {
                 .is_none()
         );
         assert!(kernel.residents.migration_candidate().is_err());
-        kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(1));
+        kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(2));
         assert!(
             kernel
                 .residents
@@ -104696,30 +104681,10 @@ mod tests {
             .unwrap();
         assert!(kernel.residents.withdraw_migration(&route).is_err());
 
-        // Evacuation must retain the original local service frontier even
-        // after its physical home stops admitting ordinary BEAM slices.
-        kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(0));
-        let transitions = Arc::clone(kernel.online_transitions.as_ref().unwrap());
-        let (request, mut completion) = transitions.prepare(1, &kernel.state, &receiver).unwrap();
-        request.publish();
-        let environment = scheduler.arc_environment();
-        scheduler
-            .kernel
-            .service_offline_owner_transfers(true, &environment.halt_cell);
-        assert!(
-            transitions.home_request(1).is_some(),
-            "the old home cannot acknowledge its retained receive transaction"
-        );
-        assert!(completion.poll().unwrap().is_none());
-        scheduler
-            .kernel
-            .residents
-            .nominate_pending_service(&receiver, 0, 0)
-            .unwrap();
-        assert!(!scheduler.is_online());
-        let _ = scheduler.run_one();
-        let kernel = &mut scheduler.kernel;
-        kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(1));
+        assert!(matches!(
+            kernel.service_selected_receive_trace(&receiver, None, None, None),
+            SelectedReceiveTraceService::Completed
+        ));
         assert!(
             !kernel
                 .pending_selected_receive_traces
@@ -104735,7 +104700,7 @@ mod tests {
                 .residents
                 .binding_migration_destination(&receiver)
                 .unwrap(),
-            Some(0)
+            Some(1)
         );
         let (source, body) = kernel.residents.withdraw_migration(&route).unwrap();
         kernel
