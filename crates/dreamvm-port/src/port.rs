@@ -1504,6 +1504,13 @@ impl Port {
         Arc::clone(&self.profile_active_workers)
     }
 
+    /// Classify a live OS driver's packet-width failure before output admission.
+    pub(crate) fn selected_packet_output_overflows(&self, len: usize) -> bool {
+        !self.closed
+            && !self.command_closed.load(Ordering::Acquire)
+            && !packet_output_length_valid(self.packet, len)
+    }
+
     /// Prepare a generic local OS port as one `enif_port_command` trace sink.
     /// No process attribution or lexical trap is needed for this NIF command.
     /// The host worker stays behind a private start latch until the complete
@@ -2902,6 +2909,15 @@ fn frame_packet_output_owned_selected(
     Ok(payload)
 }
 
+fn packet_output_length_valid(mode: PacketMode, len: usize) -> bool {
+    match mode {
+        PacketMode::N1 => len <= u8::MAX as usize,
+        PacketMode::N2 => len <= u16::MAX as usize,
+        PacketMode::N4 => len <= u32::MAX as usize,
+        PacketMode::Raw | PacketMode::Line(_) => true,
+    }
+}
+
 /// Fallible in-place framing retains the exact unframed source on refusal.
 fn frame_packet_output_in_place_selected(
     mode: PacketMode,
@@ -2914,12 +2930,7 @@ fn frame_packet_output_in_place_selected(
         PacketMode::N4 => 4,
     };
     let len = payload.len();
-    let max = match pb {
-        1 => 0xff,
-        2 => 0xffff,
-        _ => u32::MAX as usize,
-    };
-    if len > max {
+    if !packet_output_length_valid(mode, len) {
         return Err(SelectedPortWriteError::Badarg);
     }
     payload

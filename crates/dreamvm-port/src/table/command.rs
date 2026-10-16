@@ -126,6 +126,8 @@ pub enum SelectedFlatPortCommandDriver {
     Os(Vec<PreparedOwnedPortCommand>),
     /// Original RAM driver input; decode follows RECEIVE.
     Ram,
+    /// Original OS callback rejects its packet width without accepting bytes.
+    PacketOverflow,
     /// Original IP or file tracer input; framing follows RECEIVE.
     Tracer,
 }
@@ -144,7 +146,7 @@ impl SelectedFlatPortCommandDriver {
                 }
                 incident.map_or(Ok(()), Err)
             }
-            Self::Ram | Self::Tracer => Ok(()),
+            Self::Ram | Self::Tracer | Self::PacketOverflow => Ok(()),
         }
     }
 }
@@ -1212,6 +1214,9 @@ impl PortTable {
         let already_busy = !bang && port_object.selected_busy_snapshot();
         if policy.nosuspend && already_busy {
             return Ok(None);
+        }
+        if port_object.selected_packet_output_overflows(bytes.len()) {
+            return Ok(Some(SelectedFlatPortCommandDriver::PacketOverflow));
         }
         let mut commands = Vec::new();
         commands

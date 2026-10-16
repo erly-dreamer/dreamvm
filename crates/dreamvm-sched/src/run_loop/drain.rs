@@ -6000,7 +6000,6 @@ impl Scheduler {
                         return_role: dreamvm_port::ResidentPortReturnRole::True,
                     },
                 )
-                .map(|(result, incident)| (result, incident, None))
             }
             Bang::Connect {
                 connected,
@@ -6221,10 +6220,7 @@ impl Scheduler {
         execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
-        (
-            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-            Option<Box<dyn std::any::Any + Send>>,
-        ),
+        SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
         use dreamvm_node_substrate::selected_port_home::{
@@ -6261,6 +6257,20 @@ impl Scheduler {
         };
         let mut incident = None;
         let plan = match driver {
+            Driver::PacketOverflow => {
+                let exit = dreamvm_port::ResidentPortCall::Exit {
+                    port: port.clone(),
+                    reason: OwnedTerm::portable_atom(Atom::known("einval")),
+                };
+                return match self.settle_original_home_port_exit(exit, None) {
+                    Err(_) => Err(retry(Driver::PacketOverflow, bytes, source)),
+                    Ok((result, incident, trace)) => {
+                        let (result, incident, _) =
+                            Self::retire_flat_command_result(result, bytes, source, incident)?;
+                        Ok((result, incident, trace))
+                    }
+                };
+            }
             Driver::Os(mut commands) => {
                 let mut prepared = commands.pop().expect("one admitted original OS command");
                 assert!(commands.is_empty(), "one original command source seat");
@@ -6428,10 +6438,7 @@ impl Scheduler {
         source: OwnedTerm,
         mut incident: Option<Box<dyn std::any::Any + Send>>,
     ) -> Result<
-        (
-            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-            Option<Box<dyn std::any::Any + Send>>,
-        ),
+        SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
         crate::process_kernel::retain_first_panic(
@@ -6442,7 +6449,7 @@ impl Scheduler {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
             &mut incident,
         );
-        Ok((result, incident))
+        Ok((result, incident, None))
     }
 
     #[allow(
@@ -6456,10 +6463,7 @@ impl Scheduler {
         execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
-        (
-            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-            Option<Box<dyn std::any::Any + Send>>,
-        ),
+        SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
         use dreamvm_node_substrate::selected_port_home::{
@@ -6478,7 +6482,7 @@ impl Scheduler {
         let retire_source = |result, source: OwnedTerm| {
             let incident =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err();
-            (result, incident)
+            (result, incident, None)
         };
         let (mut preparation, return_role, source) = match call {
             call @ (Call::CommandSource { .. } | Call::BangCommandSource { .. }) => {
@@ -6766,7 +6770,7 @@ impl Scheduler {
         );
         let incident =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.commit())).err();
-        let (result, later) = retire_source(terminal(Ok(result)), source);
+        let (result, later, _) = retire_source(terminal(Ok(result)), source);
         let incident = match (incident, later) {
             (None, later) => later,
             (Some(first), None) => Some(first),
@@ -6775,7 +6779,7 @@ impl Scheduler {
                 Some(first)
             }
         };
-        Ok((result, incident))
+        Ok((result, incident, None))
     }
 
     #[allow(
@@ -7840,7 +7844,7 @@ impl Scheduler {
                         );
                         self.arm_selected_native_continuation_retry();
                     }
-                    Ok((result, incident)) => {
+                    Ok((result, incident, trace)) => {
                         let result = SelectedPortHomeCompletion {
                             port,
                             resume_ip,
@@ -7850,7 +7854,7 @@ impl Scheduler {
                                     input, incident,
                                 ),
                         };
-                        self.complete_original_home_port_input(completion, result, input, None);
+                        self.complete_original_home_port_input(completion, result, input, trace);
                     }
                 }
                 return;

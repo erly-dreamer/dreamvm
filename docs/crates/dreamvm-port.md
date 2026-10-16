@@ -29,6 +29,12 @@ contains independent source retirement during implicit channel teardown.
 Direct consumer and real callback evidence remain open. Public trace masks
 remain held.
 
+OS packet overflow remains an admitted driver callback, distinct from an
+invalid Port command. It accepts no payload bytes and uses the original
+canonical Port exit owner with `einval`, including the retained link and
+trace cohort. Busy bang admission precedes this width decision. Refused
+exit preparation retains the same flat command source for retry.
+
 Flat command admission preserves the original OS busy snapshot and dormant
 worker when releasing the preparation's table loan. An idle bang command
 uses the original detached start-latch worker and returns its accepted
