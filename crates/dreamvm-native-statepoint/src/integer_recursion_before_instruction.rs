@@ -254,6 +254,34 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
     })
 }
 
+/// Exact semantic rebound shared by the borrowed schema and the owned packet.
+fn bind_execution(
+    held: &[CompilerExecutionIr],
+    execution: &[CompilerExecutionIr],
+) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+    if held == execution {
+        Ok(())
+    } else {
+        Err(IntegerRecursionBeforeInstructionRejection::Binding)
+    }
+}
+
+/// Current-bank extent check plus certified-site lookup shared by both views.
+fn find_current_frame_site(
+    sites: &[IntegerRecursionBeforeInstructionSite],
+    source: InstructionSource,
+    running_x_words: usize,
+    spill_words: usize,
+) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection> {
+    if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != INTEGER_CURRENT_Y_WORDS {
+        return Err(IntegerRecursionBeforeInstructionRejection::Extent);
+    }
+    sites
+        .iter()
+        .find(|site| site.source == source)
+        .ok_or(IntegerRecursionBeforeInstructionRejection::Binding)
+}
+
 impl IntegerRecursionBeforeInstructionSchema<'_> {
     /// Exact semantic rebound; equal source bytes alone do not establish binding.
     ///
@@ -263,16 +291,9 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
         &self,
         execution: &[CompilerExecutionIr],
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        if self.execution == execution {
-            Ok(())
-        } else {
-            Err(IntegerRecursionBeforeInstructionRejection::Binding)
-        }
+        bind_execution(self.execution, execution)
     }
-    /// Certified repeated parked-parent component.
-    pub const fn parents(&self) -> &IntegerRecursionParentSchema<'_> {
-        &self.parents
-    }
+
     /// Independent exact source and actual current-bank extent verification.
     /// A later term-owner loan must qualify the resulting root locations.
     ///
@@ -286,13 +307,7 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != INTEGER_CURRENT_Y_WORDS {
-            return Err(IntegerRecursionBeforeInstructionRejection::Extent);
-        }
-        self.sites
-            .iter()
-            .find(|site| site.source == source)
-            .ok_or(IntegerRecursionBeforeInstructionRejection::Binding)
+        find_current_frame_site(&self.sites, source, running_x_words, spill_words)
     }
 }
 
@@ -494,11 +509,7 @@ impl OwnedIntegerRecursionStatepoints {
         &self,
         execution: &[CompilerExecutionIr],
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        if self.execution == execution {
-            Ok(())
-        } else {
-            Err(IntegerRecursionBeforeInstructionRejection::Binding)
-        }
+        bind_execution(&self.execution, execution)
     }
     /// Check the exact source and physical current-bank extents after codegen.
     ///
@@ -511,13 +522,7 @@ impl OwnedIntegerRecursionStatepoints {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != INTEGER_CURRENT_Y_WORDS {
-            return Err(IntegerRecursionBeforeInstructionRejection::Extent);
-        }
-        self.sites
-            .iter()
-            .find(|site| site.source == source)
-            .ok_or(IntegerRecursionBeforeInstructionRejection::Binding)
+        find_current_frame_site(&self.sites, source, running_x_words, spill_words)
     }
     /// Verify active repeated records against the retained exact return directory.
     ///
@@ -571,7 +576,7 @@ impl OwnedIntegerRecursionStatepoints {
             return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
         }
         use sha2::{Digest, Sha256};
-        let mut encoding = CanonicalIntegerEncoding(Sha256::new());
+        let mut encoding = crate::canonical_encoding::CanonicalIntegerEncoding(Sha256::new());
         encoding
             .0
             .update(b"DREAM.integer-recursion.before-instruction.v2\0");
@@ -728,458 +733,6 @@ fn checked_external_call(
         result = Some((ordinal, action));
     }
     Ok(result)
-}
-
-// The closed term plan reuses exact semantic encoding without changing integer
-// packet bytes or admitting term operations into the integer product.
-pub(crate) fn term_control_execution_fingerprint(
-    execution: &CompilerExecutionIr,
-) -> Result<[u8; 32], IntegerRecursionBeforeInstructionRejection> {
-    use sha2::{Digest, Sha256};
-    let mut encoding = CanonicalIntegerEncoding(Sha256::new());
-    encoding.0.update(b"DREAM.term-control.execution.v1\0");
-    encoding.execution_with_term_consumption(execution, true)?;
-    Ok(encoding.0.finalize().into())
-}
-
-struct CanonicalIntegerEncoding(sha2::Sha256);
-impl CanonicalIntegerEncoding {
-    fn word(&mut self, value: u64) {
-        use sha2::Digest;
-        self.0.update(value.to_le_bytes());
-    }
-    fn length(&mut self, value: usize) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        self.word(
-            u64::try_from(value)
-                .map_err(|_| IntegerRecursionBeforeInstructionRejection::Semantic)?,
-        );
-        Ok(())
-    }
-    fn bytes(&mut self, value: &[u8]) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use sha2::Digest;
-        self.length(value.len())?;
-        self.0.update(value);
-        Ok(())
-    }
-    fn register(&mut self, value: Register) {
-        match value {
-            Register::X(n) => {
-                self.word(1);
-                self.word(u64::from(n));
-            }
-            Register::Y(n) => {
-                self.word(2);
-                self.word(u64::from(n));
-            }
-        }
-    }
-    fn source(
-        &mut self,
-        value: InstructionSource,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use dreamvm_ir::BeamSourceIdentity;
-        if value.function.module.synthetic_generation().is_some() {
-            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-        }
-        match value.function.module.source() {
-            BeamSourceIdentity::RawBeam(digest) => self.bytes(digest.as_bytes())?,
-            BeamSourceIdentity::Synthetic => {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            }
-        }
-        self.word(u64::from(value.function.entry.0));
-        self.length(value.offset.index())
-    }
-    fn execution(
-        &mut self,
-        execution: &CompilerExecutionIr,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        self.execution_with_term_consumption(execution, false)
-    }
-    fn execution_with_term_consumption(
-        &mut self,
-        execution: &CompilerExecutionIr,
-        term_consumption: bool,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use dreamvm_ir::*;
-        self.source(InstructionSource {
-            function: execution.source,
-            offset: execution.instruction_range().start,
-        })?;
-        self.bytes(execution.function.module.as_str().as_bytes())?;
-        self.bytes(execution.function.function.as_str().as_bytes())?;
-        self.word(u64::from(execution.function.arity));
-        self.length(execution.instruction_range().end.index())?;
-        if term_consumption && !execution.unresolved_outcomes().is_empty() {
-            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-        }
-        self.length(execution.unresolved_outcomes().len())?;
-        for proof in execution.unresolved_outcomes() {
-            let UnresolvedOutcomeProof::UnprovenBsMatchCommand {
-                instruction,
-                command,
-                remaining,
-                gap,
-            } = proof
-            else {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            };
-            self.word(1);
-            self.length(instruction.index())?;
-            self.word(u64::from(*command));
-            match remaining {
-                BsMatchRemainingProof::Unproven => self.word(0),
-                BsMatchRemainingProof::Ensured(bits) => {
-                    self.word(1);
-                    self.word(*bits);
-                }
-            }
-            match gap {
-                BsMatchProofGap::SitePrerequisite {
-                    gap: InternalSiteProofGap::MatchContextTypeUnavailable,
-                } => self.word(1),
-                BsMatchProofGap::SitePrerequisite {
-                    gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
-                } => self.word(2),
-                BsMatchProofGap::LivePrefixInitializationUnproven { live } => {
-                    self.word(3);
-                    self.word(u64::from(*live));
-                }
-                _ => return Err(IntegerRecursionBeforeInstructionRejection::Semantic),
-            }
-        }
-        self.length(execution.instructions().len())?;
-        for node in execution.instructions() {
-            self.source(node.source)?;
-            match &node.reachability {
-                InstructionReachability::Unreachable => self.word(0),
-                InstructionReachability::Reachable(state) => {
-                    self.word(1);
-                    self.frame(state.frame);
-                    if state.active_handler.is_some() {
-                        return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                    }
-                    self.word(0);
-                }
-                InstructionReachability::ProofDependent { .. } => {
-                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                }
-            }
-            for bank in [node.term_uses(), node.term_definitions()] {
-                self.registers(bank)?;
-            }
-            for bank in [node.float_uses(), node.float_definitions()] {
-                self.length(bank.len())?;
-                for register in bank {
-                    self.word(u64::from(register.0));
-                }
-            }
-            self.length(node.effects().len())?;
-            for effect in node.effects() {
-                self.subsite(effect.subsite)?;
-                self.effect(effect.kind, term_consumption)?;
-            }
-            self.length(node.statepoints().len())?;
-            for point in node.statepoints() {
-                self.source(point.source)?;
-                self.subsite(point.subsite)?;
-                self.word(match point.reason {
-                    StatepointReason::GarbageCollection => 1,
-                    StatepointReason::Call => 2,
-                    StatepointReason::OpaqueRuntime => 3,
-                    StatepointReason::Suspension => 4,
-                    StatepointReason::MailboxCommit => 5,
-                    StatepointReason::SendCommit => 6,
-                });
-                match &point.roots {
-                    StatepointRoots::BackendDataflow => self.word(1),
-                    StatepointRoots::LiveXPrefix(n) => {
-                        self.word(2);
-                        self.word(u64::from(*n));
-                    }
-                    StatepointRoots::Exact(registers) => {
-                        self.word(3);
-                        self.registers(registers)?;
-                    }
-                }
-            }
-            self.length(node.actions().len())?;
-            for action in node.actions() {
-                self.action(action, term_consumption)?;
-            }
-            self.length(node.internal_subsites().len())?;
-            for facts in node.internal_subsites() {
-                if !matches!(
-                    facts.site().subsite(),
-                    InstructionSubsite::BsMatchCommand(_)
-                ) {
-                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                }
-                self.source(facts.site().source())?;
-                self.subsite(facts.site().subsite())?;
-                self.frame(facts.pre_state().frame);
-                if facts.pre_state().active_handler.is_some() {
-                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                }
-                self.word(0);
-                self.length(facts.actions().len())?;
-                for action in facts.actions() {
-                    self.action(action, term_consumption)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    fn registers(
-        &mut self,
-        registers: &[Register],
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        self.length(registers.len())?;
-        for register in registers {
-            self.register(*register);
-        }
-        Ok(())
-    }
-    fn frame(&mut self, frame: dreamvm_ir::FrameState) {
-        match frame {
-            dreamvm_ir::FrameState::NoFrame => self.word(0),
-            dreamvm_ir::FrameState::Open { slots } => {
-                self.word(1);
-                self.word(u64::from(slots));
-            }
-        }
-    }
-    fn subsite(
-        &mut self,
-        subsite: dreamvm_ir::InstructionSubsite,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        match subsite {
-            dreamvm_ir::InstructionSubsite::Instruction => {
-                self.word(0);
-                Ok(())
-            }
-            dreamvm_ir::InstructionSubsite::BsMatchCommand(command) => {
-                self.word(1);
-                self.word(u64::from(command));
-                Ok(())
-            }
-            dreamvm_ir::InstructionSubsite::CatchEndStacktrace
-            | dreamvm_ir::InstructionSubsite::CatchEndExitTuple => {
-                Err(IntegerRecursionBeforeInstructionRejection::Semantic)
-            }
-        }
-    }
-    fn effect(
-        &mut self,
-        effect: dreamvm_ir::SemanticEffectKind,
-        term_consumption: bool,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use dreamvm_ir::*;
-        match effect {
-            SemanticEffectKind::Heap(HeapEffect::Ensure { words }) => {
-                self.word(1);
-                self.word(u64::from(words.is_some()));
-                self.word(u64::from(words.unwrap_or(0)));
-            }
-            SemanticEffectKind::Frame(FrameEffect::Open { slots }) => {
-                self.word(2);
-                self.word(u64::from(slots));
-            }
-            SemanticEffectKind::Frame(FrameEffect::Close { slots }) => {
-                self.word(3);
-                self.word(u64::from(slots));
-            }
-            SemanticEffectKind::RuntimeCall(kind) => {
-                self.word(4);
-                self.word(match kind {
-                    RuntimeCallKind::Local => 1,
-                    RuntimeCallKind::External => 2,
-                    RuntimeCallKind::Fun => 3,
-                    RuntimeCallKind::Apply => 4,
-                    RuntimeCallKind::Bif => 5,
-                    RuntimeCallKind::Send => 6,
-                    RuntimeCallKind::Binary => 7,
-                    RuntimeCallKind::Stacktrace => 8,
-                });
-            }
-            SemanticEffectKind::Raise(kind) => {
-                self.word(5);
-                self.word(match kind {
-                    RaiseEffect::May => 1,
-                    RaiseEffect::Always => 2,
-                });
-            }
-            SemanticEffectKind::Heap(HeapEffect::Consume(kind)) => {
-                if !term_consumption && kind == HeapValueKind::Binary {
-                    self.word(6);
-                    self.word(3);
-                    return Ok(());
-                }
-                if !term_consumption {
-                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                }
-                self.word(6);
-                self.word(match kind {
-                    HeapValueKind::Tuple => 1,
-                    HeapValueKind::Map => 2,
-                    HeapValueKind::Cons
-                    | HeapValueKind::NativeRecord
-                    | HeapValueKind::Binary
-                    | HeapValueKind::Closure
-                    | HeapValueKind::Float
-                    | HeapValueKind::Stacktrace => {
-                        return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-                    }
-                });
-            }
-            SemanticEffectKind::Mailbox(kind) if term_consumption => {
-                self.word(7);
-                self.word(match kind {
-                    MailboxEffect::Inspect => 1,
-                    MailboxEffect::Advance => 2,
-                    MailboxEffect::Commit => 3,
-                    MailboxEffect::Reset => 4,
-                });
-            }
-            SemanticEffectKind::SendCommit if term_consumption => self.word(8),
-            SemanticEffectKind::Suspend if term_consumption => self.word(9),
-            SemanticEffectKind::Frame(FrameEffect::Trim { words, remaining })
-                if term_consumption =>
-            {
-                self.word(10);
-                self.word(u64::from(words));
-                self.word(u64::from(remaining));
-            }
-            SemanticEffectKind::Frame(FrameEffect::Trim { .. })
-            | SemanticEffectKind::Handler(_)
-            | SemanticEffectKind::Mailbox(_)
-            | SemanticEffectKind::ReceiveMarker(_)
-            | SemanticEffectKind::SendCommit
-            | SemanticEffectKind::Suspend => {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            }
-        }
-        Ok(())
-    }
-    fn target(
-        &mut self,
-        target: &dreamvm_ir::CallTarget,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use dreamvm_ir::CallTarget;
-        match target {
-            CallTarget::Local { label, arity } => {
-                self.word(1);
-                self.word(u64::from(label.0));
-                self.word(u64::from(*arity));
-            }
-            CallTarget::External { target } => {
-                self.word(2);
-                self.bytes(target.module.as_str().as_bytes())?;
-                self.bytes(target.function.as_str().as_bytes())?;
-                self.word(u64::from(target.arity));
-            }
-            CallTarget::Bif { target } => {
-                self.word(3);
-                self.bytes(target.module.as_str().as_bytes())?;
-                self.bytes(target.function.as_str().as_bytes())?;
-                self.word(u64::from(target.arity));
-            }
-            CallTarget::Fun { .. } | CallTarget::Apply { .. } => {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            }
-        }
-        Ok(())
-    }
-    fn action(
-        &mut self,
-        action: &dreamvm_ir::ExecutionAction,
-        term_consumption: bool,
-    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        use dreamvm_ir::*;
-        self.source(action.source.source())?;
-        self.subsite(action.source.subsite())?;
-        self.word(u64::from(action.target.is_some()));
-        if let Some(target) = action.target {
-            self.source(target.source())?;
-            self.subsite(target.subsite())?;
-        }
-        match &action.kind {
-            ControlFlowEdgeKind::FallThrough => self.word(1),
-            ControlFlowEdgeKind::BranchFailure => self.word(2),
-            ControlFlowEdgeKind::Jump => self.word(3),
-            ControlFlowEdgeKind::Return => self.word(4),
-            ControlFlowEdgeKind::ExceptionEscape => self.word(5),
-            ControlFlowEdgeKind::CallReturn { target } => {
-                self.word(6);
-                self.target(target)?;
-            }
-            ControlFlowEdgeKind::TailTransfer { target } => {
-                self.word(7);
-                self.target(target)?;
-            }
-            ControlFlowEdgeKind::SelectCase { index } => {
-                self.word(8);
-                self.word(u64::from(*index));
-            }
-            ControlFlowEdgeKind::SelectDefault => self.word(9),
-            ControlFlowEdgeKind::Resume {
-                kind: ResumeKind::RuntimeCompletion,
-            } => {
-                self.word(10);
-                self.word(1);
-            }
-            ControlFlowEdgeKind::Resume {
-                kind: ResumeKind::Message,
-            } if term_consumption => {
-                self.word(10);
-                self.word(2);
-            }
-            ControlFlowEdgeKind::ExceptionToHandler { .. }
-            | ControlFlowEdgeKind::Resume {
-                kind: ResumeKind::Message | ResumeKind::Timeout,
-            } => {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            }
-        }
-        self.registers(action.transfer.term_definitions())?;
-        self.length(action.transfer.float_definitions().len())?;
-        for register in action.transfer.float_definitions() {
-            self.word(u64::from(register.0));
-        }
-        match action.transfer.x_clobber {
-            XRegisterClobber::Preserve => self.word(0),
-            XRegisterClobber::From(n) => {
-                self.word(1);
-                self.word(u64::from(n));
-            }
-        }
-        self.word(match action.transfer.float_clobber {
-            FloatRegisterClobber::Preserve => 0,
-            FloatRegisterClobber::All => 1,
-        });
-        match &action.transfer.frame {
-            FrameTransfer::Preserve => self.word(0),
-            FrameTransfer::Open { slots } => {
-                self.word(1);
-                self.word(u64::from(*slots));
-            }
-            FrameTransfer::Close { slots } => {
-                self.word(2);
-                self.word(u64::from(*slots));
-            }
-            FrameTransfer::Trim { words, remaining } if term_consumption => {
-                self.word(3);
-                self.word(u64::from(*words));
-                self.word(u64::from(*remaining));
-            }
-            FrameTransfer::Trim { .. }
-            | FrameTransfer::Restore(_)
-            | FrameTransfer::ProofDependent { .. } => {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Verified active parent rows borrowing the independently owned exact packet.

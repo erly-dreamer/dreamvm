@@ -777,15 +777,21 @@ fn analyze_backend_dataflow_fixed_phase(
         spend_work(observation, 1).map_err(|blocker| singleton_rejection(observation, blocker))?;
         match &node.reachability {
             InstructionReachability::Unreachable => {
-                if increment(&mut observation.unreachable_instructions).is_err() {
-                    return counter_overflow(observation, "unreachable instructions");
-                }
+                bump(
+                    observation,
+                    |o| &mut o.unreachable_instructions,
+                    1,
+                    "unreachable instructions",
+                )?;
                 continue;
             }
             InstructionReachability::ProofDependent { proof } => {
-                if increment(&mut observation.proof_dependent_instructions).is_err() {
-                    return counter_overflow(observation, "proof-dependent instructions");
-                }
+                bump(
+                    observation,
+                    |o| &mut o.proof_dependent_instructions,
+                    1,
+                    "proof-dependent instructions",
+                )?;
                 blockers.push(
                     || BackendDataflowAnalysisBlocker::ProofDependentInstruction {
                         source: node.source.offset,
@@ -795,9 +801,12 @@ fn analyze_backend_dataflow_fixed_phase(
                 continue;
             }
             InstructionReachability::Reachable(_) => {
-                if increment(&mut observation.reachable_instructions).is_err() {
-                    return counter_overflow(observation, "reachable instructions");
-                }
+                bump(
+                    observation,
+                    |o| &mut o.reachable_instructions,
+                    1,
+                    "reachable instructions",
+                )?;
             }
         }
 
@@ -829,28 +838,27 @@ fn analyze_backend_dataflow_fixed_phase(
             if !matches!(statepoint.roots, StatepointRoots::BackendDataflow) {
                 continue;
             }
-            if increment(&mut observation.backend_dataflow_sites).is_err() {
-                return counter_overflow(observation, "backend-dataflow sites");
-            }
-            if statepoint.subsite != InstructionSubsite::Instruction {
-                if increment(&mut observation.internal_subsite_requests).is_err() {
-                    return counter_overflow(observation, "internal-subsite requests");
-                }
-                blockers.push(|| {
-                    BackendDataflowAnalysisBlocker::InternalSubsiteTimingUnavailable {
-                        source: statepoint.source.offset,
-                        subsite: statepoint.subsite,
-                    }
-                });
+            bump(
+                observation,
+                |o| &mut o.backend_dataflow_sites,
+                1,
+                "backend-dataflow sites",
+            )?;
+            if let Some(blocker) = unsupported_statepoint_timing(statepoint) {
+                bump(
+                    observation,
+                    |o| &mut o.internal_subsite_requests,
+                    1,
+                    "internal-subsite requests",
+                )?;
+                blockers.push(|| blocker);
             }
         }
 
         for action in node.actions() {
             spend_work(observation, 1)
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            if increment(&mut observation.cfg_actions).is_err() {
-                return counter_overflow(observation, "CFG actions");
-            }
+            bump(observation, |o| &mut o.cfg_actions, 1, "CFG actions")?;
             if action.source.source() != node.source {
                 blockers.push(|| BackendDataflowAnalysisBlocker::ActionSourceMismatch {
                     expected: node.source.offset,
@@ -895,34 +903,42 @@ fn analyze_backend_dataflow_fixed_phase(
             }
             match &action.transfer.frame {
                 FrameTransfer::Preserve => {
-                    if increment(&mut observation.preserve_transfers).is_err() {
-                        return counter_overflow(observation, "preserve transfers");
-                    }
+                    bump(
+                        observation,
+                        |o| &mut o.preserve_transfers,
+                        1,
+                        "preserve transfers",
+                    )?;
                 }
                 FrameTransfer::Open { .. } => {
-                    if increment(&mut observation.open_transfers).is_err() {
-                        return counter_overflow(observation, "open transfers");
-                    }
+                    bump(observation, |o| &mut o.open_transfers, 1, "open transfers")?;
                 }
                 FrameTransfer::Close { .. } => {
-                    if increment(&mut observation.close_transfers).is_err() {
-                        return counter_overflow(observation, "close transfers");
-                    }
+                    bump(
+                        observation,
+                        |o| &mut o.close_transfers,
+                        1,
+                        "close transfers",
+                    )?;
                 }
                 FrameTransfer::Trim { .. } => {
-                    if increment(&mut observation.trim_transfers).is_err() {
-                        return counter_overflow(observation, "trim transfers");
-                    }
+                    bump(observation, |o| &mut o.trim_transfers, 1, "trim transfers")?;
                 }
                 FrameTransfer::Restore(_) => {
-                    if increment(&mut observation.restore_transfers).is_err() {
-                        return counter_overflow(observation, "restore transfers");
-                    }
+                    bump(
+                        observation,
+                        |o| &mut o.restore_transfers,
+                        1,
+                        "restore transfers",
+                    )?;
                 }
                 FrameTransfer::ProofDependent { proof } => {
-                    if increment(&mut observation.proof_dependent_transfers).is_err() {
-                        return counter_overflow(observation, "proof-dependent transfers");
-                    }
+                    bump(
+                        observation,
+                        |o| &mut o.proof_dependent_transfers,
+                        1,
+                        "proof-dependent transfers",
+                    )?;
                     blockers.push(|| BackendDataflowAnalysisBlocker::ProofDependentTransfer {
                         source: action.source.offset(),
                         proof: proof.clone(),
@@ -1222,13 +1238,7 @@ fn analyze_backend_dataflow_fixed_phase(
     while let Some(row) = work.pop() {
         queued[row] = 0;
         spend_work(observation, 1).map_err(|blocker| singleton_rejection(observation, blocker))?;
-        observation.worklist_pops = observation
-            .worklist_pops
-            .checked_add(1)
-            .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                quantity: "worklist pops",
-            })
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+        bump(observation, |o| &mut o.worklist_pops, 1, "worklist pops")?;
         spend_work(observation, words_per_set)
             .map_err(|blocker| singleton_rejection(observation, blocker))?;
         scratch.fill(0);
@@ -1236,13 +1246,12 @@ fn analyze_backend_dataflow_fixed_phase(
         for &register in node.term_uses() {
             spend_work(observation, 1)
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            observation.term_use_visits = observation
-                .term_use_visits
-                .checked_add(1)
-                .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                    quantity: "term-use visits",
-                })
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
+            bump(
+                observation,
+                |o| &mut o.term_use_visits,
+                1,
+                "term-use visits",
+            )?;
             spend_binary_search_work(observation, registers.len(), 1)
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
             let register_index = register_index(&registers, register)
@@ -1259,13 +1268,12 @@ fn analyze_backend_dataflow_fixed_phase(
         for action in node.actions() {
             spend_work(observation, 1)
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            observation.transfer_evaluations = observation
-                .transfer_evaluations
-                .checked_add(1)
-                .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                    quantity: "transfer evaluations",
-                })
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
+            bump(
+                observation,
+                |o| &mut o.transfer_evaluations,
+                1,
+                "transfer evaluations",
+            )?;
             let Some(target) = action.target else {
                 continue;
             };
@@ -1315,37 +1323,34 @@ fn analyze_backend_dataflow_fixed_phase(
         let current = &live[row_bounds.clone()];
         spend_work(observation, words_per_set)
             .map_err(|blocker| singleton_rejection(observation, blocker))?;
-        observation.bitset_word_comparisons = observation
-            .bitset_word_comparisons
-            .checked_add(words_per_set)
-            .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                quantity: "bitset word comparisons",
-            })
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+        bump(
+            observation,
+            |o| &mut o.bitset_word_comparisons,
+            words_per_set,
+            "bitset word comparisons",
+        )?;
         if current != scratch {
             spend_work(observation, words_per_set)
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
             live[row_bounds].copy_from_slice(&scratch);
-            observation.live_in_changes = observation
-                .live_in_changes
-                .checked_add(1)
-                .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                    quantity: "live-in changes",
-                })
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
+            bump(
+                observation,
+                |o| &mut o.live_in_changes,
+                1,
+                "live-in changes",
+            )?;
             for &predecessor in predecessors[row].iter().rev() {
                 spend_work(observation, 1)
                     .map_err(|blocker| singleton_rejection(observation, blocker))?;
                 if queued[predecessor] == 0 {
                     queued[predecessor] = 1;
                     work.push(predecessor);
-                    observation.predecessor_requeues = observation
-                        .predecessor_requeues
-                        .checked_add(1)
-                        .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                            quantity: "predecessor requeues",
-                        })
-                        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+                    bump(
+                        observation,
+                        |o| &mut o.predecessor_requeues,
+                        1,
+                        "predecessor requeues",
+                    )?;
                 }
             }
         }
@@ -1389,21 +1394,19 @@ fn analyze_backend_dataflow_fixed_phase(
                 .count();
             let root_bytes = checked_bytes::<Register>(root_count, "site roots")
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            observation.roots_emitted = observation
-                .roots_emitted
-                .checked_add(root_count)
-                .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                    quantity: "roots emitted",
-                })
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
+            bump(
+                observation,
+                |o| &mut o.roots_emitted,
+                root_count,
+                "roots emitted",
+            )?;
             if root_count == 0 {
-                observation.empty_root_results = observation
-                    .empty_root_results
-                    .checked_add(1)
-                    .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
-                        quantity: "empty root results",
-                    })
-                    .map_err(|blocker| singleton_rejection(observation, blocker))?;
+                bump(
+                    observation,
+                    |o| &mut o.empty_root_results,
+                    1,
+                    "empty root results",
+                )?;
             }
             let mut roots = reserved_vec_tracked::<Register>(memory, root_count, "site roots")
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
@@ -1985,27 +1988,16 @@ fn transfer_register(
     }
 }
 
-fn register_key(register: Register) -> (u8, u16) {
-    match register {
-        Register::X(index) => (0, index),
-        Register::Y(index) => (1, index),
-    }
-}
-
 fn canonicalize_registers(registers: &mut Vec<Register>) {
-    // `register_key` is injective, so equal sort keys are identical values.
-    // Unstable ordering therefore cannot affect the canonical deduplicated
-    // X-then-Y sequence, and unlike stable slice sorting it allocates no
-    // scratch buffer.
-    registers.sort_unstable_by_key(|register| register_key(*register));
+    // `Register`'s total order is X-then-Y, so equal elements are identical
+    // values and unstable sorting cannot affect the deduplicated sequence;
+    // unlike stable slice sorting it allocates no scratch buffer.
+    registers.sort_unstable();
     registers.dedup();
 }
 
 fn register_index(registers: &[Register], register: Register) -> Option<usize> {
-    let key = register_key(register);
-    registers
-        .binary_search_by_key(&key, |register| register_key(*register))
-        .ok()
+    registers.binary_search(&register).ok()
 }
 
 fn contains_bit(bits: &[u64], index: usize) -> bool {
@@ -2117,11 +2109,6 @@ fn spend_binary_search_work(
     spend_work(observation, units)
 }
 
-fn increment(value: &mut usize) -> Result<(), ()> {
-    *value = value.checked_add(1).ok_or(())?;
-    Ok(())
-}
-
 fn checked_bytes<T>(
     count: usize,
     region: &'static str,
@@ -2129,18 +2116,6 @@ fn checked_bytes<T>(
     count
         .checked_mul(size_of::<T>())
         .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })
-}
-
-fn check_memory_limit(bytes: usize) -> Result<(), BackendDataflowAnalysisBlocker> {
-    if bytes > MAX_ANALYSIS_STORAGE_BYTES {
-        return Err(
-            BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
-                requested_bytes: bytes,
-                limit_bytes: MAX_ANALYSIS_STORAGE_BYTES,
-            },
-        );
-    }
-    Ok(())
 }
 
 fn vec_capacity_bytes<T>(
@@ -2193,6 +2168,23 @@ fn counter_overflow<T>(
     Err(BackendDataflowAnalysisRejection {
         primary: BackendDataflowAnalysisBlocker::CounterOverflow { quantity },
     })
+}
+
+/// Add `delta` to one observation counter; overflow is the singleton blocker.
+fn bump(
+    observation: &mut BackendDataflowObservation,
+    counter: fn(&mut BackendDataflowObservation) -> &mut usize,
+    delta: usize,
+    quantity: &'static str,
+) -> Result<(), BackendDataflowAnalysisRejection> {
+    let value = counter(observation);
+    match value.checked_add(delta) {
+        Some(next) => {
+            *value = next;
+            Ok(())
+        }
+        None => counter_overflow(observation, quantity),
+    }
 }
 
 fn singleton_rejection(
@@ -2636,7 +2628,8 @@ mod tests {
         );
         assert_eq!(registers.len().div_ceil(64), 1);
         assert!(matches!(
-            check_memory_limit(MAX_ANALYSIS_STORAGE_BYTES + 1),
+            AnalysisMemoryLedger::new(0, MAX_ANALYSIS_STORAGE_BYTES)
+                .check_limit(MAX_ANALYSIS_STORAGE_BYTES + 1),
             Err(BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
                 requested_bytes,
                 limit_bytes: MAX_ANALYSIS_STORAGE_BYTES

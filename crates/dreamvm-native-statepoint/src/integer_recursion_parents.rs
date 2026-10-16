@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use dreamvm_ir::{
     BsMatchProofGap, CallTarget, CompilerExecutionIr, ControlFlowEdgeKind, ExecutionAction,
-    FrameState, FrameTransfer, InstructionReachability, InternalSiteProofGap, Register,
+    FrameState, FrameTransfer, InstructionReachability, InternalSiteProofGap,
     UnresolvedOutcomeProof,
 };
 use thiserror::Error;
@@ -238,16 +238,6 @@ impl IntegerRecursionParentSchema<'_> {
         } else {
             Err(IntegerRecursionParentRejection::Binding)
         }
-    }
-
-    /// Return the number of eight-byte words in each repeated parent record.
-    pub const fn record_words(&self) -> usize {
-        RECORD_WORDS
-    }
-
-    /// Return the only term role in each record.
-    pub const fn saved_register(&self) -> Register {
-        Register::Y(0)
     }
 
     /// Independently validate the actual complete record extent and coordinates.

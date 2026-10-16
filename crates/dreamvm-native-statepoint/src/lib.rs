@@ -27,11 +27,6 @@
 //! blocker inventory keeps one emergency slot and fallibly reserves before
 //! every growth; a failed growth closes the inventory with one typed blocker.
 
-// Whole-operation evidence constructors remain absent until their compiler
-// authorities land. Integer reconstruction has narrow production consumers. The extracted precursor therefore retains data
-// and the bounded audit that are currently exercised only by focused tests.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::ops::Range;
@@ -45,6 +40,7 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
+mod canonical_encoding;
 mod integer_recursion_before_instruction;
 pub use integer_recursion_before_instruction::{
     INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
@@ -66,6 +62,10 @@ pub use prepared_effect_loop::{
     PreparedEffectLoopTarget, PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
 };
 mod integer_recursion_parents;
+// The bounded backend-dataflow audit is an extracted precursor: whole-operation
+// evidence constructors stay absent until their compiler authorities land, so
+// it is exercised only by focused tests today.
+#[allow(dead_code)]
 mod liveness;
 mod term_control;
 pub use integer_recursion_parents::{
@@ -79,9 +79,6 @@ pub use term_control::{
 
 /// Current static statepoint descriptor schema.
 pub const STATEPOINT_SCHEMA_VERSION: StatepointSchemaVersion = StatepointSchemaVersion::V1;
-
-/// Word alignment a future V1 runtime storage binding must prove.
-pub const STATEPOINT_ROOT_ALIGNMENT: usize = 8;
 
 /// Version of the product-neutral static descriptor and verifier contract.
 #[repr(transparent)]
@@ -111,7 +108,7 @@ impl StaticStatepointId {
 }
 
 /// Representation of one logical value at a native statepoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatepointValueRepresentation {
     /// Copyable DREAM term word, including immediate and external forms.
     TermWord,
@@ -124,7 +121,7 @@ pub enum StatepointValueRepresentation {
 }
 
 /// Stable logical value named by a static descriptor inventory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatepointValue {
     /// Logical BEAM X or Y term register.
     TermRegister(Register),
@@ -194,7 +191,7 @@ pub enum StatepointLocationMutability {
 }
 
 /// Typed process-owned field available to static materialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatepointResidentField {
     /// Non-term exception class code.
     ExceptionClassCode,
@@ -326,7 +323,7 @@ pub struct StatepointStorageLayout {
 }
 
 /// Runtime execution field synchronized at a statepoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatepointExecutionField {
     /// Process heap allocation cursor.
     HeapCursor,
@@ -833,6 +830,9 @@ struct CompilerExceptionResolution {
     kind: CompilerExceptionResolutionKind,
 }
 
+// Whole-operation evidence constructors stay absent until their compiler
+// authorities land; the verifier already handles both kinds.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompilerExceptionResolutionKind {
     /// The compiler explicitly finds no exception reconstruction at the site.
@@ -2094,66 +2094,6 @@ impl From<&ExecutionStatepoint> for StatepointKey {
     }
 }
 
-fn statepoint_value_key(value: StatepointValue) -> (u8, u32, u8) {
-    match value {
-        StatepointValue::TermRegister(Register::X(index)) => (0, u32::from(index), 0),
-        StatepointValue::TermRegister(Register::Y(index)) => (1, u32::from(index), 0),
-        StatepointValue::FloatRegister(FReg(index)) => (2, index, 0),
-        StatepointValue::CompilerValue {
-            ordinal,
-            representation,
-        } => (3, ordinal, representation_key(representation)),
-        StatepointValue::HelperResult {
-            ordinal,
-            representation,
-        } => (4, u32::from(ordinal), representation_key(representation)),
-        StatepointValue::Continuation {
-            ordinal,
-            representation,
-        } => (5, u32::from(ordinal), representation_key(representation)),
-        StatepointValue::ExceptionClassCode => (6, 0, 0),
-        StatepointValue::ExceptionReason => (7, 0, 0),
-        StatepointValue::ExceptionTraceTerm => (8, 0, 0),
-        StatepointValue::ExceptionTraceHandle => (9, 0, 0),
-        StatepointValue::ReductionCursor => (10, 0, 0),
-        StatepointValue::InterruptEpoch => (11, 0, 0),
-    }
-}
-
-const fn representation_key(representation: StatepointValueRepresentation) -> u8 {
-    match representation {
-        StatepointValueRepresentation::TermWord => 0,
-        StatepointValueRepresentation::UnboxedInteger => 1,
-        StatepointValueRepresentation::UnboxedFloat => 2,
-        StatepointValueRepresentation::MachineWord => 3,
-    }
-}
-
-fn execution_field_key(field: StatepointExecutionField) -> (u8, u16) {
-    match field {
-        StatepointExecutionField::HeapCursor => (0, 0),
-        StatepointExecutionField::StackCursor => (1, 0),
-        StatepointExecutionField::ReductionBudget => (2, 0),
-        StatepointExecutionField::InterruptEpoch => (3, 0),
-        StatepointExecutionField::EffectPhase => (4, 0),
-        StatepointExecutionField::MailboxCursor => (5, 0),
-        StatepointExecutionField::ExceptionState => (6, 0),
-        StatepointExecutionField::ActionState => (7, 0),
-        StatepointExecutionField::HelperField(index) => (8, index),
-    }
-}
-
-fn resident_field_key(field: StatepointResidentField) -> (u8, u16) {
-    match field {
-        StatepointResidentField::ExceptionClassCode => (0, 0),
-        StatepointResidentField::ExceptionReason => (1, 0),
-        StatepointResidentField::ExceptionTraceTerm => (2, 0),
-        StatepointResidentField::ExceptionTraceHandle => (3, 0),
-        StatepointResidentField::HelperResult(index) => (4, index),
-        StatepointResidentField::Continuation(index) => (5, index),
-    }
-}
-
 fn duplicate_values(values: &[StatepointValue]) -> Vec<StatepointValue> {
     let mut seen = HashSet::new();
     let mut duplicate_set = HashSet::new();
@@ -2182,19 +2122,19 @@ fn duplicate_fields(
 
 fn canonical_values(values: &[StatepointValue]) -> Box<[StatepointValue]> {
     let mut values = values.to_vec();
-    values.sort_by_key(|value| statepoint_value_key(*value));
+    values.sort();
     values.into_boxed_slice()
 }
 
 fn canonical_sync_inputs(inputs: &[StatepointSyncInput]) -> Box<[StatepointSyncInput]> {
     let mut inputs = inputs.to_vec();
-    inputs.sort_by_key(|input| execution_field_key(input.field));
+    inputs.sort_by_key(|input| input.field);
     inputs.into_boxed_slice()
 }
 
 fn canonical_sync_outputs(outputs: &[StatepointSyncOutput]) -> Box<[StatepointSyncOutput]> {
     let mut outputs = outputs.to_vec();
-    outputs.sort_by_key(|output| execution_field_key(output.field));
+    outputs.sort_by_key(|output| output.field);
     outputs.into_boxed_slice()
 }
 
@@ -2395,9 +2335,7 @@ fn validate_storage_layout(
             });
         }
     }
-    layout
-        .resident_slots
-        .sort_by_key(|slot| resident_field_key(slot.field));
+    layout.resident_slots.sort_by_key(|slot| slot.field);
     layout
 }
 
@@ -2549,7 +2487,7 @@ fn validate_locations(
     }
 
     let mut canonical = locations.to_vec();
-    canonical.sort_by_key(|binding| statepoint_value_key(binding.value));
+    canonical.sort_by_key(|binding| binding.value);
     canonical.into_boxed_slice()
 }
 
@@ -3946,7 +3884,6 @@ mod tests {
                 .map(|index| StatepointValue::TermRegister(Register::X(index)))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(STATEPOINT_ROOT_ALIGNMENT, size_of::<u64>());
         assert_eq!(descriptor.storage().running_x_words, 17);
         assert_eq!(descriptor.storage().activation_spill_words, 0);
         let instruction = execution

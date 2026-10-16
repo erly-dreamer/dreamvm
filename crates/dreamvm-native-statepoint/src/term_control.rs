@@ -251,13 +251,6 @@ pub fn prepare_term_control_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<TermControlPlan, TermControlRejection> {
-    prepare_term_control_plan_inner(module, function)
-}
-
-fn prepare_term_control_plan_inner(
-    module: &DreamModule,
-    function: &FunctionIr,
-) -> Result<TermControlPlan, TermControlRejection> {
     let facts = module
         .analyze_function(function)
         .map_err(|_| TermControlRejection::Semantic)?;
@@ -624,7 +617,7 @@ fn prepare_term_control_plan_inner(
     }
     use sha2::{Digest, Sha256};
     let execution_digest =
-        crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
+        crate::canonical_encoding::term_control_execution_fingerprint(&execution)
             .map_err(|_| TermControlRejection::Unsupported)?;
     let mut digest = Sha256::new();
     digest.update(b"DREAM.term-control.plan.v4\0");

@@ -19,8 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     InitializedIntegerWords, IntegerRecursionInitializationRejection,
-    integer_recursion_before_instruction::term_control_execution_fingerprint,
-    prove_integer_recursion_initialization,
+    canonical_encoding::term_control_execution_fingerprint, prove_integer_recursion_initialization,
 };
 
 const INSTRUCTION_LIMIT: usize = 4096;
@@ -341,14 +340,6 @@ impl PreparedEffectLoopPlan {
 /// Returns a typed source, control-flow, initialization, identity, or bounded
 /// storage rejection.
 pub fn prepare_prepared_effect_loop_plan(
-    module: &DreamModule,
-    function: &FunctionIr,
-    symbolizer: &impl BifSymbolizer,
-) -> Result<PreparedEffectLoopPlan, PreparedEffectLoopRejection> {
-    prepare_plan(module, function, symbolizer)
-}
-
-fn prepare_plan(
     module: &DreamModule,
     function: &FunctionIr,
     symbolizer: &impl BifSymbolizer,
