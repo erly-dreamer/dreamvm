@@ -13,6 +13,19 @@ use erly_symbols::{Atom, NodeName};
 use crate::external_manifest::ExternalOwnerGeneration;
 use crate::{MagicPayload, MagicReferenceRecovery, Pid, Port, Ref};
 
+/// Lock without propagating poison.
+///
+/// A panic under these locks (a charge or visit callback, or a failed
+/// invariant check) must stay with the panicking caller: re-raising it from
+/// the next acquisition, including a lease `Drop`, would abort the VM.
+/// Callbacks run before any directory mutation, and the mutating sections
+/// check before they apply, so the recovered value is coherent.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One atomically observed wire identity for a DREAM VM.
 ///
 /// The node name and creation are one snapshot rather than independent cells,
@@ -154,7 +167,7 @@ impl ExternalNodeLease {
     #[must_use]
     pub fn acquire_atom(node: Atom, creation: u32) -> Self {
         let key = NodeIdentityKey { node, creation };
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         if let Some(LiveNodeIdentityEntry::Live { lease, .. }) = registry.entries.get(&key)
             && let Some(lease) = lease.upgrade()
         {
@@ -229,7 +242,7 @@ impl Drop for ExternalNodeLeaseState {
         let Self::Canonical { key, generation } = self else {
             return;
         };
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         let is_current = matches!(
             registry.entries.get(key),
             Some(LiveNodeIdentityEntry::Live { generation: current, .. })
@@ -453,7 +466,7 @@ impl VmNodeEntryDirectory {
         node: Atom,
         now: Instant,
     ) -> Result<VmNodeEntryLease, IdentityClassificationError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         state.check_admission_fault()?;
         if let Some(&slot) = state.names.get(&node) {
             state.expire_slot(slot, now);
@@ -490,7 +503,7 @@ impl VmNodeEntryDirectory {
         self: &Arc<Self>,
         node: Atom,
     ) -> Result<PreparedVmNodeEntry, IdentityClassificationError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         state.check_admission_fault()?;
         state.reserve_name_capacity()?;
         state.prepared_names = state
@@ -508,7 +521,7 @@ impl VmNodeEntryDirectory {
         charge: impl FnOnce(usize),
         now: Instant,
     ) -> Result<Vec<VmNodeEntrySnapshot>, IdentityClassificationError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         // Charge the complete physical walk before reservation or deletion, so
         // a refused attempt cannot leave source traversal uncharged. This one
         // lock supplies OTP's coherent typed snapshot, not a second node owner.
@@ -531,7 +544,7 @@ impl VmNodeEntryDirectory {
     }
 
     fn retire_step(&self, budget: usize, now: Instant) -> usize {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         let work = budget.min(state.slots.len());
         for _ in 0..work {
             if state.retirement_cursor == state.slots.len() {
@@ -680,7 +693,7 @@ impl PreparedVmNodeEntry {
             .node
             .take()
             .expect("a prepared node entry commits once");
-        let mut state = self.directory.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.directory.state);
         let (slot, generation) = state.commit_prepared_name(node);
         let entry = state.slots[slot]
             .entry
@@ -712,7 +725,7 @@ impl PreparedVmNodeEntry {
             .node
             .take()
             .expect("a prepared node entry commits once");
-        let mut state = self.directory.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.directory.state);
         let (slot, generation) = state.commit_prepared_name(node);
         let entry = state.slots[slot]
             .entry
@@ -738,7 +751,7 @@ impl PreparedVmNodeEntry {
 impl Drop for PreparedVmNodeEntry {
     fn drop(&mut self) {
         if self.node.is_some() {
-            let mut state = self.directory.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self.directory.state);
             state.prepared_names = state
                 .prepared_names
                 .checked_sub(1)
@@ -768,7 +781,7 @@ impl VmNodePendingConnect {
         creation: u32,
         visibility: VmNodeVisibility,
     ) -> Result<VmNodeConnectionLease, IdentityClassificationError> {
-        let mut state = self.directory.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.directory.state);
         let entry = state
             .entry_mut(self.slot, self.generation)
             .expect("a live pending reference retains its exact entry generation");
@@ -804,7 +817,7 @@ impl VmNodePendingConnect {
 
 impl Drop for VmNodePendingConnect {
     fn drop(&mut self) {
-        let mut state = self.directory.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.directory.state);
         let Some(entry) = state.entry_mut(self.slot, self.generation) else {
             return;
         };
@@ -837,7 +850,7 @@ impl VmNodeConnectionLease {
 
 impl Drop for VmNodeConnectionLease {
     fn drop(&mut self) {
-        let mut state = self.directory.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.directory.state);
         let Some(entry) = state.entry_mut(self.slot, self.generation) else {
             return;
         };
@@ -854,7 +867,7 @@ impl Drop for VmNodeConnectionLease {
 
 impl Drop for VmNodeEntryLease {
     fn drop(&mut self) {
-        self.directory.state.lock().unwrap().release_identity(
+        lock_unpoisoned(&self.directory.state).release_identity(
             self.slot,
             self.generation,
             Instant::now(),
@@ -924,7 +937,7 @@ impl NodeIdentityReservation {
     #[doc(hidden)]
     #[must_use]
     pub fn select(node: NodeName, requested_creation: u32) -> Self {
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         let node_atom = node.as_atom().clone();
         let mut creation = requested_creation.max(4);
         loop {
@@ -964,7 +977,7 @@ impl NodeIdentityReservation {
             node: wire.atom().clone(),
             creation,
         };
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         if registry.pair_is_live(&key) {
             return Err(NodeIdentityCollision { node, creation });
         }
@@ -999,7 +1012,7 @@ impl NodeIdentityReservation {
             NodeIdentityReservationState::Pending => {}
         }
 
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         let owns_reservation = matches!(
             registry.entries.get(&self.key),
             Some(LiveNodeIdentityEntry::Reserved(generation))
@@ -1041,7 +1054,7 @@ impl Drop for NodeIdentityReservation {
         if !matches!(self.state, NodeIdentityReservationState::Pending) {
             return;
         }
-        let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let mut registry = lock_unpoisoned(&LIVE_NODE_IDENTITIES);
         let owns_reservation = matches!(
             registry.entries.get(&self.key),
             Some(LiveNodeIdentityEntry::Reserved(generation))
@@ -2111,7 +2124,7 @@ impl VmIdentityDomain {
         charge: impl FnOnce(usize),
         mut visit: impl FnMut(&Atom, VmNodeConnectedEntrySnapshot),
     ) {
-        let state = self.0.node_entries.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.0.node_entries.state);
         charge(state.slots.len());
         for slot in &state.slots {
             if let Some(entry) = &slot.entry
@@ -2125,7 +2138,7 @@ impl VmIdentityDomain {
     /// Read one connected entry without retaining its controller.
     #[doc(hidden)]
     pub fn connected_node_entry(&self, node: &Atom) -> Option<VmNodeConnectedEntrySnapshot> {
-        let state = self.0.node_entries.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.0.node_entries.state);
         state
             .names
             .get(node)
@@ -2136,7 +2149,7 @@ impl VmIdentityDomain {
     /// Capture the current exact connected incarnation under its directory lock.
     #[doc(hidden)]
     pub fn connected_node_epoch(&self, node: &Atom) -> Option<VmNodeConnectionEpoch> {
-        let state = self.0.node_entries.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.0.node_entries.state);
         let slot = *state.names.get(node)?;
         let record = &state.slots[slot];
         let entry = record.entry.as_ref()?;
@@ -2152,7 +2165,7 @@ impl VmIdentityDomain {
     /// Whether one name has a published pending connection reference.
     #[doc(hidden)]
     pub fn node_connection_pending(&self, node: &Atom) -> bool {
-        let state = self.0.node_entries.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.0.node_entries.state);
         state
             .names
             .get(node)
@@ -2163,7 +2176,7 @@ impl VmIdentityDomain {
     /// Apply the validated startup deletion delay; None means infinity.
     #[doc(hidden)]
     pub fn set_node_table_gc_delay(&self, seconds: Option<u32>) {
-        self.0.node_entries.state.lock().unwrap().delete_delay =
+        lock_unpoisoned(&self.0.node_entries.state).delete_delay =
             seconds.map(|value| Duration::from_secs(u64::from(value)));
     }
 
@@ -2192,7 +2205,7 @@ impl VmIdentityDomain {
 
     #[cfg(test)]
     pub(crate) fn retained_node_identity_count(&self, node: &Atom) -> usize {
-        let state = self.0.node_entries.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.0.node_entries.state);
         state
             .names
             .get(node)
@@ -2202,7 +2215,7 @@ impl VmIdentityDomain {
 
     #[cfg(test)]
     pub(crate) fn fail_next_node_identity_admission(&self) {
-        self.0.node_entries.state.lock().unwrap().fail_admission = true;
+        lock_unpoisoned(&self.0.node_entries.state).fail_admission = true;
     }
 
     /// Retain an external incarnation in this VM without changing its identity.
@@ -2369,7 +2382,7 @@ impl VmIdentityDomain {
     pub fn begin_distribution_incarnation(
         &self,
     ) -> Result<VmIdentityIncarnationToken, VmIdentityLifecycleError> {
-        let _transition = self.0.transition.lock().unwrap();
+        let _transition = lock_unpoisoned(&self.0.transition);
         let current = self.0.lifecycle.load_full();
         match current.as_ref() {
             VmIdentityLifecycle::NonDistributed { membership } => {
@@ -2414,7 +2427,7 @@ impl VmIdentityDomain {
         token: &VmIdentityIncarnationToken,
         reservation: &mut NodeIdentityReservation,
     ) -> Result<(), VmIdentityLifecycleError> {
-        let _transition = self.0.transition.lock().unwrap();
+        let _transition = lock_unpoisoned(&self.0.transition);
         let current = self.0.lifecycle.load_full();
         let wire = reservation.wire_identity();
         let result = match current.as_ref() {
@@ -2489,7 +2502,7 @@ impl VmIdentityDomain {
         &self,
         mut token: VmIdentityIncarnationToken,
     ) -> Result<(), VmIdentityLifecycleError> {
-        let _transition = self.0.transition.lock().unwrap();
+        let _transition = lock_unpoisoned(&self.0.transition);
         let current = self.0.lifecycle.load_full();
         let result = match current.as_ref() {
             VmIdentityLifecycle::Activating { owner, .. }
@@ -2531,7 +2544,7 @@ impl VmIdentityDomain {
     /// projectable through retained handles, while every lifecycle mutation is
     /// rejected.
     fn terminalize(&self) {
-        let _transition = self.0.transition.lock().unwrap();
+        let _transition = lock_unpoisoned(&self.0.transition);
         let current = self.0.lifecycle.load_full();
         if matches!(current.as_ref(), VmIdentityLifecycle::Terminal { .. }) {
             return;
@@ -2633,7 +2646,7 @@ impl Drop for VmIdentityIncarnationToken {
         if self.finished {
             return;
         }
-        let _transition = self.domain.0.transition.lock().unwrap();
+        let _transition = lock_unpoisoned(&self.domain.0.transition);
         let current = self.domain.0.lifecycle.load_full();
         if let VmIdentityLifecycle::Activating { owner, membership } = current.as_ref()
             && Arc::ptr_eq(owner, &self.owner)
@@ -2700,7 +2713,7 @@ struct VmIdentityRuntimeOwnerState {
 
 impl Drop for VmIdentityRuntimeOwnerState {
     fn drop(&mut self) {
-        let mut state = self.group.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.group.state);
         assert!(state.active > 0, "runtime-owner count underflow");
         state.active -= 1;
         if state.active == 0 {
@@ -2729,7 +2742,7 @@ impl VmIdentityRuntimeOwner {
     pub fn new(domain: VmIdentityDomain) -> Self {
         let group = Arc::clone(&domain.0.runtime_owner);
         {
-            let mut state = group.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&group.state);
             assert!(
                 !state.closed,
                 "a terminal VM identity domain cannot acquire a new runtime owner"
@@ -2771,7 +2784,7 @@ impl VmIdentityRuntimeOwner {
         TermDomainOwnerClaimRejection,
     > {
         let domain = {
-            let mut state = self._state.group.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self._state.group.state);
             if state.term_domain_claimed {
                 return Err(TermDomainOwnerClaimRejection::AlreadyClaimed);
             }
@@ -3992,6 +4005,28 @@ mod tests {
                 .identities,
             2
         );
+    }
+
+    #[test]
+    fn panicking_directory_callbacks_do_not_wedge_node_entries_or_lease_drop() {
+        let domain = VmIdentityDomain::new();
+        let node = Atom::known("poisoned-visitor@identity.test");
+        let canonical = ExternalNodeLease::acquire_atom(node, 43);
+        let retained = domain.retain_external_lease(&canonical).unwrap();
+
+        let charge_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = domain.snapshot_node_entries(|_| panic!("charge callback"));
+        }));
+        assert!(charge_panic.is_err());
+        assert!(
+            domain
+                .snapshot_node_entries(|_| ())
+                .unwrap()
+                .iter()
+                .any(|entry| entry.node == nonode_atom()),
+            "the directory serves later callers after a callback panic"
+        );
+        drop(retained);
     }
 
     #[test]
