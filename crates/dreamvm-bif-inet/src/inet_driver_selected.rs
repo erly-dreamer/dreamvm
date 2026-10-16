@@ -196,6 +196,8 @@ pub enum InetDriverListenEffectResult {
 pub struct InetDriverLocalOptions {
     /// Original passive, active or once delivery mode before socket promotion.
     pub active: i32,
+    /// Remaining original numeric-active credit before socket promotion.
+    pub active_count: i16,
     /// Number of packet bytes delivered as a list header.
     pub header: u32,
     /// `INET_MODE_LIST` or `INET_MODE_BINARY`, stored as its raw C integer.
@@ -218,6 +220,7 @@ impl Default for InetDriverLocalOptions {
     fn default() -> Self {
         Self {
             active: 0,
+            active_count: 0,
             header: 0,
             mode: 0,
             deliver: 1,
@@ -267,6 +270,7 @@ pub struct PreparedInetDriverSetopts<'driver> {
     driver: &'driver mut InetDriverPort,
     options: InetDriverLocalOptions,
     accepted: bool,
+    passive_notices: usize,
 }
 
 impl PreparedInetDriverSetopts<'_> {
@@ -274,6 +278,13 @@ impl PreparedInetDriverSetopts<'_> {
     #[must_use]
     pub fn accepted(&self) -> bool {
         self.accepted
+    }
+
+    /// Original numeric-active transitions that require a passive notice.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn passive_notices(&self) -> usize {
+        self.passive_notices
     }
 
     /// Publish the parsed descriptor-local options without allocation.
@@ -430,9 +441,14 @@ impl InetDriverPort {
     /// or `Storage` if reply reservation fails. No partial reply is returned.
     pub fn local_getopts(&self, ids: &[u8]) -> Result<Vec<u8>, InetDriverGetoptsError> {
         let reply_len = ids
-            .len()
-            .checked_mul(5)
-            .and_then(|bytes| bytes.checked_add(1))
+            .iter()
+            .try_fold(1usize, |length, id| {
+                length.checked_add(if *id == 22 && self.local_options.active == 3 {
+                    7
+                } else {
+                    5
+                })
+            })
             .ok_or(InetDriverGetoptsError::Invalid)?;
         if reply_len > 64 * 1024 {
             return Err(InetDriverGetoptsError::Invalid);
@@ -459,6 +475,9 @@ impl InetDriverPort {
             };
             reply.push(id);
             reply.extend_from_slice(&value.to_be_bytes());
+            if id == 22 && self.local_options.active == 3 {
+                reply.extend_from_slice(&self.local_options.active_count.to_be_bytes());
+            }
         }
         Ok(reply)
     }
@@ -629,16 +648,39 @@ impl InetDriverPort {
     ) -> Result<PreparedInetDriverSetopts<'_>, UnsupportedInetDriverOption> {
         let mut options = self.local_options;
         let mut accepted = true;
-        for record in data.chunks_exact(5) {
+        let mut passive_notices = 0;
+        let mut cursor = data;
+        while cursor.len() >= 5 {
+            let record = &cursor[..5];
+            cursor = &cursor[5..];
             let value = i32::from_be_bytes([record[1], record[2], record[3], record[4]]);
             match record[0] {
                 20 => options.buffer = value.max(1),
                 21 => options.header = value as u32,
-                22 if matches!(value, 0..=2) => options.active = value,
-                22 if value == 3 => return Err(UnsupportedInetDriverOption),
                 22 => {
-                    accepted = false;
-                    break;
+                    // inet_set_opts assigns mode before validating a numeric
+                    // delta; a later error preserves this original prefix.
+                    options.active = value;
+                    if value == 3 {
+                        let Some(delta) = cursor.get(..2) else {
+                            accepted = false;
+                            break;
+                        };
+                        let delta =
+                            i16::from_be_bytes(delta.try_into().expect("active delta width"));
+                        cursor = &cursor[2..];
+                        let Some(count) = options.active_count.checked_add(delta) else {
+                            accepted = false;
+                            break;
+                        };
+                        options.active_count = count.max(0);
+                        if options.active_count == 0 {
+                            options.active = 0;
+                            passive_notices += 1;
+                        }
+                    } else {
+                        options.active_count = 0;
+                    }
                 }
                 23 => options.packet = value,
                 24 => options.mode = value,
@@ -657,6 +699,7 @@ impl InetDriverPort {
             driver: self,
             options,
             accepted,
+            passive_notices,
         })
     }
 
@@ -780,7 +823,11 @@ impl InetDriverPort {
         match self.local_options.active {
             1 => dreamvm_resources::socket_delivery::ActiveMode::True,
             2 => dreamvm_resources::socket_delivery::ActiveMode::Once,
-            _ => dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            0 => dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            3 => dreamvm_resources::socket_delivery::ActiveMode::Multi(
+                self.local_options.active_count as u32,
+            ),
+            word => dreamvm_resources::socket_delivery::ActiveMode::DriverWord(word),
         }
     }
 

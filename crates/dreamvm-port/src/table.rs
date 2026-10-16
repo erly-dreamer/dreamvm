@@ -2040,7 +2040,10 @@ pub struct PreparedInetPortControl<'table> {
 enum PreparedInetPortControlEffect<'table> {
     None,
     Open(PreparedInetDriverOpen<'table>),
-    Setopts(PreparedInetDriverSetopts<'table>),
+    Setopts {
+        options: PreparedInetDriverSetopts<'table>,
+        notices: Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    },
 }
 
 impl PreparedInetPortControl<'_> {
@@ -2078,7 +2081,12 @@ impl PreparedInetPortControl<'_> {
         match self.effect {
             PreparedInetPortControlEffect::None => {}
             PreparedInetPortControlEffect::Open(open) => open.commit(),
-            PreparedInetPortControlEffect::Setopts(options) => options.commit(),
+            PreparedInetPortControlEffect::Setopts { options, notices } => {
+                options.commit();
+                for notice in notices {
+                    notice.commit();
+                }
+            }
         }
         captured
     }
@@ -7816,10 +7824,16 @@ impl PortTable {
         if !self.port_exists(port_id) {
             return Err(crate::ResidentPortControlError::Badarg);
         }
-        let Some((driver, _, _, ..)) = self.inet_drivers.get_mut(&port_id) else {
+        let Some((driver, _, owner, ..)) = self.inet_drivers.get_mut(&port_id) else {
             return Ok(None);
         };
         let active_workers = driver.profile_active_workers();
+        let owner = owner.clone();
+        let kind = if driver.protocol() == dreamvm_bif_inet::InetDriverProtocol::Udp {
+            dreamvm_resources::socket_delivery::SocketKind::Udp
+        } else {
+            dreamvm_resources::socket_delivery::SocketKind::Tcp
+        };
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
         let prepared = match command {
             Some(INET_REQ_GETSTATUS) => {
@@ -7903,10 +7917,27 @@ impl PortTable {
                 let options = driver
                     .prepare_local_setopts(data)
                     .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+                let mut notices = Vec::new();
+                let count = options.passive_notices();
+                if count != 0 {
+                    let deliveries = dreamvm_resources::socket_delivery::current_registry()
+                        .filter(|route| route.accepts_owner(&owner))
+                        .ok_or(crate::ResidentPortControlError::Badarg)?;
+                    notices
+                        .try_reserve_exact(count)
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    for _ in 0..count {
+                        notices.push(
+                            deliveries
+                                .prepare_passive_notice(owner.clone(), port.clone(), kind)
+                                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?,
+                        );
+                    }
+                }
                 let error = (!options.accepted()).then_some(InetDriverOpenError::Invalid);
                 Ok(Some(PreparedInetPortControl {
                     reply: selected_inet_control_reply(error)?,
-                    effect: PreparedInetPortControlEffect::Setopts(options),
+                    effect: PreparedInetPortControlEffect::Setopts { options, notices },
                     profile_activity: None,
                 }))
             }
