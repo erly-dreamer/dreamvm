@@ -58,8 +58,7 @@ use crate::signals::ExitReason;
 pub enum InboxEntry {
     /// A plain message delivered by `send`, with its optional seq_trace token.
     ///
-    /// The token is boxed (and `None` for almost every message) for the same
-    /// fan-out reason the prior parallel `mailbox_tokens` queue boxed it: a
+    /// The token is boxed because it is `None` for almost every message, and a
     /// `None` slot is a single null pointer.
     Message {
         /// The process-heap word (arrival order; what `receive` scans).
@@ -4683,8 +4682,6 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
-    /// Observe an untagged DOWN before the destination owner qualifies the
-    /// monitor origin's custom tag. The exact reference is identity-only.
     /// Exact persistent origin qualification before destination installation.
     #[doc(hidden)]
     pub fn time_offset_reference(&self) -> Option<&Ref> {
@@ -9329,10 +9326,9 @@ impl StagedSignal {
 /// A single-scheduler VM retains the same batch in an owner-local claim and
 /// does not install this value.
 ///
-/// Its mutex
-/// protects the legacy staging vector, and `Inbox::ingest` is the single
-/// consumer. Every staged heap-carried value is detached from its sender in
-/// both profiles.
+/// Its mutex protects the staged arrivals; the process's resident drain claim
+/// is the single consumer. Every staged heap-carried value is detached from its
+/// sender.
 pub struct ArrivalIngress {
     staged: Mutex<ArrivalIngressState>,
 
@@ -9492,7 +9488,6 @@ impl PreparedArrivalOwnerClaimStorage {
     }
 }
 
-/// Sole cold storage for an owner-local arrival frontier.
 /// Allocation-complete storage for an existing owner-local arrival purpose.
 /// It retains no signal, resident word, or alternate target membership.
 #[doc(hidden)]
@@ -11240,7 +11235,6 @@ pub enum ResidentStagedFrontPreparation<'drain> {
 }
 
 impl GuardedResidentStagedFront<'_> {
-    /// Reference carried by an untagged resident DOWN at this exact front.
     /// Exact persistent origin carried by this original ingress front.
     #[doc(hidden)]
     pub fn time_offset_reference(&self) -> Option<&Ref> {
@@ -12524,10 +12518,10 @@ impl ArrivalIngress {
 ///
 /// The message-facing API (`push_message`, `try_receive`, `peek_current`,
 /// `advance_save`, `consume_current`, `reset_save`, `peek_all`, `sweep`, ...)
-/// presents the same selective-receive semantics the prior `Mailbox` did, but
-/// over the MESSAGE entries of the unified deque -- signal entries are skipped
-/// by the scan. The signal-facing API (`push_signal`, `next_signal`,
-/// `pending_fatal_exit`, ...) presents the prior `SignalQueue` behaviour.
+/// present selective-receive semantics over the MESSAGE entries of the unified
+/// deque; signal entries are skipped by the scan. The signal-facing API
+/// (`push_signal`, `next_signal`, `pending_fatal_exit`, ...) drains the SIGNAL
+/// entries in arrival order.
 pub struct Inbox {
     seq_trace_generation: Option<crate::SeqTraceResetGeneration>,
     /// Safe owner identity and exclusive nonwrapping publication epoch.
@@ -15007,9 +15001,9 @@ impl Inbox {
 
     /// Messages visible in this process's resident inbox.
     ///
-    /// The default profile also includes its producer staging buffer. Selected
-    /// callers which need accepted but not yet folded arrivals must combine
-    /// this value with the process's arrival-owner claim under its exact lease.
+    /// This counts only entries already folded into the inbox. Callers which
+    /// need accepted but not yet folded arrivals must combine this value with
+    /// the process's arrival-owner claim under its exact lease.
     pub fn pending_message_len(&self) -> usize {
         self.message_len()
     }
@@ -15811,9 +15805,8 @@ impl Inbox {
         if let InboxEntry::Message { token, .. } = &entry {
             self.remove_message_counts(1, message_gc_root_count(token));
         }
-        // v0.8 A5: bump the removals counter so a live mailbox-await watermark
-        // (a physical index this shift-adjust does NOT reach) knows to re-scan.
-
+        // Bump the receive generation so a live mailbox-await watermark (a
+        // physical index this shift-adjust does NOT reach) knows to re-scan.
         self.bump_receive_generation()
             .expect("resident inbox receive generation exhausted");
 
@@ -16371,9 +16364,9 @@ impl Inbox {
 
     /// Signals visible in this process's resident inbox.
     ///
-    /// The default profile also includes its producer staging buffer. Selected
-    /// callers which need accepted but not yet folded arrivals must combine
-    /// this value with the process's arrival-owner claim under its exact lease.
+    /// This counts only entries already folded into the inbox. Callers which
+    /// need accepted but not yet folded arrivals must combine this value with
+    /// the process's arrival-owner claim under its exact lease.
     pub fn pending_signal_len(&self) -> usize {
         self.signal_count
     }
@@ -16577,10 +16570,6 @@ impl Default for Inbox {
         Self::new()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 impl Inbox {
     pub(crate) fn prepare_selected_guarded_staged_publication<'drain>(
