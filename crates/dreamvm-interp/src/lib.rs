@@ -65179,9 +65179,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A callback/new site retires only the rootless completed-admission
         // record. Parent native marks remain on their actual trace frame.
         self.selected_call_trace_preflight_mfa(
-            module,
-            name,
-            function.arity,
+            (module, name, function.arity),
             true,
             include_global,
             tail_call,
@@ -65481,14 +65479,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// same entry twice.
     fn selected_call_trace_preflight_mfa(
         &mut self,
-        module: erly_symbols::Atom,
-        name: erly_symbols::Atom,
-        arity: u32,
+        callee: (erly_symbols::Atom, erly_symbols::Atom, u32),
         supports_exception_trace: bool,
         include_global: bool,
         tail_call: bool,
         record_saved_entry: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+        let (module, name, arity) = callee;
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
             if !matches!(holder.purpose, SelectedCallTracePurpose::Entry)
                 || holder.resume_ip != self.process.ip
@@ -66007,9 +66004,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             })?;
             self.selected_call_trace_preflight_mfa(
-                module.clone(),
-                function.clone(),
-                arity,
+                (module.clone(), function.clone(), arity),
                 true,
                 true,
                 tail_call,
