@@ -302,8 +302,7 @@ therefore this cursor alone does not establish raw hash-navigation parity.
 The registry also exposes bounded host observations of `ac_tab` for application
 environment and application-master startup queries. These queries retain an
 immutable table version and advance through table-owned terms without a
-process heap borrow.
- Each query advance admits one physical hash snapshot step
+process heap borrow. Each query advance admits one physical hash snapshot step
 before any selected row work. Deleted fixation anchors return the existing
 pending result. Host helpers that synchronously drain queries remain
 synchronous; a bounded query step does not establish their preemption.
