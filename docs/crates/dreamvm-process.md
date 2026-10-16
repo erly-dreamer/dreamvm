@@ -77,6 +77,11 @@ in the optimized debug test profile turns a growing marker mailbox into
 quadratic work during higher-order BIF preemption tests; this correction does
 not change release execution or the original signal ordering contract.
 
+Read-only signal iteration begins at the maintained signal floor and uses an
+empty suffix when the exact signal count is zero. Remaining entries retain
+their arrival-order signal classification, including the distinct first-signal
+priority and anywhere-kill queries.
+
 Runtime-owner-qualified directory reads use the original borrowed VM runtime
 owner only to qualify canonical local PID provenance. They share the ordinary
 fresh publication-directory generation and route reads, including death,

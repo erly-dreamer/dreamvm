@@ -366,8 +366,6 @@ mod tests {
             "reverse removal uses the original stable forward reference wrapper"
         );
         index.assert_consistent();
-        incoming_vm
-            .finish_distribution_stop(incarnation)
-            .unwrap();
+        incoming_vm.finish_distribution_stop(incarnation).unwrap();
     }
 }

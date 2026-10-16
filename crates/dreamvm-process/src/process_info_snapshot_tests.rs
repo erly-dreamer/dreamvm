@@ -57,7 +57,7 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
     assert_eq!(full.status, SelectedProcessInfoStatus::Waiting);
     assert_eq!(full.monitors.len(), 2);
     assert_eq!(full.port_monitors.len(), 1);
-    assert_eq!(full.monitored_by, [later.clone()]);
+    assert_eq!(full.monitored_by.as_slice(), std::slice::from_ref(&later));
     let linked = full
         .links
         .iter()
