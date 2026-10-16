@@ -10,6 +10,10 @@ use super::baseline::{IncompleteRecord, incomplete_record, suite_entry};
 use super::inventory::candidate_suites;
 use super::{SuiteId, baselined_suites};
 
+// ---------------------------------------------------------------------------
+// Generated status documents
+// ---------------------------------------------------------------------------
+
 /// Where the generated per-corpus status pages live.
 ///
 /// A directory of their own, and named for the corpus alone inside it. There
