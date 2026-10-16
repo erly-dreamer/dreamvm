@@ -13134,6 +13134,12 @@ impl crate::ResidentOwner for ProcessTable {
             self.re_resolve_pid_route(request.route()),
             crate::PidRouteRelation::Current
         ) {
+            if let ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } = request.cause() {
+                let target = request.route().key().pid().clone();
+                if !self.prepare_suspension_timer_release(&target, suspender) {
+                    return Err(request);
+                }
+            }
             Ok(request)
         } else {
             Err(request)
@@ -17785,6 +17791,9 @@ fn release_suspend_of_without_wake(
     suspender: &Pid,
     target: &Pid,
 ) -> bool {
+    if !owner.prepare_suspension_timer_release(target, suspender) {
+        return false;
+    }
     owner
         .with_resident_mut(target, |tproc| {
             if tproc
@@ -18991,6 +19000,8 @@ mod selected_tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             PreparedOwnedBatch::try_with_capacity(0).unwrap(),
             &mut demonitors,
         )
@@ -19093,6 +19104,8 @@ mod selected_tests {
             &[(monitor_ref, OutgoingMonitorTarget::Pid(target))],
             Some(cleanup),
             None,
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
