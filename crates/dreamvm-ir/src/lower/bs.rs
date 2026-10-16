@@ -7,7 +7,7 @@ use crate::{
     Register,
 };
 
-use super::ModuleLoweringContext;
+use super::context::ModuleLoweringContext;
 use super::operand::{get_arg, lower_operand_val, mismatch, operand_to_register};
 
 // ---------------------------------------------------------------------------

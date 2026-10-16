@@ -9,7 +9,7 @@ use crate::{
     PortableModuleTerm, Register,
 };
 
-use super::ModuleLoweringContext;
+use super::context::ModuleLoweringContext;
 
 // ---------------------------------------------------------------------------
 // Operand lowering helpers

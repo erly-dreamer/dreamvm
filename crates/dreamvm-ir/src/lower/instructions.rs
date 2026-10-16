@@ -11,6 +11,7 @@ use crate::{
 use super::bs::{
     bs_flags, lower_bs_create_bin_segments, lower_bs_match_commands, lower_bs_start_mode,
 };
+use super::context::{LocalFunLoweringContext, ModuleLoweringContext};
 use super::operand::{
     expect_arg_count, get_arg, is_float_reg, lower_lambda_literal, lower_map_pair_list,
     lower_operand, lower_operand_val, lower_select_list, mismatch, operand_to_register,
@@ -18,7 +19,6 @@ use super::operand::{
     require_dst_reg, require_ext_func, require_freg, require_label, require_list,
     require_pair_list, require_u, require_u_as_u16, require_u_or_alloc_words, require_y_reg,
 };
-use super::{LocalFunLoweringContext, ModuleLoweringContext};
 
 // ---------------------------------------------------------------------------
 // Per-instruction lowering
