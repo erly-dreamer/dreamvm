@@ -515,7 +515,6 @@ impl InetDriverPort {
     pub fn local_type_reply(&self) -> Option<[u8; 9]> {
         let family = self.opened_family?;
         let kind = self.opened_type?;
-        debug_assert!(self.socket.is_some());
         let mut reply = [0; 9];
         reply[0] = 1;
         reply[4] = family;
@@ -533,8 +532,8 @@ impl InetDriverPort {
             InetDriverState::Unopened => 0u32,
             InetDriverState::Open => 1,
             InetDriverState::Listening => 9,
-            InetDriverState::Connecting => 5,
-            InetDriverState::Connected => 3,
+            InetDriverState::Connecting => 17,
+            InetDriverState::Connected => 5,
         };
         let mut reply = [0; 5];
         reply[0] = 1;
@@ -709,6 +708,39 @@ impl InetDriverPort {
             type_tag: data[1],
             generation,
         })
+    }
+
+    /// Prepare canonical connected backing from the same registered descriptor.
+    /// Refusal retains the original descriptor allocation in this row.
+    ///
+    /// # Errors
+    /// Returns the existing backing-preparation refusal without closing the Port.
+    #[doc(hidden)]
+    pub fn prepare_connected_backing(
+        &self,
+        context: crate::ClassicBirthContext,
+        registry: std::sync::Arc<crate::TcpRegistry>,
+    ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
+        let Some(InetDriverSocket::Registered(io)) = &self.socket else {
+            return Err(crate::ClassicBirthFailure::Error(
+                erly_symbols::Atom::known("closed"),
+            ));
+        };
+        let mut soft = crate::resource::SoftOpts::default();
+        soft.binary_mode = self.local_options.mode;
+        soft.header = self.local_options.header;
+        soft.deliver_term = self.local_options.deliver;
+        soft.buffer = self.local_options.buffer as u32;
+        soft.packet = crate::classic_setopts::packet_mode(self.local_options.packet);
+        soft.packet_size = self.local_options.packet_size;
+        soft.exit_on_close = self.local_options.exit_on_close;
+        soft.line_delimiter = self.local_options.line_delimiter;
+        crate::PreparedClassicBirth::linked_connected(
+            std::sync::Arc::clone(io),
+            context,
+            registry,
+            soft,
+        )
     }
 
     /// Candidate original asynchronous operation token, before host admission.

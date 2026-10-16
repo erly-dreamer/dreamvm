@@ -55,6 +55,29 @@ impl ClassicBirthContext {
             handle,
         })
     }
+    /// Capture an existing linked descriptor's original Home routes.
+    /// The caller qualifies the same live Port and controlling owner first.
+    #[doc(hidden)]
+    pub fn for_linked_port(
+        owner: Pid,
+        port: Port,
+        activity: dreamvm_resources::port_profile::PortActivitySource,
+        accounting: Arc<IoAccounting>,
+        deliveries: Arc<SocketDeliveryRegistry>,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            owner: Some(owner),
+            identity: Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
+                port,
+            )),
+            activity: Some(activity),
+            accounting,
+            deliveries,
+            handle,
+        }
+    }
+
     /// Borrow the original runtime which owns the admitted host operation.
     #[must_use]
     pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
@@ -189,6 +212,21 @@ impl std::fmt::Debug for PreparedClassicBirth {
 }
 
 impl PreparedClassicBirth {
+    pub(crate) fn linked_connected(
+        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        context: ClassicBirthContext,
+        registry: Arc<crate::tcp::TcpRegistry>,
+        soft: crate::resource::SoftOpts,
+    ) -> Result<Self, ClassicBirthFailure> {
+        let deliveries = Arc::clone(&context.deliveries);
+        let ready = crate::tcp::prepare_linked_connected(io, context, registry, soft)?;
+        Ok(Self {
+            prepared: PreparedBirth::Tcp(ready),
+            deliveries,
+            backend_override: None,
+        })
+    }
+
     /// The direct accept callee's backend, consumed by the canonical Port datum.
     #[must_use]
     pub fn backend_override(&self) -> Option<ClassicTcpFamily> {

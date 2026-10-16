@@ -43,12 +43,33 @@ use tokio::sync::Mutex as TokioMutex;
 // Unix stream through the same `AsyncRead`/`AsyncWrite` trait surface it uses
 // for a TCP stream -- only construction and the address rendering branch.
 
+// Ordinary Tokio streams retain their existing option descriptor. A linked
+// descriptor lends its original registration instead of duplicating the fd.
+pub(crate) enum SocketDescriptor {
+    Owned(OwnedFd),
+    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
+}
+impl AsFd for SocketDescriptor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Owned(fd) => fd.as_fd(),
+            Self::Registered(io) => io.get_ref().as_fd(),
+        }
+    }
+}
+impl std::os::fd::AsRawFd for SocketDescriptor {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.as_fd().as_raw_fd()
+    }
+}
+
 /// A connected classic-socket read half. Delegates `AsyncRead` to the concrete
 /// TCP or Unix half so the framing and active-mode reader code is unaware of the
 /// address family.
 pub(crate) enum OwnedReadHalf {
     Tcp(TcpOwnedReadHalf),
     Unix(UnixOwnedReadHalf),
+    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
 impl AsyncRead for OwnedReadHalf {
@@ -60,6 +81,20 @@ impl AsyncRead for OwnedReadHalf {
         match self.get_mut() {
             OwnedReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             OwnedReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            OwnedReadHalf::Registered(_) if buf.remaining() == 0 => Poll::Ready(Ok(())),
+            OwnedReadHalf::Registered(socket) => loop {
+                let mut ready = std::task::ready!(socket.poll_read_ready(cx))?;
+                match ready.try_io(|socket| {
+                    std::io::Read::read(&mut socket.get_ref(), buf.initialize_unfilled())
+                }) {
+                    Ok(Ok(length)) => {
+                        buf.advance(length);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Ok(Err(error)) => return Poll::Ready(Err(error)),
+                    Err(_) => continue,
+                }
+            },
         }
     }
 }
@@ -68,6 +103,10 @@ impl AsyncRead for OwnedReadHalf {
 enum WriteHalfKind {
     Tcp(TcpOwnedWriteHalf),
     Unix(UnixOwnedWriteHalf),
+    Registered(
+        Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ),
 }
 
 impl AsFd for WriteHalfKind {
@@ -75,6 +114,7 @@ impl AsFd for WriteHalfKind {
         match self {
             WriteHalfKind::Tcp(s) => s.as_ref().as_fd(),
             WriteHalfKind::Unix(s) => s.as_ref().as_fd(),
+            WriteHalfKind::Registered(s, _) => s.get_ref().as_fd(),
         }
     }
 }
@@ -85,6 +125,7 @@ impl WriteHalfKind {
         match self {
             WriteHalfKind::Tcp(s) => s.forget(),
             WriteHalfKind::Unix(s) => s.forget(),
+            WriteHalfKind::Registered(s, _) => drop(s),
         }
     }
 }
@@ -120,6 +161,13 @@ impl Drop for OwnedWriteHalf {
             .is_some_and(|duration| duration.is_zero());
         if abortive {
             kind.forget();
+        } else if let WriteHalfKind::Registered(socket, closed) = kind {
+            if !closed.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            // Only the original owner close may shut down a registered
+            // descriptor. Dropping an unpublished backing leaves it intact.
+            let _ = socket.get_ref().shutdown(std::net::Shutdown::Write);
         }
     }
 }
@@ -137,6 +185,13 @@ impl AsyncWrite for OwnedWriteHalf {
         match self.get_mut().0.as_mut() {
             Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_write(cx, buf),
             Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_write(cx, buf),
+            Some(WriteHalfKind::Registered(socket, _)) => loop {
+                let mut ready = std::task::ready!(socket.poll_write_ready(cx))?;
+                match ready.try_io(|socket| std::io::Write::write(&mut socket.get_ref(), buf)) {
+                    Ok(result) => return Poll::Ready(result),
+                    Err(_) => continue,
+                }
+            },
             None => Poll::Ready(Err(write_half_gone())),
         }
     }
@@ -145,6 +200,7 @@ impl AsyncWrite for OwnedWriteHalf {
         match self.get_mut().0.as_mut() {
             Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_flush(cx),
             Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_flush(cx),
+            Some(WriteHalfKind::Registered(_, _)) => Poll::Ready(Ok(())),
             None => Poll::Ready(Err(write_half_gone())),
         }
     }
@@ -153,6 +209,9 @@ impl AsyncWrite for OwnedWriteHalf {
         match self.get_mut().0.as_mut() {
             Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_shutdown(cx),
             Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_shutdown(cx),
+            Some(WriteHalfKind::Registered(socket, _)) => {
+                Poll::Ready(socket.get_ref().shutdown(std::net::Shutdown::Write))
+            }
             None => Poll::Ready(Err(write_half_gone())),
         }
     }
@@ -163,6 +222,7 @@ impl AsyncWrite for OwnedWriteHalf {
 pub(crate) enum AcceptedStream {
     Tcp(TcpStream),
     Unix(UnixStream),
+    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
 impl AsFd for AcceptedStream {
@@ -170,6 +230,7 @@ impl AsFd for AcceptedStream {
         match self {
             AcceptedStream::Tcp(s) => s.as_fd(),
             AcceptedStream::Unix(s) => s.as_fd(),
+            AcceptedStream::Registered(s) => s.get_ref().as_fd(),
         }
     }
 }
@@ -1192,7 +1253,7 @@ pub(crate) struct SocketInner {
     /// Used by `inet:setopts/2` and `inet:getopts/2` to apply and read kernel
     /// socket options synchronously via `socket2::SockRef` without needing to
     /// lock the async read/write mutexes.
-    pub(crate) socket_fd: Arc<OwnedFd>,
+    pub(crate) socket_fd: Arc<SocketDescriptor>,
     /// Remote peer address, cached at connect/accept time.
     ///
     /// `getpeername` on a connected socket returns the same value for its
@@ -2155,12 +2216,36 @@ impl SocketState {
         // socket. On rare OS error, store None; the BIF will return {error, closed}.
         // Dup the underlying fd before splitting so we retain a handle for
         // synchronous socket-option reads/writes via socket2::SockRef.
-        let socket_fd = Arc::new(
+        let socket_fd = Arc::new(SocketDescriptor::Owned(
             stream
                 .as_fd()
                 .try_clone_to_owned()
                 .expect("fd dup for socket options"),
-        );
+        ));
+        Self::with_descriptor(stream, owner, io_accounting, socket_fd)
+    }
+
+    pub(crate) fn from_registered(
+        stream: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        owner: Option<Pid>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    ) -> Self {
+        let descriptor = Arc::new(SocketDescriptor::Registered(Arc::clone(&stream)));
+        Self::with_descriptor(
+            AcceptedStream::Registered(stream),
+            owner,
+            io_accounting,
+            descriptor,
+        )
+    }
+
+    fn with_descriptor(
+        stream: AcceptedStream,
+        owner: Option<Pid>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+        socket_fd: Arc<SocketDescriptor>,
+    ) -> Self {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (read_half, write_half, peer_addr, local_addr) = match stream {
             AcceptedStream::Tcp(stream) => {
                 let peer = stream.peer_addr().ok().map(Endpoint::Inet);
@@ -2180,6 +2265,38 @@ impl SocketState {
                 let (r, w) = stream.into_split();
                 (OwnedReadHalf::Unix(r), OwnedWriteHalf::unix(w), peer, local)
             }
+            AcceptedStream::Registered(stream) => {
+                let endpoint = |address: socket2::SockAddr| {
+                    if let Some(address) = address.as_socket() {
+                        return Some(Endpoint::Inet(address));
+                    }
+                    if !address.is_unix() {
+                        return None;
+                    }
+                    use std::os::unix::ffi::OsStrExt;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if let Some(name) = address.as_abstract_namespace() {
+                        let mut bytes = Vec::with_capacity(name.len() + 1);
+                        bytes.push(0);
+                        bytes.extend_from_slice(name);
+                        return Some(Endpoint::Unix(bytes));
+                    }
+                    Some(Endpoint::Unix(
+                        address
+                            .as_pathname()
+                            .map(|path| path.as_os_str().as_bytes().to_vec())
+                            .unwrap_or_default(),
+                    ))
+                };
+                let peer = stream.get_ref().peer_addr().ok().and_then(endpoint);
+                let local = stream.get_ref().local_addr().ok().and_then(endpoint);
+                (
+                    OwnedReadHalf::Registered(Arc::clone(&stream)),
+                    OwnedWriteHalf(Some(WriteHalfKind::Registered(stream, Arc::clone(&closed)))),
+                    peer,
+                    local,
+                )
+            }
         };
         Self {
             inner: SocketInner {
@@ -2192,7 +2309,7 @@ impl SocketState {
                 read_handoff: Arc::new(tokio::sync::Notify::new()),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
-                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                closed,
                 socket_fd,
                 peer_addr,
                 local_addr,

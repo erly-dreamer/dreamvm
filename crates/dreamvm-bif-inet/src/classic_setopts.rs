@@ -269,22 +269,7 @@ fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
             }
             _ => ParsedActiveOpt::Mode(ActiveMode::DriverWord(value)),
         })),
-        23 => soft(S::Packet(match value {
-            0..=2 => crate::resource::PacketMode::Size(value as u8),
-            3 => crate::resource::PacketMode::Size(4),
-            4 => crate::resource::PacketMode::Named("asn1".into()),
-            5 => crate::resource::PacketMode::Named("sunrm".into()),
-            6 => crate::resource::PacketMode::Named("cdr".into()),
-            7 => crate::resource::PacketMode::Named("fcgi".into()),
-            8 => crate::resource::PacketMode::Named("line".into()),
-            9 => crate::resource::PacketMode::Named("tpkt".into()),
-            10 => crate::resource::PacketMode::Named("http".into()),
-            11 => crate::resource::PacketMode::Named("httph".into()),
-            12 => crate::resource::PacketMode::Named("ssl_tls".into()),
-            13 => crate::resource::PacketMode::Named("http_bin".into()),
-            14 => crate::resource::PacketMode::Named("httph_bin".into()),
-            _ => crate::resource::PacketMode::DriverWord(value),
-        })),
+        23 => soft(S::Packet(packet_mode(value))),
         24 => soft(S::DriverMode(value)),
         25 => soft(S::DriverDeliver(value)),
         26 => O::Action(A::ExitOnClose(value)),
@@ -556,4 +541,23 @@ fn apply_multicast_fd(
         }
     }
     Ok(())
+}
+
+pub(crate) fn packet_mode(value: i32) -> crate::resource::PacketMode {
+    match value {
+        0..=2 => crate::resource::PacketMode::Size(value as u8),
+        3 => crate::resource::PacketMode::Size(4),
+        4 => crate::resource::PacketMode::Named("asn1".into()),
+        5 => crate::resource::PacketMode::Named("sunrm".into()),
+        6 => crate::resource::PacketMode::Named("cdr".into()),
+        7 => crate::resource::PacketMode::Named("fcgi".into()),
+        8 => crate::resource::PacketMode::Named("line".into()),
+        9 => crate::resource::PacketMode::Named("tpkt".into()),
+        10 => crate::resource::PacketMode::Named("http".into()),
+        11 => crate::resource::PacketMode::Named("httph".into()),
+        12 => crate::resource::PacketMode::Named("ssl_tls".into()),
+        13 => crate::resource::PacketMode::Named("http_bin".into()),
+        14 => crate::resource::PacketMode::Named("httph_bin".into()),
+        _ => crate::resource::PacketMode::DriverWord(value),
+    }
 }

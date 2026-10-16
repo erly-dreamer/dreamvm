@@ -2058,6 +2058,39 @@ fn selected_tcp_accept_completion(
     })
 }
 
+pub(crate) fn prepare_linked_connected(
+    io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+    context: crate::ClassicBirthContext,
+    registry: Arc<TcpRegistry>,
+    soft: crate::resource::SoftOpts,
+) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
+    let state = SocketState::from_registered(io, context.owner.clone(), context.accounting);
+    let state = match context.activity {
+        Some(source) => state.with_classic_activity(source),
+        None => state,
+    };
+    state.set_soft_opts(soft);
+    let resource = Resource::new_unregistered(state);
+    let socket = resource.as_resource_ref();
+    let identity = context
+        .identity
+        .expect("linked descriptor retains original Port identity");
+    Ok(ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(
+        PreparedSelectedTcpAccept {
+            identity,
+            deliveries: context.deliveries,
+            registry: Some(registry),
+            resource: Some(resource),
+            socket,
+            delivery: None,
+            owner: context.owner,
+            active: ActiveMode::Passive,
+            notify_passive: false,
+            handle: context.handle,
+        },
+    )))
+}
+
 struct SelectedTcpAcceptResume {
     meta: SelectedTcpAcceptMeta,
     io: Result<AcceptedStream, std::io::Error>,
