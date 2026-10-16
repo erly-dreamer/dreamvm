@@ -415,6 +415,19 @@ native lists directly in the destination transaction. A plain executable
 still returns `generated => false`, undefined provenance fields, and empty
 lists; an assembled executable keeps manifest order in both lists.
 
+The private, default-off `small-integer-math-float` peer projects Small
+arguments to the `math` NIF family directly to `f64` inside the original
+qualified loan. On the supported 64-bit host, their magnitude occupies at most
+one native limb, preserving the existing one-rounding conversion. Boxed
+integers, floats, error precedence, result admission and reductions retain the
+original paths. The extra scalar check on non-small controls is a measured
+trade. The same decision also retains Small operands without a BigInt for
+`erlang:float/1` and floating division. A private candidate-only projection
+variant keeps float identity returns separate from integer result builds;
+division still projects both operands left-to-right before conversion and
+terminal selection. Float and boxed controls include this DTO/setup cost.
+Mixed arithmetic is unchanged; this peer is not the ordinary policy.
+
 The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
 result in the destination transaction. Big integers outside the finite double

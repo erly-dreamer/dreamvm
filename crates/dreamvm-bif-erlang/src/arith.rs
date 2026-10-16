@@ -31,6 +31,33 @@ use dreamvm_term::{
 };
 use num_bigint::BigInt as NumBigInt;
 
+// Only the measured peer distinguishes an immediate integer from an owned
+// arbitrary-precision operand. The ordinary representation remains unchanged.
+#[cfg(not(feature = "small-integer-math-float"))]
+type SelectedFloatNumber = TermNumber;
+
+#[cfg(feature = "small-integer-math-float")]
+enum SelectedFloatNumber {
+    Small(i64),
+    Integer(NumBigInt),
+    Float(f64),
+}
+
+#[cfg(feature = "small-integer-math-float")]
+fn selected_float_number(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Option<SelectedFloatNumber>, RegionSetTermProjectionRejection> {
+    if let Some(small) = value.as_small() {
+        return Ok(Some(SelectedFloatNumber::Small(small)));
+    }
+    value.as_number().map(|number| {
+        number.map(|number| match number {
+            TermNumber::Integer(value) => SelectedFloatNumber::Integer(value),
+            TermNumber::Float(value) => SelectedFloatNumber::Float(value),
+        })
+    })
+}
+
 enum SelectedUnaryNumber {
     Small(i64),
     Integer(NumBigInt),
@@ -784,12 +811,14 @@ mod selected_test_support {
 /// finite `f64` values before the operation, matching OTP's `big_to_double`
 /// failure path for out-of-range bignums. Division by zero and non-finite
 /// results raise `badarith`.
-fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, ExceptionSpec> {
+fn selected_division_operand(number: Option<SelectedFloatNumber>) -> Result<f64, ExceptionSpec> {
     match number {
-        Some(TermNumber::Integer(value)) => {
+        #[cfg(feature = "small-integer-math-float")]
+        Some(SelectedFloatNumber::Small(value)) => Ok(value as f64),
+        Some(SelectedFloatNumber::Integer(value)) => {
             selected_bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith)
         }
-        Some(TermNumber::Float(value)) => Ok(value),
+        Some(SelectedFloatNumber::Float(value)) => Ok(value),
         None => Err(ExceptionSpec::Badarith),
     }
 }
@@ -802,6 +831,14 @@ pub fn bif_float_div_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    #[cfg(feature = "small-integer-math-float")]
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        Ok::<_, RegionSetTermProjectionRejection>((
+            selected_float_number(left)?,
+            selected_float_number(right)?,
+        ))
+    });
+    #[cfg(not(feature = "small-integer-math-float"))]
     let operands = args.with_term_ref_pair(0, 1, |left, right| {
         Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
     });
@@ -1367,7 +1404,11 @@ pub fn bif_float_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let number = match args.with_term_ref(0, |value| value.as_number()) {
+    #[cfg(feature = "small-integer-math-float")]
+    let projected = args.with_term_ref(0, selected_float_number);
+    #[cfg(not(feature = "small-integer-math-float"))]
+    let projected = args.with_term_ref(0, |value| value.as_number());
+    let number = match projected {
         Ok(Ok(Some(number))) => number,
         Ok(Ok(None)) => return selected_float_exception(call, ExceptionSpec::Badarg),
         Ok(Err(rejection)) => {
@@ -1379,11 +1420,24 @@ pub fn bif_float_selected<'call>(
     };
 
     match number {
-        TermNumber::Float(_) => match call.return_argument(args, 0) {
+        #[cfg(feature = "small-integer-math-float")]
+        SelectedFloatNumber::Small(value) => {
+            let result = value as f64;
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.float(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_float_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+        SelectedFloatNumber::Float(_) => match call.return_argument(args, 0) {
             Ok(outcome) => outcome,
             Err(rejection) => selected_float_exception(call, selected_install_exception(rejection)),
         },
-        TermNumber::Integer(value) => {
+        SelectedFloatNumber::Integer(value) => {
             let Some(result) = selected_bigint_to_f64(&value) else {
                 return selected_float_exception(call, ExceptionSpec::Badarg);
             };

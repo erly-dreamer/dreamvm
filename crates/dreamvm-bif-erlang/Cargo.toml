@@ -9,6 +9,9 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
+# Private measured Small -> f64 peer for math and scalar-float BIFs.
+small-integer-math-float = []
+
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
 
