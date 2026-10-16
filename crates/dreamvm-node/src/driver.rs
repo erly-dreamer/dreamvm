@@ -3004,7 +3004,7 @@ impl DreamNode {
     /// may be required. The original head and suffix publish exact-reference
     /// noconnection replies through their existing ingress. Installed frames
     /// retain their connection-owned node-down completion.
-    pub fn fail_unpublished_dist_spawns(&mut self, scheduler: &mut Scheduler) {
+    pub(crate) fn fail_unpublished_dist_spawns(&mut self, scheduler: &mut Scheduler) {
         if let Some(head) = self.selected_dist_spawn_head.take() {
             if matches!(head.stage, Some(SelectedDistSpawnStage::Installed { .. })) {
                 self.selected_dist_spawn_head = Some(head);
@@ -3023,7 +3023,7 @@ impl DreamNode {
     ///
     /// This consumes the existing queued requests without installing a second
     /// FIFO head or displacing an installed frame from its node-down owner.
-    pub fn fail_unpublished_dist_spawn_requests(
+    pub(crate) fn fail_unpublished_dist_spawn_requests(
         &mut self,
         pending: Vec<PendingDistSpawnRequest>,
         scheduler: &mut Scheduler,
