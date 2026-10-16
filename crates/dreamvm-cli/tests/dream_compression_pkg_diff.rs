@@ -31,6 +31,8 @@ main(_) ->
     zlib_dictionary_window(),
     zlib_dictionary_stream(),
     zlib_memlevel(),
+    zlib_wrapper_contracts(),
+    emit("iolist_size", integer_to_list(iolist_size(lists:duplicate(200000, 1)))),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -62,6 +64,35 @@ zlib_raw(Data) ->
     Z = b(zlib:zip(Data)),
     emit("zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)),
     emit("zip_compressed_sha", hex(crypto:hash(sha256, Z))).
+
+%% Preserve public result shape and errors, rather than flattening the output.
+zlib_wrapper_contracts() ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z),
+    Deflated = zlib:deflate(Z, <<"hello">>, finish),
+    true = is_list(Deflated),
+    emit("deflate_term", hex(term_to_binary(Deflated))),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    emit("corrupt_uncompress", hex(term_to_binary(
+        failure(fun() -> zlib:uncompress(<<"gurka">>) end)))),
+    emit("corrupt_unzip", hex(term_to_binary(
+        failure(fun() -> zlib:unzip(<<"gurka">>) end)))),
+    I = zlib:open(),
+    ok = zlib:inflateInit(I),
+    emit("double_inflate_init", hex(term_to_binary(
+        failure(fun() -> zlib:inflateInit(I) end)))),
+    ok = zlib:close(I),
+    First = zlib:gzip(<<"first member">>),
+    Second = zlib:gzip(<<"second member">>),
+    Joined = zlib:gunzip(<<First/binary, Second/binary>>),
+    <<"first membersecond member">> = Joined,
+    emit("concatenated_gunzip", hex(Joined)).
+
+failure(Fun) ->
+    try Fun() of Value -> {unexpected_success, Value}
+    catch Class:Reason -> {Class, Reason}
+    end.
 
 %% Deterministic high-entropy bytes cross a 64 KiB compressed-input boundary.
 zlib_large() ->
@@ -167,7 +198,8 @@ fn dream_compression_matches_otp() {
     // Sanity gate: the oracle must round-trip everything (not error out) so the
     // compressed-SHA comparison is meaningful.
     assert!(
-        otp.iter().any(|l| l == "zstd_roundtrip|true")
+        otp.iter().any(|l| l == "iolist_size|200000")
+            && otp.iter().any(|l| l == "zstd_roundtrip|true")
             && otp.iter().any(|l| l == "zlib_roundtrip|true")
             && otp.iter().any(|l| l == "gzip_roundtrip|true")
             && otp.iter().any(|l| l == "zip_roundtrip|true")

@@ -51,7 +51,8 @@ fn long_list(scheduler: &mut Scheduler, cells: i64) -> OwnedTerm {
         assert!(roots.is_empty());
         let mut tail = builder.nil()?;
         for n in 0..cells {
-            let head = builder.small(n)?;
+            // Byte-valued cells also let the Size walk reuse this input builder.
+            let head = builder.small(n % 256)?;
             tail = builder.cons(head, tail)?;
         }
         builder.select_result(tail)
@@ -169,4 +170,44 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
         "the co-runner must finish before the walk does \
          (worker exited at slot {worker_exited_at}, walker at {walker_exited_at})"
     );
+}
+
+#[test]
+fn iolist_size_retains_its_walk_across_a_scheduler_slot_boundary() {
+    let (mut sched, module) = build_scheduler();
+    let measure = sched
+        .atom_table()
+        .intern("measure_iolist")
+        .expect("intern measure_iolist");
+    let list = long_list(&mut sched, CELLS);
+    let walker = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function: measure,
+            args: vec![list],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut saw_pending_walk = false;
+    for slot in 0..256 {
+        match sched.run_one() {
+            RunResult::Waiting(pid) if pid == walker => {}
+            RunResult::Yielded(pid) if pid == walker => {
+                // Startup and completed-return publication cannot satisfy this
+                // observation: the original Size continuation must still live.
+                saw_pending_walk |= sched.test_has_resident_yielding_bif(&walker);
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == walker => {
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).expect("project Size result"),
+                    erly_etf::Term::Integer(CELLS as i32),
+                );
+                assert!(saw_pending_walk, "Size must release the scheduler mid-walk");
+                return;
+            }
+            other => panic!("unexpected Size result at slot {slot}: {other:?}"),
+        }
+    }
+    panic!("Size did not finish within the original scheduler drive bound");
 }

@@ -31,9 +31,12 @@
 %% `.beam`-shaped process that exits normally after N calls. Its exit is the
 %% observable "the other process made progress" signal.
 -module(fairness_length).
--export([measure/1, improper/1, guarded/1, tick/1]).
+-export([measure/1, measure_iolist/1, improper/1, guarded/1, tick/1]).
 
 measure(List) -> length(List).
+
+%% Supplied byte-list input isolates the Size continuation from construction.
+measure_iolist(List) -> iolist_size(List).
 
 improper(List) ->
     try
