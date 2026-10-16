@@ -322,6 +322,79 @@ fn supervised_auth_preserves_original_linked_exit_policy() {
 }
 
 #[test]
+fn auth_retains_recognized_raw_cookie_terms() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_auth_raw_{}", std::process::id());
+    let expression = concat!(
+        "P=whereis(auth),C=#{pid=>self(),ref=>make_ref(),callable=>fun erlang:abs/1,payload=><<1,2,3>>},",
+        "true=gen_server:call(P,{set_our_cookie,C}),",
+        "C=gen_server:call(P,get_our_cookie),C=auth:get_cookie(),C=erlang:get_cookie(),",
+        "true=erlang:garbage_collect(P),C=gen_server:call(P,get_our_cookie),",
+        "F=maps:get(callable,C),4=F(-4),",
+        "Key={raw_key,[1,2]},V={raw_cookie,self(),make_ref()},",
+        "true=gen_server:call(P,{set_cookie,Key,V}),V=gen_server:call(P,{get_cookie,Key}),V=auth:get_cookie(Key),",
+        "true=gen_server:call(P,{set_cookie,'peer@host',V}),V=erlang:get_cookie('peer@host'),",
+        "true=gen_server:call(P,{set_cookie,node(),[selected,C]}),",
+        "true=gen_server:call(P,sync_cookie),[selected,C]=erlang:get_cookie(),",
+        "true=gen_server:call(P,{set_our_cookie,restored_cookie}),",
+        "restored_cookie=gen_server:call(P,{get_cookie,node()}),",
+        "erlang:display({raw_auth,P=:=whereis(auth),auth:get_cookie()=:=restored_cookie}),halt()."
+    );
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "initial_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{raw_auth,true,true}"
+        );
+    }
+}
+
+#[test]
+fn auth_handles_original_legacy_reply_envelopes() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_auth_legacy_{}", std::process::id());
+    let expression = concat!(
+        "P=whereis(auth),P!{self(),badcookie,ddd_server,ignored},hello=gen_server:call(P,echo),",
+        "Tag=make_ref(),P!{self(),badcookie,net_kernel,{'$gen_call',{self(),Tag},{is_auth,node()}}},",
+        "receive {Tag,no}->ok after 5000->erlang:error(missing_auth_denial) end,",
+        "P!{self(),badcookie,self(),{{auth_reply,node()},legacy_reply}},",
+        "receive {{auth_reply,_},legacy_reply}->ok after 5000->erlang:error(missing_legacy_reply) end,",
+        "hello=gen_server:call(P,echo),erlang:display({legacy_auth,P=:=whereis(auth),erlang:get_cookie()}),halt()."
+    );
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "initial_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{legacy_auth,true,initial_cookie}"
+        );
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");
