@@ -1,28 +1,9 @@
-//! Cross-scheduler timer delivery (multi-scheduler K-A cluster sweep).
+//! Cross-scheduler direct-PID timer admission and delivery.
 //!
-//! # The bug
-//!
-//! The timer wheel (`erlang:start_timer/3,4`, `erlang:send_after`) is
-//! per-scheduler: a timer fires on whatever scheduler armed it. But timer
-//! delivery once resolved the destination via a bare send against the arming
-//! scheduler's Store. At N=1 every local pid is self-owned so the send
-//! always hits; at N>1 the target may be owned by a SIBLING and the timeout is
-//! silently dropped. `send_after(T, Pid, Msg)` / `start_timer(T, Pid, Msg)`
-//! where `Pid` (or a
-//!    registered name) is a process homed on another scheduler: the timer goes
-//!    into the ARMING process's home wheel, fires there, and the bare `send`
-//!    misses the sibling-owned target.
-//!
-//! The fix routes the fire-time delivery through `deliver_to_local_pid_routed`
-//! (the same cross-scheduler send seam `!` / `op_send` use). At N=1 (no outbox)
-//! the delivery takes the same local resident-operation path.
-//!
-//! # Determinism
-//!
-//! Two real `Scheduler`s over one shared `Environment`, with Q fixed on
-//! scheduler 1. A due-now timer targeting Q is armed by committed bytecode in scheduler 0's
-//! wheel; the arming scheduler expires the timer; scheduler 1
-//! drains its inbox and Q observes the timeout. No thread races.
+//! Two real schedulers share one environment, with Q fixed on scheduler 1.
+//! Committed bytecode on scheduler 0 requests a due-now timer for Q. Both
+//! original owners run until recipient admission acknowledges the reference;
+//! scheduler 1 expires its accepting wheel and Q observes the timeout once.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -94,7 +75,8 @@ fn owned_pid(sched: &mut Scheduler, identity: DreamPid) -> OwnedTerm {
     }
     panic!("PID producer exceeded 2000 slots")
 }
-fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedTerm {
+fn route_call(scheds: &mut [Scheduler], name: &str, args: Vec<OwnedTerm>) -> OwnedTerm {
+    let sched = &mut scheds[SCHED_P];
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "runtime_authority_routes",
     ))
@@ -105,7 +87,7 @@ fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedT
     let pid =
         sched.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default());
     for _ in 0..2_000 {
-        match sched.run_one() {
+        match scheds[SCHED_P].run_one() {
             RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
                 if exited == pid =>
             {
@@ -116,6 +98,7 @@ fn route_call(sched: &mut Scheduler, name: &str, args: Vec<OwnedTerm>) -> OwnedT
             }
             _ => {}
         }
+        let _ = scheds[SCHED_Q].run_one();
     }
     panic!("route producer {name} exceeded 2000 slots")
 }
@@ -205,20 +188,18 @@ fn settle(sched: &mut Scheduler) {
     }
 }
 
-/// A due-now timer armed in scheduler 0's wheel but targeting Q (homed on
-/// scheduler 1) must deliver `{timeout, Ref, 99}` into Q's mailbox. Pre-fix the
-/// bare owner-local send against scheduler 0's Store missed and the timeout
-/// dropped.
+/// A sibling requester waits for the accepting recipient and observes its
+/// exact reference in one timeout publication.
 #[test]
 fn timer_delivers_to_sibling_scheduler_target() {
     let (mut scheds, _p, q) = two_scheds_with_pinned_pair();
 
-    // Arm a due-now timer in scheduler 0's wheel addressed to Q (sibling-owned).
+    // Request a due-now timer for Q through its original sibling owner.
     load_erlang(&mut scheds[SCHED_P]);
     let target = owned_pid(&mut scheds[SCHED_P], q.clone());
-    let timer_ref = reference(&route_call(&mut scheds[SCHED_P], "timer", vec![target]));
+    let timer_ref = reference(&route_call(&mut scheds, "timer", vec![target]));
     // Due-now timers may fire while the real producer completes its slot.
-    scheds[SCHED_P].test_expire_timers(dreamvm_timer::now_ms() + 1);
+    scheds[SCHED_Q].test_expire_timers(dreamvm_timer::now_ms() + 1);
 
     // Scheduler 1 drains its inbox; Q observes the timeout.
     settle(&mut scheds[SCHED_Q]);
