@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
+# Private ordinary native callback result consumer; no decision forwarding.
+native-result-consumer-bench = ["beam"]
 # Private normal-library consumer; the Interp decision is enabled directly.
 bif0-dispatch-bench = ["beam"]
 # Private real OTP crypto consumer; the Crypto decision stays direct.
@@ -531,3 +533,8 @@ harness = false
 name = "signal_readiness"
 required-features = ["signal-readiness-bench"]
 harness = false
+
+[[bench]]
+name = "native_result_retry"
+harness = false
+required-features = ["native-result-consumer-bench"]

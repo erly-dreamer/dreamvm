@@ -1,0 +1,95 @@
+{
+  "baseline_features": [
+    "native-result-consumer-bench"
+  ],
+  "candidate_features": [
+    "native-result-consumer-bench",
+    "native-result-single-retry"
+  ],
+  "forbidden_features": [
+    "test-observability",
+    "fault-inject"
+  ],
+  "rows": [
+    {
+      "name": "native-result-1-pop0-homes1",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1",
+        "DREAM_NATIVE_RESULT_HOMES": "1",
+        "DREAM_NATIVE_RESULT_POPULATED": "0"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 0
+    },
+    {
+      "name": "native-result-1-pop0-homes4",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1",
+        "DREAM_NATIVE_RESULT_HOMES": "4",
+        "DREAM_NATIVE_RESULT_POPULATED": "0"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 0
+    },
+    {
+      "name": "native-result-1-pop1-homes1",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1",
+        "DREAM_NATIVE_RESULT_HOMES": "1",
+        "DREAM_NATIVE_RESULT_POPULATED": "1"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 8388608
+    },
+    {
+      "name": "native-result-1-pop1-homes4",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1",
+        "DREAM_NATIVE_RESULT_HOMES": "4",
+        "DREAM_NATIVE_RESULT_POPULATED": "1"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 8388608
+    },
+    {
+      "name": "native-result-1024-pop0-homes1",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1024",
+        "DREAM_NATIVE_RESULT_HOMES": "1",
+        "DREAM_NATIVE_RESULT_POPULATED": "0"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 0
+    },
+    {
+      "name": "native-result-1024-pop0-homes4",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1024",
+        "DREAM_NATIVE_RESULT_HOMES": "4",
+        "DREAM_NATIVE_RESULT_POPULATED": "0"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 0
+    },
+    {
+      "name": "native-result-1024-pop1-homes1",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1024",
+        "DREAM_NATIVE_RESULT_HOMES": "1",
+        "DREAM_NATIVE_RESULT_POPULATED": "1"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 8388608
+    },
+    {
+      "name": "native-result-1024-pop1-homes4",
+      "env": {
+        "DREAM_NATIVE_RESULT_SIZE": "1024",
+        "DREAM_NATIVE_RESULT_HOMES": "4",
+        "DREAM_NATIVE_RESULT_POPULATED": "1"
+      },
+      "aggregate_callbacks": 8,
+      "aggregate_companion_transitions": 8388608
+    }
+  ]
+}
