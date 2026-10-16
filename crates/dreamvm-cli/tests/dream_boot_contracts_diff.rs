@@ -261,6 +261,36 @@ fn failed_auth_initialization_retires_original_cookie_owner() {
 }
 
 #[test]
+fn supervised_auth_preserves_original_linked_exit_policy() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_boot_auth_exit_{}", std::process::id());
+    let expression = "A=whereis(auth),Flags=process_info(A,trap_exit),erlang:display({auth_trap_flag,Flags}),{trap_exit,true}=Flags,{P,M}=spawn_monitor(fun()->link(A),exit(auth_link_probe)end),receive {'DOWN',M,process,P,auth_link_probe}->ok end,hello=gen_server:call(A,echo),erlang:display({auth_linked_exit,A=:=whereis(auth)}),halt().";
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "configured_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().map(str::trim).collect::<Vec<_>>(),
+            [
+                "{auth_trap_flag,{trap_exit,true}}",
+                "{auth_linked_exit,true}"
+            ]
+        );
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");
