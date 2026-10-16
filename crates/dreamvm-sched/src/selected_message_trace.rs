@@ -20,6 +20,8 @@ use dreamvm_term::{OwnedTerm, Pid, SchedulerTermLease};
 
 /// One immediate heap transaction under the service caller's actual roots.
 /// This value never parks callback pins or performs an operation by itself.
+// Keep the immediate build plan inline until its original heap transaction.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MessageTraceHeapBuild {
     Argument(OwnedTerm),
     Result {

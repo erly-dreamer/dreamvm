@@ -9108,6 +9108,8 @@ enum SelectedReceiveTracePreparation {
 }
 
 #[cfg(feature = "beam")]
+// Keep the original resident scope and evaluator inputs explicit.
+#[allow(clippy::too_many_arguments)]
 fn service_selected_message_trace_evaluation(
     evaluation: &mut crate::selected_message_trace::PendingMessageTraceEvaluation,
     process: &mut dreamvm_process::Process,
@@ -9323,6 +9325,8 @@ fn service_selected_message_trace_evaluation(
 }
 
 #[cfg(feature = "beam")]
+// Keep the original resident scope and evaluator inputs explicit.
+#[allow(clippy::too_many_arguments)]
 fn advance_selected_send_trace_filter(
     trace: &mut crate::task::PendingResidentOrdinarySendTrace,
     process: &mut dreamvm_process::Process,
@@ -9604,6 +9608,8 @@ fn advance_selected_receive_trace_filters(
 }
 
 #[cfg(feature = "beam")]
+// Keep the original resident scope and evaluator inputs explicit.
+#[allow(clippy::too_many_arguments)]
 fn service_selected_receive_filters_in_scope(
     state: &ProcessState,
     process: &mut dreamvm_process::Process,

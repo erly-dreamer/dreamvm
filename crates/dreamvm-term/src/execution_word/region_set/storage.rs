@@ -36679,7 +36679,7 @@ impl RegionSetOwner {
                 roots,
                 authority
                     .activated()
-                    .ok_or_else(|| PreparedMapUpdateCandidateSemanticFailure {
+                    .ok_or(PreparedMapUpdateCandidateSemanticFailure {
                         rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
                             PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
                         ),
