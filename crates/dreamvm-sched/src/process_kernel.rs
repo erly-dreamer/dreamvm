@@ -15710,9 +15710,21 @@ fn prepare_resident_terminal_record(
     }
     let pid = lease.process().pid.clone();
     let directory = lease.address().directory_generation();
+    join_terminal_record(pid, directory, lease.terminal_attachment(), hosts, fibers)
+}
+
+/// Join the resident's terminal attachment with the host and fiber registries
+/// and build the unprepared record. Shared by the lease and active-scope paths.
+fn join_terminal_record(
+    pid: DreamPid,
+    directory: DirectoryGeneration,
+    terminal_attachment: ResidentTerminalAttachment,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminalRecord, ResidentTerminalPrepareError> {
     let host_present = hosts.has_terminal_entry(&pid);
     let fiber_present = fibers.has_terminal_entry(&pid);
-    let attachment = match lease.terminal_attachment() {
+    let attachment = match terminal_attachment {
         ResidentTerminalAttachment::None => {
             if host_present {
                 return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
@@ -15800,59 +15812,13 @@ fn prepare_active_resident_terminal_record(
     }
     let pid = resident.process().pid.clone();
     let directory = resident.directory_generation();
-    let host_present = hosts.has_terminal_entry(&pid);
-    let fiber_present = fibers.has_terminal_entry(&pid);
-    let attachment = match resident.terminal_attachment() {
-        ResidentTerminalAttachment::None => {
-            if host_present {
-                return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
-            }
-            if fiber_present {
-                return Err(ResidentTerminalPrepareError::UnexpectedFiberAttachment);
-            }
-            PreparedTerminalAttachment::None
-        }
-        ResidentTerminalAttachment::RustHost(key) => {
-            if fiber_present {
-                return Err(ResidentTerminalPrepareError::UnexpectedFiberAttachment);
-            }
-            let prepared = hosts
-                .prepare_terminal_attachment(&pid, directory, key)
-                .ok_or(ResidentTerminalPrepareError::MissingHostAttachment)?;
-            PreparedTerminalAttachment::RustHost(prepared)
-        }
-        ResidentTerminalAttachment::Fiber(key) => {
-            if host_present {
-                return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
-            }
-            if !fibers.exact_terminal_matches(&pid, directory, key) {
-                return Err(ResidentTerminalPrepareError::MissingFiberAttachment);
-            }
-            PreparedTerminalAttachment::Fiber(key)
-        }
-    };
-    Ok(PreparedResidentTerminalRecord {
+    join_terminal_record(
         pid,
-        holder_drop_panic: None,
         directory,
-        attachment,
-        startup_selected: false,
-        #[cfg(feature = "beam")]
-        birth_seq_trace_installed: false,
-
-        force_immediate: false,
-        host_exit_policy: crate::host_attachment::HostTerminalExitPolicy::Orderly,
-
-        absorb_holder_drop_panic: false,
-        #[cfg(feature = "beam")]
-        port_signal_terminal: false,
-        #[cfg(feature = "beam")]
-        exit_trace_snapshot_pending: false,
-        #[cfg(feature = "beam")]
-        selected_prefix_drained: true,
-        #[cfg(feature = "beam")]
-        schedule_exit_entry_published: false,
-    })
+        resident.terminal_attachment(),
+        hosts,
+        fibers,
+    )
 }
 
 impl std::ops::Deref for PreparedResidentTerminal {
