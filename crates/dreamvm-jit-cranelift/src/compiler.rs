@@ -437,7 +437,7 @@ fn diagnostic_producer(
     isa: &dyn TargetIsa,
     cpu_profile: CpuProfile,
     per_function_sections: bool,
-) -> NativeDiagnosticProducerIdentity {
+) -> Result<NativeDiagnosticProducerIdentity, JitError> {
     let key = comparison.decode_key();
     let mut dimensions = key.dimensions().clone();
     dimensions.compiler = CompilerIdentity {
@@ -483,7 +483,11 @@ fn diagnostic_producer(
         per_function_sections,
         use_colocated_libcalls: flags.use_colocated_libcalls(),
     };
-    NativeDiagnosticProducerIdentity::new(comparison.raw_beam(), dimensions)
+    NativeDiagnosticProducerIdentity::new(comparison.raw_beam(), dimensions).map_err(|error| {
+        JitError::DiagnosticCapture {
+            message: format!("diagnostic producer identity: {error}"),
+        }
+    })
 }
 
 impl DiagnosticLoweringCapture {
@@ -3734,14 +3738,18 @@ fn emit_artifact_module_product_from_plan_with_output(
 ) -> Result<ArtifactModuleEmission, ArtifactObjectError> {
     validate_current_static_artifact_key(key, bif_table)?;
     let mut object_module = baseline_object_module(key)?;
-    let producer = diagnostics.as_ref().map(|batch| {
-        diagnostic_producer(
-            &batch.comparison,
-            object_module.isa(),
-            CpuProfile::Baseline,
-            true,
-        )
-    });
+    let producer = diagnostics
+        .as_ref()
+        .map(|batch| {
+            diagnostic_producer(
+                &batch.comparison,
+                object_module.isa(),
+                CpuProfile::Baseline,
+                true,
+            )
+        })
+        .transpose()
+        .map_err(ArtifactObjectError::Lowering)?;
     let arena = ArtifactModuleBindingArena::declare(&mut object_module, plan)?;
     let label_map: HashMap<u32, &FunctionIr> = module
         .functions
@@ -4456,7 +4464,8 @@ fn record_selected_static_rejection(
             object_module.isa(),
             CpuProfile::Baseline,
             true,
-        ),
+        )
+        .map_err(ArtifactObjectError::Lowering)?,
         comparison_artifact: Some(diagnostics.comparison.clone()),
         backend: NativeDiagnosticBackend::Cranelift,
         product: NativeDiagnosticProduct::StaticArtifact(key.digest()),

@@ -516,7 +516,7 @@ mod tests {
                     entry_label,
                 )],
             ),
-            NativeDiagnosticProducerIdentity::new(raw, dimensions()),
+            NativeDiagnosticProducerIdentity::new(raw, dimensions()).unwrap(),
         )
     }
 

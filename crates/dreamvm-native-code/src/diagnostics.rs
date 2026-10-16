@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ArtifactDimensions, ArtifactKeyDigest, ArtifactMaterialKind, CpuProfile, Fingerprint,
-    HelperOrdinal, NativeFunctionIdentity, NativeFunctionRole, NativeHelper, PersistentArtifactKey,
+    HelperOrdinal, NativeFunctionIdentity, NativeFunctionRole, NativeHelper,
+    PersistentArtifactError, PersistentArtifactKey,
 };
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 
@@ -653,20 +654,24 @@ pub struct NativeDiagnosticProducerIdentity {
 impl NativeDiagnosticProducerIdentity {
     /// Capture exact producer dimensions for one raw-BEAM source.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the raw-BEAM identity and dimensions do not form a persistent
-    /// key. A `RawBeam` source always does, so reaching this means the key's
-    /// construction rules changed without this call site following.
-    pub fn new(raw_beam: RawBeamSha256, dimensions: ArtifactDimensions) -> Self {
-        let key = PersistentArtifactKey::try_new(BeamSourceIdentity::RawBeam(raw_beam), dimensions)
-            .expect("raw BEAM identity always constructs a persistent key carrier");
+    /// Returns [`PersistentArtifactError::RequiredProductFingerprints`] for
+    /// dimensions of a selected product: those keys also commit to
+    /// producer-specific and layout fingerprints that dimensions alone do not
+    /// carry, and the diagnostic schema describes only the legacy product.
+    pub fn new(
+        raw_beam: RawBeamSha256,
+        dimensions: ArtifactDimensions,
+    ) -> Result<Self, PersistentArtifactError> {
+        let key =
+            PersistentArtifactKey::try_new(BeamSourceIdentity::RawBeam(raw_beam), dimensions)?;
         let canonical_contract = key.canonical_bytes();
-        Self {
+        Ok(Self {
             fingerprint: Fingerprint::new(Sha256::digest(&canonical_contract).into()),
             canonical_contract,
             raw_beam,
-        }
+        })
     }
 
     /// Return the raw BEAM source compiled by this producer.
@@ -2815,7 +2820,18 @@ mod tests {
             .compiler
             .shared_flags
             .insert("effective_enable_verifier".to_owned(), "true".to_owned());
-        NativeDiagnosticProducerIdentity::new(raw, dimensions)
+        NativeDiagnosticProducerIdentity::new(raw, dimensions).unwrap()
+    }
+
+    #[test]
+    fn producer_identity_rejects_selected_product_dimensions_with_a_typed_error() {
+        let mut dimensions = diagnostic_dimensions(false);
+        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        assert_eq!(
+            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions)
+                .unwrap_err(),
+            PersistentArtifactError::RequiredProductFingerprints
+        );
     }
 
     #[test]
@@ -3338,7 +3354,8 @@ mod tests {
         let mut dimensions = diagnostic_dimensions(true);
         dimensions.compiler.backend = "other-backend".to_owned();
         record.producer =
-            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions);
+            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions)
+                .unwrap();
         assert_eq!(
             NativeDiagnosticRecord::Definition(record).canonical_bytes(),
             Err(NativeDiagnosticError::Noncanonical {
@@ -3388,7 +3405,8 @@ mod tests {
         let mut dimensions = diagnostic_dimensions(true);
         dimensions.compiler.version.clear();
         record.producer =
-            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions);
+            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions)
+                .unwrap();
         assert_eq!(
             NativeDiagnosticRecord::Definition(record).canonical_bytes(),
             Err(NativeDiagnosticError::Noncanonical {
@@ -3406,7 +3424,8 @@ mod tests {
             detector: String::new(),
         };
         record.producer =
-            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions);
+            NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions)
+                .unwrap();
         assert_eq!(
             NativeDiagnosticRecord::Definition(record).canonical_bytes(),
             Err(NativeDiagnosticError::Noncanonical {

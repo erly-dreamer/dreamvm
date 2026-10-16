@@ -788,7 +788,7 @@ mod tests {
         let key =
             PersistentArtifactKey::try_new(BeamSourceIdentity::RawBeam(raw), dimensions()).unwrap();
         let artifact = NativeDiagnosticArtifactKey::new(&key);
-        let producer = NativeDiagnosticProducerIdentity::new(raw, dimensions());
+        let producer = NativeDiagnosticProducerIdentity::new(raw, dimensions()).unwrap();
         let source = NativeSourceId::from_index(0).unwrap();
         let definition = NativeDiagnosticRecord::Definition(NativeDefinitionDiagnostic {
             definition: NativeDiagnosticDefinition::static_artifact(

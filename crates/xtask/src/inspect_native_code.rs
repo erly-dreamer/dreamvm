@@ -1174,7 +1174,7 @@ mod tests {
                 function,
                 vec![NativeDiagnosticMfa::new("probe", "run", 1, 7)],
             ),
-            producer: NativeDiagnosticProducerIdentity::new(raw, dimensions()),
+            producer: NativeDiagnosticProducerIdentity::new(raw, dimensions()).unwrap(),
             comparison_artifact: Some(comparison),
             backend: NativeDiagnosticBackend::Cranelift,
             recipe: NativeEmissionRecipe::Ordinary { entry_label: 7 },
@@ -1257,7 +1257,8 @@ mod tests {
             .target
             .isa_flags
             .insert("has_sse2".to_owned(), "true".to_owned());
-        definition.producer = NativeDiagnosticProducerIdentity::new(raw_beam, producer_dimensions);
+        definition.producer =
+            NativeDiagnosticProducerIdentity::new(raw_beam, producer_dimensions).unwrap();
         record
     }
 
@@ -1434,7 +1435,8 @@ mod tests {
             definition.producer = NativeDiagnosticProducerIdentity::new(
                 definition.producer.raw_beam(),
                 producer_dimensions,
-            );
+            )
+            .unwrap();
             let options = InspectOptions {
                 input: write_record(directory.path(), &record),
                 entry_label: 7,
