@@ -2255,19 +2255,23 @@ dictionary update and generic terminal. Only a genuinely absent `put/2` key
 reserves growth. Fresh holder requests restore the lexical opcode charge so
 same-IP replay bears it once.
 
-The private default-off `stateless-x-prefix-argument-reuse-experiment`
-candidate applies only to the shared stateless X-prefix producer. With it
-disabled, preparation keeps its fresh `Vec` path. When enabled, it may take
-vacant argument backing only at exact arity, then uses the same exact reserve,
-X-prefix copy, holder admission, root inventory, and fallible refusal path.
-It adds no roots or owners, has no facade forwarding or production consumer,
-and carries no performance claim before matched measurement.
-The separate private default-off `stateless-x-prefix-argument-reuse-diagnostic`
-gate writes per-call caller, target, vacancy-capacity, pointer-identity, and
-Vec-reserve observations to stderr for external aggregation. It reports
-logical Vec growth requests and requested element-layout bytes, not global
-allocator events or physical allocation bytes; instrumented runs are not
-timing evidence.
+The shared stateless X-prefix producer takes vacant argument-vector backing
+only when its capacity exactly matches the requested arity. It then runs the
+same exact reserve, X-prefix copy, holder admission, root inventory, and
+fallible refusal path. This reuses storage without adding roots or owners.
+
+On the fixed process-dictionary workload (8,192 calls per row), diagnostic
+traces observed 32,768 nonzero same-buffer hits on the dynamic row and 24,576
+on the lexical row. Successful logical `try_reserve_exact` growth requests
+fell from 90,112 to 57,344 for dynamic, and from 65,536 to 40,960 for lexical;
+the corresponding requested element-layout bytes fell from 983,040 to
+655,360 and from 786,432 to 524,288. These are Rust vector growth requests
+and requested layout sizes, not physical allocator events or bytes. The
+matched whole-command timings were mixed: dynamic child CPU and wall medians
+rose 0.204351% and 0.255612%, while lexical fell 0.305665% and 0.299015%.
+The A/A rows also had small mixed shifts. The change is retained for its
+observed reduction in logical growth requests; these measurements do not
+establish a general CPU or wall-time win.
 
 Nested values retained by a selected stateless body stay as private
 transaction-local pins in that holder. The resident backend reports private
