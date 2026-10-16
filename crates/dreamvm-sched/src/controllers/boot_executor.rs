@@ -1852,6 +1852,64 @@ mod tests {
         );
     }
 
+    /// A minimal scheduler does not boot init implicitly. Both immutable ETF
+    /// conversion and later BEAM metadata observe explicit boot admission,
+    /// even when the original closure predates that boot.
+    #[test]
+    fn preinit_local_fun_projects_the_original_explicit_boot_identity() {
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("test VM clock");
+        load_io_dependencies(&mut sched);
+        let fixture = dreamvm_test_fixtures::fixture_path("convergence_fun_identity");
+        let owner = load_beam(
+            &mut sched,
+            fixture.parent().unwrap(),
+            "convergence_fun_identity",
+        );
+        let function = sched.atom_table().intern("make_local").unwrap();
+        let entry = sched
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::SmallInteger(7)])
+            .unwrap();
+        let pid = sched.spawn_activated_module(owner, entry, SpawnOpts::default());
+        let mut original_fun = None;
+        for _ in 0..1_000 {
+            match sched.run_one() {
+                RunResult::Exited(exited, _, value) if exited == pid => {
+                    original_fun = Some(value);
+                    break;
+                }
+                RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("original fun creation failed: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        let original_fun = original_fun.expect("real pre-init closure completes");
+        let init_name = sched.atom_table().intern("init").unwrap();
+        assert!(sched.test_with_resident_ops(|ops| ops.whereis_name(&init_name)).is_none());
+        assert_eq!(
+            sched.vm_identity_domain().init_process_pid().local_parts(sched.vm_identity_domain()),
+            Some((0, 0)),
+        );
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("convergence_fun_identity", "store_preinit_fun"))
+            .expect("minimal application execution does not create init");
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
+            .expect("explicit original init relay bring-up");
+        admit_boot_init_identity(&mut sched).expect("original boot caller admits its relay");
+        let init = sched.vm_identity_domain().init_process_pid();
+        assert!(sched.kernel.state().live_set_handle().contains(&init));
+        let erly_etf::Term::NewFun(encoded) = dreamvm_etf::owned_to_etf(original_fun).unwrap()
+        else {
+            panic!("the original detached value remains a local fun");
+        };
+        assert_eq!(encoded.pid, init.to_erly());
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("convergence_fun_identity", "stored_init_identity"))
+            .expect("pre-init closure metadata and selected ETF retain stable boot identity");
+    }
+
     /// Before `user` exists the boot driver adopts `init` as its group leader,
     /// which is the state OTP boots into: `init:boot/1` registers `init` before
     /// it reads the boot script (`erts/preloaded/src/init.erl`), so everything

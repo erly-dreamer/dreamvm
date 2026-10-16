@@ -2803,6 +2803,28 @@ impl std::error::Error for TermDomainOwnerClaimRejection {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_init_projection_retains_first_identity_and_original_fun_anchor() {
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let anchor = domain.mint_pid(0, 0).unwrap();
+        assert_eq!(anchor.init_process(), anchor);
+        assert!(!domain.admit_boot_init_process(&foreign.mint_pid(19, 3).unwrap()));
+        assert_eq!(anchor.init_process(), anchor);
+        let init = domain.mint_pid(17, 2).unwrap();
+        assert!(domain.admit_boot_init_process(&init));
+        assert_eq!(anchor.init_process(), init);
+        assert_eq!(anchor.local_parts(&domain), Some((0, 0)));
+        assert_eq!(anchor.fun_creator_anchor(), anchor);
+        assert!(domain.admit_boot_init_process(&domain.mint_pid(23, 4).unwrap()));
+        assert_eq!(domain.init_process_pid(), init);
+        assert_eq!(
+            foreign.init_process_pid().local_parts(&foreign),
+            Some((0, 0))
+        );
+    }
+
     use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
     fn wire(name: &str, creation: u32) -> VmWireIdentity {
