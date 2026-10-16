@@ -11020,6 +11020,17 @@ mod migration_tests {
             .try_reserve_selected_process_link_options(true)
             .unwrap();
         process.commit_selected_process_link_options(peer.clone(), true);
+        let scalar = process.selected_process_info_snapshot_fields_at(
+            heap,
+            &process.status,
+            SelectedProcessInfoFields::default(),
+        );
+        assert!(scalar.priority_messages);
+        assert!(scalar.links.is_empty(), "unrequested links stay omitted");
+        let fields = SelectedProcessInfoFields {
+            links: true,
+            ..SelectedProcessInfoFields::default()
+        };
         process.try_reserve_selected_process_unlink().unwrap();
         process.commit_selected_process_unlink(peer.clone(), 7);
         assert_eq!(process.selected_process_link_state(&peer), (true, true));
@@ -11028,6 +11039,15 @@ mod migration_tests {
                 .selected_process_info_snapshot(heap)
                 .links
                 .is_empty()
+        );
+        let selected =
+            process.selected_process_info_snapshot_fields_at(heap, &process.status, fields);
+        assert!(selected.links.is_empty());
+        assert_eq!(
+            selected.priority_messages,
+            process
+                .selected_process_info_snapshot(heap)
+                .priority_messages
         );
         process
             .try_reserve_selected_process_link_options(false)
@@ -11039,6 +11059,12 @@ mod migration_tests {
             process.selected_process_info_snapshot(heap).links.as_slice(),
             [SelectedProcessInfoLink::Pid(linked)] if linked == &peer
         ));
+        let selected =
+            process.selected_process_info_snapshot_fields_at(heap, &process.status, fields);
+        assert!(!selected.priority_messages);
+        assert!(
+            matches!(selected.links.as_slice(), [SelectedProcessInfoLink::Pid(linked)] if linked == &peer)
+        );
         assert!(!process.take_selected_process_unlink(&peer, 7));
         assert_eq!(process.selected_process_link_state(&peer), (true, false));
     }
