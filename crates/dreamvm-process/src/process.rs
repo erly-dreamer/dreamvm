@@ -9852,10 +9852,10 @@ impl Process {
         Some((reference.clone(), receipt))
     }
 
-    /// Snapshot only active timer identities before admitting a complete pause.
+    /// Snapshot active timer identities before admitting an owner transition.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err)]
-    pub fn prepare_recipient_timer_pause_snapshot(
+    pub fn prepare_recipient_active_timer_snapshot(
         &self,
     ) -> Result<Vec<(DreamRef, dreamvm_timer::TimerWheelRetirementReceipt)>, ()> {
         let Some(cohort) = self

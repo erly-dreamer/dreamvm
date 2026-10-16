@@ -1799,6 +1799,13 @@ refusal; channel closure alone never releases the request. Local pause and
 final rearm run outside the cohort mutex, and a complete rearm admits before
 any paused payload moves.
 
+Selected owner-exit preparation also admits cancellation carriers for its
+active recipient timers. Local references use the current original wheel;
+moved references retain the existing preadmitted original-home cancellation
+contract. These carriers commit with the same prepared terminal cleanup.
+Paused payloads retire with the original off-loan process body, outside the
+cohort mutex. No cohort destructor sends controls or runs cleanup callbacks.
+
 Receive timers remain an ADDRESS gap. OTP pauses the process timer and BIF
 timers for each active suspend monitor, then restores their saved remaining
 duration when that monitor is released. The current owner keeps the receive

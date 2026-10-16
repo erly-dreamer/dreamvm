@@ -90786,7 +90786,7 @@ impl ProcessKernel {
                         .prepare_selected_suspend_hold(requester)
                         .map_err(|_| ())?;
                     let timers = if first {
-                        process.prepare_recipient_timer_pause_snapshot()?
+                        process.prepare_recipient_active_timer_snapshot()?
                     } else {
                         Vec::new()
                     };

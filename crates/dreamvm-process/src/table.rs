@@ -5120,6 +5120,8 @@ fn replace_selected_owner_exit_reason_owners(
 #[doc(hidden)]
 pub struct PreparedSelectedOwnerExit {
     timer_cancellations: Option<Box<[Option<PreparedResidentTimerCancellation>; 3]>>,
+    local_recipient_timer_refs: Vec<DreamRef>,
+    recipient_timer_cancellations: Vec<PreparedResidentTimerCancellation>,
     pid: Pid,
     close: ResidentStateClose,
     external_reason: Option<OwnedTerm>,
@@ -5734,6 +5736,33 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Ok(snapshot) => snapshot,
         Err(_) => return Err(SelectedOwnerExitPrepareError::Storage),
     };
+    let timers = owner
+        .with_resident(&exact_pid, Process::prepare_recipient_active_timer_snapshot)
+        .ok_or(SelectedOwnerExitPrepareError::Storage)?
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    let mut local_recipient_timer_refs = Vec::new();
+    let mut recipient_timer_cancellations = Vec::new();
+    local_recipient_timer_refs
+        .try_reserve_exact(timers.len())
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    recipient_timer_cancellations
+        .try_reserve_exact(timers.len())
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    for (reference, retirement) in timers {
+        if retirement.is_retired() {
+            continue;
+        }
+        if dreamvm_timer::arming_home_of_ref(&reference) == owner.state().cross_sched_home() {
+            local_recipient_timer_refs.push(reference);
+        } else {
+            recipient_timer_cancellations.push(
+                owner
+                    .state()
+                    .prepare_recipient_timer_cancellation(&exact_pid, reference, retirement)
+                    .map_err(|_| SelectedOwnerExitPrepareError::Storage)?,
+            );
+        }
+    }
     let introspect_retirement_count = snapshot
         .queued_introspect_count
         .checked_add(snapshot.pending_introspect_count)
@@ -6620,6 +6649,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
 
     handoff(PreparedSelectedOwnerExit {
         timer_cancellations: None,
+        local_recipient_timer_refs,
+        recipient_timer_cancellations,
         pid: exact_pid,
         close,
         external_reason: Some(detached.external_reason),
@@ -6907,6 +6938,8 @@ pub fn commit_selected_owner_exit(
     }
     let PreparedSelectedOwnerExit {
         timer_cancellations,
+        local_recipient_timer_refs,
+        recipient_timer_cancellations,
         pid,
         mut close,
         external_reason: _,
@@ -6976,6 +7009,8 @@ pub fn commit_selected_owner_exit(
             &monitors_out,
             mailbox_await_cleanup,
             timer_cancellations,
+            local_recipient_timer_refs,
+            recipient_timer_cancellations,
             suspended_by,
             suspend_releases,
             dist_busy_ports,
@@ -7112,6 +7147,8 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     monitors_out: &[(DreamRef, OutgoingMonitorTarget)],
     mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
     mut timer_cancellations: Option<Box<[Option<PreparedResidentTimerCancellation>; 3]>>,
+    local_recipient_timer_refs: Vec<DreamRef>,
+    mut recipient_timer_cancellations: Vec<PreparedResidentTimerCancellation>,
     suspended_by: Vec<Pid>,
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
@@ -7130,6 +7167,30 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             })
         });
     let mut incident = None;
+    let now = dreamvm_timer::now_ms();
+    for reference in local_recipient_timer_refs {
+        let _ = owner.state_mut().timers_mut().cancel(&reference, now);
+    }
+    let mut recipient_cancellation_refused = false;
+    for entry in &mut recipient_timer_cancellations {
+        match entry.commit() {
+            Ok(true) => owner.state().wake_timer_cancellation_home(entry.home),
+            Ok(false) => {}
+            Err(()) => {
+                recipient_cancellation_refused = true;
+                break;
+            }
+        }
+    }
+    if recipient_cancellation_refused {
+        // Match the original moved-receive cancellation containment: retain
+        // every original remaining carrier as the incident, rather than
+        // declaring an alive wheel retired when its queue closes.
+        retain_first_selected_incident(
+            Err::<(), _>(Box::new(recipient_timer_cancellations) as Box<dyn std::any::Any + Send>),
+            &mut incident,
+        );
+    }
     let mut cancellation_refused = false;
     if let Some(entries) = timer_cancellations.as_mut() {
         for slot in entries.iter_mut() {
@@ -12583,6 +12644,41 @@ impl ProcessState {
             });
         }
         process.install_prepared_timer_cancellations(refs, additions)
+    }
+
+    /// Admit terminal cancellation of one original moved recipient timer.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_recipient_timer_cancellation(
+        &self,
+        recipient: &Pid,
+        reference: DreamRef,
+        retirement: dreamvm_timer::TimerWheelRetirementReceipt,
+    ) -> Result<PreparedResidentTimerCancellation, ()> {
+        let home = dreamvm_timer::arming_home_of_ref(&reference).ok_or(())?;
+        let sender = self
+            .cross_sched
+            .as_ref()
+            .ok_or(())?
+            .senders
+            .get(home)
+            .ok_or(())?
+            .clone();
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+        batch.push_prepared(CrossSchedSignal::SelectedTimerAccess {
+            requester: recipient.clone(),
+            arming_home: home,
+            timer_ref: reference.clone(),
+            cancel: true,
+            completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
+        });
+        Ok(PreparedResidentTimerCancellation {
+            timer_ref: reference,
+            home,
+            sender,
+            batch: Some(batch),
+            retirement,
+        })
     }
 
     /// Admit one original old-home timer pause before a suspension hold changes.
