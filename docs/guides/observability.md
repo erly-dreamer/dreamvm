@@ -60,6 +60,11 @@ As in OTP, `set_tcw` and `set_seq_token` read their test results without
 changing the trace control word or sequential trace token.
 
 Call tracing accepts match specifications through `erlang:trace_pattern/3`.
+Public `erlang:trace/3` and `erlang:trace_pattern/3` run their OTP wrappers,
+including tracer-module checks. Tracing `lists:keyfind/3` can therefore report
+calls made by tracing setup itself. Use `{message, {caller}}` to distinguish
+those calls from the work you want to observe.
+
 A clause head describes argument positions with a list or tuple, or uses
 `'_'` or a sole variable such as `'$1'` to match the whole argument set.
 Argument lists must end in `[]` or the wildcard tail `'_'`. Other root heads

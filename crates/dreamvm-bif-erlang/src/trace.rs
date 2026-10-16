@@ -3693,13 +3693,6 @@ fn forget_module_in_ordinary_surface(
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// erlang:trace/3 -- public API forwarder
-// ---------------------------------------------------------------------------
-//
-// OTP's preloaded `erlang:trace/3` body forwards to `erts_internal:trace/3`.
-// The inverse runtime retains this native public entry for direct callers.
-
-// ---------------------------------------------------------------------------
 // erts_internal:trace_pattern/4 -- session-scoped (OTP 27+)
 // ---------------------------------------------------------------------------
 

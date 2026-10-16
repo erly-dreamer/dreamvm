@@ -2645,9 +2645,11 @@ bulk enable remain outside this consumer. Exact and future-only controls keep
 their existing selected owners. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
-local-call subset. The selected interpreter owns public
-`erlang:trace_pattern/{2,3}` through the pinned BEAM wrappers; their old
-owning-term callbacks are retired. The source remains in the complete
+local-call subset. Public `erlang:trace_pattern/3` runs the pinned BEAM
+wrapper before entering the selected internal source owner. The
+two-argument public entry retains its direct selected route. Both share the
+same compiler and publication protocol; their old owning-term callbacks are
+retired. The source remains in the complete
 scheduler root inventory through allocation retry and collection. Generation
 conflicts return the unpublished program intact for a same-instruction
 retry. The resulting
