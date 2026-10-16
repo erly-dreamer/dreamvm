@@ -6265,6 +6265,19 @@ impl Scheduler {
                 return match self.settle_original_home_port_exit(exit, None) {
                     Err(_) => Err(retry(Driver::PacketOverflow, bytes, source)),
                     Ok((result, incident, trace)) => {
+                        let result = match result {
+                            ResultSource::Call(Ok(_)) => terminal(Ok(match return_role {
+                                dreamvm_port::ResidentPortReturnRole::True => Plan::Bool(true),
+                                dreamvm_port::ResidentPortReturnRole::False => Plan::Bool(false),
+                                dreamvm_port::ResidentPortReturnRole::Argument(ordinal) => {
+                                    Plan::Argument(ordinal)
+                                }
+                                dreamvm_port::ResidentPortReturnRole::Atom => {
+                                    unreachable!("OS commands have no fixed-atom return")
+                                }
+                            })),
+                            result => result,
+                        };
                         let (result, incident, _) =
                             Self::retire_flat_command_result(result, bytes, source, incident)?;
                         Ok((result, incident, trace))
@@ -6543,21 +6556,13 @@ impl Scheduler {
                         Ok(decoded) => decoded,
                         Err(Error::SystemLimit) => return Err(restore(data)),
                         Err(_error) if bang => {
-                            return self
-                                .settle_original_home_port_bang(
-                                    port,
-                                    caller,
-                                    dreamvm_port::ResidentPortBang::BadSignal,
-                                    Some(data),
-                                    policy,
-                                )
-                                .map(|(result, incident, trace)| {
-                                    assert!(
-                                        trace.is_none(),
-                                        "badsig does not execute a Port close"
-                                    );
-                                    (result, incident)
-                                });
+                            return self.settle_original_home_port_bang(
+                                port,
+                                caller,
+                                dreamvm_port::ResidentPortBang::BadSignal,
+                                Some(data),
+                                policy,
+                            );
                         }
                         Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                     }
@@ -6572,21 +6577,13 @@ impl Scheduler {
                             Ok(command) => command,
                             Err(Error::SystemLimit) => return Err(restore(data)),
                             Err(_error) if bang => {
-                                return self
-                                    .settle_original_home_port_bang(
-                                        port,
-                                        caller,
-                                        dreamvm_port::ResidentPortBang::BadSignal,
-                                        Some(data),
-                                        policy,
-                                    )
-                                    .map(|(result, incident, trace)| {
-                                        assert!(
-                                            trace.is_none(),
-                                            "badsig does not execute a Port close"
-                                        );
-                                        (result, incident)
-                                    });
+                                return self.settle_original_home_port_bang(
+                                    port,
+                                    caller,
+                                    dreamvm_port::ResidentPortBang::BadSignal,
+                                    Some(data),
+                                    policy,
+                                );
                             }
                             Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                         };
