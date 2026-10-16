@@ -3778,6 +3778,77 @@ impl dreamvm_timer::RecipientTimerRetirement for RecipientBifTimerCohort {
     }
 }
 
+#[cfg(test)]
+mod recipient_timer_tests {
+    use super::*;
+    use dreamvm_timer::{DeliveryKind, SelectedTimerDestination, TimerWheel};
+
+    #[test]
+    fn original_wheel_retirement_serializes_with_recipient_pause() {
+        let domain = VmIdentityDomain::new();
+        let pid = domain.mint_pid(17, 0).unwrap();
+        let cohort = Arc::new(RecipientBifTimerCohort::new(domain.clone()));
+        let mut wheel = TimerWheel::new_in_domain(domain);
+        let mut arm = |value| {
+            let reference = wheel.reserve_selected_ref();
+            wheel.reserve_selected_insertion().unwrap();
+            wheel
+                .commit_selected(
+                    reference.clone(),
+                    100,
+                    SelectedTimerDestination::Pid(pid.clone()),
+                    OwnedTerm::portable_small(value).unwrap(),
+                    DeliveryKind::Bare,
+                )
+                .unwrap();
+            cohort
+                .entries
+                .lock()
+                .unwrap()
+                .insert(reference.clone(), ResidentBifTimer::Active);
+            let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = cohort.clone();
+            wheel.attach_recipient_retirement(&reference, Arc::downgrade(&owner));
+            reference
+        };
+        let cancelled = arm(41);
+        let paused = arm(43);
+        let fired = arm(47);
+        // Cancellation wins after a recipient has selected the original ref.
+        assert_eq!(wheel.cancel(&cancelled, 30), Some(70));
+        assert!(
+            wheel
+                .take_selected_for_pause(&cancelled, &pid, 30)
+                .is_none()
+        );
+        assert!(!cohort.entries.lock().unwrap().contains_key(&cancelled));
+
+        // Pause wins the same exact wheel removal. A later cancel cannot retire
+        // or drop the recipient's moved payload under the cohort lock.
+        let timer = wheel.take_selected_for_pause(&paused, &pid, 30).unwrap();
+        assert_eq!(wheel.cancel(&paused, 30), None);
+        assert!(matches!(
+            cohort.entries.lock().unwrap().get(&paused),
+            Some(ResidentBifTimer::Active)
+        ));
+        cohort
+            .entries
+            .lock()
+            .unwrap()
+            .insert(paused.clone(), ResidentBifTimer::Paused(timer));
+        dreamvm_timer::RecipientTimerRetirement::retire_active_timer(&*cohort, &paused);
+        assert!(matches!(
+            cohort.entries.lock().unwrap().get(&paused),
+            Some(ResidentBifTimer::Paused(_))
+        ));
+
+        let (_, _, reference, _) = wheel.take_next_expired(100).unwrap().into_parts();
+        assert_eq!(reference, fired);
+        assert!(!cohort.entries.lock().unwrap().contains_key(&fired));
+        assert!(wheel.take_next_expired(100).is_none());
+        assert_eq!(cohort.entries.lock().unwrap().len(), 1);
+    }
+}
+
 /// Closed refusal from selected suspension relationship admission.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
