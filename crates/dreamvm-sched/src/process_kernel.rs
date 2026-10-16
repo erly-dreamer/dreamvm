@@ -10012,70 +10012,35 @@ where
 {
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let mut retained_zero_roots = None;
+    macro_rules! install {
+        ($publication:expr) => {
+            $publication.install_for_scheduler_terminal(
+                heap_scope,
+                term_lease,
+                atom_table,
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                },
+            )
+        };
+    }
     let installed = match publication {
-        PrevalidatedResidentStagedPublication::Message(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::Signal(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::Identity(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::CallTrace(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::SendTrace(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::ExitTrace(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
-        PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) => publication
-            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
-                let inventory = inventory.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-            }),
+        PrevalidatedResidentStagedPublication::Message(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {
+            install!(publication)
+        }
+        PrevalidatedResidentStagedPublication::CallTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SendTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::ExitTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) => {
+            install!(publication)
+        }
         PrevalidatedResidentStagedPublication::SystemTaskRequest { .. } => {
             unreachable!("the selected request fallback separates before installation")
         }
