@@ -50431,7 +50431,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
                 false
             }
-            IntrospectItems::OwnerLayer6(_) => {
+            IntrospectItems::OwnerRead(_) => {
                 let name = self
                     .with_resident_introspect_source(scope, |source| source.as_atom())?
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;

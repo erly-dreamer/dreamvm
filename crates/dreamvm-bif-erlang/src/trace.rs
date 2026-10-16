@@ -4574,7 +4574,7 @@ fn selected_trace_info_query<'call>(
         _ => true,
     };
     let port_alive = if let SelectedTraceInfoTarget::Port(port) = &target {
-        if port.local_parts(process.text_identity_domain()).is_none() {
+        if port.local_parts(process.identity_domain()).is_none() {
             return selected_monitor_raise(call, ExceptionSpec::Badarg);
         }
         match process.trace_info_port_alive(port) {
@@ -4925,7 +4925,7 @@ pub fn bif_trace_delivered_selected<'call>(
             .raise(ExceptionSpec::Badarg)
             .expect("a foreign trace target leaves the exception terminal available");
     }
-    let reference = process.mint_trace_delivered_reference();
+    let reference = process.mint_reference();
     let effect_reference = reference.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
         let reference = builder.reference(reference)?;

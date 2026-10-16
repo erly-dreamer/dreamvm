@@ -645,7 +645,7 @@ fn selected_text_node(
         return Ok(None);
     }
     let creation = process
-        .text_identity_domain()
+        .identity_domain()
         .connected_node_entry(&node)
         .ok_or(ExceptionSpec::Badarg)?
         .creation;
@@ -815,7 +815,7 @@ fn selected_parse_identity<'call>(
         Ok(value) => value,
         Err(error) => return selected_process_observation_raise(call, error),
     };
-    let domain = process.text_identity_domain();
+    let domain = process.identity_domain();
     let result = match kind {
         1 => {
             let pid = match remote {
@@ -2267,7 +2267,7 @@ fn selected_monitor<'call>(
     } else {
         dreamvm_process::process_bif::SelectedProcessMonitorOptions::default()
     };
-    let reference = process.mint_monitor_reference();
+    let reference = process.mint_reference();
     let result = call.return_built(args, &[], {
         let reference = reference.clone();
         move |builder| {
@@ -3010,7 +3010,7 @@ fn selected_process_info_atom_request(atom: &Atom) -> Option<SelectedIntrospectR
         | "fullsweep_after"
         | "parent"
         | "async_dist"
-        | "priority_messages" => SelectedIntrospectRequest::OwnerLayer6 {
+        | "priority_messages" => SelectedIntrospectRequest::OwnerRead {
             request_argument: 1,
         },
         _ => return None,
@@ -4070,7 +4070,7 @@ fn bif_register_selected<'call>(
             .with_pid(Clone::clone)
             .map_err(|_| ExceptionSpec::RustPanic)?
         {
-            if pid.local_parts(process.text_identity_domain()).is_none() {
+            if pid.local_parts(process.identity_domain()).is_none() {
                 return Err(ExceptionSpec::Badarg);
             }
             return Ok(RegName::Pid(pid));
@@ -4079,7 +4079,7 @@ fn bif_register_selected<'call>(
             .as_port()
             .map_err(|_| ExceptionSpec::RustPanic)?
             .ok_or(ExceptionSpec::Badarg)?;
-        if port.local_parts(process.text_identity_domain()).is_none() {
+        if port.local_parts(process.identity_domain()).is_none() {
             return Err(ExceptionSpec::Badarg);
         }
         Ok(RegName::Port(port))
@@ -5838,7 +5838,7 @@ fn selected_alias<'call>(
     } else {
         (false, false)
     };
-    let reference = process.mint_monitor_reference();
+    let reference = process.mint_reference();
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(rejection) => return selected_process_observation_install_failure(call, rejection),

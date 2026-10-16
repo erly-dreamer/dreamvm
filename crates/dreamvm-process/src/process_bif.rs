@@ -136,7 +136,7 @@ pub enum SelectedIntrospectRequest {
     KeyList {
         request_argument: usize,
     },
-    OwnerLayer6 {
+    OwnerRead {
         request_argument: usize,
     },
 }
@@ -2421,12 +2421,6 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
-    /// Borrow only the exact VM identity needed to validate a continuation.
-    #[doc(hidden)]
-    pub fn native_info_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
-        self.residents.identity_domain()
-    }
-
     /// Stage one validated operation on the caller's sequential token.
     #[doc(hidden)]
     // The caller maps opaque admission refusal to its selected terminal.
@@ -2514,25 +2508,14 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Borrow canonical identity authority without exposing resident storage.
     #[doc(hidden)]
-    pub fn text_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+    pub fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
         self.residents.identity_domain()
     }
 
-    /// Mint one selected trace-delivery reference in this VM identity domain.
-    #[doc(hidden)]
-    pub fn mint_trace_delivered_reference(&self) -> dreamvm_term::Ref {
-        self.residents.mint_ref()
-    }
-
-    /// Mint one canonical `erlang:make_ref/0` identity in this VM domain.
+    /// Mint one canonical reference identity in this VM domain: `make_ref/0`,
+    /// a process monitor, or a trace-delivery marker.
     #[doc(hidden)]
     pub fn mint_reference(&self) -> dreamvm_term::Ref {
-        self.residents.mint_ref()
-    }
-
-    /// Mint one canonical process-monitor identity before its lexical return.
-    #[doc(hidden)]
-    pub fn mint_monitor_reference(&self) -> dreamvm_term::Ref {
         self.residents.mint_ref()
     }
 

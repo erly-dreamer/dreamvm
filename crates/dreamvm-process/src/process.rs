@@ -43,10 +43,6 @@ use dreamvm_term::{
 
 use erly_symbols::Pid as ErlPid;
 
-type ProcessHeapBuildRejection = RegionSetOwnerBuildRejection;
-
-type ProcessBuild = ProcessAdmission;
-
 use crate::inbox::Inbox;
 
 use crate::inbox::ResidentRootlessStagedFrontPreparation;
@@ -7448,7 +7444,7 @@ impl Process {
         opts: SpawnOpts,
         defaults: &SpawnDefaults,
         term_domain_lease: Option<&SchedulerTermLease>,
-    ) -> Result<ProcessBuild, ProcessHeapBuildRejection> {
+    ) -> Result<ProcessAdmission, RegionSetOwnerBuildRejection> {
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
             pid.local_parts(&identity_domain)
                 .expect("a resident process pid belongs to its supplied VM domain");

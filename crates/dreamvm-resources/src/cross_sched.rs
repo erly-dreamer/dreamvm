@@ -1792,7 +1792,7 @@ pub enum IntrospectItems {
     /// carry a rootless `running` override from lexical invocation. The reply
     /// is the bare single-key value, not `{Key, Value}`-wrapped, matching the
     /// single-key `process_info/2` shape.
-    OwnerLayer6(OwnedTerm),
+    OwnerRead(OwnedTerm),
 }
 
 impl IntrospectItems {
@@ -1800,7 +1800,7 @@ impl IntrospectItems {
     #[doc(hidden)]
     pub fn selected_owned_source(&self) -> Option<OwnedTerm> {
         match self {
-            Self::DictionaryKey(source) | Self::KeyList(source) | Self::OwnerLayer6(source) => {
+            Self::DictionaryKey(source) | Self::KeyList(source) | Self::OwnerRead(source) => {
                 Some(source.clone())
             }
             Self::DefaultList
@@ -1834,7 +1834,7 @@ impl IntrospectItems {
             | Self::CurrentLocation
             | Self::GcInfo => {}
 
-            Self::DictionaryKey(key) | Self::OwnerLayer6(key) => {
+            Self::DictionaryKey(key) | Self::OwnerRead(key) => {
                 let _: &OwnedTerm = key;
             }
             Self::KeyList(items) => {

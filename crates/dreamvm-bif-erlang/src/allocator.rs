@@ -85,7 +85,7 @@ pub(crate) fn selected<'call>(
             }))?
             .ok_or(ExceptionSpec::RustPanic)??;
             if reference
-                .local_parts(process.text_identity_domain())
+                .local_parts(process.identity_domain())
                 .is_none()
             {
                 return Err(ExceptionSpec::Badarg);

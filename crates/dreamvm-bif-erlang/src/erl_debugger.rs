@@ -163,7 +163,7 @@ fn selected_debugger_operation<'call>(
         return raise(call, ExceptionSpec::ErrorName("undef"));
     }
     let pid = match args.with_term_ref(0, |value| value.with_pid(Clone::clone)) {
-        Ok(Ok(Some(pid))) if pid.local_parts(process.text_identity_domain()).is_some() => pid,
+        Ok(Ok(Some(pid))) if pid.local_parts(process.identity_domain()).is_some() => pid,
         Ok(Ok(_)) => return raise(call, ExceptionSpec::Badarg),
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
             return raise(call, ExceptionSpec::SystemLimit);

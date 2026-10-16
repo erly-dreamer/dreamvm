@@ -100,7 +100,7 @@ pub fn bif_native_info_1_selected<'call>(
             return Ok(None);
         };
         let valid = snapshot
-            .with_value(|snapshot| snapshot.belongs_to(process.native_info_identity_domain()))
+            .with_value(|snapshot| snapshot.belongs_to(process.identity_domain()))
             .unwrap_or(false);
         if !valid {
             return Ok(None);

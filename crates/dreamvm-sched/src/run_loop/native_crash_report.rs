@@ -968,10 +968,10 @@ impl crate::process_kernel::ProcessKernel {
         // Local queries retain ordinary target-owned introspection custody.
         target.local_parts(self.state().identity_domain())?;
         let request = match query {
-            Query::Links => dreamvm_resources::IntrospectItems::OwnerLayer6(
+            Query::Links => dreamvm_resources::IntrospectItems::OwnerRead(
                 OwnedTerm::portable_atom(Atom::known("links")),
             ),
-            Query::TrapExit => dreamvm_resources::IntrospectItems::OwnerLayer6(
+            Query::TrapExit => dreamvm_resources::IntrospectItems::OwnerRead(
                 OwnedTerm::portable_atom(Atom::known("trap_exit")),
             ),
             Query::Info | Query::Dictionary => {

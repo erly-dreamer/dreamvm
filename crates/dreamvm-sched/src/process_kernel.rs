@@ -5017,7 +5017,7 @@ fn parse_taskless_selected_introspect_request(
             keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
             false
         }
-        IntrospectItems::OwnerLayer6(_) => {
+        IntrospectItems::OwnerRead(_) => {
             let name = process
                 .with_selected_taskless_introspect_source(scope, |source| source.as_atom())
                 .map_err(|_| ())?
@@ -56041,7 +56041,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                         dreamvm_resources::IntrospectItems::KeyList(owned)
                     }
-                    dreamvm_process::SelectedIntrospectRequest::OwnerLayer6 {
+                    dreamvm_process::SelectedIntrospectRequest::OwnerRead {
                         request_argument,
                     } => {
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -56068,7 +56068,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                        dreamvm_resources::IntrospectItems::OwnerLayer6(owned)
+                        dreamvm_resources::IntrospectItems::OwnerRead(owned)
                     }
                 };
                 match request_route {
