@@ -40697,7 +40697,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_process::SelectedProcessFlag::SaveCalls(depth) => {
                 let prior = self.process().flags.save_calls_depth.unwrap_or(0);
-                force_yield = (prior == 0) != (depth == 0);
                 let calls = prepare_save_calls_history(self.process_mut(), depth)
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 (
@@ -49048,9 +49047,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(failure);
                 }
                 if let Some(process_flag) = process_flag {
+                    if let PreparedSelectedProcessFlag::SaveCalls { depth, .. } = &process_flag
+                        && self.process().flags.save_calls_depth.is_some() != (*depth != 0)
+                    {
+                        task.interp.defer_saved_call_refresh();
+                    }
                     self.commit_running_selected_process_flag(heap_scope, process_flag);
                 }
                 if let Some(mode) = self_gc {
+                    task.interp.release_saved_call_refresh();
                     let resume_ip = task.interp.ip;
                     self.process_mut().request_gc(mode);
                     report_running_resident_stateless_build_retirement(
@@ -49060,6 +49065,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Ok(RunningSelectedProcessBifSettlement::SelfGcYield { resume_ip });
                 }
                 if force_yield {
+                    task.interp.release_saved_call_refresh();
                     #[cfg(feature = "test-observability")]
                     if explicit_yield {
                         crate::run_loop::direct_yield_observation::record(&self.process().pid);

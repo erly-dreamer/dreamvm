@@ -321,7 +321,9 @@ fn resolve_registration_cost(
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavedCallDispatch {
-    /// Preserve the ordinary registered callback boundary.
+    /// No OTP builtin scheduling policy applies to this registration.
+    Unclassified,
+    /// OTP invokes this builtin through its light-BIF reduction checkpoint.
     Ordinary,
     /// OTP invokes this builtin without the light-BIF reduction checkpoint.
     Heavy,
@@ -338,7 +340,7 @@ fn original_saved_call_dispatch(
     // A user-authored Rust callback does not acquire OTP builtin policy merely
     // by resolving through a process-aware registration pole.
     if native_impl != env!("CARGO_PKG_NAME") {
-        return SavedCallDispatch::Ordinary;
+        return SavedCallDispatch::Unclassified;
     }
     // OTP 29.0.5 erts/emulator/beam/bif.tab marks exactly these as hbif.
     // ops.tab rewrites only static erlang:yield/0 imports to i_yield.

@@ -6197,11 +6197,11 @@ impl Scheduler {
                     // must see zero effective flags (OTP `all_trace_flags` ->
                     // `F_SENSITIVE`, every event bit clear).
                     task.interp.trace_flags = proc.flags.effective_trace_flags();
-                    task.interp.save_calls_depth = if proc.flags.sensitive {
+                    task.interp.sync_saved_call_recording(if proc.flags.sensitive {
                         None
                     } else {
                         proc.flags.save_calls_depth
-                    };
+                    });
                 }
 
                 if sigq_over_cap {

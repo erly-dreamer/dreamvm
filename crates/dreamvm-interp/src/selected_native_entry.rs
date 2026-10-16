@@ -2335,6 +2335,14 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         target_ip: usize,
         kind: NativeLocalCallKind,
     ) -> Result<DispatchStep, InterpError> {
+        // The export/local-call selection has already used its original route
+        // and installed this frame. Schedule at entry before its body or native
+        // nomination, without replaying the completed caller instruction.
+        if self.process.release_saved_call_refresh() {
+            return Err(InterpError::Yielded {
+                resume_ip: target_ip,
+            });
+        }
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(DispatchStep::Continue);
         };
