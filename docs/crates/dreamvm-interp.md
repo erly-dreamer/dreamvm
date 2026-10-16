@@ -1093,8 +1093,8 @@ for every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. Those
 observable projections read the same write-once boot init identity even for
 closures formed before explicit boot. Name changes cannot replace it. The
 stored anchor and descriptor validation remain unchanged; the ETF layer
-validates then discards an inbound wire creator. It also carries the canonical FunT projection through the boxed
-`MakeFun3` payload. The first duplicate row supplies `FunClosure.old_index`
+validates then discards an inbound wire creator. It also carries the canonical
+FunT projection through the boxed `MakeFun3` payload. The first duplicate row supplies `FunClosure.old_index`
 and `old_uniq`; the final row supplies the function and label. A wire-decoded
 fun is normalized through the same projection only when its index, callable
 arity, and exact module digest match a raw loaded module.
