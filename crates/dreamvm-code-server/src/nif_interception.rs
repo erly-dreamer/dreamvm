@@ -289,6 +289,22 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
             max: "29.0.5",
         },
     },
+    // prim_net records load_nif's answer in persistent_term even though
+    // its on_load returns ok. The native backend must report its presence
+    // through that original wrapper, just as prim_socket does below.
+    NifInterception {
+        package: "prim_net",
+        modules: &["prim_net"],
+        so_basename: "net",
+        native_impl: "dreamvm-bif-inet",
+        functions: &[],
+        fake_load: FakeLoad::AlreadyLoaded,
+        verified_against: VerifiedAgainst {
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
+        },
+    },
     // `prim_socket`'s `on_load/1` commits either way -- it stores the load
     // result and then runs `init()`, which returns `ok`. What the result
     // changes is what the module REPORTS: `prim_socket:info()` (and through it

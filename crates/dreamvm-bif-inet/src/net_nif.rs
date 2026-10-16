@@ -60,6 +60,30 @@ use dreamvm_term::{
 
 use erly_symbols::Atom;
 
+/// Report the capabilities of DREAM's native network-information backend.
+///
+/// The backend does not implement OTP's diagnostic tracing or namespace
+/// switching. These flags describe the implementation rather than assuming
+/// that an operating-system facility is available to this VM.
+/// OTP: `prim_net_nif.c` `nif_info`.
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "info", arity = 0, cost = 5)]
+pub fn bif_pn_info_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let disabled = builder.atom(Atom::known("false"))?;
+        let info = builder.ordered_atom_map(&[
+            (Atom::known("debug"), disabled),
+            (Atom::known("netns"), disabled),
+        ])?;
+        builder.select(info)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
 /// Map a POSIX `errno` to the symbolic atom OTP's `esock_make_error_errno`
 /// produces (the lowercase symbolic name). Only the values these calls actually
 /// raise are mapped by name; anything else falls back to `einval`, which is the
