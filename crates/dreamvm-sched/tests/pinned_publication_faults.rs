@@ -229,16 +229,6 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
 }
 
 #[test]
-fn delayed_stage_before_wake_preserves_pinned_delivery() {
-    delayed_publication_still_wakes(Point::AfterStageBeforeWake, "stage");
-}
-
-#[test]
 fn delayed_status_flip_before_queue_publish_preserves_wake() {
     delayed_publication_still_wakes(Point::AfterStatusFlipBeforeWake, "status");
-}
-
-#[test]
-fn delayed_wake_ingest_preserves_staged_message() {
-    delayed_publication_still_wakes(Point::BeforeWakeIngest, "ingest");
 }

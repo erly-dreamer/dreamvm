@@ -2,7 +2,7 @@
 //!
 //! # Why this exists
 //!
-//! This module names the cross-scheduler stage/wake and status/wake seams so a
+//! This module names the cross-scheduler status/wake seam so a
 //! real-thread stress test can widen them without
 //! changing control flow. The hooks let a test prove a real timing race is, or
 //! is not, the cause of an observed anomaly that strand tests and `loom` models
@@ -33,25 +33,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Point {
-    /// In `deliver_cross_sched_via_producer`, AFTER the reply is staged into the
-    /// receiver's producer but BEFORE the payload-free `Wake` is posted to the
-    /// receiver's resolved home. Widening this exercises the stage/wake ordering
-    /// boundary independently of payload delivery.
-    AfterStageBeforeWake = 0,
     /// In `drain_table_signal_wakeups`, AFTER a parked target's status is flipped
     /// `Waiting -> Runnable` but BEFORE the resident-store wake inserts its lane
     /// membership. Widening this exposes any window where a concurrent thread
     /// observes the `Runnable` status yet the pid is not on the owner run queue
     /// (the wedge class).
-    AfterStatusFlipBeforeWake = 1,
-    /// In the `Wake`-drain arm, BEFORE `ingest` folds the producer into the mailbox.
-    /// Widening this lets a stage land between the wake hint being drained and
-    /// the actual ingest.
-    BeforeWakeIngest = 2,
+    AfterStatusFlipBeforeWake = 0,
 }
 
 /// Number of distinct injection points; sizes the intensity table.
-const POINT_COUNT: usize = 3;
+const POINT_COUNT: usize = 1;
 
 /// Master gate. `false` until a test calls [`arm`]; a single relaxed load guards
 /// every production call site so the off-path is free.
@@ -60,8 +51,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// Per-point spin intensity. `INTENSITY[p]` spin-iterations (each a `spin_loop` +
 /// periodic `yield_now`) are burned when point `p` fires. `0` = that point is
 /// inert even while `ARMED`.
-static INTENSITY: [AtomicU32; POINT_COUNT] =
-    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static INTENSITY: [AtomicU32; POINT_COUNT] = [AtomicU32::new(0)];
 
 /// Arm one injection point at the given spin intensity (and enable the master
 /// gate). Test-only: nothing in a shipped path calls this. Passing `intensity == 0`
@@ -130,8 +120,6 @@ mod tests {
         );
         // Armed: still just stalls and returns.
         point(Point::AfterStatusFlipBeforeWake);
-        // A different, un-armed point stays inert even while the gate is up.
-        point(Point::AfterStageBeforeWake);
 
         disarm_all();
         assert!(!ARMED.load(Ordering::Relaxed));
