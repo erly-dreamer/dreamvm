@@ -2998,6 +2998,27 @@ impl DreamNode {
                 .is_some_and(|pending| !pending.is_empty())
     }
 
+    /// Reject unpublished distributed spawns before a restartable node stop.
+    ///
+    /// Scheduler homes can already be quiescent, so no further requester query
+    /// may be required. The original head and suffix publish exact-reference
+    /// noconnection replies through their existing ingress. Installed frames
+    /// retain their connection-owned node-down completion.
+    pub fn fail_unpublished_dist_spawns(&mut self, scheduler: &mut Scheduler) {
+        if let Some(head) = self.selected_dist_spawn_head.take() {
+            if matches!(head.stage, Some(SelectedDistSpawnStage::Installed { .. })) {
+                self.selected_dist_spawn_head = Some(head);
+            } else {
+                let _ = head.fail_noconnection(scheduler);
+            }
+        }
+        if let Some(ingress) = self.selected_dist_spawn_ingress.take() {
+            for request in ingress.pending {
+                let _ = SelectedDistSpawnHead::new(request).fail_noconnection(scheduler);
+            }
+        }
+    }
+
     /// Finish the original outbound sources under the final halt capability.
     /// A refused original native receipt retains the same source-free FIFO head.
     pub(crate) fn retire_selected_dist_terminal(&mut self, scheduler: &mut Scheduler) -> bool {

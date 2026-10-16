@@ -208,6 +208,9 @@ connection epoch through scheduler query ingress. A pending or dropped receipt
 retains the same stage and source. An owner-confirmed retired reference stops
 the head; a changed connection fails through the existing reply path. A bound
 receipt is checked against the current connection again before advancement.
+Restartable distribution stop rejects unpublished spawn heads and suffixes
+through their existing exact-reference `noconnection` reply path before their
+sources retire. Installed frames remain owned by ordinary node-down handling.
 
 The primary drive cycle also drains the VM-shared distributed-spawn cleanup
 quarantine. An over-budget peer is removed before more outbound work or inbound
