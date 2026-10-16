@@ -9,7 +9,8 @@ use crate::otp_matrix::OtpMatrix;
 // @generated-imports
 use super::harvest::{SuiteLog, comparable_reasons, reason_excerpt};
 use super::inventory::suite_classification;
-use super::{Abort, Engine, SuiteId, Verdict, engine_label, toml_key, toml_multiline};
+use super::run::{Engine, engine_label};
+use super::{Abort, SuiteId, Verdict, toml_key, toml_multiline};
 
 pub(crate) fn compare_to_baseline(
     root: &Path,

@@ -2,10 +2,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use super::{
-    Abort, AbortReason, DRIVER, Engine, SuiteId, Verdict, driver_verdict, included_headers,
-    qualified_modules, toml_multiline,
-};
+use super::{Abort, AbortReason, SuiteId, Verdict, toml_multiline};
 
 // @generated-imports
 use super::baseline::{
@@ -16,6 +13,7 @@ use super::harvest::{
     SuiteLog, comparable_reasons, normalise_reason, parse_suite_log_text, unfinished_tail,
 };
 use super::inventory::engine_case_asymmetry;
+use super::run::{DRIVER, Engine, driver_verdict, included_headers, qualified_modules};
 use super::status::{SuiteStatus, render_status, suite_status};
 
 fn provenance() -> BaselineProvenance {
