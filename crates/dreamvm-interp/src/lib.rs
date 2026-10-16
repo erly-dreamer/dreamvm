@@ -81,6 +81,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
+use dreamvm_term::BifResolver as _;
 
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 
@@ -78964,9 +78965,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // below -- no owned copy is required.
         let target_module = module.atom(dest.module);
         let target_function = module.atom(dest.function);
-        let module_name: &str = target_module.atom().as_str();
-        let func_name: &str = target_function.atom().as_str();
-        let dest_arity: u32 = dest.arity;
         // Resolve the MFA through the shared dispatch choke-point: the
         // ordered intercept chain + static BIF / process-BIF / HO tables /
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
