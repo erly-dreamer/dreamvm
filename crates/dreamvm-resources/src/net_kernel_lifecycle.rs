@@ -12,9 +12,10 @@ use tokio::sync::Notify;
 ///
 /// Stopping rejects new connection-reply tasks, wakes the drive loop, and
 /// waits through each supervised task's panic/cancellation translation. Once
-/// [`Self::stop`] returns, this incarnation cannot enqueue another host op.
-/// The composition owner must drain those final effects while the
-/// `net_kernel` supervisor pid is still resident, then terminate that sender.
+/// [`Self::stop`] returns, its ordinary drive and reply producers are retired.
+/// The supervised child may still publish its original generation-bound
+/// terminal completion after transport shutdown. This fence does not join
+/// that child or authorize terminating it recursively.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct NetKernelHostLifecycle {

@@ -358,7 +358,8 @@ impl NetKernelChildFactory {
                 &self.start,
                 name.as_str(),
                 options,
-                effects.clone(),
+                effects.pid().clone(),
+                effects.generation(),
                 lifecycle.clone(),
             )
         } else {

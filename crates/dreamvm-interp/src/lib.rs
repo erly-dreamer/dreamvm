@@ -60958,6 +60958,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module
                     .as_atom()
                     .map(|atom| atom.as_ref().map(Atom::as_str) == Some("net_kernel"))
+                    .map_err(|_| ())
             })
             .ok()?
             || !with_selected_resident_term(terms, self.process.x_regs[2], |options| {

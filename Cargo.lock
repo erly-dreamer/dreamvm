@@ -1630,6 +1630,7 @@ dependencies = [
  "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node",
+ "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-sched",

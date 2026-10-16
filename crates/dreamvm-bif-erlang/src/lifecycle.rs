@@ -1143,7 +1143,9 @@ pub struct NetKernelStartReq {
     pub opts: NetKernelStartOpts,
     /// The already-admitted original child. Transport startup never allocates
     /// another native process or substitutes the public supervisor PID.
-    pub child: dreamvm_node_substrate::ResidentHostEffects,
+    pub child: Pid,
+    /// Directory generation captured by the child's original effect lane.
+    pub generation: dreamvm_process::DirectoryGeneration,
     /// The original child producer fence, shared with the transport owner.
     pub lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
     /// The reply channel: the drive loop sends the started `net_kernel`
@@ -1241,7 +1243,8 @@ pub fn request_net_kernel_child_start(
     queue: &NetKernelStartQueue,
     name: &str,
     opts: NetKernelStartOpts,
-    child: dreamvm_node_substrate::ResidentHostEffects,
+    child: Pid,
+    generation: dreamvm_process::DirectoryGeneration,
     lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, NetKernelStartError>>> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
@@ -1249,6 +1252,7 @@ pub fn request_net_kernel_child_start(
         name: name.to_owned(),
         opts,
         child,
+        generation,
         lifecycle,
         reply,
     };

@@ -19,6 +19,7 @@ beam = [
     "dep:dreamvm-ets",
     "dep:dreamvm-logging",
     "dep:dreamvm-bif-os-mon",
+    "dep:dreamvm-bif-erlang",
     "dep:erly-code-host-core",
     "dep:erly-erpc-host-tokio",
     "dep:erly-file-host-core",
@@ -72,6 +73,9 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", optional = true }
+# The supervised distribution child joins the existing transport request queues.
+# This beam-only edge is downward and leaves native-only consumers unchanged.
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
 # The shared BEAM-triggered connect queue (`connect_queue`): the native
 # net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF

@@ -71,6 +71,7 @@ dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 # Chain A: the native `file_server_2` host (ADR 0015 C3). The daemon installs a
 # live `SupervisedFileHost` ONLY on the bare-VM path -- when OTP's own

@@ -482,3 +482,33 @@ fn on_demand_start_returns_the_actual_supervisor_and_retires_its_child() {
         "SUPERVISOR_LIFECYCLE",
     );
 }
+
+#[test]
+fn on_demand_native_child_preserves_original_traced_start_admission() {
+    assert_unnamed_registrar(
+        "[].",
+        &[],
+        concat!(
+            "MS=[{[{local,net_kernel},net_kernel,'$1',[]],",
+            "lists:duplicate(129,{is_map,'$1'}),[{return_trace}]}], ",
+            "_=erlang:trace_pattern({gen_server,start_link,4},MS,[local]), ",
+            "_=erlang:trace(new,true,[call,return_to,{tracer,self()}]), ",
+            "{ok,S}=net_kernel:start([kernel_traced_child_probe,shortnames]), ",
+            "S=whereis(net_sup), K=whereis(net_kernel), true=(S=/=K), ",
+            "Ref=erlang:trace_delivered(all), ",
+            "receive {trace_delivered,all,Ref} -> ok end, ",
+            "receive {trace,S,call,{gen_server,start_link,",
+            "[{local,net_kernel},net_kernel,Init,[]]}} when is_map(Init) -> ok end, ",
+            "receive {trace,S,return_from,{gen_server,start_link,4},{ok,K}} -> ok end, ",
+            "receive {trace,S,return_to,{net_kernel,start_link,1}} -> ok end, ",
+            "receive {trace,S,call,{gen_server,start_link,_}} -> error(duplicate_start) ",
+            "after 0 -> ok end, ",
+            "_=erlang:trace(new,false,[call,return_to]), ",
+            "_=erlang:trace(S,false,[call,return_to]), ",
+            "_=erlang:trace_pattern({gen_server,start_link,4},false,[local]), ",
+            "ok=net_kernel:stop(), false=is_alive(), ",
+            "io:format(\"TRACED_CHILD_ONCE~n\"),halt()."
+        ),
+        "TRACED_CHILD_ONCE",
+    );
+}

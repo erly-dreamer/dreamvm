@@ -547,8 +547,9 @@ retirement. Recoverable storage refusal retains the same frame and receipt;
 queue acceptance grants no delivery acknowledgement. Frames without a waiting
 source retain the original receipt-free transport.
 
-Original resident effect capabilities expose a scalar current-generation
-check for distribution transport admission. It compares the captured PID and
-generation against the existing directory without retaining a guard. The
-transport request also retains its existing cancellation lifecycle and must
-not interpret generation presence alone as startup readiness.
+Original resident effect capabilities expose their captured directory generation
+for distribution transport admission. The transport request retains that
+scalar and its canonical PID. CLI admission compares it to the existing
+current directory capability without retaining a guard, and also checks the
+original producer cancellation lifecycle. Generation presence alone does not
+establish startup readiness.

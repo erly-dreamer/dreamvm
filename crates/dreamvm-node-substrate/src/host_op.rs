@@ -3416,13 +3416,12 @@ impl ResidentHostEffects {
             .with_port_link_publication(&self.pid, self.generation, commit)
     }
 
-    /// Whether the original admitted generation still occupies this PID.
-    /// Transport admission uses this with its existing cancellation fence;
-    /// a retained capability cannot admit a reincarnated child.
+    /// Directory generation captured by this original resident effect lane.
+    /// Transport requests retain this scalar alongside the canonical PID.
     #[doc(hidden)]
     #[must_use]
-    pub fn is_current_generation(&self) -> bool {
-        self.directory.directory_generation(&self.pid) == Some(self.generation)
+    pub fn generation(&self) -> DirectoryGeneration {
+        self.generation
     }
 
     /// Borrow the exact resident PID bound into every subject position.

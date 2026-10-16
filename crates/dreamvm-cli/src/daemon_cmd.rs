@@ -11136,7 +11136,6 @@ async fn drive_scheduler_until_signal(
                     &mut scheduler,
                     &req,
                     dynamic_dist_workers.as_ref(),
-                    &handle,
                 )) {
                     Ok((dist, pid)) => {
                         on_demand = Some(dist);
@@ -12518,6 +12517,17 @@ fn resolve_on_demand_cookie() -> String {
         .unwrap_or_default()
 }
 
+fn on_demand_child_is_current(
+    scheduler: &Scheduler,
+    request: &dreamvm_bif_erlang::NetKernelStartReq,
+) -> bool {
+    dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+        scheduler.host_op_sender(),
+        request.child.clone(),
+    )
+    .is_ok_and(|effects| effects.generation() == request.generation)
+}
+
 /// Bring DREAM's own distribution up on-demand for a `net_kernel:start` request.
 ///
 /// Runs the daemon's exact bring-up sequence (`run_node`), minus the daemon-only
@@ -12537,10 +12547,7 @@ async fn bring_up_on_demand_dist(
     scheduler: &mut Scheduler,
     req: &dreamvm_bif_erlang::NetKernelStartReq,
     dynamic_dist: Option<&DynamicDistWorkers>,
-    handle: &tokio::runtime::Handle,
 ) -> Result<(OnDemandDist, dreamvm_term::Pid), String> {
-    use erly_symbols::Atom;
-
     // `erl -no_epmd` deliberately omits OTP's EPMD client. The launcher
     // accepts that mode while the VM remains unnamed, but a later
     // `net_kernel:start` must not quietly activate DREAM's EPMD-backed native
@@ -12550,7 +12557,7 @@ async fn bring_up_on_demand_dist(
         return Err("nodistribution".to_owned());
     }
 
-    if !req.child.is_current_generation() || req.lifecycle.is_stopping() {
+    if !on_demand_child_is_current(scheduler, req) || req.lifecycle.is_stopping() {
         return Err("nodistribution".to_owned());
     }
 
@@ -12642,9 +12649,6 @@ async fn bring_up_on_demand_dist(
         ));
     }
 
-    let name_atom = Atom::from_utf8(node_name.as_bytes())
-        .map_err(|_| format!("node name '{node_name}' is not a valid atom"))?;
-
     // During activation sibling schedulers drive bridge commands but no
     // ordinary BEAM slots. Host installation is the final recoverable step.
     if let Some(workers) = dynamic_dist
@@ -12655,14 +12659,14 @@ async fn bring_up_on_demand_dist(
     }
     // The actual OTP supervisor has already admitted this exact child. The
     // transport must not allocate a second root host or replace its identity.
-    if !req.child.is_current_generation() || req.lifecycle.is_stopping() {
+    if !on_demand_child_is_current(scheduler, req) || req.lifecycle.is_stopping() {
         if let Some(workers) = dynamic_dist {
             workers.restore_dormant();
         }
         runtime.finish_shutdown().await;
         return Err("nodistribution".to_owned());
     }
-    let supervisor_pid = req.child.pid().clone();
+    let supervisor_pid = req.child.clone();
     let net_kernel_lifecycle = req.lifecycle.clone();
     scheduler
         .net_ticktime_state()
@@ -12791,12 +12795,7 @@ fn pump_on_demand_dist_boot(
             continue;
         }
         let result = tokio::task::block_in_place(|| {
-            handle.block_on(bring_up_on_demand_dist(
-                scheduler,
-                &req,
-                dynamic_dist,
-                handle,
-            ))
+            handle.block_on(bring_up_on_demand_dist(scheduler, &req, dynamic_dist))
         });
         match result {
             Ok((dist, pid)) => {
@@ -16242,19 +16241,13 @@ mod tests {
                 longnames: false,
                 ..Default::default()
             },
-            child,
+            generation: child.generation(),
+            child: child.pid().clone(),
             lifecycle: Default::default(),
             reply,
         };
 
-        let error = match bring_up_on_demand_dist(
-            &mut scheduler,
-            &request,
-            None,
-            &tokio::runtime::Handle::current(),
-        )
-        .await
-        {
+        let error = match bring_up_on_demand_dist(&mut scheduler, &request, None).await {
             Ok((distribution, _)) => {
                 distribution.runtime.finish_shutdown().await;
                 panic!("-no_epmd rejects the EPMD-backed on-demand carrier");
