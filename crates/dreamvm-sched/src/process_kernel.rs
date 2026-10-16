@@ -15090,8 +15090,12 @@ impl PreparedSelectedResidentTerminal {
                     .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
                 retained
             };
+            let retained_prefix_len = retained.len();
             for port in ports {
-                if !retained.iter().any(|endpoint| endpoint.port == port) {
+                if !retained[..retained_prefix_len]
+                    .iter()
+                    .any(|endpoint| endpoint.port == port)
+                {
                     retained.push(PreparedPortExitEndpoint {
                         port,
                         receipt: None,
