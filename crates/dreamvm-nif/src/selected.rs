@@ -3275,14 +3275,7 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 let start = self.limbs.len();
                 self.begin(
                     SelectedNodeKind::BigInt {
-                        sign: match sign {
-                            dreamvm_term::FragmentBigIntSign::Positive => {
-                                dreamvm_bif_traits::NifLoadBigIntSign::Positive
-                            }
-                            dreamvm_term::FragmentBigIntSign::Negative => {
-                                dreamvm_bif_traits::NifLoadBigIntSign::Negative
-                            }
-                        },
+                        sign,
                         limbs: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
                     },
                     OpenFrameKind::BigInt {
@@ -3391,14 +3384,7 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 let expected_children = header.env_len;
                 self.begin(
                     SelectedNodeKind::Fun(SelectedFunHeader {
-                        kind: match header.kind {
-                            dreamvm_term::FunKind::Local => {
-                                dreamvm_bif_traits::NifLoadFunKind::Local
-                            }
-                            dreamvm_term::FunKind::External => {
-                                dreamvm_bif_traits::NifLoadFunKind::External
-                            }
-                        },
+                        kind: header.kind,
                         module: header.module,
                         function: header.function,
                         arity: header.arity,

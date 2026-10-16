@@ -40134,9 +40134,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                 ("rust_panic", 0, false)
                             }
-                            dreamvm_bif_traits::ExceptionSpec::CaseClause => {
-                                ("case_clause", 7, false)
-                            }
                             dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
                             dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
                         };
@@ -49156,7 +49153,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => (kind, 0, false),
             dreamvm_bif_traits::ExceptionSpec::ExitBadarg => ("badarg", 0, false),
             dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0, false),
-            dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7, false),
             dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
             dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
         };

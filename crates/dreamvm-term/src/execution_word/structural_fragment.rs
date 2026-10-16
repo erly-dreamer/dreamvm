@@ -470,7 +470,7 @@ pub(super) enum FragmentManifestProjection<'backing> {
 
 /// Closed sign code in one immutable Fragment bignum payload.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u64)]
 pub enum FragmentBigIntSign {
     /// Strictly positive magnitude.

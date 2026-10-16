@@ -1556,7 +1556,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
- "tokio",
  "trybuild",
 ]
 

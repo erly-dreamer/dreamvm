@@ -2,7 +2,7 @@
 ///
 /// OTP stores this distinction in the `ErlFunThing` header. It affects
 /// `fun_info(type)`, term ordering, and exact fun equality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FunKind {
     /// A closure created by `make_fun3` (NEW_FUN_EXT on the wire).
     Local,

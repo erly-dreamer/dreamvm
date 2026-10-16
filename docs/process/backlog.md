@@ -236,6 +236,30 @@ bounded change that was not worth bundling with the dead-code deletions.
   that usually already holds the accounting `Arc`; an accessor on
   `BlockingAdmission` replaces it.
 
+### Concretize the interpreter on `LatencyPolicy`
+
+`SchedulingPolicy` (`dreamvm-bif-traits`) has one implementor, `LatencyPolicy`
+in `dreamvm-interp`, yet `P: SchedulingPolicy` is threaded through
+`ProcessImpl<P>` and `Dispatcher<.., P>`: about 125 type-parameter sites in
+`dreamvm-interp/src/lib.rs` alone, roughly 100 more across 15 further files in
+`dreamvm-interp`, `dreamvm-sched`, `dreamvm-jit-cranelift`, and `dreamvm-cli`.
+Monomorphisation makes the parameter zero-cost, so the case is readability
+only. Shape: delete the trait, move the two consts onto `LatencyPolicy` (or
+plain constants), and drop the parameter in one mechanical change. Land it
+between `lib.rs` and `process_kernel.rs` decompositions or while those files
+are quiet, because the churn touches hot dispatch signatures; mark the commit
+perf-relevant and confirm with an instructions:u A/B. Reintroduce a
+parameterised policy in the change that adds a second pool.
+
+### Rename the "Rustler" vocabulary on the NIF call document
+
+`NifLoadTermDocument`, `NifCallTermDocument`, and their `NifLoad*` companions in
+`dreamvm-bif-traits/src/nif_load_term.rs` are named and documented after Rustler
+module-load callbacks, but their producers and consumers span `dreamvm-nif`,
+the scheduler's tracer-event documents, BIF-side ETF encoding, and the
+interpreter. Rename to the domain name (selected NIF call semantic document)
+across those crates in one mechanical change.
+
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure

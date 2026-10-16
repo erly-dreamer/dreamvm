@@ -1,5 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
+pub use dreamvm_term::{FragmentBigIntSign as NifLoadBigIntSign, FunKind as NifLoadFunKind};
 use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, RetainedBinaryRange};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
@@ -159,12 +160,6 @@ impl NifLoadTermDocumentBuilder {
             return Err(NifLoadTermDocumentRejection::Unbalanced);
         }
         let root = self.root.ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
-        if self.nodes.iter().any(|node| {
-            node.parent
-                .is_some_and(|parent| parent.0 >= self.nodes.len())
-        }) {
-            return Err(NifLoadTermDocumentRejection::Unbalanced);
-        }
         self.nodes.shrink_to_fit();
         self.limbs.shrink_to_fit();
         self.bytes.shrink_to_fit();
@@ -214,14 +209,7 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 let start = self.limbs.len();
                 self.begin(
                     NifLoadTermNodeKind::BigInt {
-                        sign: match sign {
-                            dreamvm_term::FragmentBigIntSign::Positive => {
-                                NifLoadBigIntSign::Positive
-                            }
-                            dreamvm_term::FragmentBigIntSign::Negative => {
-                                NifLoadBigIntSign::Negative
-                            }
-                        },
+                        sign,
                         limbs: NifLoadTermRange::new(start, start),
                     },
                     OpenFrameKind::BigInt {
@@ -330,10 +318,7 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 let expected_children = header.env_len;
                 self.begin(
                     NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                        kind: match header.kind {
-                            dreamvm_term::FunKind::Local => NifLoadFunKind::Local,
-                            dreamvm_term::FunKind::External => NifLoadFunKind::External,
-                        },
+                        kind: header.kind,
                         module: header.module,
                         function: header.function,
                         arity: header.arity,
@@ -514,15 +499,6 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NifLoadTermNodeId(pub usize);
 
-/// Signed magnitude for one arbitrary-precision integer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NifLoadBigIntSign {
-    /// Strictly positive magnitude.
-    Positive,
-    /// Strictly negative magnitude.
-    Negative,
-}
-
 /// One checked half-open range into document-owned scalar storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NifLoadTermRange {
@@ -542,15 +518,6 @@ impl NifLoadTermRange {
     fn into_range(self) -> std::ops::Range<usize> {
         self.start..self.end
     }
-}
-
-/// Complete metadata for one source-free fun node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NifLoadFunKind {
-    /// Local closure.
-    Local,
-    /// External export.
-    External,
 }
 
 /// Complete metadata for one source-free fun node.
@@ -677,8 +644,10 @@ pub struct NifLoadTermDocumentParts {
 ///
 /// The document contains semantic identities and host storage only. It owns no
 /// process word, RegionSet, Fragment, Store, module owner, or callback borrow.
-/// Construction is restricted to the bounded semantic visitor, which checks
-/// topology and scalar extents before it seals these parts.
+/// The bounded semantic visitor checks topology and scalar extents before it
+/// seals its parts. [`Self::from_bounded_visit`] itself performs no check
+/// beyond a debug assertion on the root: a caller assembling parts by hand
+/// owns their validity, and [`Self::scalar`] covers the one-node case.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NifLoadTermDocument {
     nodes: Vec<NifLoadTermNode>,
@@ -806,6 +775,18 @@ impl NifCallTermDocument {
         Self::Map(pairs)
     }
 
+    /// An empty flat list is its tail; every projection reads through it.
+    fn normalized(&self) -> &Self {
+        let mut current = self;
+        while let Self::FlatList(list) = current {
+            if !list.remaining_heads().is_empty() {
+                break;
+            }
+            current = &list.tail;
+        }
+        current
+    }
+
     /// Semantic family name independent of the document representation.
     #[must_use]
     pub fn kind_name(&self) -> &'static str {
@@ -835,19 +816,12 @@ impl NifCallTermDocument {
     /// Project an integer independent of the document representation.
     #[must_use]
     pub fn integer_value(&self) -> Option<BigInt> {
-        match self {
+        match self.normalized() {
             Self::Integer(value) => Some(value.clone()),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Small(value) => Some(BigInt::from(*value)),
                 NifLoadTermNodeKind::BigInt { sign, limbs } => {
-                    let mut value = BigInt::from(0_u8);
-                    for limb in document.limbs(*limbs)?.iter().rev() {
-                        value = (value << 64) + BigInt::from(*limb);
-                    }
-                    if matches!(sign, NifLoadBigIntSign::Negative) {
-                        value = -value;
-                    }
-                    Some(value)
+                    Some(bigint_from_limbs(*sign, document.limbs(*limbs)?))
                 }
                 _ => None,
             },
@@ -858,7 +832,7 @@ impl NifCallTermDocument {
     /// Project a canonical atom independent of the document representation.
     #[must_use]
     pub fn atom(&self) -> Option<&Atom> {
-        match self {
+        match self.normalized() {
             Self::Atom(atom) => Some(atom),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Atom(atom) => Some(atom),
@@ -871,7 +845,7 @@ impl NifCallTermDocument {
     /// Project a whole-byte binary independent of backing ownership.
     #[must_use]
     pub fn binary_bytes(&self) -> Option<&[u8]> {
-        match self {
+        match self.normalized() {
             Self::Binary(bytes) => Some(bytes),
             Self::NativeResourceBinary(lease) => Some(lease.as_slice()),
             Self::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => Some(range.bytes()),
@@ -894,7 +868,7 @@ impl NifCallTermDocument {
     /// not expose their parent's resource association.
     #[must_use]
     pub fn native_resource_binary_lease(&self) -> Option<&NativeResourceBinaryLease> {
-        match self {
+        match self.normalized() {
             Self::NativeResourceBinary(lease) => Some(lease),
             Self::RetainedBinary(range) => range.native_resource_lease(),
             Self::Bounded { document, node } => match document.kind(*node)? {
@@ -908,7 +882,7 @@ impl NifCallTermDocument {
     /// Project a canonical local or remote pid.
     #[must_use]
     pub fn pid(&self) -> Option<&Pid> {
-        match self {
+        match self.normalized() {
             Self::Pid(pid) => Some(pid),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Pid(pid) => Some(pid),
@@ -921,7 +895,7 @@ impl NifCallTermDocument {
     /// Project a canonical ordinary reference.
     #[must_use]
     pub fn reference(&self) -> Option<&Ref> {
-        match self {
+        match self.normalized() {
             Self::Reference(reference) => Some(reference),
             Self::MagicReference { identity, .. } => Some(identity),
             Self::Bounded { document, node } => match document.kind(*node)? {
@@ -935,7 +909,7 @@ impl NifCallTermDocument {
     /// Project tuple arity independent of the document representation.
     #[must_use]
     pub fn tuple_arity(&self) -> Option<usize> {
-        match self {
+        match self.normalized() {
             Self::Tuple(fields) => Some(fields.len()),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Tuple { arity } => Some(*arity),
@@ -948,7 +922,7 @@ impl NifCallTermDocument {
     /// Project one tuple field as another immutable call document.
     #[must_use]
     pub fn tuple_field(&self, index: usize) -> Option<Arc<Self>> {
-        match self {
+        match self.normalized() {
             Self::Tuple(fields) => fields.get(index).cloned(),
             Self::Bounded { document, node }
                 if matches!(document.kind(*node)?, NifLoadTermNodeKind::Tuple { .. }) =>
@@ -1002,7 +976,7 @@ impl NifCallTermDocument {
     /// Project the number of exact map pairs.
     #[must_use]
     pub fn map_pair_count(&self) -> Option<usize> {
-        match self {
+        match self.normalized() {
             Self::Map(pairs) => Some(pairs.len()),
             Self::Bounded { document, node } => document.map_pair_count(*node),
             _ => None,
@@ -1043,7 +1017,7 @@ impl NifCallTermDocument {
     /// Project one map pair as immutable call documents.
     #[must_use]
     pub fn map_pair(&self, index: usize) -> Option<(Arc<Self>, Arc<Self>)> {
-        match self {
+        match self.normalized() {
             Self::Map(pairs) => pairs.get(index).cloned(),
             Self::Bounded { document, node } if index < document.map_pair_count(*node)? => {
                 let key_index = index.checked_mul(2)?;
@@ -1116,6 +1090,18 @@ impl Iterator for NifCallMapPairs<'_> {
 
 #[cfg(feature = "bounded-sibling-cursors")]
 impl ExactSizeIterator for NifCallMapPairs<'_> {}
+
+/// Assemble one signed integer from little-endian 64-bit limbs.
+fn bigint_from_limbs(sign: NifLoadBigIntSign, limbs: &[u64]) -> BigInt {
+    let mut value = BigInt::from(0_u8);
+    for limb in limbs.iter().rev() {
+        value = (value << 64) + BigInt::from(*limb);
+    }
+    if matches!(sign, NifLoadBigIntSign::Negative) {
+        value = -value;
+    }
+    value
+}
 
 #[derive(Clone, Copy)]
 enum NifCallSemanticRef<'a> {
@@ -1229,19 +1215,12 @@ impl<'a> NifCallSemanticRef<'a> {
                 NifLoadTermNodeKind::Nil => NifCallSemanticKind::Nil,
                 NifLoadTermNodeKind::Float(bits) => NifCallSemanticKind::Float(*bits),
                 NifLoadTermNodeKind::BigInt { sign, limbs } => {
-                    let mut value = BigInt::from(0_u8);
-                    for limb in document
-                        .limbs(*limbs)
-                        .expect("a validated bignum range belongs to its document")
-                        .iter()
-                        .rev()
-                    {
-                        value = (value << 64) + BigInt::from(*limb);
-                    }
-                    if matches!(sign, NifLoadBigIntSign::Negative) {
-                        value = -value;
-                    }
-                    NifCallSemanticKind::Integer(Cow::Owned(value))
+                    NifCallSemanticKind::Integer(Cow::Owned(bigint_from_limbs(
+                        *sign,
+                        document
+                            .limbs(*limbs)
+                            .expect("a validated bignum range belongs to its document"),
+                    )))
                 }
                 NifLoadTermNodeKind::Reference(reference) => {
                     NifCallSemanticKind::Reference(reference)
@@ -1967,6 +1946,25 @@ impl NifLoadTermDocument {
         }
     }
 
+    /// Build the document of one childless node, such as a small integer, atom,
+    /// or nil.
+    #[must_use]
+    pub fn scalar(kind: NifLoadTermNodeKind) -> Self {
+        Self::from_bounded_visit(NifLoadTermDocumentParts {
+            nodes: vec![NifLoadTermNode {
+                kind,
+                parent: None,
+                first_child: None,
+                last_child: None,
+                next_sibling: None,
+            }],
+            root: NifLoadTermNodeId(0),
+            limbs: Vec::new(),
+            bytes: Vec::new(),
+            native_field_names: Vec::new(),
+        })
+    }
+
     /// Root of the projected value.
     #[must_use]
     pub const fn root(&self) -> NifLoadTermNodeId {
@@ -2278,13 +2276,6 @@ impl NifLoadTermDocumentSession {
 
     /// Advance source projection under one positive work budget.
     pub fn resume(mut self, work_budget: usize) -> NifLoadTermDocumentProgress {
-        if work_budget == 0 {
-            return NifLoadTermDocumentProgress::Failed {
-                source: self.into_source(),
-                rejection: NifLoadTermDocumentSessionRejection::EmptyWorkBudget,
-                work_charged: 0,
-            };
-        }
         if self.document.reserve_for_budget(work_budget).is_err() {
             return NifLoadTermDocumentProgress::NeedCapacity {
                 session: self,
@@ -2623,6 +2614,30 @@ mod call_document_tests {
             NifCallTermDocument::flat_list(Vec::new(), tail).kind_name(),
             "nil"
         );
+    }
+
+    #[test]
+    fn empty_flat_list_projects_as_its_tail_through_every_accessor() {
+        let int = Arc::new(NifCallTermDocument::Integer(7_u8.into()));
+        let empty = NifCallTermDocument::flat_list(Vec::new(), Arc::clone(&int));
+        assert_eq!(empty.kind_name(), "integer");
+        assert_eq!(empty.integer_value(), Some(7_u8.into()));
+
+        let atom = Atom::from_utf8(b"ok").expect("atom");
+        let empty = NifCallTermDocument::flat_list(
+            Vec::new(),
+            Arc::new(NifCallTermDocument::Atom(atom.clone())),
+        );
+        assert_eq!(empty.atom(), Some(&atom));
+
+        let bytes = NifCallTermDocument::Binary(Arc::from(&b"abc"[..]));
+        let empty = NifCallTermDocument::flat_list(Vec::new(), Arc::new(bytes));
+        assert_eq!(empty.binary_bytes(), Some(&b"abc"[..]));
+
+        let tuple = NifCallTermDocument::Tuple(vec![int]);
+        let empty = NifCallTermDocument::flat_list(Vec::new(), Arc::new(tuple));
+        assert_eq!(empty.tuple_arity(), Some(1));
+        assert!(empty.tuple_field(0).is_some());
     }
 
     #[test]

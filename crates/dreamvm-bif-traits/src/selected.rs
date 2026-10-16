@@ -9,15 +9,20 @@ use dreamvm_error::{Class, TrapFuture, YieldingBifStart};
 use dreamvm_term::{
     BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
     PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
-    Ref, RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit, RegionSetNumber,
-    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
+    Ref, RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, RegionSetTermWalkEvent, ResourceRef, TermBuildRootCohort,
+    TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 
-pub use dreamvm_term::{LexicalBoundedMapField, RegionSetBoundedMapProjection};
+pub use dreamvm_term::{
+    LexicalBoundedMapField, RegionSetBoundedMapProjection,
+    RegionSetIntegerSignMagnitude as TermIntegerSignMagnitude,
+    RegionSetListVisit as TermRefListVisit, RegionSetTermWalkControl as TermRefWalkControl,
+    RegionSetTermWalkEdge as TermRefWalkEdge, RegionSetTermWalkVisit as TermRefWalkVisit,
+};
 
 /// Why one lexical BIF argument could not be projected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,23 +214,6 @@ pub enum LexicalNodeContainer {
     LocalResource,
 }
 
-/// Allocation-free sign and magnitude classification of one BEAM integer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermIntegerSignMagnitude {
-    /// Zero or a positive integer representable by one machine word.
-    Nonnegative(u64),
-    /// A negative integer whose absolute magnitude fits one machine word.
-    Negative(u64),
-    /// A positive integer wider than one machine word.
-    PositiveOverflow,
-    /// A negative integer wider than one machine word.
-    NegativeOverflow,
-    /// A floating-point number.
-    Float,
-    /// Any nonnumeric term family.
-    NotInteger,
-}
-
 impl LexicalResourceRef<'_> {
     /// Rust type name retained by the opaque resource descriptor.
     #[must_use]
@@ -290,52 +278,6 @@ pub enum TermRefListItem<'view> {
     ImproperTail(TermRef<'view>),
 }
 
-/// How one bounded selected list walk ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermRefListVisit {
-    /// The list ended at nil.
-    Proper {
-        /// Number of proper-list elements lent.
-        elements: usize,
-    },
-    /// The list ended at a non-list tail, which was lent once.
-    Improper {
-        /// Number of proper-list elements lent before the tail.
-        elements: usize,
-    },
-    /// The visitor requested an early stop.
-    Stopped {
-        /// Number of proper-list elements lent before the stop.
-        elements: usize,
-    },
-    /// The caller-requested element bound was reached first.
-    Limit {
-        /// Number of proper-list elements lent before the bound.
-        elements: usize,
-    },
-    /// One owner-validated cons cell repeated in this spine.
-    Cycle {
-        /// Number of distinct proper-list elements lent first.
-        elements: usize,
-    },
-}
-
-/// Structural role through which a lexical walk reached one value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermRefWalkEdge {
-    /// The selected root.
-    Root,
-    /// One selected tuple element.
-    TupleElement {
-        /// Zero-based tuple element ordinal.
-        index: usize,
-    },
-    /// The head of one selected cons cell.
-    ListHead,
-    /// The tail of one selected cons cell.
-    ListTail,
-}
-
 /// One non-escaping event in a depth-first lexical term walk.
 pub enum TermRefWalkEvent<'view> {
     /// A value is entering the active path.
@@ -349,42 +291,6 @@ pub enum TermRefWalkEvent<'view> {
     Leave {
         /// Structural role from its parent.
         edge: TermRefWalkEdge,
-    },
-}
-
-/// Closed child-selection vocabulary for a lexical term walk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermRefWalkControl {
-    /// Do not inspect children of this value.
-    Skip,
-    /// Descend into one tuple element.
-    TupleElement {
-        /// Zero-based tuple element ordinal.
-        index: usize,
-    },
-    /// Descend into the head and then tail of one cons cell.
-    ListCell,
-    /// Stop without inspecting another value.
-    Stop,
-}
-
-/// How one lexical depth-first walk ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermRefWalkVisit {
-    /// Every selected child completed.
-    Complete {
-        /// Number of values that entered the walk.
-        entered: usize,
-    },
-    /// The callback stopped the walk.
-    Stopped {
-        /// Number of values that entered before the stop.
-        entered: usize,
-    },
-    /// A compound value repeated on its own active path.
-    Cycle {
-        /// Number of values that entered before the repeated edge.
-        entered: usize,
     },
 }
 
@@ -630,24 +536,7 @@ impl<'view> TermRef<'view> {
     pub fn integer_sign_magnitude(
         self,
     ) -> Result<TermIntegerSignMagnitude, RegionSetTermProjectionRejection> {
-        self.joined
-            .integer_sign_magnitude()
-            .map(|value| match value {
-                RegionSetIntegerSignMagnitude::Nonnegative(value) => {
-                    TermIntegerSignMagnitude::Nonnegative(value)
-                }
-                RegionSetIntegerSignMagnitude::Negative(value) => {
-                    TermIntegerSignMagnitude::Negative(value)
-                }
-                RegionSetIntegerSignMagnitude::PositiveOverflow => {
-                    TermIntegerSignMagnitude::PositiveOverflow
-                }
-                RegionSetIntegerSignMagnitude::NegativeOverflow => {
-                    TermIntegerSignMagnitude::NegativeOverflow
-                }
-                RegionSetIntegerSignMagnitude::Float => TermIntegerSignMagnitude::Float,
-                RegionSetIntegerSignMagnitude::NotInteger => TermIntegerSignMagnitude::NotInteger,
-            })
+        self.joined.integer_sign_magnitude()
     }
 
     /// Classify one `is_function/2` arity operand without retaining it.
@@ -1176,7 +1065,7 @@ impl<'view> TermRef<'view> {
         element_limit: usize,
         mut visit: impl for<'child> FnMut(TermRefListItem<'child>) -> bool,
     ) -> Result<TermRefListVisit, RegionSetTermProjectionRejection> {
-        let result = self.joined.visit_list(element_limit, |item| match item {
+        self.joined.visit_list(element_limit, |item| match item {
             RegionSetListItem::Element(value) => visit(TermRefListItem::Element(TermRef {
                 original_argument: None,
                 brand: self.brand,
@@ -1191,13 +1080,6 @@ impl<'view> TermRef<'view> {
                     _thread_bound: PhantomData,
                 }))
             }
-        })?;
-        Ok(match result {
-            RegionSetListVisit::Proper { elements } => TermRefListVisit::Proper { elements },
-            RegionSetListVisit::Improper { elements } => TermRefListVisit::Improper { elements },
-            RegionSetListVisit::Stopped { elements } => TermRefListVisit::Stopped { elements },
-            RegionSetListVisit::Limit { elements } => TermRefListVisit::Limit { elements },
-            RegionSetListVisit::Cycle { elements } => TermRefListVisit::Cycle { elements },
         })
     }
 
@@ -1218,50 +1100,18 @@ impl<'view> TermRef<'view> {
         self,
         mut visit: impl for<'child> FnMut(TermRefWalkEvent<'child>) -> TermRefWalkControl,
     ) -> Result<TermRefWalkVisit, RegionSetTermProjectionRejection> {
-        let result = self.joined.walk_selected(|event| match event {
-            RegionSetTermWalkEvent::Enter { edge, value } => {
-                let control = visit(TermRefWalkEvent::Enter {
-                    edge: term_ref_walk_edge(edge),
-                    value: TermRef {
-                        original_argument: None,
-                        brand: self.brand,
-                        joined: &value,
-                        _thread_bound: PhantomData,
-                    },
-                });
-                region_set_walk_control(control)
-            }
-            RegionSetTermWalkEvent::Leave { edge } => {
-                region_set_walk_control(visit(TermRefWalkEvent::Leave {
-                    edge: term_ref_walk_edge(edge),
-                }))
-            }
-        })?;
-        Ok(match result {
-            RegionSetTermWalkVisit::Complete { entered } => TermRefWalkVisit::Complete { entered },
-            RegionSetTermWalkVisit::Stopped { entered } => TermRefWalkVisit::Stopped { entered },
-            RegionSetTermWalkVisit::Cycle { entered } => TermRefWalkVisit::Cycle { entered },
+        self.joined.walk_selected(|event| match event {
+            RegionSetTermWalkEvent::Enter { edge, value } => visit(TermRefWalkEvent::Enter {
+                edge,
+                value: TermRef {
+                    original_argument: None,
+                    brand: self.brand,
+                    joined: &value,
+                    _thread_bound: PhantomData,
+                },
+            }),
+            RegionSetTermWalkEvent::Leave { edge } => visit(TermRefWalkEvent::Leave { edge }),
         })
-    }
-}
-
-fn term_ref_walk_edge(edge: RegionSetTermWalkEdge) -> TermRefWalkEdge {
-    match edge {
-        RegionSetTermWalkEdge::Root => TermRefWalkEdge::Root,
-        RegionSetTermWalkEdge::TupleElement { index } => TermRefWalkEdge::TupleElement { index },
-        RegionSetTermWalkEdge::ListHead => TermRefWalkEdge::ListHead,
-        RegionSetTermWalkEdge::ListTail => TermRefWalkEdge::ListTail,
-    }
-}
-
-fn region_set_walk_control(control: TermRefWalkControl) -> RegionSetTermWalkControl {
-    match control {
-        TermRefWalkControl::Skip => RegionSetTermWalkControl::Skip,
-        TermRefWalkControl::TupleElement { index } => {
-            RegionSetTermWalkControl::TupleElement { index }
-        }
-        TermRefWalkControl::ListCell => RegionSetTermWalkControl::ListCell,
-        TermRefWalkControl::Stop => RegionSetTermWalkControl::Stop,
     }
 }
 
@@ -1440,7 +1290,7 @@ impl<'call> BifArgs<'call> {
     ///
     /// Returns [`BifArgAccessRejection`] when the ordinal or resident graph is
     /// invalid.
-    pub fn structural_len(self, index: usize) -> Result<u32, BifArgAccessRejection> {
+    pub(crate) fn structural_len(self, index: usize) -> Result<u32, BifArgAccessRejection> {
         if index >= self.len() {
             return Err(BifArgAccessRejection::OutOfRange {
                 index,
@@ -1557,8 +1407,6 @@ pub enum ExceptionSpec {
     ExitBadarg,
     /// A Rust panic isolated at the stateless dispatch boundary.
     RustPanic,
-    /// Case-clause failure carrying one lexical resident value.
-    CaseClause,
     /// OTP `badmap` failure carrying the exact offending lexical value.
     Badmap,
     /// OTP `pg` locality failure carrying the first offending lexical value.
@@ -2617,8 +2465,7 @@ impl<'call> NativeCall<'call> {
         self.begin_terminal()?;
         if matches!(
             exception,
-            ExceptionSpec::CaseClause
-                | ExceptionSpec::Badmap
+            ExceptionSpec::Badmap
                 | ExceptionSpec::PgNotLocal
                 | ExceptionSpec::SocketInvalidHow
                 | ExceptionSpec::SocketInvalidData
@@ -2684,14 +2531,11 @@ impl<'call> NativeCall<'call> {
         }))
     }
 
-    /// Install a `case_clause` terminal carrying one lexical value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
-    /// terminal, or private backend invariant failure.
-    pub fn raise_case_clause(
+    /// Install one value-carrying resident exception as the synchronous
+    /// terminal: brand-check, pin the value, stage, latch.
+    fn raise_pinned(
         &mut self,
+        exception: ExceptionSpec,
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
         self.begin_terminal()?;
@@ -2702,10 +2546,7 @@ impl<'call> NativeCall<'call> {
             RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
             _ => NativeCallInstallRejection::BackendInvariant,
         })?;
-        if !self
-            .backend
-            .install_exception(ExceptionSpec::CaseClause, Some(value))
-        {
+        if !self.backend.install_exception(exception, Some(value)) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
         self.terminal_installed = true;
@@ -2724,24 +2565,7 @@ impl<'call> NativeCall<'call> {
         &mut self,
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
-        self.begin_terminal()?;
-        if !core::ptr::eq(self.brand, value.brand) {
-            return Err(NativeCallInstallRejection::ForeignCall);
-        }
-        let value = value.joined.pin().map_err(|failure| match failure {
-            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
-            _ => NativeCallInstallRejection::BackendInvariant,
-        })?;
-        if !self
-            .backend
-            .install_exception(ExceptionSpec::Badmap, Some(value))
-        {
-            return Err(NativeCallInstallRejection::BackendInvariant);
-        }
-        self.terminal_installed = true;
-        Ok(NativeOutcome::Except(InstalledException {
-            _brand: PhantomData,
-        }))
+        self.raise_pinned(ExceptionSpec::Badmap, value)
     }
 
     /// Install `error:{invalid, {how, How}}` for one lexical socket option.
@@ -2754,24 +2578,7 @@ impl<'call> NativeCall<'call> {
         &mut self,
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
-        self.begin_terminal()?;
-        if !core::ptr::eq(self.brand, value.brand) {
-            return Err(NativeCallInstallRejection::ForeignCall);
-        }
-        let value = value.joined.pin().map_err(|failure| match failure {
-            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
-            _ => NativeCallInstallRejection::BackendInvariant,
-        })?;
-        if !self
-            .backend
-            .install_exception(ExceptionSpec::SocketInvalidHow, Some(value))
-        {
-            return Err(NativeCallInstallRejection::BackendInvariant);
-        }
-        self.terminal_installed = true;
-        Ok(NativeOutcome::Except(InstalledException {
-            _brand: PhantomData,
-        }))
+        self.raise_pinned(ExceptionSpec::SocketInvalidHow, value)
     }
 
     /// Install `error:{invalid, {data, Value}}` for one lexical socket control value.
@@ -2784,24 +2591,7 @@ impl<'call> NativeCall<'call> {
         &mut self,
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
-        self.begin_terminal()?;
-        if !core::ptr::eq(self.brand, value.brand) {
-            return Err(NativeCallInstallRejection::ForeignCall);
-        }
-        let value = value.joined.pin().map_err(|failure| match failure {
-            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
-            _ => NativeCallInstallRejection::BackendInvariant,
-        })?;
-        if !self
-            .backend
-            .install_exception(ExceptionSpec::SocketInvalidData, Some(value))
-        {
-            return Err(NativeCallInstallRejection::BackendInvariant);
-        }
-        self.terminal_installed = true;
-        Ok(NativeOutcome::Except(InstalledException {
-            _brand: PhantomData,
-        }))
+        self.raise_pinned(ExceptionSpec::SocketInvalidData, value)
     }
 
     /// Install `error:{nolocal, Value}` for one lexical `pg` PID role.
@@ -2814,24 +2604,7 @@ impl<'call> NativeCall<'call> {
         &mut self,
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
-        self.begin_terminal()?;
-        if !core::ptr::eq(self.brand, value.brand) {
-            return Err(NativeCallInstallRejection::ForeignCall);
-        }
-        let value = value.joined.pin().map_err(|failure| match failure {
-            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
-            _ => NativeCallInstallRejection::BackendInvariant,
-        })?;
-        if !self
-            .backend
-            .install_exception(ExceptionSpec::PgNotLocal, Some(value))
-        {
-            return Err(NativeCallInstallRejection::BackendInvariant);
-        }
-        self.terminal_installed = true;
-        Ok(NativeOutcome::Except(InstalledException {
-            _brand: PhantomData,
-        }))
+        self.raise_pinned(ExceptionSpec::PgNotLocal, value)
     }
 
     /// Whether this call has staged exactly one synchronous terminal.
@@ -4490,12 +4263,12 @@ mod tests {
         {
             let mut call = NativeCall::from_backend(&brand, &mut excepted);
             let outcome = args
-                .with_term_ref(0, |value| call.raise_case_clause(value))
+                .with_term_ref(0, |value| call.raise_badmap(value))
                 .unwrap()
                 .unwrap();
             assert!(matches!(outcome, NativeOutcome::Except(_)));
         }
-        assert_eq!(excepted.exception, Some(ExceptionSpec::CaseClause));
+        assert_eq!(excepted.exception, Some(ExceptionSpec::Badmap));
         assert_eq!(excepted.exception_values.len(), 1);
         let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
         assert!(
