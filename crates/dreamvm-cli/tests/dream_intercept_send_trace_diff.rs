@@ -178,10 +178,106 @@ flood(P, N, Acc) ->
     flood(P, N - 1, Acc + 1).
 "#;
 
-fn run_both(otp_root: &Path, label: &str, body: &str) -> (String, String) {
+// A surviving direct exit must not substitute a closed result for an unsent
+// busy command. The request-position status query follows the real exit signal.
+const BUSY_TRAPPED_EXIT_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Gate = escript:script_name() ++ ".release",
+    file:delete(Gate),
+    try run(Gate)
+    after file:write_file(Gate, <<>>) end,
+    halt(0).
+run(Gate) ->
+    Parent = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 60000,
+    erlang:system_monitor(Parent, [busy_port]),
+    T = spawn(fun discard/0),
+    {W, Watch} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        process_flag(trap_exit, true),
+        Command = "sh -c 'while [ ! -f \"$1\" ]; do sleep 0.01; done; exec cat > /dev/null' sh " ++ shell_quote(Gate),
+        P = open_port({spawn, Command}, [use_stdio,binary,out,{busy_limits_port,{1024,4096}}]),
+        flood(P,64),
+        receive {'EXIT',Parent,busy_exit} -> ok
+        after 5000 -> error(exit_not_received) end,
+        Parent ! {done,self()}
+    end),
+    erlang:trace(W,true,[send,{tracer,T}]),
+    W ! go,
+    Status = receive
+        {monitor,_,busy_port,_} ->
+            true = exit(W,busy_exit),
+            S = process_info(W,status),
+            ok = file:write_file(Gate,<<>>),
+            S;
+        {'DOWN',Watch,process,W,Reason} -> error({before_busy,Reason})
+    after remaining(Deadline) -> error(no_busy) end,
+    Result = receive
+        {done,W} -> ok;
+        {'DOWN',Watch,process,W,Reason2} -> {exit,Reason2}
+    after remaining(Deadline) -> timeout end,
+    io:format("trapped_exit -> ~w~n",[{Status,Result}]).
+flood(_,0) -> ok;
+flood(P,N) ->
+    M = {self(),{command,<<0:65536>>}},
+    M = P ! M,
+    flood(P,N-1).
+discard() -> receive _ -> discard() end.
+remaining(D) -> max(0,D-erlang:monotonic_time(millisecond)).
+shell_quote(Text) -> "'" ++ lists:flatmap(fun(39) -> "'\\''"; (C) -> [C] end,Text) ++ "'".
+"#;
+
+// OTP io.c checks busy before iodata and packet framing. Fill with valid data,
+// then observe the second sender before releasing the original child's gate.
+const BUSY_VALIDATION_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Mode]) -> run(list_to_atom(Mode)),halt(0).
+run(Mode) ->
+    Parent=self(), Gate=escript:script_name()++atom_to_list(Mode)++".release",
+    file:delete(Gate),
+    try
+        D=erlang:monotonic_time(millisecond)+60000,
+        erlang:system_monitor(Parent,[busy_port]),
+        T=spawn(fun discard/0),
+        W=spawn(fun() ->
+            receive go -> ok end, process_flag(trap_exit,true),
+            Cmd="sh -c 'while [ ! -f \"$1\" ]; do sleep 0.01; done; exec cat > /dev/null' sh "++quote(Gate),
+            Opts=[use_stdio,binary,out,{busy_limits_port,{1024,4096}}]++case Mode of wide_packet -> [{packet,1}]; _ -> [] end,
+            P=open_port({spawn,Cmd},Opts), Parent!{opened,self(),P},
+            Size=case Mode of wide_packet -> 255; _ -> 8192 end,
+            Count=case Mode of wide_packet -> 4096; _ -> 64 end,
+            flood(P,Count,binary:copy(<<0>>,Size)),
+            receive {'EXIT',P,R}-> Parent!{port_exit,R} after remaining(D)->error(no_port_exit) end
+        end),
+        erlang:trace(W,true,[send,{tracer,T}]), W!go,
+        P=receive {opened,W,P0}->P0 after remaining(D)->error(no_open) end,
+        receive {monitor,W,busy_port,P}->ok after remaining(D)->error(no_first_busy) end,
+        V=spawn(fun()-> receive go->ok end,
+            Data=case Mode of bad_iolist -> [bad]; wide_packet -> binary:copy(<<1>>,256) end,
+            M={W,{command,Data}}, M=P!M, Parent!{sent,self()}
+        end),
+        erlang:trace(V,true,[send,{tracer,T}]), V!go,
+        {State,Early}=receive
+            {monitor,V,busy_port,P}->{process_info(V,status),none};
+            {sent,V}->{not_suspended,sent}
+        after remaining(D)->error(no_second_busy) end,
+        ok=file:write_file(Gate,<<>>),
+        case Early of none -> receive {sent,V}->ok after remaining(D)->error(no_send) end; sent->ok end,
+        Reason=receive {port_exit,R0}->R0 after remaining(D)->error(no_exit) end,
+        io:format("ordering -> ~w~n",[{Mode,State,Early,Reason}])
+    after file:write_file(Gate,<<>>) end.
+flood(_,0,_)->ok;
+flood(P,N,B)-> M={self(),{command,B}},M=P!M,flood(P,N-1,B).
+discard()->receive _->discard() end.
+remaining(D)->max(0,D-erlang:monotonic_time(millisecond)).
+quote(S)->"'"++lists:flatmap(fun(39)->"'\\''";(C)->[C] end,S)++"'".
+"#;
+
+fn run_both(otp_root: &Path, label: &str, body: &str, args: &[&str]) -> (String, String) {
     let script = tempfile(&format!("intercept-send-trace-{label}"), ".escript", body);
-    let otp = support::run_otp_escript(otp_root, &script, &[]);
-    let dream = support::run_dream_escript(otp_root, &script, &[]);
+    let otp = support::run_otp_escript(otp_root, &script, args);
+    let dream = support::run_dream_escript(otp_root, &script, args);
     (otp, dream)
 }
 
@@ -199,7 +295,7 @@ fn an_intercepted_port_send_is_traced_and_ordered_like_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let (otp_text, dream_text) = run_both(&otp_root, "order", ORDER_PROBE);
+    let (otp_text, dream_text) = run_both(&otp_root, "order", ORDER_PROBE, &[]);
     let oracle = verdicts(&otp_text);
 
     // State the oracle's own claim, so a future OTP that reordered or dropped
@@ -243,7 +339,7 @@ fn a_busy_port_send_traces_once_per_do_send_attempt() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let (otp_text, dream_text) = run_both(&otp_root, "busy", BUSY_PROBE);
+    let (otp_text, dream_text) = run_both(&otp_root, "busy", BUSY_PROBE, &[]);
 
     for (engine, text) in [("OTP", &otp_text), ("DREAM", &dream_text)] {
         for expected in [
@@ -280,4 +376,31 @@ fn surplus(text: &str, engine: &str) -> i64 {
     line.trim_start_matches("events_minus_commands -> ")
         .parse()
         .unwrap_or_else(|_| panic!("[{engine}] unparsable surplus line {line:?}"))
+}
+
+#[test]
+fn a_busy_port_send_preserves_a_trappable_exit() {
+    let Some(otp) = otp_root() else { return };
+    let (stock, dream) = run_both(&otp, "busy-exit", BUSY_TRAPPED_EXIT_PROBE, &[]);
+    let expected = "trapped_exit -> {{status,suspended},ok}";
+    assert_eq!(verdicts(&stock), expected, "{stock}");
+    assert_eq!(verdicts(&dream), expected, "{dream}");
+}
+
+#[test]
+fn a_busy_port_defers_invalid_iodata_until_reattempt() {
+    let Some(otp) = otp_root() else { return };
+    let (stock, dream) = run_both(&otp, "busy-iodata", BUSY_VALIDATION_PROBE, &["bad_iolist"]);
+    let expected = "ordering -> {bad_iolist,{status,suspended},none,badsig}";
+    assert_eq!(verdicts(&stock), expected, "{stock}");
+    assert_eq!(verdicts(&dream), expected, "{dream}");
+}
+
+#[test]
+fn a_busy_port_defers_packet_validation_until_reattempt() {
+    let Some(otp) = otp_root() else { return };
+    let (stock, dream) = run_both(&otp, "busy-packet", BUSY_VALIDATION_PROBE, &["wide_packet"]);
+    let expected = "ordering -> {wide_packet,{status,suspended},none,einval}";
+    assert_eq!(verdicts(&stock), expected, "{stock}");
+    assert_eq!(verdicts(&dream), expected, "{dream}");
 }
