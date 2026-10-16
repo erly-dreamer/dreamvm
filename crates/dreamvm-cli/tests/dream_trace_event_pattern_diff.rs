@@ -293,6 +293,12 @@ fn trace_event_pattern_matches_otp() {
 // Event-time controls use the same real escript surface as the original
 // readback law, but compare complete identity-free event payloads.
 const FILTER_PROBE: &str = r##"
+main(["silent_only"]) ->
+    io:format("SILENT_DEFAULT=~0p~n", [silent_toggle(default)]),
+    S = trace:session_create(silent_control, self(), []),
+    io:format("SILENT_NAMED=~0p~n", [silent_toggle(S)]),
+    trace:session_destroy(S),
+    halt(0);
 main(["receive_only"]) ->
     io:format("RECV_FILTER=~0p~n", [filtered('receive')]),
     halt(0);
@@ -333,6 +339,49 @@ filtered(Kind) ->
     P ! stop,
     receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
     Events.
+
+silent_toggle(Session) ->
+    Parent = self(),
+    {P, Watch} = spawn_monitor(fun() -> worker(Parent) end),
+    1 = set_silent_pattern(Session, true),
+    1 = set_silent_trace(Session, P, true),
+    First = silent_send(P, Watch),
+    {flags, FirstFlags} = silent_flags(Session, P),
+    1 = set_silent_pattern(Session, false),
+    Second = silent_send(P, Watch),
+    {flags, SecondFlags} = silent_flags(Session, P),
+    1 = set_silent_trace(Session, P, false),
+    1 = case Session of
+        default -> erlang:trace_pattern(send, true, []);
+        _ -> trace:send(Session, true, [])
+    end,
+    P ! stop,
+    receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
+    {lists:member(silent,FirstFlags), First, lists:member(silent,SecondFlags), Second}.
+
+set_silent_pattern(Session, Value) ->
+    Spec = [{['_','$1'],[{'=:=','$1',hit}],[{silent,Value},{message,tagged}]}],
+    case Session of
+        default -> erlang:trace_pattern(send, Spec, []);
+        _ -> trace:send(Session, Spec, [])
+    end.
+
+set_silent_trace(default, P, Enable) -> erlang:trace(P, Enable, [send]);
+set_silent_trace(Session, P, Enable) -> trace:process(Session, P, Enable, [send]).
+
+silent_flags(default, P) -> erlang:trace_info(P, flags);
+silent_flags(Session, P) -> trace:info(Session, P, flags).
+
+silent_send(P, Watch) ->
+    P ! send,
+    receive
+        {done,P} -> ok;
+        {'DOWN',Watch,process,P,Reason} -> error({worker_failed,Reason})
+    after 10000 -> error(worker_timeout)
+    end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+    drain(P, self()).
 
 worker(Parent) ->
     receive
@@ -433,6 +482,54 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
                 .arg(dream_bin())
                 .arg("escript")
                 .arg(&script)
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+        );
+        assert_eq!(dream, oracle);
+    }
+}
+
+#[test]
+fn send_message_silent_actions_match_pinned_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
+    let script = executable_tempfile("trace-send-silent", ".escript", source);
+    let run_checked = |command: &mut Command| {
+        let output = command
+            .output()
+            .expect("spawn bounded receive event control");
+        assert!(
+            output.status.success(),
+            "receive control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("trace event output is UTF-8")
+    };
+    let oracle = run_checked(
+        Command::new("timeout")
+            .arg("30")
+            .arg(otp_root.join("bin/escript"))
+            .arg(&script)
+            .arg("silent_only"),
+    );
+    assert_eq!(
+        oracle,
+        "SILENT_DEFAULT={true,[],false,[{send,hit,tagged}]}\nSILENT_NAMED={true,[],false,[{send,hit,tagged}]}\n"
+    );
+    for schedulers in ["1", "2"] {
+        let dream = run_checked(
+            Command::new("timeout")
+                .arg("30")
+                .arg(dream_bin())
+                .arg("escript")
+                .arg(&script)
+                .arg("silent_only")
                 .env("DREAM_OTP_ROOT", &otp_root)
                 .env("DREAM_SCHEDULERS", schedulers)
                 .env("RUST_LOG", "off"),
