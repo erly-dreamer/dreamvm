@@ -705,18 +705,6 @@ impl std::os::fd::AsRawFd for DatagramSocket {
     }
 }
 
-/// Repeat a syscall the kernel interrupted before doing any work.
-pub(crate) fn retry_interrupted<T>(
-    mut operation: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    loop {
-        match operation() {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-}
-
 impl DatagramSocket {
     pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
@@ -795,15 +783,14 @@ impl DatagramSocket {
     /// One non-blocking send on the connected peer. OTP's inet driver never
     /// parks a datagram send: a full send buffer answers `{error, eagain}`
     /// (`packet_inet_command`), so there is no writability wait to outlive a
-    /// close or a killed caller.
+    /// close or a killed caller. `EINTR` is reported too, as OTP's UDP branch
+    /// replies with the errno unretried.
     pub(crate) fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
         if matches!(self, Self::Sctp(_)) {
             return Err(unsupported_for_sctp());
         }
-        retry_interrupted(|| {
-            nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
-                .map_err(std::io::Error::from)
-        })
+        nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
+            .map_err(std::io::Error::from)
     }
 
     /// The bound local address, in `inet:sockname` shape. `None` when the
@@ -916,7 +903,7 @@ impl DatagramSocket {
     }
 
     /// Send one datagram to `dest` with a single non-blocking attempt (see
-    /// [`DatagramSocket::send`]). A family mismatch between the socket and
+    /// [`DatagramSocket::send`]; `EINTR` is reported, as OTP does for UDP). A family mismatch between the socket and
     /// the destination is `EAFNOSUPPORT`, exactly as the kernel reports for a
     /// `sendto(2)` with the wrong `sockaddr` family.
     pub(crate) fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
@@ -927,41 +914,30 @@ impl DatagramSocket {
                     Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
                 };
-                retry_interrupted(|| {
-                    crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
-                })
+                crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
             }
             // The syscalls bypass Tokio's readiness cache on purpose: a
             // cleared writable edge would otherwise answer `eagain` for a
             // socket the kernel would accept.
-            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => retry_interrupted(|| {
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => {
                 rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), addr)
                     .map_err(std::io::Error::from)
-            }),
+            }
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 let address = socket2::SockAddr::from(*addr);
-                retry_interrupted(|| s.get_ref().send_to(data, &address))
+                s.get_ref().send_to(data, &address)
             }
             (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
                 let address = classic_unix_sockaddr(path)?;
-                retry_interrupted(|| {
-                    rustix::net::sendto(
-                        s.get_ref(),
-                        data,
-                        rustix::net::SendFlags::empty(),
-                        &address,
-                    )
+                rustix::net::sendto(s.get_ref(), data, rustix::net::SendFlags::empty(), &address)
                     .map_err(std::io::Error::from)
-                })
             }
             // Not `UnixDatagram::send_to`: its destination goes through `Path`,
             // which cannot express a Linux abstract address.
             (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
                 let address = classic_unix_sockaddr(path)?;
-                retry_interrupted(|| {
-                    rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), &address)
-                        .map_err(std::io::Error::from)
-                })
+                rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), &address)
+                    .map_err(std::io::Error::from)
             }
             (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),

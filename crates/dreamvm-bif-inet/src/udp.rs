@@ -2890,7 +2890,7 @@ async fn udp_send_ancillary(
     data: &[u8],
     ancillary: SendAncillary,
 ) -> std::io::Result<usize> {
-    crate::resource::retry_interrupted(|| {
+    {
         use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, sendmsg};
 
         let iov = [IoSlice::new(data)];
@@ -2929,7 +2929,7 @@ async fn udp_send_ancillary(
                 .map_err(nix_io_error)
             }
         }
-    })
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -5523,7 +5523,7 @@ async fn send_classic_udp_controls(
         }
         .map_err(nix_io_error)
     };
-    crate::resource::retry_interrupted(send)
+    send()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
