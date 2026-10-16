@@ -75812,6 +75812,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             self.dispatch_selected_call_fun_with_metadata(
                 fun_register,
+                apply_fun,
                 argument_count,
                 label,
                 site,
@@ -83085,6 +83086,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let metadata = metadata.ok_or(InterpError::MalformedLexicalOperand)?;
         self.dispatch_selected_call_fun_with_metadata(
             fun_register,
+            fun_word,
             arity,
             label,
             site,
@@ -83100,6 +83102,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn dispatch_selected_call_fun_with_metadata(
         &mut self,
         fun_register: Register,
+        fun_word: ProcessWord,
         arity: u32,
         label: &'static str,
         site: DispatchSite,
@@ -83107,25 +83110,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         metadata: SelectedFunDispatchMetadata,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
-        let fun_word = match fun_register {
-            Register::X(index) => {
-                let index = usize::from(index);
-                if let Some(word) = self.process.x_regs.get(index) {
-                    *word
-                } else if index < X_REG_COUNT {
-                    self.process.nil_word
-                } else {
-                    return Err(InterpError::RegisterOutOfBounds { reg: fun_register });
-                }
-            }
-            Register::Y(index) => {
-                let index = usize::from(index);
-                if index >= self.process.y_top {
-                    return Err(InterpError::RegisterOutOfBounds { reg: fun_register });
-                }
-                self.process.y_stack[self.process.y_top - 1 - index]
-            }
-        };
         let terms = self
             .proc_ctx
             .as_ref()
