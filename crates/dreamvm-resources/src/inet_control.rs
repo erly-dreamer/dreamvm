@@ -9,12 +9,13 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 use dreamvm_term::{Pid, RegionSetTermProjectionRejection, RegionSetTermRef, ResourceRef};
 
+use crate::reply_cell::ReplyCell;
 use crate::socket_delivery::ActiveMode;
 
 /// Classic inet protocol whose controlling process is changing.
@@ -403,65 +404,39 @@ impl std::fmt::Debug for SelectedPrimitivePortConnectGrant {
     }
 }
 
-#[derive(Default)]
-struct SelectedInetControlCompletionState {
-    result: Option<SelectedInetControlResult>,
-    waker: Option<Waker>,
-}
-
-fn settle(
-    state: &Arc<Mutex<SelectedInetControlCompletionState>>,
-    result: SelectedInetControlResult,
-) -> Option<Waker> {
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.result.is_some() {
-        return None;
-    }
-    state.result = Some(result);
-    state.waker.take()
-}
-
 /// Unique scheduler-side producer for one controlling-process result.
 #[must_use = "an admitted controlling-process trap must settle or retire"]
 pub struct SelectedInetControlAck {
-    state: Arc<Mutex<SelectedInetControlCompletionState>>,
+    cell: ReplyCell<SelectedInetControlResult>,
     armed: bool,
 }
 
 impl SelectedInetControlAck {
     /// Create one unique producer and its caller-side wait future.
     pub fn channel() -> (Self, SelectedInetControlWait) {
-        let state = Arc::new(Mutex::new(SelectedInetControlCompletionState::default()));
+        let cell = ReplyCell::new();
         (
             Self {
-                state: Arc::clone(&state),
+                cell: cell.clone(),
                 armed: true,
             },
-            SelectedInetControlWait { state },
+            SelectedInetControlWait { cell },
         )
     }
 
     /// Publish the final result exactly once.
     pub fn complete(mut self, result: SelectedInetControlResult) {
         self.armed = false;
-        if let Some(waker) = settle(&self.state, result) {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(result);
     }
 }
 
 impl Drop for SelectedInetControlAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Some(waker) = settle(
-            &self.state,
-            SelectedInetControlResult::Error(SelectedInetControlError::Einval),
-        ) {
-            waker.wake();
+        if self.armed {
+            self.cell.settle_and_wake(SelectedInetControlResult::Error(
+                SelectedInetControlError::Einval,
+            ));
         }
     }
 }
@@ -477,28 +452,14 @@ impl std::fmt::Debug for SelectedInetControlAck {
 
 /// Caller-side future for one controlling-process result.
 pub struct SelectedInetControlWait {
-    state: Arc<Mutex<SelectedInetControlCompletionState>>,
+    cell: ReplyCell<SelectedInetControlResult>,
 }
 
 impl Future for SelectedInetControlWait {
     type Output = SelectedInetControlResult;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result.take() {
-            return Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        Poll::Pending
+        self.cell.poll_take(context)
     }
 }
 
@@ -536,66 +497,38 @@ impl std::fmt::Debug for SelectedPrimitivePortConnectOutcome {
     }
 }
 
-#[derive(Default)]
-struct SelectedPrimitivePortConnectCompletionState {
-    result: Option<SelectedPrimitivePortConnectOutcome>,
-    waker: Option<Waker>,
-}
-
-fn settle_primitive_connect(
-    state: &Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
-    result: SelectedPrimitivePortConnectOutcome,
-) -> Option<Waker> {
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.result.is_some() {
-        return None;
-    }
-    state.result = Some(result);
-    state.waker.take()
-}
-
-/// Unique scheduler-side producer for one controlling-process result.
-#[must_use = "an admitted controlling-process trap must settle or retire"]
+/// Unique scheduler-side producer for one primitive port-connect outcome.
+#[must_use = "an admitted primitive port connect must settle or retire"]
 pub struct SelectedPrimitivePortConnectAck {
-    state: Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
+    cell: ReplyCell<SelectedPrimitivePortConnectOutcome>,
     armed: bool,
 }
 
 impl SelectedPrimitivePortConnectAck {
     /// Create one unique producer and its caller-side wait future.
     pub fn channel() -> (Self, SelectedPrimitivePortConnectWait) {
-        let state = Arc::new(Mutex::new(
-            SelectedPrimitivePortConnectCompletionState::default(),
-        ));
+        let cell = ReplyCell::new();
         (
             Self {
-                state: Arc::clone(&state),
+                cell: cell.clone(),
                 armed: true,
             },
-            SelectedPrimitivePortConnectWait { state },
+            SelectedPrimitivePortConnectWait { cell },
         )
     }
 
     /// Publish the final result exactly once.
     pub fn complete(mut self, result: SelectedPrimitivePortConnectOutcome) {
         self.armed = false;
-        if let Some(waker) = settle_primitive_connect(&self.state, result) {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(result);
     }
 }
 
 impl Drop for SelectedPrimitivePortConnectAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Some(waker) =
-            settle_primitive_connect(&self.state, SelectedPrimitivePortConnectOutcome::default())
-        {
-            waker.wake();
+        if self.armed {
+            self.cell
+                .settle_and_wake(SelectedPrimitivePortConnectOutcome::default());
         }
     }
 }
@@ -609,35 +542,24 @@ impl std::fmt::Debug for SelectedPrimitivePortConnectAck {
     }
 }
 
-/// Caller-side future for one controlling-process result.
+/// Caller-side future for one primitive port-connect outcome.
 pub struct SelectedPrimitivePortConnectWait {
-    state: Arc<Mutex<SelectedPrimitivePortConnectCompletionState>>,
+    cell: ReplyCell<SelectedPrimitivePortConnectOutcome>,
 }
 
 impl Future for SelectedPrimitivePortConnectWait {
     type Output = SelectedPrimitivePortConnectOutcome;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result.take() {
-            return Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        Poll::Pending
+        self.cell.poll_take(context)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::task::Waker;
+
     use super::*;
 
     #[derive(Debug, Eq, PartialEq)]

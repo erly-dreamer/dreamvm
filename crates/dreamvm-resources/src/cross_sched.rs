@@ -31,6 +31,8 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
+use crate::reply_cell::ReplyCell;
+
 #[cfg(not(loom))]
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard,
@@ -1578,12 +1580,6 @@ pub enum SelectedTimerAccessCompletion {
     },
 }
 
-#[derive(Default)]
-struct SelectedTimerAccessState {
-    result: Option<Option<u64>>,
-    waker: Option<std::task::Waker>,
-}
-
 /// Unique producer for a synchronous selected timer read or cancellation.
 ///
 /// The owner home completes it after touching its wheel. Dropping an
@@ -1591,7 +1587,7 @@ struct SelectedTimerAccessState {
 /// caller's already installed trap.
 #[doc(hidden)]
 pub struct SelectedTimerAccessAck {
-    state: Arc<Mutex<SelectedTimerAccessState>>,
+    cell: ReplyCell<Option<u64>>,
     armed: bool,
 }
 
@@ -1599,56 +1595,27 @@ impl SelectedTimerAccessAck {
     /// Create one result producer and caller-side async wait.
     #[must_use]
     pub fn channel() -> (Self, SelectedTimerAccessWait) {
-        let state = Arc::new(Mutex::new(SelectedTimerAccessState::default()));
+        let cell = ReplyCell::new();
         (
             Self {
-                state: Arc::clone(&state),
+                cell: cell.clone(),
                 armed: true,
             },
-            SelectedTimerAccessWait { state },
+            SelectedTimerAccessWait { cell },
         )
     }
 
     /// Publish the exact wheel result once and wake the parked caller.
     pub fn complete(mut self, result: Option<u64>) {
         self.armed = false;
-        let wake = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.result.is_some() {
-                None
-            } else {
-                state.result = Some(result);
-                state.waker.take()
-            }
-        };
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(result);
     }
 }
 
 impl Drop for SelectedTimerAccessAck {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let wake = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.result.is_some() {
-                None
-            } else {
-                state.result = Some(None);
-                state.waker.take()
-            }
-        };
-        if let Some(waker) = wake {
-            waker.wake();
+        if self.armed {
+            self.cell.settle_and_wake(None);
         }
     }
 }
@@ -1665,7 +1632,7 @@ impl std::fmt::Debug for SelectedTimerAccessAck {
 /// Caller-side wait retained by the selected process BIF trap.
 #[doc(hidden)]
 pub struct SelectedTimerAccessWait {
-    state: Arc<Mutex<SelectedTimerAccessState>>,
+    cell: ReplyCell<Option<u64>>,
 }
 
 impl std::future::Future for SelectedTimerAccessWait {
@@ -1675,21 +1642,7 @@ impl std::future::Future for SelectedTimerAccessWait {
         self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result.take() {
-            return std::task::Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        std::task::Poll::Pending
+        self.cell.poll_take(context)
     }
 }
 
@@ -1955,43 +1908,6 @@ impl ResidentIntrospectResult {
     }
 }
 
-#[derive(Default)]
-struct ResidentIntrospectReplyState {
-    result: Option<ResidentIntrospectResult>,
-    waker: Option<std::task::Waker>,
-}
-
-/// Typed one-shot cell shared only by the unique selected introspection
-/// producer, its caller-side wait, and the stable requester-ingress fence.
-///
-/// The ready payload is either the scalar dead-target fallback or one
-/// move-only [`DetachedTerm`]. No process word or raw owner coordinate,
-/// or heap authority crosses this cell.
-#[doc(hidden)]
-struct ResidentIntrospectReplyCell {
-    state: Arc<Mutex<ResidentIntrospectReplyState>>,
-}
-
-impl ResidentIntrospectReplyCell {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(ResidentIntrospectReplyState::default())),
-        }
-    }
-
-    fn settle(&self, result: ResidentIntrospectResult) -> Option<std::task::Waker> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.result.is_some() {
-            return None;
-        }
-        state.result = Some(result);
-        state.waker.take()
-    }
-}
-
 /// Unique producer for one selected process-introspection answer.
 ///
 /// Accepted requests convert this producer into a stable caller-ingress
@@ -1999,19 +1915,17 @@ impl ResidentIntrospectReplyCell {
 /// closed with the OTP `undefined` result so no admitted trap can strand.
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyAck {
-    cell: Option<ResidentIntrospectReplyCell>,
+    cell: Option<ReplyCell<ResidentIntrospectResult>>,
 }
 
 impl ResidentIntrospectReplyAck {
     /// Create one unique producer and its caller-side wait.
     #[must_use]
     pub fn channel() -> (Self, ResidentIntrospectReplyWait) {
-        let cell = ResidentIntrospectReplyCell::new();
+        let cell = ReplyCell::new();
         (
             Self {
-                cell: Some(ResidentIntrospectReplyCell {
-                    state: Arc::clone(&cell.state),
-                }),
+                cell: Some(cell.clone()),
             },
             ResidentIntrospectReplyWait { cell },
         )
@@ -2037,10 +1951,8 @@ impl ResidentIntrospectReplyAck {
 
 impl Drop for ResidentIntrospectReplyAck {
     fn drop(&mut self) {
-        if let Some(cell) = &self.cell
-            && let Some(waker) = cell.settle(ResidentIntrospectResult::Undefined)
-        {
-            waker.wake();
+        if let Some(cell) = &self.cell {
+            cell.settle_and_wake(ResidentIntrospectResult::Undefined);
         }
     }
 }
@@ -2062,7 +1974,7 @@ impl std::fmt::Debug for ResidentIntrospectReplyAck {
 /// completes the wait.
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyFence {
-    cell: ResidentIntrospectReplyCell,
+    cell: ReplyCell<ResidentIntrospectResult>,
     result: ResidentIntrospectResult,
     armed: bool,
 }
@@ -2085,9 +1997,7 @@ impl ResidentIntrospectReplyFence {
     pub fn complete(mut self) {
         self.armed = false;
         let result = core::mem::replace(&mut self.result, ResidentIntrospectResult::Undefined);
-        if let Some(waker) = self.cell.settle(result) {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(result);
     }
 }
 
@@ -2096,9 +2006,8 @@ impl Drop for ResidentIntrospectReplyFence {
         if !self.armed {
             return;
         }
-        if let Some(waker) = self.cell.settle(ResidentIntrospectResult::Undefined) {
-            waker.wake();
-        }
+        self.cell
+            .settle_and_wake(ResidentIntrospectResult::Undefined);
     }
 }
 
@@ -2118,7 +2027,7 @@ impl std::fmt::Debug for ResidentIntrospectReplyFence {
 /// Caller-side future for one selected process-introspection answer.
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyWait {
-    cell: ResidentIntrospectReplyCell,
+    cell: ReplyCell<ResidentIntrospectResult>,
 }
 
 impl std::future::Future for ResidentIntrospectReplyWait {
@@ -2128,22 +2037,7 @@ impl std::future::Future for ResidentIntrospectReplyWait {
         self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut state = self
-            .cell
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result.take() {
-            return std::task::Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        std::task::Poll::Pending
+        self.cell.poll_take(context)
     }
 }
 
@@ -2181,26 +2075,6 @@ impl CrossSchedSignal {
     }
 }
 
-#[derive(Default)]
-struct ProcessLivenessState {
-    result: Option<bool>,
-    waker: Option<std::task::Waker>,
-}
-
-fn settle_process_liveness(
-    state: &std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
-    result: bool,
-) -> Option<std::task::Waker> {
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.result.is_some() {
-        return None;
-    }
-    state.result = Some(result);
-    state.waker.take()
-}
-
 /// Unique producer for one ordered process-liveness answer.
 ///
 /// The request carrier cannot complete the caller directly. It must first be
@@ -2208,19 +2082,19 @@ fn settle_process_liveness(
 /// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
 pub struct ProcessLivenessAck {
-    state: Option<std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>>,
+    cell: Option<ReplyCell<bool>>,
 }
 
 impl ProcessLivenessAck {
     /// Create one unique completion producer and its caller-side wait.
     #[must_use]
     pub fn channel() -> (Self, ProcessLivenessWait) {
-        let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessLivenessState::default()));
+        let cell = ReplyCell::new();
         (
             Self {
-                state: Some(std::sync::Arc::clone(&state)),
+                cell: Some(cell.clone()),
             },
-            ProcessLivenessWait { state },
+            ProcessLivenessWait { cell },
         )
     }
 
@@ -2232,8 +2106,8 @@ impl ProcessLivenessAck {
     )]
     pub fn into_reply_fence(mut self) -> ProcessLivenessReplyFence {
         ProcessLivenessReplyFence {
-            state: self
-                .state
+            cell: self
+                .cell
                 .take()
                 .expect("unique reply producer owns its state"),
             result: false,
@@ -2249,7 +2123,7 @@ impl ProcessLivenessAck {
 /// requester's arrival route. Only the requester-side signal fold calls
 /// [`Self::complete`].
 pub struct ProcessLivenessReplyFence {
-    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+    cell: ReplyCell<bool>,
     result: bool,
     armed: bool,
 }
@@ -2261,7 +2135,7 @@ impl ProcessLivenessReplyFence {
     /// new owner or selecting a result.
     #[must_use]
     pub fn matches_wait(&self, wait: &ProcessLivenessWait) -> bool {
-        std::sync::Arc::ptr_eq(&self.state, &wait.state)
+        self.cell.same_cell(&wait.cell)
     }
 
     /// Select the live-target result before stable reply publication.
@@ -2272,10 +2146,7 @@ impl ProcessLivenessReplyFence {
     /// Complete the caller wait after the reply reaches caller-owned ingress.
     pub fn complete(mut self) {
         self.armed = false;
-        let wake = settle_process_liveness(&self.state, self.result);
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(self.result);
     }
 }
 
@@ -2284,10 +2155,7 @@ impl Drop for ProcessLivenessReplyFence {
         if !self.armed {
             return;
         }
-        let wake = settle_process_liveness(&self.state, false);
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(false);
     }
 }
 
@@ -2303,10 +2171,8 @@ impl std::fmt::Debug for ProcessLivenessReplyFence {
 
 impl Drop for ProcessLivenessAck {
     fn drop(&mut self) {
-        if let Some(state) = &self.state
-            && let Some(waker) = settle_process_liveness(state, false)
-        {
-            waker.wake();
+        if let Some(cell) = &self.cell {
+            cell.settle_and_wake(false);
         }
     }
 }
@@ -2315,7 +2181,7 @@ impl std::fmt::Debug for ProcessLivenessAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProcessLivenessAck")
-            .field("armed", &self.state.is_some())
+            .field("armed", &self.cell.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2323,27 +2189,20 @@ impl std::fmt::Debug for ProcessLivenessAck {
 /// Caller-side future for one ordered process-liveness answer.
 #[derive(Clone)]
 pub struct ProcessLivenessWait {
-    state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
+    cell: ReplyCell<bool>,
 }
 
 impl ProcessLivenessWait {
     /// Whether the unique producer has selected its boolean result.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .result
-            .is_some()
+        self.cell.is_ready()
     }
 
     /// Read the selected boolean without consuming the shared wait handle.
     #[must_use]
     pub fn result(&self) -> Option<bool> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .result
+        self.cell.peek()
     }
 }
 
@@ -2363,21 +2222,7 @@ impl std::future::Future for ProcessLivenessWait {
         self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result {
-            return std::task::Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        std::task::Poll::Pending
+        self.cell.poll_peek(context)
     }
 }
 
@@ -2396,26 +2241,6 @@ pub enum ProcessSuspensionResult {
     SystemLimit,
     /// A retained request or reply retires before owner settlement.
     Cancelled,
-}
-
-#[derive(Default)]
-struct ProcessSuspensionState {
-    result: Option<ProcessSuspensionResult>,
-    waker: Option<std::task::Waker>,
-}
-
-fn settle_process_suspension(
-    state: &std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
-    result: ProcessSuspensionResult,
-) -> Option<std::task::Waker> {
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.result.is_some() {
-        return None;
-    }
-    state.result = Some(result);
-    state.waker.take()
 }
 
 /// Recipient-owned timer arm outcome, without a process-heap result.
@@ -2486,19 +2311,19 @@ impl std::future::Future for SelectedTimerArmWait {
 /// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
 pub struct ProcessSuspensionAck {
-    state: Option<std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>>,
+    cell: Option<ReplyCell<ProcessSuspensionResult>>,
 }
 
 impl ProcessSuspensionAck {
     /// Create one unique completion producer and its caller-side wait.
     #[must_use]
     pub fn channel() -> (Self, ProcessSuspensionWait) {
-        let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessSuspensionState::default()));
+        let cell = ReplyCell::new();
         (
             Self {
-                state: Some(std::sync::Arc::clone(&state)),
+                cell: Some(cell.clone()),
             },
-            ProcessSuspensionWait { state },
+            ProcessSuspensionWait { cell },
         )
     }
 
@@ -2510,8 +2335,8 @@ impl ProcessSuspensionAck {
     )]
     pub fn into_reply_fence(mut self) -> ProcessSuspensionReplyFence {
         ProcessSuspensionReplyFence {
-            state: self
-                .state
+            cell: self
+                .cell
                 .take()
                 .expect("unique reply producer owns its state"),
             result: ProcessSuspensionResult::Cancelled,
@@ -2527,7 +2352,7 @@ impl ProcessSuspensionAck {
 /// requester's arrival route. Only the requester-side signal fold calls
 /// [`Self::complete`].
 pub struct ProcessSuspensionReplyFence {
-    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+    cell: ReplyCell<ProcessSuspensionResult>,
     result: ProcessSuspensionResult,
     armed: bool,
 }
@@ -2547,10 +2372,7 @@ impl ProcessSuspensionReplyFence {
     /// Complete the caller wait after the reply reaches caller-owned ingress.
     pub fn complete(mut self) {
         self.armed = false;
-        let wake = settle_process_suspension(&self.state, self.result);
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        self.cell.settle_and_wake(self.result);
     }
 }
 
@@ -2559,10 +2381,8 @@ impl Drop for ProcessSuspensionReplyFence {
         if !self.armed {
             return;
         }
-        let wake = settle_process_suspension(&self.state, ProcessSuspensionResult::Cancelled);
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        self.cell
+            .settle_and_wake(ProcessSuspensionResult::Cancelled);
     }
 }
 
@@ -2578,11 +2398,8 @@ impl std::fmt::Debug for ProcessSuspensionReplyFence {
 
 impl Drop for ProcessSuspensionAck {
     fn drop(&mut self) {
-        if let Some(state) = &self.state
-            && let Some(waker) =
-                settle_process_suspension(state, ProcessSuspensionResult::Cancelled)
-        {
-            waker.wake();
+        if let Some(cell) = &self.cell {
+            cell.settle_and_wake(ProcessSuspensionResult::Cancelled);
         }
     }
 }
@@ -2591,7 +2408,7 @@ impl std::fmt::Debug for ProcessSuspensionAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProcessSuspensionAck")
-            .field("armed", &self.state.is_some())
+            .field("armed", &self.cell.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2599,27 +2416,20 @@ impl std::fmt::Debug for ProcessSuspensionAck {
 /// Caller-side future for one ordered process-suspension answer.
 #[derive(Clone)]
 pub struct ProcessSuspensionWait {
-    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+    cell: ReplyCell<ProcessSuspensionResult>,
 }
 
 impl ProcessSuspensionWait {
     /// Whether the unique producer has selected its control result.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .result
-            .is_some()
+        self.cell.is_ready()
     }
 
     /// Read the selected control result without consuming the shared wait handle.
     #[must_use]
     pub fn result(&self) -> Option<ProcessSuspensionResult> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .result
+        self.cell.peek()
     }
 }
 
@@ -2639,21 +2449,7 @@ impl std::future::Future for ProcessSuspensionWait {
         self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = state.result {
-            return std::task::Poll::Ready(result);
-        }
-        if state
-            .waker
-            .as_ref()
-            .is_none_or(|registered| !registered.will_wake(context.waker()))
-        {
-            state.waker = Some(context.waker().clone());
-        }
-        std::task::Poll::Pending
+        self.cell.poll_peek(context)
     }
 }
 

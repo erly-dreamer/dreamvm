@@ -150,6 +150,7 @@ pub mod pg_service;
 pub mod prim_buffer;
 #[doc(hidden)]
 pub mod process_exit;
+mod reply_cell;
 mod resource;
 pub mod resource_registry;
 pub mod runtime_metrics;
