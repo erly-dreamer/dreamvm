@@ -1926,6 +1926,2855 @@ mod resume_context_tests {
     }
 }
 
+/// One completed slice of a process-owned yielding BIF.
+///
+/// `reductions` describes continuation-owned work that has already happened
+/// in this slice. The interpreter charges it before either yielding again or
+/// exposing the final value/exception. Destination operations separately
+/// charge their completed build, inventory, and ready-snapshot work; that work
+/// must not also appear in this field. Unfinished work is never billed
+/// speculatively.
+#[doc(hidden)]
+pub enum YieldingBifStep {
+    /// More CPU work remains; keep the continuation on the process and put the
+    /// process back on its run queue.
+    Yielded { reductions: u32 },
+    /// The native call atomically published its selected return or exception.
+    Complete { reductions: u32 },
+    /// The selected continuation completed every process-root projection and
+    /// transferred plain host sources into one cancellable async trap.
+    Trap { future: TrapFuture, reductions: u32 },
+    /// Park one display-string worker while the existing yielding holder
+    /// retains its original BIF arguments and prepared success atom.
+    DisplayStringTrap {
+        future: TrapFuture,
+        reductions: u32,
+        prepared_true: YieldingRootId,
+    },
+    /// Park one regex worker while its existing holder retains every argument
+    /// and result role. Completion restores a bounded builder to that holder.
+    RegexTrap { future: TrapFuture, reductions: u32 },
+}
+
+/// Opaque identity of one process-resident root retained by a yielding BIF.
+///
+/// The identity is inert outside the exact resident wrapper that minted it.
+/// It carries no execution word, address, heap identity, or projection
+/// capability. Slot and wrapper generations prevent stale IDs from naming a
+/// later occupant of the same slab slot.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YieldingRootId {
+    wrapper_generation: core::num::NonZeroU64,
+    slot_index: usize,
+    slot_generation: core::num::NonZeroU64,
+}
+
+/// Opaque identity of one process-resident immutable map snapshot.
+///
+/// The identity is valid only in the resident wrapper that admitted the
+/// snapshot. The owning process separately retains its exact map root,
+/// physical checkpoint, traversal direction, and output role.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YieldingMapSnapshotId {
+    wrapper_generation: core::num::NonZeroU64,
+    slot_index: usize,
+    slot_generation: core::num::NonZeroU64,
+}
+
+/// Source of one initial root in a newly admitted yielding continuation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingRootSeed {
+    /// Retain one argument from the exact native call's argument cohort.
+    Argument(usize),
+    /// Mint the exact resident owner's inert nil word.
+    Nil,
+}
+
+/// Admission recipe for one process-owned immutable map snapshot.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingMapSnapshotSeed {
+    map_root_index: usize,
+    direction: YieldingMapSnapshotDirection,
+    role: YieldingMapSnapshotRole,
+}
+
+impl YieldingMapSnapshotSeed {
+    #[must_use]
+    pub const fn new(
+        map_root_index: usize,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+    ) -> Self {
+        Self {
+            map_root_index,
+            direction,
+            role,
+        }
+    }
+
+    #[must_use]
+    pub const fn map_root_index(self) -> usize {
+        self.map_root_index
+    }
+
+    #[must_use]
+    pub const fn direction(self) -> YieldingMapSnapshotDirection {
+        self.direction
+    }
+
+    #[must_use]
+    pub const fn role(self) -> YieldingMapSnapshotRole {
+        self.role
+    }
+}
+
+/// Scalar/host-owned recipe for admitting one selected yielding BIF.
+///
+/// Implementations contain no process word, detached term, heap owner, or
+/// root capability. The interpreter first resolves every declared seed into
+/// an unpublished resident slab, then lends the resulting opaque IDs to the
+/// consuming `bind` call. A rejected bind publishes neither slab nor
+/// continuation. Recipes are `Send` so the complete stopped resident can move
+/// before binding. They do not require `Sync`, own no heap or projection, and
+/// bind only to freshly minted IDs under the destination's canonical RunLease.
+#[doc(hidden)]
+pub trait YieldingBifSeed: Send + 'static {
+    /// Exact number of initial roots requested by this recipe.
+    fn root_seed_count(&self) -> usize;
+
+    /// Return one root source. Every index below [`Self::root_seed_count`]
+    /// must return `Some`; later indices must return `None`.
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed>;
+
+    /// Exact number of immutable map snapshots requested by this recipe.
+    fn map_snapshot_seed_count(&self) -> usize {
+        0
+    }
+
+    /// Return one map snapshot declaration.
+    fn map_snapshot_seed(&self, _index: usize) -> Option<YieldingMapSnapshotSeed> {
+        None
+    }
+
+    /// Consume the recipe after all declared roots have been minted.
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure>;
+}
+
+/// Inert custody of an unchanged rootless yielding admission recipe.
+///
+/// This carrier exposes no seed selection, binding, root ID or resume operation.
+/// The complete stopped interpreter restores it only after its original heap
+/// has been installed under the destination scheduler's canonical ownership.
+#[doc(hidden)]
+#[must_use = "yielding admission custody must restore or retire"]
+pub struct YieldingBifStartTransfer {
+    seed: Box<dyn YieldingBifSeed>,
+}
+
+impl YieldingBifStartTransfer {
+    /// Recover the original unpublished recipe after complete owner installation.
+    /// This mints no root ID or continuation context.
+    #[doc(hidden)]
+    pub fn restore(self) -> YieldingBifStart {
+        YieldingBifStart {
+            seed: self.seed,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Move-only unpublished admission for one selected yielding BIF.
+#[doc(hidden)]
+#[must_use = "a yielding admission must be installed or retired"]
+pub struct YieldingBifStart {
+    seed: Box<dyn YieldingBifSeed>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl YieldingBifStart {
+    /// Withdraw the exact rootless seed without creating binding authority.
+    #[doc(hidden)]
+    pub fn into_transfer(self) -> YieldingBifStartTransfer {
+        YieldingBifStartTransfer { seed: self.seed }
+    }
+
+    /// Wrap one scalar/host-owned admission recipe.
+    pub fn new(seed: impl YieldingBifSeed) -> Self {
+        Self {
+            seed: Box::new(seed),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Exact initial root count, used for fallible slab preparation.
+    #[must_use]
+    pub fn root_seed_count(&self) -> usize {
+        self.seed.root_seed_count()
+    }
+
+    /// Borrow one declared initial root source.
+    #[must_use]
+    pub fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        self.seed.root_seed(index)
+    }
+
+    /// Exact immutable map snapshot count, used for fallible preparation.
+    #[must_use]
+    pub fn map_snapshot_seed_count(&self) -> usize {
+        self.seed.map_snapshot_seed_count()
+    }
+
+    /// Borrow one declared immutable map snapshot recipe.
+    #[must_use]
+    pub fn map_snapshot_seed(&self, index: usize) -> Option<YieldingMapSnapshotSeed> {
+        self.seed.map_snapshot_seed(index)
+    }
+
+    /// Consume the admission after the interpreter minted every root ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the recipe rejects the minted
+    /// root cohort.
+    pub fn bind(
+        self,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        self.seed.bind(roots, map_snapshots)
+    }
+}
+
+impl YieldingRootId {
+    /// Mint one root identity from the private resident slab.
+    ///
+    /// This is not a general constructor. The selected interpreter resident
+    /// wrapper is the sole production caller and validates every later use
+    /// against the same three coordinates.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_resident_parts(
+        wrapper_generation: core::num::NonZeroU64,
+        slot_index: usize,
+        slot_generation: core::num::NonZeroU64,
+    ) -> Self {
+        Self {
+            wrapper_generation,
+            slot_index,
+            slot_generation,
+        }
+    }
+
+    /// Return the coordinates to the private resident slab.
+    ///
+    /// No semantic consumer may inspect these values. They exist solely to
+    /// let the interpreter validate an ID without giving `dreamvm-error` a
+    /// dependency on the concrete resident owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn resident_parts(self) -> (core::num::NonZeroU64, usize, core::num::NonZeroU64) {
+        (
+            self.wrapper_generation,
+            self.slot_index,
+            self.slot_generation,
+        )
+    }
+}
+
+impl YieldingMapSnapshotId {
+    /// Mint one snapshot identity from the private resident wrapper.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_resident_parts(
+        wrapper_generation: core::num::NonZeroU64,
+        slot_index: usize,
+        slot_generation: core::num::NonZeroU64,
+    ) -> Self {
+        Self {
+            wrapper_generation,
+            slot_index,
+            slot_generation,
+        }
+    }
+
+    /// Return coordinates for validation by the private resident wrapper.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn resident_parts(self) -> (core::num::NonZeroU64, usize, core::num::NonZeroU64) {
+        (
+            self.wrapper_generation,
+            self.slot_index,
+            self.slot_generation,
+        )
+    }
+}
+
+/// Structural result of classifying one retained root as a list cell.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingListCell {
+    /// The root is `[]` and remains unchanged.
+    Nil,
+    /// The root was a cons. Its slot now contains the tail and `head` names a
+    /// newly retained root containing the head.
+    Cons { head: YieldingRootId },
+    /// The root is neither `[]` nor a cons and remains unchanged.
+    Improper,
+}
+
+/// BEAM equality relation used by a yielding continuation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingEquality {
+    /// Exact equality (`=:=`).
+    Exact,
+    /// Arithmetic-equivalent equality (`==`).
+    Equivalent,
+}
+
+/// BEAM semantic relation advanced by one bounded yielding continuation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticPurpose {
+    /// Exact equality (`=:=`).
+    ExactEquality,
+    /// Arithmetic-equivalent equality (`==`).
+    EquivalentEquality,
+    /// Arithmetic term order used by `<`, `>`, `=<`, and `>=`.
+    ArithmeticOrder,
+    /// Exact total term order used by `erts_internal:cmp_term/2`.
+    TotalOrder,
+    /// Canonical DREAM exact-key hash of the retained left operand.
+    ExactHash,
+}
+
+/// Completed result of one yielding semantic pair operation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticResult {
+    Equality(bool),
+    Ordering(core::cmp::Ordering),
+    /// The canonical exact-key hash from the existing semantic workspace.
+    Hash(u64),
+}
+
+/// Progress from one bounded yielding semantic pair operation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticStep {
+    Pending {
+        reductions: u32,
+    },
+    Ready {
+        result: YieldingSemanticResult,
+        reductions: u32,
+    },
+}
+
+/// OTP portable-hash algorithm advanced by one selected continuation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingPortableHashAlgorithm {
+    /// `erlang:phash2/1,2`.
+    Hash2,
+    /// Legacy `erlang:phash/2`.
+    Legacy,
+}
+
+/// Progress from one bounded resident portable-hash slice.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingPortableHashStep {
+    /// More source work or allocation-only retry remains at the same site.
+    Pending { reductions: u32 },
+    /// The source contains a value family with no OTP portable hash.
+    Badarg { reductions: u32 },
+    /// The complete full-width OTP hash is ready.
+    Ready { hash: u32, reductions: u32 },
+}
+
+/// ETF atom/float tag generation selected by one yielding encode.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YieldingEtfMinorVersion {
+    V0,
+    V1,
+    #[default]
+    V2,
+}
+
+/// Scalar options retained by a selected yielding ETF encoder.
+///
+/// Source values and traversal children remain in the process-owned yielding
+/// root slab. This value deliberately carries no term or VM authority.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct YieldingEtfEncodeOptions {
+    pub minor_version: YieldingEtfMinorVersion,
+    pub compression: Option<u8>,
+    pub deterministic: bool,
+    pub local: bool,
+}
+
+/// Scalar options retained by a selected yielding ETF decoder.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingEtfDecodeOptions {
+    pub safe: bool,
+    pub used: bool,
+    pub max_term_depth: u32,
+    pub max_term_size: usize,
+}
+
+impl Default for YieldingEtfDecodeOptions {
+    fn default() -> Self {
+        Self {
+            safe: false,
+            used: false,
+            max_term_depth: u32::MAX,
+            max_term_size: usize::MAX,
+        }
+    }
+}
+
+/// Qualification of one retained canonical-map pair cohort.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingCanonicalMapOrder {
+    /// Source order; the destination sorts exact keys and retains last values.
+    SourceOrder,
+    /// The producer has boundedly qualified strictly ascending unique exact keys.
+    ExactUniqueAscending,
+}
+
+/// One rootless ETF identity projection from a retained resident root.
+#[doc(hidden)]
+pub enum YieldingEtfIdentity {
+    Reference(dreamvm_term::Ref),
+    MagicReference {
+        reference: dreamvm_term::Ref,
+        payload: dreamvm_term::MagicPayload,
+    },
+    Port(dreamvm_term::Port),
+    Pid(dreamvm_term::Pid),
+}
+
+/// Admission policy for one selected ETF atom or export effect.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingEtfAdmission {
+    ExistingOnly,
+    ActiveOnly,
+    Admit,
+}
+
+/// Direction through one exact resident map snapshot.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotDirection {
+    Forward,
+    Reverse,
+}
+
+/// Internal traversal order requested by a retained map consumer.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotOrder {
+    /// Follow the current representation without preparing semantic key order.
+    Representation,
+    /// Visit keys in the existing exact-key snapshot order.
+    ExactKey,
+}
+
+/// Exact list element requested from one resident map snapshot step.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotRole {
+    Association,
+    Key,
+    Value,
+}
+
+/// Scalar progress from one method-atomic resident map snapshot step.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotStep {
+    /// The source-free schedule advanced but no map entry was published yet.
+    Pending {
+        reductions: usize,
+    },
+    End,
+    Advanced {
+        has_more: bool,
+    },
+}
+
+/// A bounded map snapshot publication with its exact association charge.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotBatchStep {
+    Pending { reductions: usize },
+    End,
+    Advanced { associations: usize, has_more: bool },
+}
+
+/// Destination of one prepared yielding-BIF term build.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingBuildTarget {
+    /// Atomically replace one retained root slot.
+    Retained(YieldingRootId),
+    /// Atomically publish the built term as this BIF's return value.
+    Return,
+}
+
+/// Typed prepublication rejection from one yielding-resume operation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingResumeFailure {
+    /// A stale, foreign, released, or malformed root ID was supplied.
+    InvalidRoot,
+    /// Root-slot, planner, or heap scratch allocation failed.
+    Allocation,
+    /// The nonwrapping resident wrapper generation space is exhausted.
+    GenerationExhausted,
+    /// A selected trace action's immutable program generation was replaced.
+    TraceProgramGeneration,
+    /// The scheduler's complete resident root inventory was rejected.
+    RootInventory,
+    /// A semantic projection encountered malformed owner storage.
+    Projection,
+    /// The requested term graph could not be prepared or installed.
+    Build,
+    /// A terminal operation was attempted more than once.
+    AlreadyTerminal,
+    /// The object-safe backend violated a scoped callback law.
+    BackendInvariant,
+}
+
+/// Detached tracer identity carried into one selected trace publication.
+/// No member contains a resident word or borrows the caller heap.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum YieldingTraceDestination {
+    Process(dreamvm_term::Pid),
+    Port(dreamvm_term::Port),
+    Module {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+    },
+}
+
+/// Rootless process identity for an already parsed selected trace action.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum YieldingTraceTarget {
+    /// An exact canonical process identifier.
+    Process(dreamvm_term::Pid),
+    /// An exact canonical Port subject, separate from its service actor.
+    Port(dreamvm_term::Port),
+    /// A registered process name resolved at the mutation boundary.
+    Registered(erly_symbols::Atom),
+    /// Existing processes across homes, optionally including future defaults.
+    Processes { include_future: bool },
+    /// Future processes, optionally requested through the all-domain `new` atom.
+    NewProcesses { include_ports: bool },
+    /// Future Ports in the canonical session default.
+    NewPorts,
+    /// Internal process-domain disable operation, including future processes.
+    /// The public all-domain mapper must join ports before selecting this path.
+    DisableAllProcesses,
+    /// Disable all current tracees and future defaults; count canonical Live ports.
+    DisableAll,
+}
+
+/// Result and flag rules for the existing selected trace mutation transaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum YieldingTrace4Purpose {
+    /// Ordinary trace/4 returns the exact-process count and checks conflicts.
+    Ordinary,
+    /// A match body applies both masks and returns a boolean.
+    MatchAction {
+        /// Flags removed before enabling the request's flags.
+        disable: u32,
+        /// Exact provider generation of the authoritative match program.
+        expected_generation: u64,
+        /// Trace2/3 returns whether state changed; one-flag actions return true.
+        return_changed: bool,
+    },
+}
+
+/// One source-free exact-process `erts_internal:trace/4` settlement.
+/// The yielding continuation pins the session magic-reference owner until
+/// this request has either committed or been retired.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct YieldingTrace4Request {
+    /// The validated current consumer selecting flag and terminal semantics.
+    pub purpose: YieldingTrace4Purpose,
+    pub session_id: u64,
+    pub target: YieldingTraceTarget,
+    pub enable: bool,
+    pub flags: u32,
+    /// With `enable=true`, `None` selects the live session's tracer. A
+    /// tracer-less session is resolved to the caller PID before this request
+    /// is admitted, so no selected association is left without a destination.
+    /// With `enable=false` this value is ignored after flag-list validation.
+    pub destination: Option<YieldingTraceDestination>,
+}
+
+/// Scalar answer from the target owner of one selected trace change.
+///
+/// An applied answer is emitted only after the session membership and the
+/// live process event gate commit together. Other answers describe a refusal
+/// before either effect, so the caller can preserve its exact terminal rules.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedTraceChangeOutcome {
+    /// The target owner committed the change; `changed` serves match actions.
+    Applied {
+        /// Whether the session association changed during this transaction.
+        changed: bool,
+    },
+    /// The target no longer has a live process owner.
+    TargetGone,
+    /// The validated request conflicts with an existing live association.
+    Badarg,
+    /// The retained session was explicitly destroyed before publication.
+    MissingSession,
+    /// The match-action provider generation no longer matches its request.
+    StaleGeneration,
+    /// Destination admission refused storage before any effect.
+    Allocation,
+    /// The admitted request was canceled or its producer retired unserved.
+    Retired,
+}
+
+/// Progress of one module tracer's code qualification before flag parsing
+/// advances to its state, How, or target validation.
+///
+/// This answer carries no callback capability. `Qualified` is valid only while
+/// the exact yielding wrapper and current option retain the scheduler's
+/// admitted cohort. Publication transfers that same cohort to the target.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingTracerModuleQualification {
+    /// Preserve the current option and retry its existing admission.
+    Pending,
+    /// The module does not provide the required current tracer callbacks.
+    Rejected,
+    /// The scheduler retains the exact module's callback admission cohort.
+    Qualified,
+}
+
+/// Terminal installed by the scheduler's selected trace settlement.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingTrace4Settlement {
+    /// The same retained request awaits target-owner completion.
+    Pending,
+    Returned,
+    Raised,
+}
+
+/// Object-safe receiver for one destination-scoped resident binary window.
+///
+/// The destination may invoke this visitor exactly once when it reports an
+/// available window. The byte slice cannot escape the call.
+#[doc(hidden)]
+pub trait YieldingBinaryWindowVisitor {
+    /// Observe one exact resident byte window.
+    fn visit(&mut self, bytes: &[u8]);
+}
+
+/// Object-safe receiver for two destination-scoped resident binary windows.
+///
+/// The destination may invoke this visitor exactly once when both windows are
+/// available. Neither byte slice can escape the call.
+#[doc(hidden)]
+pub trait YieldingBinaryWindowPairVisitor {
+    /// Observe two exact resident byte windows together.
+    fn visit(&mut self, left: &[u8], right: &[u8]);
+}
+
+/// Closed source-defined statistics parser failure identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InetStatsFunctionClauseKind {
+    /// The original socket or Stats shape fails the prim_inet guard.
+    Argument,
+    /// A nonempty name list reaches its exact retained improper tail.
+    ImproperTail {
+        /// Number of names already validated by the recursive parser.
+        encoded_names: usize,
+    },
+}
+
+/// Closed source-defined option parser failure identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InetOptionsFunctionClauseKind {
+    /// The original options shape fails the prim_inet guard.
+    Argument,
+    /// The recursive encoder reaches its exact retained improper tail.
+    ImproperTail,
+}
+
+/// Source-free values in OTP's private `erlang:memory_1/2` record.
+///
+/// The selected memory query captures these once before it walks a list. An
+/// improper tail uses the same snapshot in its failing argument frame; no VM
+/// counter or resident term coordinate crosses this protocol.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingMemoryRecord {
+    /// Total allocated bytes.
+    pub total: u64,
+    /// Process memory bytes.
+    pub processes: u64,
+    /// Used process memory bytes.
+    pub processes_used: u64,
+    /// Non-process memory bytes.
+    pub system: u64,
+    /// Atom memory bytes.
+    pub atom: u64,
+    /// Used atom memory bytes.
+    pub atom_used: u64,
+    /// Binary memory bytes.
+    pub binary: u64,
+    /// Code memory bytes.
+    pub code: u64,
+    /// ETS memory bytes.
+    pub ets: u64,
+}
+
+/// Scheduler-owned operations for one bounded yielding slice.
+///
+/// The implementation joins the exact resident root slab, process heap,
+/// complete scheduler RootInventory, atom authority, and unpublished result
+/// partition. Every mutating method is method-atomic. It either commits all
+/// changed roots and policy state or leaves them byte-for-byte unchanged.
+#[doc(hidden)]
+pub trait YieldingResumeDestination {
+    /// Admit the exact trace transaction without installing a BIF terminal.
+    /// The destination retains its code permission in this yielding owner.
+    fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Qualify the current module option without installing a BIF terminal.
+    ///
+    /// A qualified answer requires a retained callback cohort for this exact
+    /// wrapper and option. It cannot authorize a later module or publication
+    /// without transferring that cohort through the selected trace request.
+    fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        let _ = module;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Publish a prepared session return and registry insertion under one
+    /// retained trace admission. The registry owner calls the return action
+    /// once, after reserving its insertion and before its infallible commit.
+    #[allow(
+        clippy::type_complexity,
+        reason = "one purpose-specific scoped publication lends a once-only prepared return action"
+    )]
+    fn settle_trace_session_create(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        publication: &mut dyn FnMut(
+            &mut dyn FnMut() -> Result<(), YieldingResumeFailure>,
+        ) -> Result<(), YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (plan, publication);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install the exact count or badarg terminal before publishing selected
+    /// trace membership and its derived process flag aggregate.
+    fn settle_trace4(
+        &mut self,
+        request: &YieldingTrace4Request,
+    ) -> Result<YieldingTrace4Settlement, YieldingResumeFailure> {
+        let _ = request;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Classify a retained list root. A cons result atomically advances the
+    /// source slot to its tail and retains its head in a fresh slab slot.
+    fn pop_list_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure>;
+
+    /// Return the arity of a retained tuple, or `None` for a non-tuple.
+    fn tuple_arity(
+        &mut self,
+        tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure>;
+
+    /// Retain one tuple element in a newly reserved root slot.
+    fn retain_tuple_element(
+        &mut self,
+        tuple: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure>;
+
+    /// Retain a second identity for one currently occupied root slot.
+    fn retain_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure>;
+
+    /// Release one retained root. Release never allocates.
+    fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
+
+    /// Compare two retained roots using one BEAM equality relation.
+    fn roots_equal(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Advance one source-free, GC-refreshable semantic comparison.
+    fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<YieldingSemanticStep, YieldingResumeFailure> {
+        let _ = (left, right, purpose, work_budget);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Read one portable-hash range from an exact retained integer root.
+    fn portable_hash_range(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Advance one bounded portable hash over the exact retained source.
+    fn advance_portable_hash(
+        &mut self,
+        source: YieldingRootId,
+        algorithm: YieldingPortableHashAlgorithm,
+        work_budget: u32,
+    ) -> Result<YieldingPortableHashStep, YieldingResumeFailure> {
+        let _ = (source, algorithm, work_budget);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project the BEAM-visible family of one retained ETF source.
+    fn etf_term_class(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::LexicalTermClass, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one retained socket message's optional address.
+    fn socket_message_address(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        YieldingResumeFailure,
+    > {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project at most `max_cells` binary I/O-vector list cells.
+    fn socket_message_iov_prefix(
+        &mut self,
+        root: YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        YieldingResumeFailure,
+    > {
+        let _ = (root, max_cells);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one retained socket message's optional control list.
+    fn socket_message_controls(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        YieldingResumeFailure,
+    > {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one canonical reference, MagicRef, port, or PID identity.
+    fn etf_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<YieldingEtfIdentity>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one rootless callable header.
+    fn etf_fun_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermFunHeader>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one captured fun environment value in a fresh slab slot.
+    fn retain_etf_fun_environment(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        let _ = (root, index);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one rootless native-record header.
+    fn etf_native_record_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermNativeRecordHeader>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one native-record value in definition order.
+    fn retain_etf_native_record_value_at(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        let _ = (root, index);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Return the exact significant bit width of a binary or bitstring.
+    fn etf_bitstring_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Whether OTP's iovec encoder references this binary's aligned payload.
+    fn etf_iovec_scattered_payload(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<bool>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one validated binary source for an OTP iovec payload element.
+    fn etf_iovec_binary_source(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::PreparedResidentBinaryMatchSource>, YieldingResumeFailure>
+    {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Copy one bounded, left-aligned bit chunk into a host scalar.
+    fn etf_bitstring_chunk(
+        &mut self,
+        root: YieldingRootId,
+        bit_offset: u64,
+        width: u8,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = (root, bit_offset, width);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one inert nil root for a purpose-local resident accumulator.
+    fn retain_etf_nil_root(&mut self) -> Result<YieldingRootId, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Clone the canonical VM identity domain used by this resident process.
+    fn etf_identity_domain(
+        &mut self,
+    ) -> Result<dreamvm_term::VmIdentityDomain, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Resolve one ordered decoder atom effect under scheduler authority.
+    fn resolve_etf_atom(
+        &mut self,
+        atom: &erly_symbols::Atom,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (atom, admission);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Resolve one ordered decoder export effect under code authority.
+    fn resolve_etf_export(
+        &mut self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (module, function, arity, admission);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Recover one live same-VM MagicRef payload under identity authority.
+    fn recover_etf_magic(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+    ) -> Result<Option<dreamvm_term::MagicPayload>, YieldingResumeFailure> {
+        let _ = reference;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Publish one ordered MagicRef recovery association under scheduler
+    /// authority.
+    fn save_etf_magic_reference(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+        payload: &dreamvm_term::MagicPayload,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (reference, payload);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Hash one retained root using BEAM exact term semantics.
+    fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure>;
+
+    /// Return the exact byte length of a whole-byte resident binary view.
+    fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure>;
+
+    /// Atomically prepend one source-relative binary range to a retained list.
+    ///
+    /// The destination reprojects `subject` from its current resident root,
+    /// builds the range with OTP's small-copy or retained-backing rule, and
+    /// replaces `parts` only after complete root-inventory admission. Every
+    /// refusal leaves both roots and the list unchanged for retry.
+    fn prepend_binary_part(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (subject, parts, byte_start, byte_len);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Copy one exact byte window without exposing resident backing.
+    fn copy_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Lend one exact byte window without exposing resident backing.
+    fn visit_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        len: usize,
+        visitor: &mut dyn YieldingBinaryWindowVisitor,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (root, start, len, visitor);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Lend two exact byte windows without exposing resident backing.
+    fn visit_binary_window_pair(
+        &mut self,
+        left: YieldingRootId,
+        left_start: usize,
+        right: YieldingRootId,
+        right_start: usize,
+        len: usize,
+        visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (left, left_start, right, right_start, len, visitor);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one resident small integer into host scalar state.
+    fn small_integer(&mut self, root: YieldingRootId)
+    -> Result<Option<i64>, YieldingResumeFailure>;
+
+    /// Project one retained integer or float into host-owned scalar state.
+    fn number(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Classify one retained integer by sign and machine-word magnitude
+    /// without allocating or copying an arbitrary-precision value.
+    fn integer_sign_magnitude(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Copy a bounded little-endian integer magnitude window.
+    ///
+    /// The returned count is the complete limb count. A rejected projection
+    /// leaves the retained root unchanged for the next reduction slice.
+    fn copy_integer_limb_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        let _ = (root, start, destination);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one retained root as a canonical atom identity.
+    fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Inspect the current owner/resource/buffer/read-ahead map roles.
+    fn owner_resource_map_fields(
+        &mut self,
+        root: YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<Option<dreamvm_term::RegionSetOwnerResourceMapFields>, YieldingResumeFailure> {
+        let _ = (root, caller, read_number);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one retained opaque resource handle into host-owned identity.
+    fn resource_ref(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Detach one ordered retained-root cohort into canonical ownership.
+    ///
+    /// This operation is method-atomic. Rejection leaves every supplied root
+    /// occupied and unchanged. Success releases those exact root slots only
+    /// after the immutable cohort exists, so a yielding continuation can hand
+    /// a completed semantic recipe to a scheduler purpose holder without
+    /// storing a process word or replaying its traversal.
+    fn take_owned_roots(
+        &mut self,
+        roots: &[YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
+        let _ = roots;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically cons one Store-selected snapshot role onto a retained
+    /// accumulator. The implementation publishes no owner or resident word.
+    fn install_map_snapshot_step(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure>;
+
+    /// Publish at most `limit` associations. A destination without a scalar
+    /// batch route retains the exact one-association terminal.
+    fn install_map_snapshot_batch(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+        limit: usize,
+    ) -> Result<YieldingMapSnapshotBatchStep, YieldingResumeFailure> {
+        if limit == 0 || limit > 64 {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(
+            match self.install_map_snapshot_step(snapshot, accumulator)? {
+                YieldingMapSnapshotStep::Pending { reductions } => {
+                    YieldingMapSnapshotBatchStep::Pending { reductions }
+                }
+                YieldingMapSnapshotStep::End => YieldingMapSnapshotBatchStep::End,
+                YieldingMapSnapshotStep::Advanced { has_more } => {
+                    YieldingMapSnapshotBatchStep::Advanced {
+                        associations: 1,
+                        has_more,
+                    }
+                }
+            },
+        )
+    }
+
+    /// Transfer one retained map root into a dynamically opened snapshot.
+    fn open_map_snapshot(
+        &mut self,
+        map: YieldingRootId,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+        order: YieldingMapSnapshotOrder,
+    ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+        let _ = (map, direction, role, order);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Build one canonical map from retained key-value roots and replace the
+    /// target. Success consumes every pair root; rejection preserves them.
+    fn install_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+        order: YieldingCanonicalMapOrder,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (target, pairs, order);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install one prepared graph using the supplied local root
+    /// cohort as the plan's opaque ExistingRoot namespace.
+    fn install_term_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+        target: YieldingBuildTarget,
+    ) -> Result<(), YieldingResumeFailure>;
+
+    /// Atomically import one detached owner as the sole ExistingRoot role in
+    /// a final return graph. Refusal publishes neither the owner nor a result.
+    fn install_return_owned_term_build(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (value, plan);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Import the complete retained source roles in one final return graph.
+    fn install_return_owned_terms_build(
+        &mut self,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (values, plan);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically publish one retained root as the BIF's return value.
+    fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
+
+    /// Publish a bounded canonical `%T` byte prefix into the exact retained
+    /// match-spec diagnostic owner, without creating another term result.
+    fn install_match_spec_diagnostic_bytes(
+        &mut self,
+        _bytes: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install the canonical `badarg` resident exception.
+    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
+
+    /// Install one canonical `badarg` terminal with EEP-54 `badopt` cause.
+    fn install_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install one canonical `error:system_limit` terminal.
+    fn install_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install one generic `error:Reason` resident exception.
+    fn install_error_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (plan, local_roots);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install one exact hash private-NIF structured error.
+    ///
+    /// The destination must join the closed scalar kind to the retained
+    /// private-NIF identity and original argument roots. No caller-supplied
+    /// reason plan or frame metadata is accepted.
+    fn install_crypto_hash_nif_error(
+        &mut self,
+        kind: CryptoHashNifErrorKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = kind;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install the selected classic statistics parser's improper-tail error.
+    ///
+    /// The destination qualifies the retained `inet:getstat/1,2` origin and
+    /// uses the original socket and Stats roles for the argument failure, or
+    /// joins `tail` to its resident slab for an improper-list failure. The
+    /// closed kind carries no caller-supplied MFA or stack. A refusal preserves
+    /// both the exact source roles and parser progress.
+    fn install_inet_stats_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetStatsFunctionClauseKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, kind);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install a qualified classic options parser failure with its exact tail.
+    /// Validated encoder arities contain only source-defined 2 or 3.
+    fn install_inet_options_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, kind, encoded_arities);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install the qualified `erlang:memory_1/2` improper-tail failure.
+    ///
+    /// The destination joins the retained tail to the closed memory record
+    /// and captures the original caller stack. Refusal retains both inputs.
+    fn install_memory_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        record: YieldingMemoryRecord,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, record);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install `length/1`'s late improper-list `badarg`.
+    ///
+    /// The exception retains `original` in the synthetic
+    /// `{erlang, length, [Original]}` top frame and installs
+    /// `#{module => erl_erts_errors}` as its EEP-54 error information.
+    fn install_length_badarg(
+        &mut self,
+        original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure>;
+}
+
+/// Scheduler-observed terminal of one yielding-resume context.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingResumeTerminal {
+    /// No return or exception has been published in this slice.
+    Active,
+    /// A terminal operation was attempted but did not commit.
+    Failed,
+    /// A normal BIF return was atomically published.
+    Returned,
+    /// A resident exception was atomically published.
+    Raised,
+}
+
+/// Nonescaping destination scope for one bounded yielding-BIF slice.
+///
+/// The context is single-use and thread-bound. It exposes only opaque root
+/// IDs and semantic operations. Neither a raw resident word nor a heap/root
+/// owner can cross the callback.
+#[doc(hidden)]
+pub struct YieldingResumeContext<'resume> {
+    destination: &'resume mut dyn YieldingResumeDestination,
+    terminal: YieldingResumeTerminal,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'resume> YieldingResumeContext<'resume> {
+    /// Retain mutation exclusion for this exact trace continuation.
+    ///
+    /// # Errors
+    /// Returns a failure when this context is terminal or admission fails.
+    pub fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.admit_trace_transaction()
+    }
+
+    /// Qualify one current module tracer option while leaving parsing active.
+    ///
+    /// The scheduler retains the callback admission; this scalar answer is
+    /// neither a reusable module approval nor permission to publish a tracer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if this context is terminal or its
+    /// destination cannot qualify the exact current module option.
+    pub fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<YieldingTracerModuleQualification, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.qualify_tracer_module(module)
+    }
+
+    /// Publish the prepared session return and canonical registry together.
+    ///
+    /// # Errors
+    /// Refuses a terminal context or unqualified publication before any effect.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the session registry lends its exact once-only publication closure"
+    )]
+    pub fn settle_trace_session_create(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        publication: &mut dyn FnMut(
+            &mut dyn FnMut() -> Result<(), YieldingResumeFailure>,
+        ) -> Result<(), YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .settle_trace_session_create(plan, publication)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Settle one source-free selected trace request through the scheduler's
+    /// process owner and final destination transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the trace request or its final transaction.
+    pub fn settle_trace4(
+        &mut self,
+        request: &YieldingTrace4Request,
+    ) -> Result<YieldingTrace4Settlement, YieldingResumeFailure> {
+        self.require_active()?;
+        match self.destination.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Pending) => Ok(YieldingTrace4Settlement::Pending),
+            Ok(YieldingTrace4Settlement::Returned) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(YieldingTrace4Settlement::Returned)
+            }
+            Ok(YieldingTrace4Settlement::Raised) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(YieldingTrace4Settlement::Raised)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Bind the scheduler's exact resident destination for one slice.
+    #[must_use]
+    pub fn new(destination: &'resume mut dyn YieldingResumeDestination) -> Self {
+        Self {
+            destination,
+            terminal: YieldingResumeTerminal::Active,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    fn require_active(&self) -> Result<(), YieldingResumeFailure> {
+        if self.terminal == YieldingResumeTerminal::Active {
+            Ok(())
+        } else {
+            Err(YieldingResumeFailure::AlreadyTerminal)
+        }
+    }
+
+    /// Consume the context and expose its scheduler terminal latch.
+    #[must_use]
+    pub fn into_terminal(self) -> YieldingResumeTerminal {
+        self.terminal
+    }
+
+    /// Classify and, for a cons, advance one retained list cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root operation.
+    pub fn pop_list_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.pop_list_root(source)
+    }
+
+    /// Return the arity of one retained tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root operation.
+    pub fn tuple_arity(
+        &mut self,
+        tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.tuple_arity(tuple)
+    }
+
+    /// Retain one tuple element in a fresh resident root slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot retain the requested element.
+    pub fn retain_tuple_element(
+        &mut self,
+        tuple: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_tuple_element(tuple, index)
+    }
+
+    /// Retain another root slot containing the same resident value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot retain the requested root.
+    pub fn retain_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_root(source)
+    }
+
+    /// Release one retained root slot without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root identity.
+    pub fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.release_root(root)
+    }
+
+    /// Compare two retained roots using one BEAM equality relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot compare the supplied roots.
+    pub fn roots_equal(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.roots_equal(left, right, relation)
+    }
+
+    /// Advance one bounded semantic comparison over two retained roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
+    pub fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<YieldingSemanticStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .advance_semantic_pair(left, right, purpose, work_budget)
+    }
+
+    /// Read a positive portable-hash range from one retained integer root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
+    pub fn portable_hash_range(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.portable_hash_range(root)
+    }
+
+    /// Advance one bounded portable hash over the exact retained source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
+    pub fn advance_portable_hash(
+        &mut self,
+        source: YieldingRootId,
+        algorithm: YieldingPortableHashAlgorithm,
+        work_budget: u32,
+    ) -> Result<YieldingPortableHashStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .advance_portable_hash(source, algorithm, work_budget)
+    }
+
+    /// Read the lexical class of one retained ETF source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn etf_term_class(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::LexicalTermClass, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_term_class(root)
+    }
+
+    /// Project one retained socket message's optional address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_address(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_address(root)
+    }
+
+    /// Project a bounded binary I/O-vector prefix from one retained message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_iov_prefix(
+        &mut self,
+        root: YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_iov_prefix(root, max_cells)
+    }
+
+    /// Project one retained socket message's optional control list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_controls(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_controls(root)
+    }
+
+    /// Read an ETF source identity when its class carries one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained identity projection.
+    pub fn etf_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<YieldingEtfIdentity>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_identity(root)
+    }
+
+    /// Read the header of one retained fun source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained fun-header projection.
+    pub fn etf_fun_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermFunHeader>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_fun_header(root)
+    }
+
+    /// Retain one fun environment value by index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the fun root, environment index, or root retention.
+    pub fn retain_etf_fun_environment(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_etf_fun_environment(root, index)
+    }
+
+    /// Read one retained native record header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained native record projection.
+    pub fn etf_native_record_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermNativeRecordHeader>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_native_record_header(root)
+    }
+
+    /// Retain one native record value at its definition-order ordinal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the native record root, requested ordinal, or root retention.
+    pub fn retain_etf_native_record_value_at(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .retain_etf_native_record_value_at(root, index)
+    }
+
+    /// Read the bit length of one retained bitstring source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained bitstring projection.
+    pub fn etf_bitstring_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_bitstring_len(root)
+    }
+
+    /// Observe whether an ETF source has a scattered payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained iovec payload projection.
+    pub fn etf_iovec_scattered_payload(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<bool>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_iovec_scattered_payload(root)
+    }
+
+    /// Read the prepared binary source for ETF iovec construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained binary source preparation.
+    pub fn etf_iovec_binary_source(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::PreparedResidentBinaryMatchSource>, YieldingResumeFailure>
+    {
+        self.require_active()?;
+        self.destination.etf_iovec_binary_source(root)
+    }
+
+    /// Read one bounded bitstring chunk for ETF encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained bitstring or requested chunk.
+    pub fn etf_bitstring_chunk(
+        &mut self,
+        root: YieldingRootId,
+        bit_offset: u64,
+        width: u8,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .etf_bitstring_chunk(root, bit_offset, width)
+    }
+
+    /// Retain a nil root for ETF construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects nil-root retention.
+    pub fn retain_etf_nil_root(&mut self) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_etf_nil_root()
+    }
+
+    /// Read the destination VM identity domain for ETF processing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the VM identity-domain query.
+    pub fn etf_identity_domain(
+        &mut self,
+    ) -> Result<dreamvm_term::VmIdentityDomain, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_identity_domain()
+    }
+
+    /// Resolve an atom through the selected ETF admission policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atom resolution under the requested admission policy.
+    pub fn resolve_etf_atom(
+        &mut self,
+        atom: &erly_symbols::Atom,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.resolve_etf_atom(atom, admission)
+    }
+
+    /// Resolve an export through the selected ETF admission policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects export resolution under the requested admission policy.
+    pub fn resolve_etf_export(
+        &mut self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .resolve_etf_export(module, function, arity, admission)
+    }
+
+    /// Recover the retained payload of a magic reference when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects magic-reference payload recovery.
+    pub fn recover_etf_magic(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+    ) -> Result<Option<dreamvm_term::MagicPayload>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.recover_etf_magic(reference)
+    }
+
+    /// Publish one ordered MagicRef recovery association through the runtime
+    /// identity authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects publication of the magic-reference recovery association.
+    pub fn save_etf_magic_reference(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+        payload: &dreamvm_term::MagicPayload,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .save_etf_magic_reference(reference, payload)
+    }
+
+    /// Hash one retained root using BEAM exact term semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot hash the supplied root.
+    pub fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.root_hash(root)
+    }
+
+    /// Return the byte length of one retained whole-byte binary view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn binary_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.binary_len(root)
+    }
+
+    /// Prepend one exact subject range to a private retained list root.
+    ///
+    /// The range is expressed only as byte offsets. The destination retains
+    /// or copies its backing according to the selected binary owner and
+    /// commits the cons and list-root replacement together. A rejection does
+    /// not consume either root or change this context's terminal state, so
+    /// the continuation may retry the same part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] for an unavailable or invalid root,
+    /// range, build, or destination transaction.
+    pub fn prepend_binary_part(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .prepend_binary_part(subject, parts, byte_start, byte_len)
+    }
+
+    /// Copy one exact retained binary byte window into host-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection. The destination buffer remains
+    /// unchanged when the requested window is not available.
+    pub fn copy_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .copy_binary_window(root, start, destination)
+    }
+
+    /// Lend one exact resident binary byte window for this callback.
+    ///
+    /// The callback runs exactly once when the window is available and does
+    /// not run for an unavailable window. A backend that violates either law
+    /// is rejected as [`YieldingResumeFailure::BackendInvariant`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects the root projection, or the destination violates
+    /// the callback protocol.
+    pub fn with_binary_window<R>(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, YieldingResumeFailure> {
+        self.require_active()?;
+
+        struct Bridge<F, R> {
+            read: Option<F>,
+            result: Option<R>,
+            repeated: bool,
+        }
+
+        impl<F, R> YieldingBinaryWindowVisitor for Bridge<F, R>
+        where
+            F: for<'bytes> FnOnce(&'bytes [u8]) -> R,
+        {
+            fn visit(&mut self, bytes: &[u8]) {
+                let Some(read) = self.read.take() else {
+                    self.repeated = true;
+                    return;
+                };
+                self.result = Some(read(bytes));
+            }
+        }
+
+        let mut bridge = Bridge {
+            read: Some(read),
+            result: None,
+            repeated: false,
+        };
+        let available = self
+            .destination
+            .visit_binary_window(root, start, len, &mut bridge);
+        match available {
+            Ok(available) if !bridge.repeated && available == bridge.result.is_some() => {
+                Ok(bridge.result)
+            }
+            Ok(_) => Err(YieldingResumeFailure::BackendInvariant),
+            Err(error) if bridge.result.is_none() && !bridge.repeated => Err(error),
+            Err(_) => Err(YieldingResumeFailure::BackendInvariant),
+        }
+    }
+
+    /// Lend two exact resident binary windows for one callback.
+    ///
+    /// The callback runs exactly once when both windows are available and does
+    /// not run when either is unavailable. A backend that violates either law
+    /// is rejected as [`YieldingResumeFailure::BackendInvariant`]. The two
+    /// roots may be the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects either root projection, or the destination violates
+    /// the callback protocol.
+    pub fn with_binary_window_pair<R>(
+        &mut self,
+        left: YieldingRootId,
+        left_start: usize,
+        right: YieldingRootId,
+        right_start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8], &'bytes [u8]) -> R,
+    ) -> Result<Option<R>, YieldingResumeFailure> {
+        self.require_active()?;
+
+        struct Bridge<F, R> {
+            read: Option<F>,
+            result: Option<R>,
+            repeated: bool,
+        }
+
+        impl<F, R> YieldingBinaryWindowPairVisitor for Bridge<F, R>
+        where
+            F: for<'bytes> FnOnce(&'bytes [u8], &'bytes [u8]) -> R,
+        {
+            fn visit(&mut self, left: &[u8], right: &[u8]) {
+                let Some(read) = self.read.take() else {
+                    self.repeated = true;
+                    return;
+                };
+                self.result = Some(read(left, right));
+            }
+        }
+
+        let mut bridge = Bridge {
+            read: Some(read),
+            result: None,
+            repeated: false,
+        };
+        let available = self.destination.visit_binary_window_pair(
+            left,
+            left_start,
+            right,
+            right_start,
+            len,
+            &mut bridge,
+        );
+        match available {
+            Ok(available) if !bridge.repeated && available == bridge.result.is_some() => {
+                Ok(bridge.result)
+            }
+            Ok(_) => Err(YieldingResumeFailure::BackendInvariant),
+            Err(error) if bridge.result.is_none() && !bridge.repeated => Err(error),
+            Err(_) => Err(YieldingResumeFailure::BackendInvariant),
+        }
+    }
+
+    /// Project one retained small integer into host scalar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn small_integer(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<i64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.small_integer(root)
+    }
+
+    /// Project one retained integer or float into host-owned scalar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn number(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.number(root)
+    }
+
+    /// Classify one retained integer without allocating an owned bignum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection. A rejection leaves the root
+    /// and context unchanged.
+    pub fn integer_sign_magnitude(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.integer_sign_magnitude(root)
+    }
+
+    /// Copy one bounded integer magnitude window without detaching the root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection while keeping the root and context
+    /// active for exact retry.
+    pub fn copy_integer_limb_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .copy_integer_limb_window(root, start, destination)
+    }
+
+    /// Project one retained root as a canonical atom identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.atom_identity(root)
+    }
+
+    /// Inspect native descriptor Data through its current retained map root.
+    ///
+    /// # Errors
+    /// Returns a destination refusal without withdrawing the original root.
+    pub fn owner_resource_map_fields(
+        &mut self,
+        root: YieldingRootId,
+        caller: &dreamvm_term::Pid,
+        read_number: bool,
+    ) -> Result<Option<dreamvm_term::RegionSetOwnerResourceMapFields>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .owner_resource_map_fields(root, caller, read_number)
+    }
+
+    /// Project one retained opaque resource handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the owner-joined resource projection.
+    pub fn resource_ref(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::ResourceRef>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.resource_ref(root)
+    }
+
+    /// Consume an ordered retained-root cohort into canonical owned roles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] without releasing any root when the
+    /// destination cannot detach the complete cohort.
+    pub fn take_owned_roots(
+        &mut self,
+        roots: &[YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.take_owned_roots(roots)
+    }
+
+    /// Advance one exact resident map snapshot and directly update the
+    /// retained accumulator with the requested result role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the snapshot or accumulator identity.
+    pub fn advance_map_snapshot(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .install_map_snapshot_step(snapshot, accumulator)
+    }
+
+    /// Advance a bounded scalar prefix or the destination's ordinary single
+    /// entry path, preserving the exact committed association count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the snapshot, accumulator, or bounded advance.
+    pub fn advance_map_snapshot_batch(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+        limit: usize,
+    ) -> Result<YieldingMapSnapshotBatchStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .install_map_snapshot_batch(snapshot, accumulator, limit)
+    }
+
+    /// Transfer one retained map root into a dynamically opened snapshot.
+    ///
+    /// `Ok(None)` means the root is not a map. On `Ok(Some(_))`, the snapshot
+    /// owns the root until its terminal advance or resident retirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// root is stale, or the destination cannot reserve snapshot state.
+    pub fn open_map_snapshot(
+        &mut self,
+        map: YieldingRootId,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+        order: YieldingMapSnapshotOrder,
+    ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .open_map_snapshot(map, direction, role, order)
+    }
+
+    /// Replace one retained target with a canonical map.
+    ///
+    /// Success consumes every pair root. Rejection leaves the target and the
+    /// complete ordered pair cohort unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot complete the canonical map transaction.
+    pub fn replace_root_with_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.install_canonical_map(
+            target,
+            pairs,
+            YieldingCanonicalMapOrder::SourceOrder,
+        )
+    }
+
+    /// Install producer-qualified strictly ascending unique exact keys.
+    ///
+    /// The producer retains qualification across retries. Success consumes
+    /// every pair seat; refusal retains the cohort and target unchanged.
+    ///
+    /// # Errors
+    /// Returns [`YieldingResumeFailure`] for a rejected destination transaction.
+    pub fn replace_root_with_ordered_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.install_canonical_map(
+            target,
+            pairs,
+            YieldingCanonicalMapOrder::ExactUniqueAscending,
+        )
+    }
+
+    /// Prepare and install one graph into a retained root slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// graph build fails, or the destination rejects the atomic install.
+    pub fn replace_root(
+        &mut self,
+        target: YieldingRootId,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination
+            .install_term_plan(plan, local_roots, YieldingBuildTarget::Retained(target))
+    }
+
+    /// Project one binary window and atomically replace a retained root with
+    /// a graph prepared from its borrowed bytes.
+    ///
+    /// The build callback runs inside the lexical byte loan and produces only
+    /// an owned semantic plan. The loan ends before the destination receives
+    /// that plan through the existing retained-root installation transaction.
+    /// `Ok(false)` means the requested window was unavailable and the callback
+    /// did not run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects the source projection, the graph build fails, or
+    /// the destination rejects the atomic retained-root installation. Every
+    /// rejection leaves the target root unchanged.
+    pub fn replace_root_from_binary_window(
+        &mut self,
+        source: YieldingRootId,
+        start: usize,
+        len: usize,
+        target: YieldingRootId,
+        local_roots: &[YieldingRootId],
+        build: impl for<'bytes, 'build> FnOnce(
+            &'bytes [u8],
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        )
+            -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let local_root_count = local_roots.len();
+        let plan = self.with_binary_window(source, start, len, move |bytes| {
+            dreamvm_term::PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
+                build(bytes, builder, roots)
+            })
+        })?;
+        let Some(plan) = plan else {
+            return Ok(false);
+        };
+        let plan = plan.map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination.install_term_plan(
+            plan,
+            local_roots,
+            YieldingBuildTarget::Retained(target),
+        )?;
+        Ok(true)
+    }
+
+    /// Prepare and atomically publish one graph as the final BIF result.
+    /// A rejected plan or destination install leaves the context active so
+    /// the continuation can retry the same retained source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// graph build fails, or the destination rejects the atomic publication.
+    pub fn return_term(
+        &mut self,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_term_plan(plan, local_roots, YieldingBuildTarget::Return)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically import one detached owner into a final return envelope.
+    /// The builder sees that owner as ExistingRoot ordinal zero. A rejected
+    /// plan or destination leaves this context active; callers that may retry
+    /// must retain their source and supply a fresh cheap owner clone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal, the builder
+    /// rejects the plan, or the destination rejects its atomic installation.
+    pub fn return_owned_term_build(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(1, build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_return_owned_term_build(value, plan)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Build one result around immutable source roles retained by this call.
+    /// A refusal leaves the context active and publishes no source role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal, the builder
+    /// rejects the plan, or the destination rejects its atomic installation.
+    pub fn return_owned_terms_build(
+        &mut self,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(values.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_return_owned_terms_build(values, plan)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically publish one already prepared destination-local build plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
+    pub fn return_prepared_term_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_term_plan(plan, &[], YieldingBuildTarget::Return)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish the canonical match-spec diagnostic byte prefix and mark this
+    /// yielding slice terminal only after its exact process owner accepts it.
+    ///
+    /// # Errors
+    /// A refused publication leaves the continuation active for exact retry.
+    pub fn return_match_spec_diagnostic_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_match_spec_diagnostic_bytes(bytes) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically publish one retained root as the final BIF result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic publication.
+    pub fn return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_return_root(root) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise the canonical `badarg` exception.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic exception publication.
+    pub fn raise_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_badarg() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise `badarg` with the canonical EEP-54 `badopt` cause.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
+    pub fn raise_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_badopt() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise `system_limit` from the current yielding BIF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
+    pub fn raise_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_system_limit() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise one generic `error:Reason` built from retained roots.
+    /// A rejected build or destination publication leaves the context active
+    /// so a continuation can retry the same retained reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// reason plan cannot be built, or exception publication is rejected.
+    pub fn raise_error(
+        &mut self,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_error_plan(plan, local_roots) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise one exact streaming-hash private-NIF failure.
+    ///
+    /// A rejected destination attempt restores this context to active so the
+    /// same scalar kind and retained origin roots can be retried without
+    /// replaying native hash work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. The context
+    /// remains active so allocation, build, and root-inventory failures can
+    /// retry the same request.
+    pub fn raise_crypto_hash_nif_error(
+        &mut self,
+        kind: CryptoHashNifErrorKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_crypto_hash_nif_error(kind) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the classic statistics parser's exact improper-tail exception.
+    ///
+    /// The destination captures the bounded canonical caller stack and adds
+    /// only the source-defined `prim_inet` parser frames. No frame identity or
+    /// raw execution word is accepted from the producer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed destination rejection and restores this context to
+    /// active so the same tail and validated-name count can be retried.
+    pub fn raise_inet_stats_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetStatsFunctionClauseKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_inet_stats_function_clause(tail, kind)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the retained options parser failure without accepting a stack
+    /// or MFA from the producer. The destination qualifies inet:getopts/2.
+    ///
+    /// # Errors
+    /// Returns the typed destination refusal with this context active for retry.
+    pub fn raise_inet_options_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        kind: InetOptionsFunctionClauseKind,
+        encoded_arities: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_inet_options_function_clause(tail, kind, encoded_arities)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the private `erlang:memory_1/2` improper-tail exception.
+    ///
+    /// A destination refusal leaves the continuation active with the same
+    /// retained tail and source-free snapshot for an exact retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed destination refusal without publishing an exception.
+    pub fn raise_memory_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        record: YieldingMemoryRecord,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_memory_function_clause(tail, record)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically raise `length/1`'s late improper-list `badarg` while
+    /// preserving the exact original argument in its synthetic top frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic exception publication.
+    pub fn raise_length_badarg(
+        &mut self,
+        original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_length_badarg(original) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Typed state machine for native CPU work that must cooperate with BEAM
+/// scheduling.
+///
+/// Under the selected resident boundary, implementations retain only scalar
+/// state, host buffers, and opaque [`YieldingRootId`] values. The process-owned
+/// wrapper owns every execution word and reports occupied slab slots to the
+/// complete scheduler RootInventory.
+/// This protocol is deliberately separate from async traps: resuming it never
+/// waits for external readiness and must perform a bounded amount of CPU work.
+/// Implementations are `Send` and own no resident roots, heap capability, or
+/// retained projection. Opaque root IDs continue to name the process-owned
+/// slab; moving this state does not authorize access to that slab. After a
+/// complete resident transfer, the destination scheduler supplies a fresh
+/// context under its canonical RunLease. The context and its lexical views
+/// cannot cross that owner boundary. Shared concurrent access is not required.
+#[doc(hidden)]
+pub trait YieldingBifContinuation: Send + 'static {
+    /// Project the current trap export for a scheduling observation.
+    ///
+    /// The original owner supplies the validated public BIF identity only for
+    /// call admissions. A continuation with an OTP-private trap export can
+    /// project that identity without changing its source or exception origin.
+    fn scheduling_mfa(&self, original: erly_symbols::Mfa) -> erly_symbols::Mfa {
+        original
+    }
+
+    /// Run one bounded selected slice under the exact resident destination.
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure>;
+}
+
 /// One allocation-complete selected deferred-message build.
 ///
 /// The semantic plan names only roots local to the process-owned builder. The

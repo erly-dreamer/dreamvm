@@ -54107,18 +54107,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map(|origin| (origin.bif, origin.arguments.as_ref()))
     }
 
-    /// Return the original export identity only for a suspended BIF call.
-    /// Inline opcode origins still retain their exception arguments, but have
-    /// no export frame for scheduling traces.
+    /// Project the current trap export only for a suspended BIF call.
+    /// Inline opcode origins retain their exception arguments but no export
+    /// frame for scheduling. Projection never changes the retained origin.
     #[doc(hidden)]
-    pub fn resident_yielding_bif_scheduling_origin(&self) -> Option<BifRef> {
-        let origin = self.yielding_bif.as_ref()?.origin.as_ref()?;
+    pub fn resident_yielding_bif_scheduling_mfa(&self) -> Option<erly_symbols::Mfa> {
+        let holder = self.yielding_bif.as_ref()?;
+        let origin = holder.origin.as_ref()?;
         match origin.site {
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => return None,
             ResidentStatelessBifSite::CallExt
             | ResidentStatelessBifSite::CallExtOnly
-            | ResidentStatelessBifSite::NifStartBifIntercept => Some(origin.bif),
-            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => None,
+            | ResidentStatelessBifSite::NifStartBifIntercept => {}
         }
+        let entry = self
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(origin.bif))
+            .expect("a resident yielding BIF retains its original dispatch row");
+        let original = erly_symbols::Mfa {
+            module: erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                .expect("the registered BIF module is a canonical atom"),
+            function: erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                .expect("the registered BIF function is a canonical atom"),
+            arity: entry.arity,
+        };
+        Some(match holder.continuation.as_ref() {
+            Some(continuation) => continuation.scheduling_mfa(original),
+            None => original,
+        })
     }
 
     /// Prepare OTP's private `erlang:memory_1/2` improper-tail trace.
