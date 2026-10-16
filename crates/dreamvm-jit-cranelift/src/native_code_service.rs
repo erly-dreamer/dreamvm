@@ -5000,7 +5000,9 @@ mod tests {
                 move |result| {
                     assert_eq!(std::thread::current().id(), thread);
                     OWNED_REENTRY_RESUMED.fetch_add(1, Ordering::SeqCst);
-                    dreamvm_error::resume::return_owned(result.expect("original BEAM child returns"))
+                    dreamvm_error::resume::return_owned(
+                        result.expect("original BEAM child returns"),
+                    )
                 },
             )
             .expect("one owned child uses the original process callback")
@@ -5295,7 +5297,10 @@ mod tests {
                 "{function_name}: actual callback enters native: {calls:?}"
             );
             if reentry {
-                assert_eq!(calls.term_returns, 1, "original native callback returns once");
+                assert_eq!(
+                    calls.term_returns, 1,
+                    "original native callback returns once"
+                );
                 continue;
             }
             if retained {
