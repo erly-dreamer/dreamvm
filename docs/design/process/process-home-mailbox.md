@@ -2,7 +2,8 @@
 
 Status: Selected by the
 [Rust interop plan](../../plans/rust-beam-process-convergence.md).
-The logical contract is selected; a new physical endpoint is not yet qualified.
+The owner-mediated receive endpoint is active for native process homes and
+serialized services. Physical alternatives need their own consumer evidence.
 
 This document incorporates the useful one-mailbox design from the external
 ProcessHome draft. Current ArrivalIngress, bounded native detachment, and the
@@ -17,11 +18,12 @@ pending limits, close, tracing, and later execution modes. Native receive
 consumes one message through an exact transaction and produces an owned result.
 Notification does not own mail.
 
-Start with the resident Inbox and current ArrivalIngress as the control. The
-current TaskBridge and hosted service value channels are the routes to replace.
-TaskBridgePayload is already OwnedTerm; generic OffHeapTerm is not a current
-prerequisite to delete. Hosted services may adopt the shared operation after
-the first external home, but remain part of the shipping endpoint.
+The resident Inbox and ArrivalIngress own unread mail. Native homes and
+serialized services use that resident authority across receive and same-pid
+apply. Existing TaskBridge and hosted-service completion transport must be
+classified by its actual role before removal: an independently owned committed
+result is not another unread mailbox. Generic OffHeapTerm is not a prerequisite
+for changing that transport.
 
 ## Authorities
 
@@ -119,8 +121,8 @@ unrelated work. Async exact inspection is `probe().await`, since a synchronous
 `try_recv` cannot reconcile arrival and signal state off the resident owner.
 
 Exact empty, timeout, close, and preparation refusal are distinct. Do not map
-allocation or stale-authority failure to Empty or Timeout. API spelling is
-selected with the first consumer:
+allocation or stale-authority failure to Empty or Timeout. Current endpoints
+preserve these distinctions:
 
 - recv waits for an eligible message or a defined terminal;
 - recv_timeout uses one runtime-owned deadline and arbitration;
@@ -214,13 +216,14 @@ contracts without a second unread queue.
 
 ## Integration and deletion
 
-Activate one complete home, delete its TaskBridge forwarding and external value
-receiver, then reuse the shared contract for remaining homes and services.
-PendingMessageTracker disappears only where the second queue disappears.
-Do not claim global deletion while hosted callbacks still forward values.
+Supported native homes and serialized services use the shared mailbox
+contract. Remove forwarding or pending-message accounting only when its actual
+consumer has been replaced. TaskBridge and PendingMessageTracker still have
+runtime consumers; their names alone do not establish duplicate unread state.
 
 Use current ingress, candidates, bounded detach, roots, trace and lifecycle
 fixtures. Focus new validation on lost wake, commit/cancel/close order, tracing,
 mode transitions, and unresponsive body cleanup. Broader qualification belongs
-at integrated acceptance. Public docs change when behavior activates; this
-selected design does not claim a new receive API is available today.
+at integrated acceptance. The public process-home reference describes the
+active receive, timeout, probe and cancellation APIs. A proposed physical
+replacement must preserve those contracts and qualify its own costs.

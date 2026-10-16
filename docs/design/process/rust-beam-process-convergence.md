@@ -256,13 +256,14 @@ need a documented additive presentation; do not invent a BEAM frame. Dictionary,
 memory, trace, and exit remain coherent in either mode. The implementation can
 use exact immutable snapshots without duplicating permanent process state.
 
-## Implementation choices still requiring evidence
+## Current implementation and physical follow-ups
 
-The plan selects one complete first home and resolves the physical context,
-receive cancellation linearization, wait transport, parent encoding, and
-bounded storage-growth behavior through that consumer. These choices must not
-create a helper pid, second unread queue, hidden borrowed root, fixed full
-frame, abandoned child, or ambient caller discovery.
+Supported process homes and serialized services use the selected exclusive
+context, receive cancellation, wait transport and parked-parent owners. Their
+current contracts remain the control for changes to parent encoding or bounded
+storage growth. Such changes must not create a helper pid, second unread queue,
+hidden borrowed root, fixed full frame, abandoned child, or ambient caller
+discovery.
 
 Later mailbox backing, payload retention, movement, and generated execution
 reuse the same semantic contract. Their physical choice is made when a real
