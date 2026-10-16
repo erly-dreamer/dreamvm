@@ -208,6 +208,7 @@ fn mutual_auth_server_config(
 
 fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
     TlsAcceptOptions {
+        cookie_resolver: None,
         epmd_address: SocketAddr::from(([127, 0, 0, 1], 4369)),
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
@@ -2191,4 +2192,38 @@ async fn a_bulk_fragmented_message_surfaces_without_a_read_per_park() {
         },
         other => panic!("expected one message event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn inbound_cookie_resolver_reaches_tls_challenge() {
+    let certs = generate_test_certs();
+    let selected = Arc::new(Mutex::new(Some("before_bind".to_owned())));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let acceptor = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor, |_addr| {
+        let mut options = accept_opts(server_auth_server_config(&certs));
+        let selected = Arc::clone(&selected);
+        let peers = Arc::clone(&peers);
+        options.cookie_resolver = Some(Arc::new(move |peer| {
+            peers.lock().unwrap().push(peer.clone());
+            selected.lock().unwrap().clone()
+        }));
+        options
+    })
+    .await;
+    assert!(peers.lock().unwrap().is_empty());
+    *selected.lock().unwrap() = Some(String::new());
+    let server = tokio::spawn(async move { listener.accept().await.unwrap() });
+    let local = local_identity("client@127.0.0.1");
+    let options = erly_erldist_tls_tokio::TlsConnectOptions {
+        tls: server_auth_tls_config(&certs),
+        ..Default::default()
+    };
+    let client = connect_at(addr, &local, &acceptor.node_name, "", &options)
+        .await
+        .unwrap();
+    let server = server.await.unwrap();
+    assert_eq!(client.peer().name, acceptor.node_name);
+    assert_eq!(server.peer().name, local.node_name);
+    assert_eq!(*peers.lock().unwrap(), [local.node_name]);
 }

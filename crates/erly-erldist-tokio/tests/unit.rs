@@ -1429,3 +1429,62 @@ async fn truncated_frame_mid_payload_surfaces_closed() {
          got: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn accepted_handshake_resolves_cookie_after_tcp_accept() {
+    use std::sync::{Arc, Mutex};
+
+    let selected = Arc::new(Mutex::new(Some("before_accept".to_owned())));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let callback_selected = Arc::clone(&selected);
+    let callback_peers = Arc::clone(&peers);
+    let acceptor = HandshakeIdentity::new(
+        NodeName::parse("server@127.0.0.1").unwrap(),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let options = AcceptOptions {
+        cookie_resolver: Some(Arc::new(move |peer| {
+            callback_peers.lock().unwrap().push(peer.clone());
+            callback_selected.lock().unwrap().clone()
+        })),
+        ..Default::default()
+    };
+    let mut listener =
+        bind_without_epmd(&acceptor, COOKIE, "127.0.0.1:0".parse().unwrap(), options)
+            .await
+            .unwrap();
+    let addr = listener.local_addr();
+    let client = tokio::spawn(async move {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("client@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        connect_at(
+            addr,
+            &local,
+            &NodeName::parse("server@127.0.0.1").unwrap(),
+            "",
+            &ConnectOptions::default(),
+        )
+        .await
+        .unwrap()
+    });
+    let accepted = listener.accept_handshake().await.unwrap();
+    assert!(peers.lock().unwrap().is_empty());
+    *selected.lock().unwrap() = Some(String::new());
+    let server = accepted.complete().await.unwrap();
+    let client = client.await.unwrap();
+    assert_eq!(
+        server.peer().name,
+        NodeName::parse("client@127.0.0.1").unwrap()
+    );
+    assert_eq!(client.peer().name, acceptor.node_name);
+    assert_eq!(
+        *peers.lock().unwrap(),
+        [NodeName::parse("client@127.0.0.1").unwrap()]
+    );
+}
