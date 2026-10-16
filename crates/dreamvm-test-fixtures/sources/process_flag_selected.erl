@@ -425,6 +425,8 @@ save_calls_target(Parent, Mode) ->
 save_calls_activation() ->
     [{external, save_calls_activation_case(external)},
      {bif, save_calls_activation_case(bif)},
+     {process_info, save_calls_activation_case(process_info)},
+     {light_bif, save_calls_activation_case(light_bif)},
      {send, save_calls_activation_case(send)},
      {'receive', save_calls_activation_case('receive')},
      {timeout, save_calls_activation_case(timeout)},
@@ -455,6 +457,12 @@ save_calls_activation_target(Parent, Mode) ->
             two = ?MODULE:save_calls_mark(two);
         bif ->
             undefined = put(activation, enabled),
+            one = ?MODULE:save_calls_mark(one);
+        process_info ->
+            {status, running} = process_info(self(), status),
+            one = ?MODULE:save_calls_mark(one);
+        light_bif ->
+            true = is_list(pid_to_list(Parent)),
             one = ?MODULE:save_calls_mark(one);
         send ->
             self() ! token,

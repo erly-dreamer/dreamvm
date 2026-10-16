@@ -1188,6 +1188,9 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
     let expected_otp = concat!(
         "[{external,{last_calls,[{process_flag_selected,save_calls_mark,1},",
         "{erlang,process_info,2}]}},{bif,{last_calls,[{erlang,process_info,2}]}},",
+        "{process_info,{last_calls,[{erlang,process_info,2}]}},",
+        "{light_bif,{last_calls,[{erlang,pid_to_list,1},",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
         "{send,{last_calls,[{erlang,send,2},send,'receive',",
         "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
         "{'receive',{last_calls,['receive',{process_flag_selected,save_calls_mark,1},",
@@ -1224,12 +1227,14 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
             Value::small(arity),
         ])
     };
-    let marker = Value::tuple([
-        Value::atom(FIXTURE),
-        Value::atom("save_calls_mark"),
-        Value::small(1),
-    ]);
-    let query = mfa("process_info", 2);
+    let marker = || {
+        Value::tuple([
+            Value::atom(FIXTURE),
+            Value::atom("save_calls_mark"),
+            Value::small(1),
+        ])
+    };
+    let query = || mfa("process_info", 2);
     let history = |mode, events| {
         Value::tuple([
             Value::atom(mode),
@@ -1237,27 +1242,26 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         ])
     };
     let expected = Value::list([
-        history("external", vec![marker.clone(), query.clone()]),
-        history("bif", vec![query.clone()]),
+        history("external", vec![marker(), query()]),
+        history("bif", vec![query()]),
+        history("process_info", vec![query()]),
+        history("light_bif", vec![mfa("pid_to_list", 1), marker(), query()]),
         history(
             "send",
             vec![
                 mfa("send", 2),
                 Value::atom("send"),
                 Value::atom("receive"),
-                marker.clone(),
-                query.clone(),
+                marker(),
+                query(),
             ],
         ),
-        history(
-            "receive",
-            vec![Value::atom("receive"), marker.clone(), query.clone()],
-        ),
-        history("timeout", vec![Value::atom("timeout"), query.clone()]),
-        history("yield", vec![marker.clone(), query.clone()]),
+        history("receive", vec![Value::atom("receive"), marker(), query()]),
+        history("timeout", vec![Value::atom("timeout"), query()]),
+        history("yield", vec![marker(), query()]),
         history(
             "remote",
-            vec![Value::atom("receive"), marker.clone(), marker, query],
+            vec![Value::atom("receive"), marker(), marker(), query()],
         ),
     ]);
     let mut scenario = Scenario::new();
