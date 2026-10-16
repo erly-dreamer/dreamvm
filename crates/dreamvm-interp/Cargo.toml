@@ -7,6 +7,8 @@ license.workspace = true
 description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
+# Private measured canonical binary-match destination-storage peer; no forwarding.
+binary-match-inline-destinations = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
 bif0-dispatch-hints = []
 # Private consumer wiring for the owning backend's scoped term component.
