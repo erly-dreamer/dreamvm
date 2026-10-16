@@ -140,6 +140,8 @@ ml-dsa = { workspace = true }
 openssl = { version = "0.10", optional = true }
 
 [dev-dependencies]
+# Direct host certificate differential; resolve the pinned OTP without a VM facade.
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Parse PEM fixtures for DER and entry unit tests. Production PEM scanning
 # belongs to OTP's pubkey_pem BEAM module.
 rustls-pemfile = { workspace = true }
