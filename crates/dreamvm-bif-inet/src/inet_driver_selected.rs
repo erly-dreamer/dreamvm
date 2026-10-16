@@ -788,17 +788,38 @@ impl InetDriverPort {
     /// Returns the existing backing-preparation refusal without closing the Port.
     #[doc(hidden)]
     pub fn prepare_connected_backing(
-        &self,
+        &mut self,
         context: crate::ClassicBirthContext,
         registry: std::sync::Arc<crate::TcpRegistry>,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
-        let Some(InetDriverSocket::Registered(io)) = &self.socket else {
-            return Err(crate::ClassicBirthFailure::Error(
-                erly_symbols::Atom::known("closed"),
-            ));
+        use std::sync::Arc;
+        let socket = match self.socket.take() {
+            Some(InetDriverSocket::Registered(io)) => match Arc::try_unwrap(io) {
+                Ok(io) => io.into_inner(),
+                Err(io) => {
+                    self.socket = Some(InetDriverSocket::Registered(io));
+                    return Err(crate::ClassicBirthFailure::Error(
+                        erly_symbols::Atom::known("system_limit"),
+                    ));
+                }
+            },
+            Some(InetDriverSocket::Plain(socket)) => socket,
+            None => {
+                return Err(crate::ClassicBirthFailure::Error(
+                    erly_symbols::Atom::known("closed"),
+                ));
+            }
         };
+        // An unconnected TCP descriptor can publish HUP before CONNECT. Tokio
+        // treats those closed readiness bits as permanent, even after the same
+        // socket connects. The accepted CONNECT future has retired its borrow;
+        // refresh only the registration while keeping the original socket.
+        self.socket = Some(InetDriverSocket::Plain(socket));
+        let io = self.register_original_descriptor().map_err(|_| {
+            crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
+        })?;
         crate::PreparedClassicBirth::linked_connected(
-            std::sync::Arc::clone(io),
+            io,
             context,
             registry,
             self.backing_soft_options(),
