@@ -7890,7 +7890,7 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 
 #[cfg(test)]
 mod selected_binary_to_list_tests {
-    use core::num::NonZeroU64;
+    use core::{convert::Infallible, num::NonZeroU64};
 
     use super::{BINARY_TO_LIST_BYTES_PER_SLICE, BinaryToListContinuation};
     use dreamvm_error::{
@@ -7899,12 +7899,28 @@ mod selected_binary_to_list_tests {
         YieldingMapSnapshotId, YieldingMapSnapshotStep, YieldingResumeContext,
         YieldingResumeDestination, YieldingResumeFailure, YieldingResumeTerminal, YieldingRootId,
     };
+    use dreamvm_term::{
+        ExecutionWord, OwnedBitstringBytes, PreparedResidentBinaryMatchValue,
+        PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetListItem,
+        RegionSetListVisit, RegionSetOwner, ResidentBinaryMatchFlags, SchedulerTermLease,
+        TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
 
     fn root(slot: usize) -> YieldingRootId {
         YieldingRootId::from_resident_parts(NonZeroU64::MIN, slot, NonZeroU64::MIN)
     }
 
-    struct Destination {
+    struct OwnerBacked<'lease> {
+        lease: &'lease SchedulerTermLease,
+        owner: RegionSetOwner,
+        roots: Vec<ExecutionWord>,
+        binary_vheap: RegionSetFragmentInstallVHeapBase,
+        returned: Option<ExecutionWord>,
+        window_results: Vec<bool>,
+        chunk_widths: Vec<u8>,
+    }
+
+    struct Destination<'lease> {
         binary: Vec<u8>,
         windows: Vec<(usize, usize)>,
         visits: usize,
@@ -7913,9 +7929,10 @@ mod selected_binary_to_list_tests {
         reject_install: bool,
         window_available: bool,
         returned: bool,
+        owner: Option<OwnerBacked<'lease>>,
     }
 
-    impl Destination {
+    impl<'lease> Destination<'lease> {
         fn new(binary: Vec<u8>) -> Self {
             Self {
                 binary,
@@ -7926,6 +7943,7 @@ mod selected_binary_to_list_tests {
                 reject_install: false,
                 window_available: true,
                 returned: false,
+                owner: None,
             }
         }
 
@@ -7937,9 +7955,133 @@ mod selected_binary_to_list_tests {
                 remaining: None,
             }
         }
+
+        fn root_index(root: YieldingRootId) -> Result<usize, YieldingResumeFailure> {
+            [0, 1]
+                .into_iter()
+                .find(|&index| root == self::root(index))
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn with_match_context(
+            lease: &'lease SchedulerTermLease,
+            cursor: u64,
+            bytes: &[u8],
+        ) -> Self {
+            let bit_len = cursor + u64::try_from(bytes.len()).unwrap() * 8 + 3;
+            let mut backing = vec![0_u8; usize::try_from(bit_len.div_ceil(8)).unwrap()];
+            for (index, byte) in bytes.iter().copied().enumerate() {
+                for bit in 0..8_u8 {
+                    if byte & (1 << (7 - bit)) != 0 {
+                        let position = cursor + u64::try_from(index).unwrap() * 8 + u64::from(bit);
+                        backing[usize::try_from(position / 8).unwrap()] |= 1 << (7 - position % 8);
+                    }
+                }
+            }
+            for bit in 0..3_u8 {
+                if 0b101 & (1 << (2 - bit)) != 0 {
+                    let position =
+                        cursor + u64::try_from(bytes.len()).unwrap() * 8 + u64::from(bit);
+                    backing[usize::try_from(position / 8).unwrap()] |= 1 << (7 - position % 8);
+                }
+            }
+            let mut owner = RegionSetOwner::new_empty(lease).unwrap();
+            let payload = OwnedBitstringBytes::try_from_vec(backing, bit_len).unwrap();
+            let binary = PreparedTermBuildPlan::build(0, move |builder, _| {
+                let binary = builder.bitstring(payload)?;
+                builder.select_result(binary)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+            let binary_commit = owner
+                .install_prepared_term_build(
+                    lease,
+                    Box::new([]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    binary,
+                )
+                .unwrap();
+            let source_root = binary_commit.exported_root;
+            let mut source = owner
+                .with_term_ref(lease, source_root, |term| {
+                    term.prepare_binary_match_source().unwrap().unwrap()
+                })
+                .unwrap();
+            assert!(source.set_bit_position(cursor));
+            let context = PreparedTermBuildPlan::build(1, move |builder, roots| {
+                let context =
+                    builder.binary_match_context_from_root(roots.get(0).unwrap(), &source)?;
+                builder.select_result(context)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap();
+            let context_commit = owner
+                .install_prepared_term_build(
+                    lease,
+                    Box::new([source_root]),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: binary_commit.replacement_young_binary_words,
+                        old_binary_words: binary_commit.replacement_old_binary_words,
+                    },
+                    context,
+                )
+                .unwrap();
+            owner
+                .with_term_ref(lease, context_commit.exported_root, |term| {
+                    let source = term.prepare_binary_match_source().unwrap().unwrap();
+                    assert!(source.has_original_context_cursor());
+                    assert!(source.has_unchanged_context_cursor());
+                    assert_eq!(source.bit_position(), cursor);
+                    assert_eq!(source.bit_end(), bit_len);
+                })
+                .unwrap();
+
+            Self {
+                binary: Vec::new(),
+                windows: Vec::new(),
+                visits: 0,
+                installed: 0,
+                install_attempts: 0,
+                reject_install: false,
+                window_available: true,
+                returned: false,
+                owner: Some(OwnerBacked {
+                    lease,
+                    owner,
+                    roots: vec![context_commit.exported_root, ExecutionWord::nil()],
+                    binary_vheap: RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: context_commit.replacement_young_binary_words,
+                        old_binary_words: context_commit.replacement_old_binary_words,
+                    },
+                    returned: None,
+                    window_results: Vec::new(),
+                    chunk_widths: Vec::new(),
+                }),
+            }
+        }
+
+        fn resume_bitstring(
+            continuation: &mut super::BitstringToListContinuation,
+            destination: &mut Destination<'_>,
+        ) -> (
+            Result<YieldingBifStep, YieldingResumeFailure>,
+            YieldingResumeTerminal,
+        ) {
+            let mut context = YieldingResumeContext::new(destination);
+            let step = continuation.resume(&mut context);
+            (step, context.into_terminal())
+        }
     }
 
-    impl YieldingResumeDestination for Destination {
+    impl YieldingResumeDestination for Destination<'_> {
         fn pop_list_root(
             &mut self,
             _source: YieldingRootId,
@@ -7982,14 +8124,38 @@ mod selected_binary_to_list_tests {
             unreachable!()
         }
 
-        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
-            unreachable!()
+        fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            let Some(owner) = &self.owner else {
+                unreachable!()
+            };
+            let word = owner
+                .roots
+                .get(Self::root_index(root)?)
+                .copied()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            owner
+                .owner
+                .with_term_ref(owner.lease, word, |term| term.exact_hash())
+                .map_err(|_| YieldingResumeFailure::Projection)?
+                .map_err(|_| YieldingResumeFailure::Projection)
         }
 
         fn binary_len(
             &mut self,
             binary: YieldingRootId,
         ) -> Result<Option<usize>, YieldingResumeFailure> {
+            if let Some(owner) = &self.owner {
+                let word = owner
+                    .roots
+                    .get(Self::root_index(binary)?)
+                    .copied()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                return owner
+                    .owner
+                    .with_term_ref(owner.lease, word, |term| term.binary_len())
+                    .map_err(|_| YieldingResumeFailure::Projection)?
+                    .map_err(|_| YieldingResumeFailure::Projection);
+            }
             if binary != root(0) {
                 return Err(YieldingResumeFailure::InvalidRoot);
             }
@@ -7998,10 +8164,24 @@ mod selected_binary_to_list_tests {
 
         fn copy_binary_window(
             &mut self,
-            _root: YieldingRootId,
-            _start: usize,
-            _destination: &mut [u8],
+            root: YieldingRootId,
+            start: usize,
+            destination: &mut [u8],
         ) -> Result<bool, YieldingResumeFailure> {
+            if let Some(owner) = &self.owner {
+                let word = owner
+                    .roots
+                    .get(Self::root_index(root)?)
+                    .copied()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                return owner
+                    .owner
+                    .with_term_ref(owner.lease, word, |term| {
+                        term.copy_binary_window(start, destination)
+                    })
+                    .map_err(|_| YieldingResumeFailure::Projection)?
+                    .map_err(|_| YieldingResumeFailure::Projection);
+            }
             panic!("selected binary_to_list must lend its source window")
         }
 
@@ -8012,6 +8192,37 @@ mod selected_binary_to_list_tests {
             len: usize,
             visitor: &mut dyn YieldingBinaryWindowVisitor,
         ) -> Result<bool, YieldingResumeFailure> {
+            if let Some(owner) = &mut self.owner {
+                let word = owner
+                    .roots
+                    .get(Self::root_index(binary)?)
+                    .copied()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                let projection = owner
+                    .owner
+                    .with_term_ref(owner.lease, word, |term| {
+                        let source = term.prepare_binary_match_source()?;
+                        let is_match_context = source
+                            .as_ref()
+                            .is_some_and(|source| source.has_original_context_cursor());
+                        let window =
+                            term.with_binary_window(start, len, |bytes| visitor.visit(bytes))?;
+                        Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>((
+                            is_match_context,
+                            window,
+                        ))
+                    })
+                    .map_err(|_| YieldingResumeFailure::Projection)?
+                    .map_err(|_| YieldingResumeFailure::Projection)?;
+                assert!(
+                    projection.0,
+                    "the owner-backed source is a true MatchContext"
+                );
+                owner.window_results.push(projection.1.is_some());
+                self.windows.push((start, len));
+                self.visits += 1;
+                return Ok(projection.1.is_some());
+            }
             if binary != root(0) {
                 return Err(YieldingResumeFailure::InvalidRoot);
             }
@@ -8044,9 +8255,89 @@ mod selected_binary_to_list_tests {
 
         fn small_integer(
             &mut self,
-            _root: YieldingRootId,
+            root: YieldingRootId,
         ) -> Result<Option<i64>, YieldingResumeFailure> {
-            unreachable!()
+            let Some(owner) = &self.owner else {
+                unreachable!()
+            };
+            let word = owner
+                .roots
+                .get(Self::root_index(root)?)
+                .copied()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            owner
+                .owner
+                .with_term_ref(owner.lease, word, |term| term.as_small())
+                .map_err(|_| YieldingResumeFailure::Projection)
+        }
+
+        fn etf_bitstring_len(
+            &mut self,
+            root: YieldingRootId,
+        ) -> Result<Option<u64>, YieldingResumeFailure> {
+            let owner = self
+                .owner
+                .as_ref()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let word = owner
+                .roots
+                .get(Self::root_index(root)?)
+                .copied()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            owner
+                .owner
+                .with_term_ref(owner.lease, word, |term| term.bitstring_bit_len())
+                .map_err(|_| YieldingResumeFailure::Projection)?
+                .map_err(|_| YieldingResumeFailure::Projection)
+        }
+
+        fn etf_bitstring_chunk(
+            &mut self,
+            root: YieldingRootId,
+            bit_offset: u64,
+            width: u8,
+        ) -> Result<Option<u64>, YieldingResumeFailure> {
+            let owner = self
+                .owner
+                .as_mut()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            owner.chunk_widths.push(width);
+            let word = owner
+                .roots
+                .get(Self::root_index(root)?)
+                .copied()
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            owner
+                .owner
+                .with_term_ref(owner.lease, word, |term| {
+                    let Some(mut source) = term.prepare_binary_match_source()? else {
+                        return Ok(None);
+                    };
+                    let Some(position) = source.bit_position().checked_add(bit_offset) else {
+                        return Ok(None);
+                    };
+                    if !source.set_bit_position(position) {
+                        return Ok(None);
+                    }
+                    let Some(value) = source.get_integer(
+                        u64::from(width),
+                        dreamvm_term::ResidentBinaryMatchFlags::default(),
+                    ) else {
+                        return Ok(None);
+                    };
+                    match value {
+                        dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) => {
+                            Ok(u64::try_from(value).ok())
+                        }
+                        dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value) => {
+                            let (_, digits) = value.to_u64_digits();
+                            Ok((digits.len() <= 1).then(|| digits.first().copied().unwrap_or(0)))
+                        }
+                        _ => Ok(None),
+                    }
+                })
+                .map_err(|_| YieldingResumeFailure::Projection)?
+                .map_err(|_| YieldingResumeFailure::Projection)
         }
 
         fn install_map_snapshot_step(
@@ -8059,16 +8350,59 @@ mod selected_binary_to_list_tests {
 
         fn install_term_plan(
             &mut self,
-            _plan: dreamvm_term::PreparedTermBuildPlan,
+            plan: dreamvm_term::PreparedTermBuildPlan,
             roots: &[YieldingRootId],
             target: YieldingBuildTarget,
         ) -> Result<(), YieldingResumeFailure> {
-            assert_eq!(roots, &[root(1)]);
-            assert_eq!(target, YieldingBuildTarget::Retained(root(1)));
             self.install_attempts += 1;
             if self.reject_install {
                 return Err(YieldingResumeFailure::RootInventory);
             }
+            if let Some(owner) = &mut self.owner {
+                let ordinals = roots
+                    .iter()
+                    .copied()
+                    .map(Self::root_index)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let root_map = TermBuildRootMap::from_complete_inventory_ordinals(
+                    owner.roots.len(),
+                    ordinals.into_boxed_slice(),
+                )
+                .map_err(|_| YieldingResumeFailure::InvalidRoot)?;
+                let prepared = plan
+                    .prepare_same_vm_process_term_build(
+                        |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                        root_map,
+                    )
+                    .map_err(|_| YieldingResumeFailure::Build)?;
+                let commit = owner
+                    .owner
+                    .install_prepared_term_build(
+                        owner.lease,
+                        owner.roots.clone().into_boxed_slice(),
+                        owner.binary_vheap,
+                        prepared,
+                    )
+                    .map_err(|_| YieldingResumeFailure::Build)?;
+                if let Some(updated) = commit.rewritten_existing_roots {
+                    owner.roots = updated.into_vec();
+                }
+                owner.binary_vheap = RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: commit.replacement_young_binary_words,
+                    old_binary_words: commit.replacement_old_binary_words,
+                };
+                match target {
+                    YieldingBuildTarget::Retained(root) => {
+                        let slot = Self::root_index(root)?;
+                        owner.roots[slot] = commit.exported_root;
+                    }
+                    YieldingBuildTarget::Return => owner.returned = Some(commit.exported_root),
+                }
+                self.installed += 1;
+                return Ok(());
+            }
+            assert_eq!(roots, &[root(1)]);
+            assert_eq!(target, YieldingBuildTarget::Retained(root(1)));
             self.installed += 1;
             Ok(())
         }
@@ -8077,6 +8411,17 @@ mod selected_binary_to_list_tests {
             &mut self,
             returned: YieldingRootId,
         ) -> Result<(), YieldingResumeFailure> {
+            if let Some(owner) = &mut self.owner {
+                let slot = Self::root_index(returned)?;
+                owner.returned = Some(
+                    *owner
+                        .roots
+                        .get(slot)
+                        .ok_or(YieldingResumeFailure::InvalidRoot)?,
+                );
+                self.returned = true;
+                return Ok(());
+            }
             assert_eq!(returned, root(1));
             assert!(!self.returned);
             self.returned = true;
@@ -8097,7 +8442,7 @@ mod selected_binary_to_list_tests {
 
     fn resume(
         continuation: &mut BinaryToListContinuation,
-        destination: &mut Destination,
+        destination: &mut Destination<'_>,
     ) -> Result<(YieldingBifStep, YieldingResumeTerminal), YieldingResumeFailure> {
         let mut context = YieldingResumeContext::new(destination);
         let step = continuation.resume(&mut context)?;
@@ -8222,6 +8567,106 @@ mod selected_binary_to_list_tests {
         assert_eq!(destination.windows, [(2, 4), (2, 4)]);
         assert_eq!(continuation.remaining, Some(2));
         assert_eq!(destination.installed, 1);
+    }
+
+    #[test]
+    fn selected_bitstring_to_list_uses_real_match_context_fallback_projection() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let expected: Vec<u8> = (0..15).map(|index| (index * 73 + 19) as u8).collect();
+
+        for offset in 0_u64..8 {
+            let cursor = 8 + offset;
+            let mut destination = Destination::with_match_context(&lease, cursor, &expected);
+            let mut continuation = super::BitstringToListContinuation {
+                source: root(0),
+                acc: root(1),
+                bit_len: None,
+                remaining_bytes: 0,
+                tail_installed: false,
+            };
+            let before = destination
+                .owner
+                .as_ref()
+                .unwrap()
+                .owner
+                .with_term_ref(
+                    &lease,
+                    destination.owner.as_ref().unwrap().roots[0],
+                    |term| {
+                        let source = term.prepare_binary_match_source().unwrap().unwrap();
+                        assert!(source.has_original_context_cursor());
+                        assert!(source.has_unchanged_context_cursor());
+                        (source.bit_position(), source.bit_end())
+                    },
+                )
+                .unwrap();
+
+            let (step, terminal) =
+                Destination::resume_bitstring(&mut continuation, &mut destination);
+            assert_complete(step.unwrap(), 1);
+            assert_eq!(terminal, YieldingResumeTerminal::Returned);
+            assert_eq!(destination.windows, [(0, expected.len())]);
+            let owner = destination.owner.as_ref().unwrap();
+            assert_eq!(owner.window_results, [false]);
+            assert_eq!(
+                owner
+                    .owner
+                    .with_term_ref(&lease, owner.roots[0], |term| {
+                        let source = term.prepare_binary_match_source().unwrap().unwrap();
+                        (source.bit_position(), source.bit_end())
+                    })
+                    .unwrap(),
+                before,
+                "the actual MatchContext cursor and end survive byte projection"
+            );
+            let widths = &owner.chunk_widths;
+            assert_eq!(
+                widths.first(),
+                Some(&3),
+                "the trailing bitstring is projected first"
+            );
+            if cfg!(feature = "bitstring-list-small-chunk-fallback") {
+                assert_eq!(&widths[1..], &[56, 56, 8]);
+            } else {
+                assert_eq!(&widths[1..], &[8; 15]);
+            }
+
+            let returned = owner.returned.unwrap();
+            let (visit, observed) = owner
+                .owner
+                .with_term_ref(&lease, returned, |term| {
+                    let mut index = 0;
+                    let visit = term
+                        .visit_list(expected.len() + 1, |item| match item {
+                            RegionSetListItem::Element(value) if index < expected.len() => {
+                                assert_eq!(value.as_small(), Some(i64::from(expected[index])));
+                                index += 1;
+                                true
+                            }
+                            RegionSetListItem::Element(value) => {
+                                let mut tail =
+                                    value.prepare_binary_match_source().unwrap().unwrap();
+                                assert_eq!(tail.bits_remaining(), 3);
+                                assert!(matches!(
+                                    tail.get_integer(3, ResidentBinaryMatchFlags::default()),
+                                    Some(PreparedResidentBinaryMatchValue::Small(5))
+                                ));
+                                index += 1;
+                                true
+                            }
+                            RegionSetListItem::ImproperTail(_) => {
+                                panic!("selected conversion returned an improper list")
+                            }
+                        })
+                        .unwrap();
+                    (visit, index)
+                })
+                .unwrap();
+            assert_eq!(visit, RegionSetListVisit::Proper { elements: 16 });
+            assert_eq!(observed, 16);
+            assert_eq!(destination.installed, 2);
+        }
     }
 }
 
