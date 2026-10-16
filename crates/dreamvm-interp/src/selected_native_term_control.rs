@@ -2258,12 +2258,24 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             self.escape.output,
             Some(NativeTermControlResult::BeforeInstructionDeopt)
         ) {
-            // Ordinary dispatch must consume this source once. Keep any paid
-            // debit receipt, but do not offer the same unpaid escape again.
+            // The generated invocation ends here. Only a paid source needs to
+            // survive until ordinary dispatch consumes its exact debit.
+            // Metadata may already have advanced past an unpaid source, so
+            // retaining that holder could block its caller's later restoration.
             // BudgetBeforeInstruction retains its separate next-slot reoffer.
-            let _ = self.loan.with_process(|process, _request, _published| {
+            let _ = self.loan.with_process(|process, request, _published| {
+                if process
+                    .validate_native_local_call_holder_for_owner(request, &request.owner)
+                    .is_err()
+                {
+                    return;
+                }
                 if let Some(state) = process.native_local_call.active.as_mut() {
-                    state.resume = 0;
+                    if state.paid.is_none() {
+                        process.native_local_call.active = None;
+                    } else {
+                        state.resume = 0;
+                    }
                 }
             });
         }

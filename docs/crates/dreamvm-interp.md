@@ -3535,6 +3535,13 @@ operation and repeated-point attempts against an invocation-local step cap and
 uses the original yield strategy and allocation-pressure observation. No
 qualification is retained across an invocation boundary.
 
+Before-instruction deopt retires its exact original unpaid active holder.
+Direct metadata can already have advanced the bytecode IP beyond that source;
+ordinary dispatch cannot consume a receipt at a source it will not revisit.
+A paid source keeps its original debit until ordinary replay, and an unrelated
+replacement holder remains untouched. The existing caller attachment retains
+its independent return and root authority throughout this retirement.
+
 The scoped term invocation starts its own attempt count at zero and enforces
 the same numerical cap within that invocation. For cold, non-return term
 handoffs, same-slot Dispatcher carry preserves interpreter-accounted prefix
