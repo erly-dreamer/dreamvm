@@ -1273,25 +1273,6 @@ policy to live bytes. Live placement is joined after finalization; static
 placement is joined to the inspected ELF section and offset without replacing
 the compiler-owned bytes.
 
-With `test-observability`, a caller can attach one explicit
-`NativeLiveCodeRecorder` to a `JitCompiler`. The recorder shares a caller-owned
-nonzero run epoch and monotonic capture clock with profile samples. Every
-ordinary live definition emitted by the observed diagnostic entry points is
-added only after finalization returns its executable address. Its exact size
-comes from the compiler evidence retained before context clear, not the perf
-map or an executable-mapping estimate, and its definition and producer values
-are the same values consumed by `NativeDiagnosticBatch`. A snapshot validates
-and canonically orders those entries as a `NativeLiveCodeIndex`.
-
-The live Cranelift module does not invalidate or free individual code ranges.
-Cache demotion and code-load epoch changes retire dispatch and binding state,
-but executable arena bytes remain owned by the `JITModule` until the compiler
-is dropped. The current capture therefore records `retired = None`; it must not
-invent a retirement timestamp from a cache event. Capture coverage currently
-follows the existing ordinary-definition diagnostic seam. Specializations,
-process-aware bodies, and recursive or fused definitions need their diagnostic
-producer support before they can enter this exact identity index.
-
 `JitCodeObservation` is the separate structural denominator for the current
 live mechanism. It must be installed before scheduler hooks are constructed.
 Under `test-observability`, each hook registers its scheduler-local compiler,
@@ -1742,9 +1723,6 @@ The crate exposes these groups of maintainer-facing API:
   compile-or-fallback path;
 - `NativeDiagnosticBatch` and observed compiler and artifact entry points for
   exact opt-in native diagnostic evidence;
-- `NativeLiveCodeRecorder`, `NativeLiveCodeCaptureClock`, and
-  `NativeLiveCodeCaptureError` under `test-observability` for finalized live
-  address inventory;
 - `JitCodeObservation` and its stopped-boundary aggregate and exact-source rows
   under `test-observability` for current compilation and ownership work;
 - `JitCurrentNativeObservationPacket` and its source-attributed definition,

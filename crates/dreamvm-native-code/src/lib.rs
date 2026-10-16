@@ -102,7 +102,6 @@ mod artifact;
 mod diagnostic_storage;
 mod diagnostics;
 mod helper;
-mod live_code_index;
 mod manifest;
 mod native_code_service;
 mod product;
@@ -145,10 +144,6 @@ pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, NativeHelper, UnknownHelperOrdinal,
     helper_abi_fingerprint,
 };
-pub use live_code_index::{
-    NativeLiveCodeAddressRange, NativeLiveCodeEntry, NativeLiveCodeIndex, NativeLiveCodeIndexError,
-    NativeLiveCodeLifetime, NativeLiveCodeRunEpoch, NativeLiveCodeTime,
-};
 pub use manifest::{
     ARTIFACT_MANIFEST_ENCODING_VERSION, ARTIFACT_MATERIAL_SYMBOL_ENCODING_VERSION,
     ArtifactAbiRequirements, ArtifactCallConvention, ArtifactDefinition, ArtifactDefinitionLinkage,
@@ -163,12 +158,9 @@ pub use native_code_service::{
 };
 pub use product::NativeExecutionProduct;
 pub use registration::{
-    ArtifactEntryOrdinal, ArtifactMaterialOrdinal, ArtifactProviderCompatibilityError,
-    CandidateFallback, PlannedStaticEntry, PlannedStaticMaterial, RuntimeFingerprintKind,
-    STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactCandidate,
-    StaticArtifactProvider, StaticArtifactRegistration, StaticArtifactRegistrationPlan,
-    StaticArtifactValidationError, StaticEntryDescriptor, StaticMaterialDescriptor,
-    ValidatedStaticArtifactRegistration,
+    ArtifactEntryOrdinal, ArtifactMaterialOrdinal, PlannedStaticEntry, PlannedStaticMaterial,
+    STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactProvider,
+    StaticArtifactRegistrationPlan,
 };
 pub use runtime_observability::{
     NativeBoundaryEvent, NativeBoundaryProbe, NativeBoundaryProbeError, NativeBoundaryScope,

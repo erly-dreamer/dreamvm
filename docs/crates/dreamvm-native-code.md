@@ -6,7 +6,7 @@ authoritative for the crate's contract.
 The selected
 [native execution contract](../design/native/native-execution-contract.md)
 defines the executable-product and generation-binding join. This crate now
-implements its closed product, persistent key, catalog-classification, and
+implements its closed product, persistent key, and
 opaque VM-local service-lifetime vocabulary. Concrete storage and compilation
 remain backend concerns, while later VM-local binding authorities remain
 outside this slice. One service construction now also splits a private
@@ -29,9 +29,7 @@ P4 generation-seal prerequisite now consumes the one-shot construction grant;
 the P4 service directory and binding-open protocol remain absent, and public
 AOT status is unchanged.
 
-Runtime candidate classification recognizes the historical `LegacyOwningAbi12`
-tag and returns `LegacyProductUnavailable` before provider or linked-entry
-resolution. [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
+[ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
 selects `ExecutionWordIntegerAbi20` with a distinct persistent-key branch that
 requires actual reconstruction and provider-layout fingerprints. The legacy
 constructor cannot create that branch, and strict decoding rejects truncated
@@ -60,8 +58,7 @@ producers, static build assembly, and runtime binding. It owns versioned opaque
 layout vocabulary, stable helper identifiers, deterministic persistent
 artifact keys and artifact-local function symbols, the initial target-support
 decision, the deterministic per-module object-manifest format, and inert
-descriptors for statically linked entries, embedded manifests, and exact
-material blobs. It also owns the opt-in filesystem boundary for canonical
+plans for statically linked entries and their materials. It also owns the opt-in filesystem boundary for canonical
 per-definition diagnostic sidecars. It does not compile, publish, or execute
 native code.
 
@@ -140,12 +137,6 @@ native code.
   synced and atomically hard-linked under its final create-new name. Identical
   retries are idempotent, while a different payload or non-file at the same
   exact identity fails closed without replacing it.
-- `NativeLiveCodeIndex`, an inert run-local address map for offline profile
-  attribution. It binds each finalized live-JIT range to the existing exact
-  diagnostic definition and producer identities, a fresh capture epoch, and a
-  half-open code lifetime. Canonical construction rejects invalid ranges,
-  duplicate entries, and simultaneously live overlaps while permitting safe
-  address reuse after retirement. It performs no publication or persistence.
 - A nondefault `test-observability` exact-site runtime observer for focused
   maintainer probes. Its ephemeral selector reuses the diagnostic definition
   and source-location identities, admits one process-wide RAII owner, and
@@ -162,24 +153,15 @@ native code.
   effective ISA flags without fabricating a CPU model. This is diagnostic
   producer vocabulary only for now; the initial static target support decision
   rejects it.
-- Safe, inert static entry, material, and catalog descriptors plus a
-  deterministic manifest-to-linker-symbol projection, including one canonical
-  generated catalog root per artifact. Validation decodes the embedded
-  canonical manifest and requires the exact artifact digest, catalog entry
-  identities and dense order, and every material definition, ordinal, length,
-  and digest before returning a validated registration value. No process-wide
-  registry is installed by this crate. Early envelope and key-prefix
-  classification keeps key-v1 and unsupported-product candidates
-  source-addressable without inspecting their remaining bytes. Recognized
-  historical key-v2 products return `LegacyProductUnavailable` before provider
-  or entry resolution. Complete manifest, digest, and inventory validation
-  remains available for passive inspection.
+- Safe, inert static registration plans: a deterministic manifest-to-linker-symbol
+  projection of catalog entries and materials, including one canonical
+  generated catalog root per artifact. No process-wide registry is installed
+  by this crate.
 
 ## Historical product and artifact classification
 
 ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
-`NativeExecutionProduct` and artifact-key-v2. That vocabulary, its typed
-catalog classification, and the VM-neutral P2 descriptor schema are
+`NativeExecutionProduct` and artifact-key-v2. That vocabulary is
 implemented here. The lower-layer opaque P3 lifetime boundary is implemented,
 and the Cranelift backend privately owns the concrete store. Binding-open and
 production text reachability remain continuation work. The construction-only
@@ -189,9 +171,6 @@ implemented generation-seal prerequisite without creating a service request.
 - `LegacyOwningAbi12` is recognizable historical metadata. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
   statepoint, serialized, or executable tuple.
-- Runtime classification rejects the historical product before concrete
-  `AbiHeader` prefix validation. Passive prefix checks preserve historical
-  layout compatibility without granting execution authority.
 - Product discriminators 4 through 7 remain unrecognized. Manifest role
   codes 12 through 20 remain unknown.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
@@ -202,14 +181,10 @@ implemented generation-seal prerequisite without creating a service request.
   product or key.
 - ADR 0041's term-storage owners are transitive runtime admission gates, not
   persistent axes unless later lowering makes one code-affecting.
-- Key-v1, stale, inactive, unsupported-product, target, compiler, codegen, and
-  runtime-fingerprint candidates use fixed-size typed `CandidateFallback`
-  reasons. Malformed or duplicate artifacts claiming the exact current
-  key-v2/manifest-v1 product fail catalog validation.
 
 This crate owns none of `CommittedGenerationSeal`, `BindingOpen`,
 `CodeBinding`, or their VM-local identities. It supplies value-only product,
-key, manifest, and descriptor inputs to their runtime owners.
+key, and manifest inputs to their runtime owners.
 
 ## Selected text-artifact value contract
 
@@ -296,10 +271,9 @@ that pointer-free copy, not this crate's private artifact authority.
   helper binding path provide no runtime invocation authority. A replacement
   generated product needs its own exact layout and binding contract; historical
   ABI 1.2 metadata does not authorize ABI major 2 or `ExecutionWordV1`.
-- Object builds construct and retain this crate's inert descriptors under
-  dead stripping. Passive validation reconciles their BIF and material
-  inventories; runtime classification returns the typed historical-product
-  refusal. This crate owns no registry, publisher, or execution path.
+- Object builds construct and retain this crate's inert registration plans
+  under dead stripping. This crate owns no registry, publisher, or execution
+  path.
 - The ADR 0044 declared ledger becomes lifetime authority only when the
   private JIT consumer joins it to the P1 by-value map owner. A stand-alone
   `TextArtifactDescriptor` grants no executable or lifetime authority. A
@@ -352,25 +326,13 @@ that pointer-free copy, not this crate's private artifact authority.
   a process-global counter. A shared fused SCC body uses its minimum member
   entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons during emission.
-- Static registration classification leaves source-addressable key-v1 and
-  unsupported-product tails untouched. Every exact-key dimension is compared
-  with one complete selected provider tuple, and stale values collapse to a
-  fixed-size dimension kind rather than retaining decoded strings, maps, or
-  sets. After exact product and dimension equality, classification checks the
-  manifest's runtime, code, and frame prefix requirements against concrete
-  provider headers before visibility. It rejects malformed, digest-invalid,
-  inventory-invalid, or duplicate exact-current claims.
 - Canonical keys distinguish baseline, explicitly named native CPU, and
   host-detected feature profiles. The host-detected form round-trips its named
   detector and effective ISA flags but remains outside static target support.
-- Static catalog plans and descriptors are passive values. Plans project
-  validated catalog definitions and typed materials to canonical symbols,
-  definition identities, and dense ordinals. Descriptors carry the embedded
-  canonical manifest and linked material slices; validation rejects malformed,
-  incomplete, or reordered entry and material inventories. Classification
-  rejects stale provider dimensions before a validated registration becomes
-  visible. This crate contains no global registry, generation publisher, or
-  execution path.
+- Static catalog plans are passive values. They project validated catalog
+  definitions and typed materials to canonical symbols, definition identities,
+  and dense ordinals. This crate contains no global registry, generation
+  publisher, or execution path.
 - The feature-gated runtime observer admits at most one exact selector and
   masks mismatched nested scopes before restoring their parent. Dropping its
   RAII owner disables outstanding scopes and releases the slot. Feature-off
@@ -469,10 +431,8 @@ that pointer-free copy, not this crate's private artifact authority.
   order independence, dense catalog ordinals, object and material integrity
   checks, closed local bindings, fallback-entry separation, relocation-free
   dense bindings, unbound-relocation rejection, and relocation bounds.
-- Static registration tests: decode the embedded manifest, accept the exact
-  projected entry and material inventories, and reject wrong artifact,
-  entry count, entry order, dense entry ordinal, material location, or material
-  bytes before publication.
+- Static registration tests: project only canonical catalog entries and
+  materials, with dense ordinals and exact linker names.
 - Codec-negative tests: reject damaged magic/version/flags, unknown tags,
   noncanonical inventories, incompatible ABI records, excessive counts,
   truncation, and trailing bytes. Large in-limit counts on truncated input do

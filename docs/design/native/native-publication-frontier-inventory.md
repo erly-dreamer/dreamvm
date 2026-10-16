@@ -1140,8 +1140,7 @@ the service may bind it.
 ### N34: native code and cache observation
 
 - Frontier: `OBSERVE`.
-- Evidence: [`NativeLiveCodeIndex`](../../../crates/dreamvm-native-code/src/live_code_index.rs),
-  [`JitCodeObservation`](../../../crates/dreamvm-jit-cranelift/src/code_observation.rs),
+- Evidence: [`JitCodeObservation`](../../../crates/dreamvm-jit-cranelift/src/code_observation.rs),
   and compiler diagnostic records in
   [`compiler.rs`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
 - Current authority: feature-gated diagnostics report finalized definitions,

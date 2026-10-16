@@ -472,33 +472,6 @@ pub struct ArtifactManifest {
 }
 
 impl ArtifactManifest {
-    pub(crate) fn embedded_key_bytes(
-        bytes: &[u8],
-        limits: ArtifactManifestDecodeLimits,
-    ) -> Result<&[u8], ArtifactManifestError> {
-        if bytes.len() > limits.max_manifest_bytes {
-            return Err(ArtifactManifestError::Limit {
-                what: "artifact manifest bytes",
-                actual: bytes.len() as u64,
-                limit: limits.max_manifest_bytes,
-            });
-        }
-        let mut decoder = ManifestDecoder::new(bytes, limits);
-        if decoder.take(ARTIFACT_MANIFEST_MAGIC.len())? != ARTIFACT_MANIFEST_MAGIC {
-            return Err(ArtifactManifestError::InvalidMagic);
-        }
-        let version = decoder.u32()?;
-        if version != ARTIFACT_MANIFEST_ENCODING_VERSION {
-            return Err(ArtifactManifestError::UnsupportedVersion(version));
-        }
-        let flags = decoder.u32()?;
-        if flags != 0 {
-            return Err(ArtifactManifestError::HeaderFlags(flags));
-        }
-        let key_len = decoder.bounded_len("persistent artifact key bytes", 16 * 1024 * 1024)?;
-        decoder.take(key_len)
-    }
-
     /// Construct and canonically order a complete closed manifest.
     ///
     /// The initial contract permits no undefined external symbol. Every direct

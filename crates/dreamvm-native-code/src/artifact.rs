@@ -959,50 +959,6 @@ impl PersistentArtifactKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArtifactKeyPrefix {
-    Current {
-        beam: RawBeamSha256,
-    },
-    Inactive {
-        beam: RawBeamSha256,
-        encoding_version: u16,
-    },
-    UnsupportedProduct {
-        beam: RawBeamSha256,
-        discriminant: u8,
-    },
-}
-
-pub(crate) fn classify_artifact_key_prefix(
-    bytes: &[u8],
-) -> Result<ArtifactKeyPrefix, ArtifactKeyDecodeError> {
-    if bytes.len() > MAX_ARTIFACT_KEY_BYTES {
-        return Err(ArtifactKeyDecodeError::Limit {
-            what: "artifact key bytes",
-            actual: bytes.len() as u64,
-            limit: MAX_ARTIFACT_KEY_BYTES,
-        });
-    }
-    let mut decoder = Decoder::new(bytes);
-    if decoder.take(ARTIFACT_KEY_MAGIC.len())? != ARTIFACT_KEY_MAGIC {
-        return Err(ArtifactKeyDecodeError::InvalidMagic);
-    }
-    let encoding_version = decoder.u16()?;
-    let beam = RawBeamSha256::new(decoder.array()?);
-    if encoding_version != ARTIFACT_KEY_ENCODING_VERSION {
-        return Ok(ArtifactKeyPrefix::Inactive {
-            beam,
-            encoding_version,
-        });
-    }
-    let discriminant = decoder.u8()?;
-    if NativeExecutionProduct::from_artifact_discriminant(discriminant).is_none() {
-        return Ok(ArtifactKeyPrefix::UnsupportedProduct { beam, discriminant });
-    }
-    Ok(ArtifactKeyPrefix::Current { beam })
-}
-
 /// Why a loader source identity cannot name a persistent artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistentArtifactError {
