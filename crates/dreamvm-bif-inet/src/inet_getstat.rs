@@ -5,6 +5,7 @@ use dreamvm_error::{
     YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
+use dreamvm_resources::{Resource, ResourceState};
 use dreamvm_term::RegionSetTermBuildRejection;
 use erly_symbols::Atom;
 
@@ -260,21 +261,19 @@ impl YieldingBifContinuation for Query {
                 else {
                     return self.error(context, "einval", work);
                 };
+                // The owner may close the socket between lookup and snapshot;
+                // OTP answers a closed port with einval.
                 let values = if let Some(socket) = crate::tcp::lookup_socket(&resource) {
-                    socket
-                        .with_value(|socket| {
-                            let inner = socket.inner();
-                            inner.stats.snapshot()
-                        })
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?
+                    snapshot(&socket, |socket| socket.inner().stats.snapshot())
                 } else if crate::tcp::lookup_listener(&resource).is_some() {
-                    [0; 10]
+                    Some([0; 10])
                 } else if let Some(socket) = crate::udp::lookup_udp(&resource) {
                     // packet_inet_output never enqueues into the driver output queue.
-                    socket
-                        .with_value(|socket| socket.inner().stats.snapshot())
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?
+                    snapshot(&socket, |socket| socket.inner().stats.snapshot())
                 } else {
+                    None
+                };
+                let Some(values) = values else {
                     return self.error(context, "einval", work);
                 };
                 self.values = Some(values);
@@ -312,5 +311,34 @@ impl YieldingBifContinuation for Query {
             work += 1;
         }
         Ok(YieldingBifStep::Yielded { reductions: work })
+    }
+}
+
+fn snapshot<T: ResourceState>(resource: &Resource<T>, read: impl FnOnce(&T) -> [u64; 10]) -> Option<[u64; 10]> {
+    resource.with_value(read).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{AcceptedStream, SocketState};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn snapshot_of_a_socket_closed_after_lookup_is_none() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect, listener.accept());
+        let _client = client.unwrap();
+        let (server, _) = accepted.unwrap();
+        let socket = Resource::new_unregistered(SocketState::new(
+            AcceptedStream::Tcp(server),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        ));
+        let read = |socket: &SocketState| socket.inner().stats.snapshot();
+        assert_eq!(snapshot(&socket, read), Some([0; 10]));
+        socket.close();
+        assert_eq!(snapshot(&socket, read), None);
     }
 }
