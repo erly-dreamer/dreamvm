@@ -1641,6 +1641,10 @@ fn sensitive_list_scrubs_messages_queue_length_and_dictionary_only_together() {
 
 #[test]
 fn selected_save_calls_records_real_external_calls_in_process_info() {
+    // This pins DREAM's current self-enable transition. Pinned OTP omits the
+    // first marker in this exact fixture; that activation difference remains
+    // explicit in the live parity register. Mixed event parity uses the
+    // separately qualified externally enabled target.
     let table = fixture_bif_table();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "process_flag_selected",
