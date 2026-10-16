@@ -38,7 +38,7 @@ const CONNECT_PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
     {ok,L} = gen_tcp:listen(0,[binary,{active,false}]),
     {ok,P} = inet:port(L),
-    {ok,S} = prim_inet:open(tcp,inet,stream,[{active,false},{mode,binary}]),
+    {ok,S} = prim_inet:open(tcp,inet,stream,[{mode,binary}]),
     Result = try prim_inet:connect(S,{127,0,0,1},P,3000)
              catch C:R -> {C,R} end,
     io:format("CONNECT=~0p~n",[Result]),
