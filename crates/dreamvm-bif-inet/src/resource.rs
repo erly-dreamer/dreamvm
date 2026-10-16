@@ -298,6 +298,15 @@ pub(crate) enum AcceptedStream {
 }
 
 impl AcceptedStream {
+    pub(crate) fn apply_priority(&self, priority: i32) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => {
+                crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(io.descriptor())
+            }
+            _ => socket_set_priority(self.owned_fd().expect("owned stream variant"), priority),
+        }
+    }
+
     fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
             Self::Tcp(s) => Some(s.as_fd()),
@@ -812,13 +821,7 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            DatagramSocket::External(s) => {
-                s.async_io(tokio::io::Interest::READABLE, || {
-                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
-                        .map_err(std::io::Error::from)
-                })
-                .await
-            }
+            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
@@ -2577,6 +2580,9 @@ impl SocketState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let stream = match stream {
+            AcceptedStream::Registered(io) => {
+                return Self::from_registered(io, owner, io_accounting);
+            }
             AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
             stream => stream,
         };
@@ -6089,7 +6095,16 @@ fn read_external_kernel_opts(
         ttl: read!(Ttl, unsigned(libc::IPPROTO_IP, libc::IP_TTL)),
         recvtos: read!(Recvtos, boolean(libc::IPPROTO_IP, libc::IP_RECVTOS)),
         recvttl: read!(Recvttl, boolean(libc::IPPROTO_IP, libc::IP_RECVTTL)),
-        keepidle: read!(Keepidle, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)),
+        keepidle: read!(Keepidle, {
+            #[cfg(target_vendor = "apple")]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)
+            }
+        }),
         keepintvl: read!(Keepintvl, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)),
         keepcnt: read!(Keepcnt, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)),
         only_v6: read!(OnlyV6, boolean(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),
