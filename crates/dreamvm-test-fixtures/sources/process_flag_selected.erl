@@ -7,6 +7,7 @@
          priority_consumer/0, priority_peer/0,
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
+         save_calls_events/0, save_calls_sensitive/0, save_calls_target/2,
          async_dist_consumer/0, async_dist_plain/0,
          remote_run/0, remote_target/1, remote_exit/0, remote_invalid/3]).
 
@@ -324,3 +325,37 @@ remote_invalid(Target, Flag, Value) ->
     Ref = erts_internal:process_flag(Target, Flag, Value),
     true = is_reference(Ref),
     issued.
+
+%% The target is quiescent before the remote setter acknowledges activation.
+%% This keeps event history independent of the caller's enable transition.
+save_calls_events() -> save_calls_start(events).
+save_calls_sensitive() -> save_calls_start(sensitive).
+
+save_calls_start(Mode) ->
+    Parent = self(),
+    Target = spawn(?MODULE, save_calls_target, [Parent, Mode]),
+    receive {Target, waiting} -> ok end,
+    0 = process_flag(Target, save_calls, 16),
+    Target ! start,
+    receive {Target, Result} -> Result end.
+
+save_calls_target(Parent, Mode) ->
+    Parent ! {self(), waiting},
+    receive start -> ok end,
+    Result = case Mode of
+        events ->
+            one = ?MODULE:save_calls_mark(one),
+            self() ! skipped,
+            self() ! matched,
+            receive matched -> ok end,
+            receive absent -> unexpected after 0 -> ok end,
+            process_info(self(), last_calls);
+        sensitive ->
+            false = process_flag(sensitive, true),
+            one = ?MODULE:save_calls_mark(one),
+            self() ! hidden,
+            receive hidden -> ok end,
+            receive absent -> unexpected after 0 -> ok end,
+            process_info(self(), last_calls)
+    end,
+    Parent ! {self(), Result}.

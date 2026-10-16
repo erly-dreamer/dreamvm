@@ -1058,3 +1058,68 @@ fn remote_flag_invalid_inputs_outlive_requester_until_target_retirement() {
     );
     assert!(!caller_home.test_contains_resident(&requester));
 }
+
+#[test]
+fn selected_save_calls_preserves_mixed_events_and_sensitive_history() {
+    let expected_otp = concat!(
+        "{last_calls,['receive',{process_flag_selected,save_calls_mark,1},",
+        "{erlang,send,2},send,{erlang,send,2},send,'receive',timeout,",
+        "{erlang,process_info,2}]}\n",
+        "{last_calls,['receive',{erlang,process_flag,2}]}\n",
+    );
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP is required for the saved-call oracle");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
+         io:format(\"~0p~n~0p~n\",[{FIXTURE}:save_calls_events(), \
+         {FIXTURE}:save_calls_sensitive()]),halt().",
+        fixture.display(),
+    );
+    let output = Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(otp.executable("erl").expect("pinned erl executable"))
+        .args(["+S", "1:1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run bounded pinned saved-call oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_otp);
+
+    let mfa = |module: &str, function: &str, arity| {
+        Value::tuple([
+            Value::atom(module),
+            Value::atom(function),
+            Value::small(arity),
+        ])
+    };
+    let mut scenario = Scenario::new();
+    assert_eq!(
+        scenario.run("save_calls_events"),
+        Value::tuple([
+            Value::atom("last_calls"),
+            Value::list([
+                Value::atom("receive"),
+                mfa(FIXTURE, "save_calls_mark", 1),
+                mfa("erlang", "send", 2),
+                Value::atom("send"),
+                mfa("erlang", "send", 2),
+                Value::atom("send"),
+                Value::atom("receive"),
+                Value::atom("timeout"),
+                mfa("erlang", "process_info", 2),
+            ]),
+        ]),
+    );
+    assert_eq!(
+        scenario.run("save_calls_sensitive"),
+        Value::tuple([
+            Value::atom("last_calls"),
+            Value::list([Value::atom("receive"), mfa("erlang", "process_flag", 2)]),
+        ]),
+    );
+}
