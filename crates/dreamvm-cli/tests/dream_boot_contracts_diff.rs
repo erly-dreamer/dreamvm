@@ -65,7 +65,57 @@ fn named_boot_keeps_public_flags_and_resolver_domain() {
         outputs[0].trim(),
         format!("{{boot,{{ok,[[\"{name}\"]]}},error,\"dream.example\"}}")
     );
-    assert_eq!(outputs[1], outputs[0]);
+    assert_eq!(outputs[1].trim(), outputs[0].trim());
+}
+
+#[test]
+fn named_boot_uses_the_original_supervised_kernel_child() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_boot_supervision_{}", std::process::id());
+    let expression = "P=whereis(net_kernel),{net_kernel,P,worker,_}=lists:keyfind(net_kernel,1,supervisor:which_children(net_sup)),{links,L}=process_info(P,links),erlang:display({is_pid(P),lists:member(whereis(net_sup),L),net_kernel:stop()}),halt().";
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{true,true,{error,not_allowed}}"
+        );
+    }
+}
+
+#[test]
+fn named_auth_and_bif_queries_share_cookie_updates() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_boot_cookie_{}", std::process::id());
+    let expression = "true=erlang:set_cookie(cookie_one),A=auth:get_cookie(),true=auth:set_cookie(cookie_two),B=erlang:get_cookie(),true=erlang:set_cookie('peer@host',peer_one),C=auth:get_cookie('peer@host'),true=auth:set_cookie('peer@host',peer_two),D=erlang:get_cookie('peer@host'),true=auth:set_cookie(''),E=erlang:get_cookie(),erlang:display({A,B,C,D,E}),halt().";
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "boot_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{cookie_one,cookie_two,peer_one,peer_two,''}"
+        );
+    }
 }
 
 #[test]
