@@ -1313,17 +1313,15 @@ claims that the behavior is permanently out of scope.
 
 ### Classic inet behavior
 
-- OTP classic sockets are ports; DREAM classic sockets are resources. Wrapper
-  entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
-  use works, but user code that directly tests `is_port(Socket)` observes a
-  different value.
-- `prim_inet:open/3,4` returns `{error, eafnosupport}`. OTP creates a linked
-  driver port, applies the option list to that port, opens the host descriptor,
-  and returns the port. Later operations are local `prim_inet` bytecode clauses
-  guarded by `is_port/1`; they do not cross DREAM's BIF dispatch table. Returning
-  a resource here would therefore report success with an unusable handle. This
-  gap requires a real port-driver compatibility model or a deliberate complete
-  replacement for `prim_inet`, not a resource-returning `open` shim.
+- Ordinary classic TCP and UDP births return canonical Port handles accepted
+  by OTP's `is_port/1` guards and `inet_db`. Their loaded wrappers and raw
+  socket callbacks use the original scheduler for driver effects. Native Rust
+  Resource adapters remain a separate typed boundary. This supported birth
+  path does not complete direct `prim_inet:open/3,4`: the linked `tcp_inet`
+  and `udp_inet` descriptor protocol has OPEN, local option and state controls,
+  but its complete lifecycle and command protocol remain incomplete. The
+  direct-driver gap must close through that original descriptor protocol,
+  rather than a Resource-returning replacement for OTP's port guards.
 - `gen_sctp` is hosted natively (see the supported surface above) with three
   deliberate boundaries. The default selected composition has no direct
   `gen_sctp:controlling_process/2` provider row; the interpreter admits the
