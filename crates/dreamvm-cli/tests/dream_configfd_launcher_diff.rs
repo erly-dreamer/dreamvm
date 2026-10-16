@@ -10,6 +10,7 @@
 mod support;
 
 use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -578,5 +579,254 @@ fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallb
             output.status
         );
         assert!(text.contains("REGISTRAR_OWNER_BOUNDARY"), "{text}");
+    }
+}
+
+#[test]
+fn enabled_sync_consumes_malformed_elements_and_improper_lists_like_otp() {
+    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let cases = [
+        ("mandatory", "[7]", "function_clause", "net_adm"),
+        ("optional", "[7]", "function_clause", "net_adm"),
+        ("mandatory", "[missing@localhost|bad_tail]", "badarg", "++"),
+        (
+            "optional",
+            "[missing@localhost|bad_tail]",
+            "function_clause",
+            "foreach_1",
+        ),
+    ];
+    // Qualify every pinned outcome before asking DREAM to agree.
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        for (kind, value, reason, frame) in cases {
+            let config =
+                format!("[{{kernel,[{{sync_nodes_timeout,100}},{{sync_nodes_{kind},{value}}}]}}].");
+            let output = run_kernel_config(&binary, prefix, &[&config], &[]);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !output.status.success(),
+                "{} accepted {kind} {value}: {text}",
+                binary.display()
+            );
+            assert!(
+                text.contains(reason) && text.contains(frame) && text.contains("kernel_config"),
+                "{} wrong consuming failure for {kind} {value}: {text}",
+                binary.display()
+            );
+            assert!(!text.contains("CONFIG_READY"), "{text}");
+            assert!(
+                !text.contains("badopt"),
+                "malformed elements are not parser badopt: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn finite_sync_timeout_retains_original_mandatory_failure() {
+    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(
+            &binary,
+            prefix,
+            &["[{kernel,[{sync_nodes_timeout,100},{sync_nodes_mandatory,[missing@localhost]}]}]."],
+            &[],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} booted with missing mandatory peer: {text}",
+            binary.display()
+        );
+        assert!(
+            text.contains("mandatory_nodes_down") && text.contains("missing@localhost"),
+            "{} wrong failure: {text}",
+            binary.display()
+        );
+        assert!(!text.contains("CONFIG_READY"), "{text}");
+    }
+}
+
+#[test]
+fn oversized_sync_timeout_fails_only_its_linked_timer_worker() {
+    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(
+            &binary,
+            prefix,
+            &[
+                "[{kernel,[{sync_nodes_timeout,4294967296},{sync_nodes_mandatory,[missing@localhost]}]}].",
+            ],
+            &[],
+        );
+        assert!(
+            output.status.signal() == Some(9) || output.status.code() == Some(137),
+            "{} must remain blocked until its outer bound: {:?}",
+            binary.display(),
+            output.status
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} unexpectedly completed sync init: {text}",
+            binary.display()
+        );
+        assert!(
+            text.contains("timeout_value") && text.contains("send_timeout"),
+            "{} lost original timer failure: {text}",
+            binary.display()
+        );
+        assert!(
+            !text.contains("CONFIG_READY")
+                && !text.contains("badopt")
+                && !text.contains("mandatory_nodes_down"),
+            "worker failure must not settle the trapping barrier: {text}"
+        );
+    }
+}
+
+#[test]
+fn infinite_optional_sync_keeps_boot_waiting_for_its_peer() {
+    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = run_kernel_config(
+            &binary,
+            prefix,
+            &[
+                "[{kernel,[{sync_nodes_timeout,infinity},{sync_nodes_optional,[missing@localhost]}]}].",
+            ],
+            &[],
+        );
+        assert!(
+            output.status.signal() == Some(9) || output.status.code() == Some(137),
+            "{} must remain blocked until its outer bound: {:?}",
+            binary.display(),
+            output.status
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "{} completed before optional peer joined: {text}",
+            binary.display()
+        );
+        assert!(
+            !text.contains("CONFIG_READY")
+                && !text.contains("timeout_value")
+                && !text.contains("mandatory_nodes_down"),
+            "infinite wait acquired a timeout: {text}"
+        );
+    }
+}
+
+#[test]
+fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            if let Some(group) = rustix::process::Pid::from_raw(self.0.id() as i32) {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let root = otp.parent().unwrap().parent().unwrap();
+    for (binary, prefix) in [(otp.clone(), &[][..]), (dream_bin(), &["erl"][..])] {
+        for kind in ["mandatory", "optional"] {
+            let directory = support::tempdir("kernel-sync-peer");
+            let name = directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .replace('-', "_");
+            let port = dreamvm_test_toolchain::free_port();
+            let _epmd =
+                dreamvm_test_toolchain::SpawnedEpmd::start(root, port).expect("private EPMD");
+            let mut peer = Peer(
+                Command::new("timeout")
+                    .args(["--signal=KILL", "20s"])
+                    .arg(&otp)
+                    .args(["+S", "1:1", "-noshell", "-sname"])
+                    .arg(format!("peer_{name}"))
+                    .args([
+                        "-setcookie",
+                        "sync_policy_cookie",
+                        "-eval",
+                        r#"io:format("SYNC_PEER=~p~n",[node()]),receive stop -> halt() end."#,
+                    ])
+                    .env("ERL_EPMD_PORT", port.to_string())
+                    .current_dir(&directory)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .expect("start real sync peer"),
+            );
+            let mut line = String::new();
+            let mut peer_stdout = BufReader::new(peer.0.stdout.take().unwrap());
+            peer_stdout
+                .read_line(&mut line)
+                .expect("original peer readiness");
+            let peer_name = line
+                .trim()
+                .strip_prefix("SYNC_PEER=")
+                .expect("real peer node identity");
+            let nodes = format!("[{peer_name}]");
+            let key = format!("sync_nodes_{kind}");
+            let expression = format!(
+                r#"Me=self(),put(sync_original,Me),self()!sync_unread,{{ok,[Peer]}}=application:get_env(kernel,{key}),true=lists:member(Peer,nodes()),Me=self(),Me=get(sync_original),receive sync_unread -> ok end,io:format("SYNC_PEER_READY~n"),halt()."#
+            );
+            let output = Command::new("timeout")
+                .args(["--signal=KILL", "20s"])
+                .arg(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-sname"])
+                .arg(format!("target_{name}"))
+                .args([
+                    "-setcookie",
+                    "sync_policy_cookie",
+                    "-kernel",
+                    "sync_nodes_timeout",
+                    "infinity",
+                ])
+                .arg(&key)
+                .arg(&nodes)
+                .args(["-eval", &expression])
+                .env("ERL_EPMD_PORT", port.to_string())
+                .env("DREAM_LOG", "off")
+                .env("RUST_LOG", "off")
+                .current_dir(&directory)
+                .output()
+                .expect("original peer synchronization");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains("SYNC_PEER_READY"),
+                "{} {kind} peer readiness failed: {:?} {text}",
+                binary.display(),
+                output.status
+            );
+        }
     }
 }
