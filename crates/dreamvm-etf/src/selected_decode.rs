@@ -1074,6 +1074,9 @@ impl DirectRecipeDecoder {
                 if !(0..=(1_i64 << 59) - 1).contains(&arity) {
                     return Err(Self::malformed(erly_etf::DecodeError::InvalidExportArity));
                 }
+                // OTP validates the signed small value, then passes it to
+                // erts_export_get_or_make_stub's unsigned-int key. Preserve
+                // that conversion independently of the fun's packed arity.
                 let arity = arity as u32;
                 self.effects
                     .try_reserve(1)

@@ -3146,6 +3146,9 @@ pub fn decode_nif_external_term_selected(
 }
 
 #[cfg(test)]
+mod nif_export_tests;
+
+#[cfg(test)]
 mod selected_tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
