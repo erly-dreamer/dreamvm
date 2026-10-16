@@ -339,9 +339,13 @@ fn original_saved_call_dispatch(
 ) -> SavedCallDispatch {
     // A user-authored Rust callback does not acquire OTP builtin policy merely
     // by resolving through a process-aware registration pole.
-    if native_impl != env!("CARGO_PKG_NAME") {
+    if !native_impl.starts_with("dreamvm-bif-")
+        || !crate::is_canonical_bif(module, function, arity)
+    {
         return SavedCallDispatch::Unclassified;
     }
+    // Cross-crate canonical rows use the same original light-BIF boundary.
+    // Native shortcuts for ordinary BEAM wrappers do not acquire that policy.
     // OTP 29.0.5 erts/emulator/beam/bif.tab marks exactly these as hbif.
     // ops.tab rewrites only static erlang:yield/0 imports to i_yield.
     match (module, function, arity) {
