@@ -1442,13 +1442,20 @@ impl ResultContinuation {
                     context.return_term(&[options], |builder, roots| {
                         let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
                         let tag = builder.atom(erly_symbols::Atom::known("re_exported_pattern"))?;
+                        // erl_bif_re.c accepts an unknown encoding version by
+                        // recompiling the original source and options. The
+                        // Rust backend exports that portable fallback instead
+                        // of claiming to serialize a PCRE2 program.
+                        let mut header = *b"re-PCRE2\0\0\0\0\0\0";
+                        header[13] = u8::from(program.flags.unicode);
+                        let header = builder.shared_binary_window(Arc::from(header), 0, 14)?;
                         let empty = builder.shared_binary_window(Arc::from([]), 0, 0)?;
                         let source =
                             builder.shared_binary_window(source.clone(), 0, source.len())?;
                         let options = builder.existing(roots.get(0).ok_or(
                             dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                         )?)?;
-                        let exported = builder.tuple(&[tag, empty, source, options, empty])?;
+                        let exported = builder.tuple(&[tag, header, source, options, empty])?;
                         let result = builder.tuple(&[ok, exported])?;
                         builder.select_result(result)
                     })?;
