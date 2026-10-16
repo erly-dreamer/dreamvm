@@ -5033,7 +5033,7 @@ mod tests {
 
         // Configuration retains the identity already admitted by the real
         // dynamic handshake. The builder does not open these TLS files.
-        let node = node.with_tls(DistTlsConfig::mutual_auth(
+        let node = node.with_tls(dreamvm_distribution::DistTlsConfig::mutual_auth(
             "unused-cert.pem",
             "unused-key.pem",
             "unused-ca.pem",
