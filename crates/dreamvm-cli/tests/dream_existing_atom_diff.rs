@@ -52,8 +52,15 @@ fn run_escript(bin: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> S
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let out = cmd.output().expect("spawn escript");
+    assert!(
+        out.status.success(),
+        "escript {bin:?} failed: status={}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     // Keep only tag=value lines (lines containing '=').
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -110,12 +117,58 @@ main(_) ->
     Pr("btea_latin1_cp200",   Bg(fun() -> binary_to_existing_atom(<<200>>, latin1) end)),
     Pr("btea_utf8_cp200",     Bg(fun() -> binary_to_existing_atom(<<16#C3, 16#88>>, utf8) end)),
     Pr("btea_utf8_cp200_bad", Bg(fun() -> binary_to_existing_atom(<<200>>, utf8) end)),
+    %% (f) Build the binary at runtime, so atom conversion remains a real call.
+    %% Exactly 255 four-byte scalars fit the 1020-byte UTF-8 name bound.
+    MaxUtf8 = binary:copy(<<16#F0,16#9F,16#98,16#80>>, 255),
+    MaxAtom = binary_to_atom(MaxUtf8, utf8),
+    Pr("bta_max_utf8_bytes", byte_size(MaxUtf8)),
+    Pr("bta_max_utf8_roundtrip", atom_to_binary(MaxAtom, utf8) =:= MaxUtf8),
+    Pr("btea_max_utf8_same", binary_to_existing_atom(MaxUtf8, utf8) =:= MaxAtom),
+    Empty = binary:part(MaxUtf8, 0, 0),
+    Pr("bta_empty", binary_to_atom(Empty)),
+    Pr("btea_empty", binary_to_existing_atom(Empty)),
+    %% The byte bound wins over invalid UTF-8, but an invalid encoding wins
+    %% over that bound. Latin-1 has the narrower 255-byte character bound.
+    InvalidTooLong = <<255,(binary:copy(<<0>>, 1020))/binary>>,
+    Pr("bta_invalid_1021", Bg(fun() -> binary_to_atom(InvalidTooLong, utf8) end)),
+    Pr("btea_invalid_1021", Bg(fun() -> binary_to_existing_atom(InvalidTooLong, utf8) end)),
+    Latin1TooLong = binary:copy(<<200>>, 256),
+    Pr("bta_latin1_256", Bg(fun() -> binary_to_atom(Latin1TooLong, latin1) end)),
+    Pr("btea_latin1_256", Bg(fun() -> binary_to_existing_atom(Latin1TooLong, latin1) end)),
+    Pr("bta_bad_encoding_1021", Bg(fun() -> binary_to_atom(InvalidTooLong, bogus) end)),
+    Pr("btea_bad_encoding_1021", Bg(fun() -> binary_to_existing_atom(InvalidTooLong, bogus) end)),
     halt(0).
 "#;
     let script = write_escript("membership", body);
     let otp_out = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
     assert!(!otp_out.is_empty(), "OTP produced no output; check escript");
+    let boundary_tags = [
+        "bta_max_utf8_bytes",
+        "bta_max_utf8_roundtrip",
+        "btea_max_utf8_same",
+        "bta_empty",
+        "btea_empty",
+        "bta_invalid_1021",
+        "btea_invalid_1021",
+        "bta_latin1_256",
+        "btea_latin1_256",
+        "bta_bad_encoding_1021",
+        "btea_bad_encoding_1021",
+    ];
+    for (engine, output) in [("OTP", &otp_out), ("DREAM", &dream_out)] {
+        for tag in &boundary_tags {
+            let prefix = format!("{tag}=");
+            assert_eq!(
+                output
+                    .lines()
+                    .filter(|line| line.starts_with(&prefix))
+                    .count(),
+                1,
+                "{engine} must report boundary {tag} exactly once; output:\n{output}",
+            );
+        }
+    }
     assert_eq!(
         dream_out, otp_out,
         "DREAM *_existing_atom diverged from OTP 29.0.5\n\
