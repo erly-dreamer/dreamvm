@@ -1641,10 +1641,8 @@ fn sensitive_list_scrubs_messages_queue_length_and_dictionary_only_together() {
 
 #[test]
 fn selected_save_calls_records_real_external_calls_in_process_info() {
-    // This pins DREAM's current self-enable transition. Pinned OTP omits the
-    // first marker in this exact fixture; that activation difference remains
-    // explicit in the live parity register. Mixed event parity uses the
-    // separately qualified externally enabled target.
+    // The first exported call selects its old recording route before the
+    // self-enable scheduling checkpoint; the second marker and query record.
     let table = fixture_bif_table();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "process_flag_selected",
@@ -1703,21 +1701,14 @@ fn selected_save_calls_records_real_external_calls_in_process_info() {
                 ])),
                 Box::new(Value::Cons(
                     Box::new(Value::tuple(vec![
-                        Value::atom("process_flag_selected"),
-                        Value::atom("save_calls_mark"),
-                        Value::Small(1),
+                        Value::atom("erlang"),
+                        Value::atom("process_info"),
+                        Value::Small(2),
                     ])),
-                    Box::new(Value::Cons(
-                        Box::new(Value::tuple(vec![
-                            Value::atom("erlang"),
-                            Value::atom("process_info"),
-                            Value::Small(2),
-                        ])),
-                        Box::new(Value::Nil),
-                    )),
+                    Box::new(Value::Nil),
                 )),
             ),
         ]),
-        "process_info(last_calls) reads the ring populated after real process_flag/2",
+        "process_info(last_calls) matches the original pinned self-enable fixture",
     );
 }

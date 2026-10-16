@@ -11281,6 +11281,9 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::Trapped { resume_ip, future }) => {
+                        // This is an actual blocked execution handoff, unlike
+                        // recipe or allocation Service turns above.
+                        task.interp.release_saved_call_refresh();
                         // The process called a blocking I/O BIF that trapped.
                         //
                         // The BIF returned `NativeOutcome::Trap(future)` directly. Install
