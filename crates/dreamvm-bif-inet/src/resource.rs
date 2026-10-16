@@ -4706,17 +4706,50 @@ fn try_extract_frame_limited(
 /// `emsgsize`; a truncated header is still "more".
 fn header_is_malformed(buf: &[u8], mode: &FrameMode) -> bool {
     match mode {
-        FrameMode::Tpkt => buf.len() >= 4 && buf[0] != 3,
-        FrameMode::Cdr => buf.len() >= 12 && &buf[..4] != b"GIOP",
+        FrameMode::Tpkt => {
+            buf.len() >= 4
+                && (buf[0] != 3 || {
+                    let total = u32::from(u16::from_be_bytes([buf[2], buf[3]]));
+                    length_wraps(4, total.wrapping_sub(4))
+                })
+        }
+        FrameMode::Cdr => {
+            buf.len() >= 12
+                && (&buf[..4] != b"GIOP" || {
+                    let bytes = [buf[8], buf[9], buf[10], buf[11]];
+                    let plen = if buf[6] & 1 == 1 {
+                        u32::from_le_bytes(bytes)
+                    } else {
+                        u32::from_be_bytes(bytes)
+                    };
+                    length_wraps(12, plen)
+                })
+        }
         FrameMode::Fcgi => buf.len() >= 8 && buf[0] != 1,
+        FrameMode::LenPrefix(width) => declared_be_len(buf, *width as usize)
+            .is_some_and(|plen| length_wraps(*width as usize, plen as u32)),
+        FrameMode::Sunrm => buf.len() >= 4 && length_wraps(4, be32(buf, 0) & 0x7fff_ffff),
         FrameMode::Asn1 => asn1_length_index(buf).is_some_and(|idx| {
             buf.get(idx).is_some_and(|first| {
                 let width = (first & 0x7f) as usize;
-                first & 0x80 != 0 && width > 4 && buf.len() > idx + width
+                if first & 0x80 == 0 {
+                    return false;
+                }
+                if width > 4 {
+                    return buf.len() > idx + width;
+                }
+                declared_be_len(&buf[idx + 1..], width)
+                    .is_some_and(|plen| length_wraps(idx + 1 + width, plen as u32))
             })
         }),
         _ => false,
     }
+}
+
+/// OTP's wrap-around protection in `packet_parser`'s `remain`: the signed
+/// `hlen + plen` total must not fall below the header length.
+fn length_wraps(header_len: usize, plen: u32) -> bool {
+    ((header_len as u32).wrapping_add(plen) as i32) < header_len as i32
 }
 
 fn packet_size_exceeded(buf: &[u8], mode: &FrameMode, delim: u8, max: usize) -> bool {
@@ -8317,6 +8350,28 @@ mod tests {
                 "{mode:?}"
             );
         }
+        // OTP's `tlen < hlen` wrap-around protection: a declared length that
+        // overflows the signed header-plus-body total is an error, not "more".
+        for (mode, header) in [
+            (FrameMode::Tpkt, vec![3, 0, 0, 2]),
+            (FrameMode::LenPrefix(4), vec![0x7f, 0xff, 0xff, 0xfc]),
+            (FrameMode::Sunrm, vec![0x7f, 0xff, 0xff, 0xfc]),
+            (FrameMode::Sunrm, vec![0xff, 0xff, 0xff, 0xfc]),
+            (FrameMode::Cdr, b"GIOP\x01\0\0\0\x7f\xff\xff\xf4".to_vec()),
+            (FrameMode::Asn1, vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff]),
+        ] {
+            let mut buf = header;
+            assert_eq!(
+                try_extract_frame_limited(&mut buf, &mode, b'\n', 0),
+                Err(FrameError::PacketTooLarge),
+                "{mode:?}"
+            );
+        }
+        let mut largest_valid = vec![0x7f, 0xff, 0xff, 0xfb];
+        assert_eq!(
+            try_extract_frame_limited(&mut largest_valid, &FrameMode::LenPrefix(4), b'\n', 0),
+            Ok(None)
+        );
         // An ASN.1 length-of-length over 4 is still "more" until its bytes arrive.
         let mut short = vec![0x30, 0x85, 1, 2];
         assert_eq!(
