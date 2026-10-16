@@ -48,7 +48,9 @@ An explicitly empty cookie (`-setcookie ""` or `--cookie ""`) is the Erlang
 atom `''`. It remains an authentication value: peers with different cookies
 cannot connect. Omitting the setting still selects the normal cookie-file
 fallback. Rust named-node and local-cluster configurations also preserve an
-explicit empty string.
+explicit empty string. Cookie values supplied through configuration,
+`DREAM_COOKIE`, or `ERL_COOKIE` preserve the same distinction between an absent
+value and an empty value, following the normal configuration precedence.
 
 The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
