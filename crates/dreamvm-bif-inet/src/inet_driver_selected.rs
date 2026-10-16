@@ -889,7 +889,7 @@ impl InetDriverPort {
             return Err(Error::BadSequence);
         }
         Ok(InetDriverFdopenRequest {
-            fd: i32::from_be_bytes(data[2..6].try_into().expect("checked fdopen length")),
+            fd: i32::from_be_bytes([data[2], data[3], data[4], data[5]]),
             bound: data.len() == 6 || data[6..10] != [0, 0, 0, 0],
             family: data[0],
             kind: data[1],
