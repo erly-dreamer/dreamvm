@@ -788,8 +788,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
-        let (document, raises, reason_code) = match outcome {
-            Outcome::Return(document) => (document.clone(), false, 0),
+        let (recipe, raises, reason_code) = match outcome {
+            Outcome::Return(document) => (
+                dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(document),
+                false,
+                0,
+            ),
             outcome => {
                 let (reason, code) = match outcome {
                     Outcome::Raise(reason) => (reason.clone(), 0),
@@ -824,29 +828,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     args,
                     std::sync::Arc::new(Document::Nil),
                 )));
-                (std::sync::Arc::new(Document::Tuple(roles)), true, code)
+                let document = std::sync::Arc::new(Document::Tuple(roles));
+                (
+                    dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document),
+                    true,
+                    code,
+                )
             }
         };
-        let recipe =
-            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document).map_err(|failure| {
-                let (owned, rejection, incident) = failure.into_parts();
-                drop(owned);
-                let resource = incident.is_none()
-                    && matches!(
-                        rejection,
-                        Some(dreamvm_nif::SelectedEncodeRejection::Storage)
-                            | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
-                                dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity
-                            ))
-                    );
-                drop(incident);
-                if resource {
-                    ResidentStatelessBifFailure::HolderAllocation
-                } else {
-                    ResidentStatelessBifFailure::Dispatch
-                }
-            })?;
+        let recipe = recipe.map_err(|failure| {
+            let (owned, rejection, incident) = failure.into_parts();
+            drop(owned);
+            let resource = incident.is_none()
+                && matches!(
+                    rejection,
+                    Some(dreamvm_nif::SelectedEncodeRejection::Storage)
+                        | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                | dreamvm_term::RegionSetTermBuildRejection::Capacity
+                        ))
+                );
+            drop(incident);
+            if resource {
+                ResidentStatelessBifFailure::HolderAllocation
+            } else {
+                ResidentStatelessBifFailure::Dispatch
+            }
+        })?;
         let (owned, plan) = recipe.into_parts();
         holder.stage = ResidentRustlerCallStage::Terminal {
             raises,
