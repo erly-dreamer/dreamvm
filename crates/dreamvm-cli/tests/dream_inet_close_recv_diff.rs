@@ -29,8 +29,8 @@
 //! 5. **`inet:close/1`** rather than `gen_udp:close/1` -- the same wake through
 //!    the other public entry point.
 //!
-//! A sixth shape, two receives parked on one socket, is asserted rather than
-//! compared: see [`TWO_RECVS_TAG`].
+//! A sixth shape checks the one accepted receive and refused second caller
+//! on the same descriptor: see [`TWO_RECVS_TAG`].
 //!
 //! Every shape runs over both `gen_udp` and `gen_sctp`, but only the UDP half
 //! is unconditional. See [`SCTP_TAGS`] for when the SCTP half is compared and
@@ -77,25 +77,11 @@ const SCTP_TAGS: [&str; 4] = [
     "sctp_owner_close_wakes_recv",
 ];
 
-/// Two receives parked on ONE socket, then closed.
+/// One accepted receive and a refused concurrent caller, then close.
 ///
-/// Pinned rather than compared, because it straddles a second and unrelated
-/// divergence. OTP's inet driver holds one async operation per descriptor
-/// (`INET_MAX_ASYNC 1` in `erts/emulator/drivers/common/inet_drv.c`), so the
-/// second concurrent passive receive never parks at all: `enq_async` refuses it
-/// and `packet_inet_ctl` answers `{error, ealready}` immediately. DREAM instead
-/// serializes concurrent passive receivers on the socket's async mutex, so both
-/// park and both are woken by the close.
-///
-/// That gap is a property of the shared descriptor, not of this close path:
-/// `gen_tcp:recv/2,3` diverges identically, so closing it belongs with the
-/// descriptor's async-operation model rather than here. Recorded in
-/// `docs/reference/otp-parity-gaps.md`.
-///
-/// The shape stays in the probe because it is what proves the close wakeup is a
-/// broadcast: with a single-waiter wakeup one of the two receives would still
-/// hang. This assertion fails loudly when the `ealready` gap is closed, which
-/// is the point -- the deviation is pinned, not hidden.
+/// OTP's descriptor has one asynchronous operation slot. The original caller
+/// receives closed; the later caller receives ealready without parking. The
+/// roles are ordered by observing the first caller's actual waiting status.
 const TWO_RECVS_TAG: &str = "udp_close_wakes_two_recvs";
 
 /// The probe. Each shape prints exactly one `tag -> verdict` line.
@@ -183,17 +169,25 @@ udp_inet_close_wakes_recv() ->
     R = receive {r, X} -> X after 5000 -> parked_forever end,
     io:format("udp_inet_close_wakes_recv -> ~p~n", [R]).
 
-%% 6. TWO receives on ONE socket. Pinned, not compared -- see TWO_RECVS_TAG.
+%% 6. Only the first receive owns this descriptor when close lands.
 udp_close_wakes_two_recvs() ->
     S = udp(),
     Self = self(),
-    _ = spawn(fun() -> Self ! {ra, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    First = spawn(fun() -> Self ! {ra, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    wait_first_receiver(First, 1000),
     _ = spawn(fun() -> Self ! {rb, safe(fun() -> gen_udp:recv(S, 0) end)} end),
     timer:sleep(500),
     _ = spawn(fun() -> safe(fun() -> gen_udp:close(S) end) end),
     A = receive {ra, X1} -> X1 after 5000 -> parked_forever end,
     B = receive {rb, X2} -> X2 after 5000 -> parked_forever end,
     io:format("udp_close_wakes_two_recvs -> ~p~n", [{A, B}]).
+
+wait_first_receiver(P, 0) -> erlang:error({not_parked,P});
+wait_first_receiver(P, N) ->
+    case process_info(P, status) of
+        {status,waiting} -> ok;
+        _ -> timer:sleep(1), wait_first_receiver(P, N-1)
+    end.
 
 sctp_close_wakes_recv() ->
     S = sctp(),
@@ -376,23 +370,20 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         oracle.text
     );
 
-    // The two-waiter shape, pinned rather than compared. Both halves matter:
-    // DREAM must wake BOTH receives (the close wakeup is a broadcast), and the
-    // one place it still differs from OTP is the `ealready` gap, which belongs
-    // to the shared descriptor rather than to this close path.
+    // Both answers belong to the same original descriptor operation boundary.
+    let expected = "{{error,closed},{error,ealready}}";
     assert_eq!(
         verdict(&oracle.text, TWO_RECVS_TAG),
-        "{{error,closed},{error,ealready}}",
-        "OTP oracle drifted: the inet driver holds one async op per descriptor, \
-         so the SECOND concurrent passive recv must be refused outright"
+        expected,
+        "{}",
+        oracle.text
     );
     assert_eq!(
         verdict(&dream.text, TWO_RECVS_TAG),
-        "{{error,closed},{error,closed}}",
-        "closing a socket must wake EVERY receive parked on it, not just one; \
-         DREAM serializes concurrent passive receivers instead of refusing the \
-         second with `ealready` (see docs/reference/otp-parity-gaps.md), so both \
-         park and both must be woken"
+        expected,
+        "DREAM: {}\nOTP: {}",
+        dream.text,
+        oracle.text
     );
 }
 
