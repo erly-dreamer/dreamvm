@@ -16393,6 +16393,7 @@ impl Inbox {
                         | Signal::Down { .. }
                         | Signal::TimeOffsetChange { .. }
                         | Signal::AliasMsg { .. }
+                        | Signal::ProcessSuspensionRequest { .. }
                 )),
                 InboxEntry::Message { .. } => None,
             })

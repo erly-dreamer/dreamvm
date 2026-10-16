@@ -29,6 +29,8 @@ dreamvm-alloc = { path = "../dreamvm-alloc" }
 # Same-layer DAG: trace owns source-neutral timestamps and does not depend on resources.
 dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-term = { path = "../dreamvm-term" }
+# Same-layer DAG: original home controls move timer-owned pause receipts.
+dreamvm-timer = { path = "../dreamvm-timer" }
 # Same-layer DAG: dreamvm-error depends only on dreamvm-term and external
 # crates. native_trap owns the shared NativeOutcome/Exception boundary so
 # layer-6 BIF crates do not own one another's scheduling substrate.

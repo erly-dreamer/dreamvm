@@ -1791,6 +1791,14 @@ lock spans wheel operations, scheduler callbacks or payload retirement. Moving
 the original rare owner moves the same strong cohort reference, rather than
 rebuilding membership on another home.
 
+The original suspension signal retains its existing signal-fold placeholder
+until old-home pause receipts settle. Storage for the complete request cohort
+admits before the first hold changes. A prepared old-home control retains its
+exact sender, wheel retirement observation and move-only answer across route
+refusal; channel closure alone never releases the request. Local pause and
+final rearm run outside the cohort mutex, and a complete rearm admits before
+any paused payload moves.
+
 Receive timers remain an ADDRESS gap. OTP pauses the process timer and BIF
 timers for each active suspend monitor, then restores their saved remaining
 duration when that monitor is released. The current owner keeps the receive

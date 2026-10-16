@@ -2347,6 +2347,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-term",
+ "dreamvm-timer",
  "dreamvm-trace",
  "erly-symbols",
  "inventory",

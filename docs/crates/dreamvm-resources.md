@@ -1155,3 +1155,10 @@ resource refusal. The original caller retains its no-timer default reference;
 request retirement completes that default rather than stranding its trap.
 Dropping the caller wait cannot retract an arm already accepted by the
 recipient owner. The channel retains no resident word, heap or task.
+
+Recipient timer pause controls carry one exact old-wheel request and a
+move-only pause answer. The resources-to-timer edge is a same-layer DAG:
+the timer crate owns the detached receipt and does not depend on resources.
+The scheduler applies the request only on its stamped wheel home; the
+recipient fold retains the answer until original suspension completion.
+A closed answer channel is not proof that the original wheel has retired.

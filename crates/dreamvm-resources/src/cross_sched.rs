@@ -1118,6 +1118,17 @@ pub enum CrossSchedSignal {
         /// Synchronous reply or asynchronous info-message authority.
         completion: SelectedTimerAccessCompletion,
     },
+    /// Move one exact recipient timer from its original stamped wheel.
+    SelectedTimerPause {
+        /// Recipient whose original suspension fold retains the answer.
+        recipient: Pid,
+        /// Original physical wheel, independent of the recipient's current home.
+        arming_home: usize,
+        /// Exact original timer identity.
+        timer_ref: Ref,
+        /// Unique move-only result, completed only after wheel removal.
+        ack: SelectedTimerPauseAck,
+    },
     /// Deliver the result of an asynchronous timer access to its exact caller.
     /// The original reference is an ordinary canonical identity: payload-
     /// bearing no-timer references are handled in the caller's own process.
@@ -1377,6 +1388,19 @@ impl CrossSchedSignal {
                 let _: &bool = cancel;
                 let _: &SelectedTimerAccessCompletion = completion;
             }
+            Self::SelectedTimerPause {
+                recipient,
+                arming_home,
+                timer_ref,
+                ack,
+            } => {
+                let _: &Pid = recipient;
+                let _: &usize = arming_home;
+                let _: &Ref = timer_ref;
+                let _: &SelectedTimerPauseAck = ack;
+                let _: fn(&dreamvm_timer::PausedTimer) =
+                    dreamvm_timer::PausedTimer::assert_detached_root_contract;
+            }
             Self::SelectedTimerInfo {
                 target,
                 timer_ref,
@@ -1490,6 +1514,54 @@ impl CrossSchedSignal {
         let _: fn(&CrossSchedPortMonitorDown) =
             CrossSchedPortMonitorDown::assert_owned_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
+    }
+}
+
+/// Unique original-wheel answer for one recipient pause request.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTimerPauseAck(tokio::sync::oneshot::Sender<Option<dreamvm_timer::PausedTimer>>);
+
+/// Original recipient-side observation of one move-only pause answer.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTimerPauseWait(
+    tokio::sync::oneshot::Receiver<Option<dreamvm_timer::PausedTimer>>,
+);
+
+/// Nonblocking observation under the original recipient's Service action.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedTimerPausePoll {
+    Pending,
+    Ready(Option<dreamvm_timer::PausedTimer>),
+    Closed,
+}
+
+impl SelectedTimerPauseAck {
+    pub fn channel() -> (Self, SelectedTimerPauseWait) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(tx), SelectedTimerPauseWait(rx))
+    }
+
+    pub fn complete(self, timer: Option<dreamvm_timer::PausedTimer>) {
+        // A retired recipient cannot retract the accepted wheel removal.
+        // The unchanged detached payload retires with the undeliverable answer.
+        let _ = self.0.send(timer);
+    }
+}
+
+impl SelectedTimerPauseWait {
+    pub fn try_take(&mut self) -> SelectedTimerPausePoll {
+        match self.0.try_recv() {
+            Ok(timer) => SelectedTimerPausePoll::Ready(timer),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                SelectedTimerPausePoll::Pending
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                SelectedTimerPausePoll::Closed
+            }
+        }
     }
 }
 
@@ -2083,6 +2155,7 @@ impl CrossSchedSignal {
     pub fn target(&self) -> &Pid {
         match self {
             CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
+            CrossSchedSignal::SelectedTimerPause { recipient, .. } => recipient,
             CrossSchedSignal::SelectedSchedulerOnlineComplete { target, .. }
             | CrossSchedSignal::SelectedTimerInfo { target, .. }
             | CrossSchedSignal::SelectedReceiveTimeout { target, .. }

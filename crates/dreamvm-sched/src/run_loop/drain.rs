@@ -3227,7 +3227,7 @@ impl Scheduler {
     /// Timer access is routed by the arming scheduler's home, so its
     /// requester pid must not redirect it.
     pub(super) fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
-        !matches!(signal, CrossSchedSignal::SelectedTimerAccess { .. })
+        !matches!(signal, CrossSchedSignal::SelectedTimerAccess { .. } | CrossSchedSignal::SelectedTimerPause { .. })
     }
 
     /// Validate an in-VM pid before using it as a scheduler-local resident
@@ -3309,6 +3309,14 @@ impl Scheduler {
             }
             CrossSchedSignal::SelectedTimerInfo { .. } => {
                 unreachable!("selected timer info is consumed by the mailbox publication lane")
+            }
+
+            CrossSchedSignal::SelectedTimerPause { recipient, arming_home, timer_ref, ack } => {
+                assert_eq!(self.kernel.state().cross_sched_home(), Some(arming_home),
+                    "a pause request is admitted only to its original wheel");
+                let timer = self.kernel.state_mut().timers_mut().take_selected_for_pause(
+                    &timer_ref, &recipient, dreamvm_timer::now_ms());
+                ack.complete(timer);
             }
 
             CrossSchedSignal::SelectedTimerAccess {

@@ -2570,6 +2570,78 @@ impl PreparedResidentTimerCancellation {
     }
 }
 
+/// One preadmitted pause request to an existing original timer home.
+#[doc(hidden)]
+pub struct PreparedResidentTimerPause {
+    reference: DreamRef,
+    home: usize,
+    sender: CrossSchedSender,
+    batch: Option<PreparedOwnedBatch<CrossSchedSignal>>,
+    retirement: dreamvm_timer::TimerWheelRetirementReceipt,
+    wait: dreamvm_resources::SelectedTimerPauseWait,
+}
+
+impl PreparedResidentTimerPause {
+    pub fn reference(&self) -> &DreamRef {
+        &self.reference
+    }
+
+    /// Commit only the original prepared control, retaining alive-home refusal.
+    #[allow(clippy::result_unit_err)]
+    pub fn commit(&mut self) -> Result<Option<usize>, ()> {
+        let Some(batch) = self.batch.take() else {
+            return Ok(None);
+        };
+        match self.sender.begin_prepared_commit(batch) {
+            Ok(commit) => {
+                commit.commit();
+                Ok(Some(self.home))
+            }
+            Err(batch) if self.retirement.is_retired() => {
+                drop(batch);
+                Ok(None)
+            }
+            Err(batch) => {
+                self.batch = Some(batch);
+                Err(())
+            }
+        }
+    }
+
+    /// Closure alone is not proof that the original wheel has retired.
+    pub fn try_take(&mut self) -> dreamvm_resources::SelectedTimerPausePoll {
+        match self.wait.try_take() {
+            dreamvm_resources::SelectedTimerPausePoll::Closed if self.retirement.is_retired() => {
+                dreamvm_resources::SelectedTimerPausePoll::Ready(None)
+            }
+            dreamvm_resources::SelectedTimerPausePoll::Closed => {
+                dreamvm_resources::SelectedTimerPausePoll::Pending
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            reference,
+            home,
+            sender,
+            batch,
+            retirement,
+            wait,
+        } = self;
+        let _: &DreamRef = reference;
+        let _: &usize = home;
+        let _: &CrossSchedSender = sender;
+        let _: &Option<PreparedOwnedBatch<CrossSchedSignal>> = batch;
+        let _: &dreamvm_timer::TimerWheelRetirementReceipt = retirement;
+        let _: &dreamvm_resources::SelectedTimerPauseWait = wait;
+        let _: fn(&CrossSchedSignal) = CrossSchedSignal::assert_detached_root_contract;
+        let _: fn(&dreamvm_timer::PausedTimer) =
+            dreamvm_timer::PausedTimer::assert_detached_root_contract;
+    }
+}
+
 /// Scheduler-local process state which owns no resident or run membership.
 ///
 /// Production scheduler kernels own this state beside their concrete resident
@@ -12511,6 +12583,36 @@ impl ProcessState {
             });
         }
         process.install_prepared_timer_cancellations(refs, additions)
+    }
+
+    /// Admit one original old-home timer pause before a suspension hold changes.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_recipient_timer_pause(
+        &self,
+        recipient: &Pid,
+        reference: DreamRef,
+        retirement: dreamvm_timer::TimerWheelRetirementReceipt,
+    ) -> Result<PreparedResidentTimerPause, ()> {
+        let home = dreamvm_timer::arming_home_of_ref(&reference).ok_or(())?;
+        let outbox = self.cross_sched.as_ref().ok_or(())?;
+        let sender = outbox.senders.get(home).ok_or(())?.clone();
+        let (ack, wait) = dreamvm_resources::SelectedTimerPauseAck::channel();
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+        batch.push_prepared(CrossSchedSignal::SelectedTimerPause {
+            recipient: recipient.clone(),
+            arming_home: home,
+            timer_ref: reference.clone(),
+            ack,
+        });
+        Ok(PreparedResidentTimerPause {
+            reference,
+            home,
+            sender,
+            batch: Some(batch),
+            retirement,
+            wait,
+        })
     }
 
     /// Notify the original wheel after successful cancellation admission.

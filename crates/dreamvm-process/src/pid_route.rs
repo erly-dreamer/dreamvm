@@ -213,7 +213,8 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
     match signal {
         // Timer access is routed by the reference's arming home. Its
         // requester identity must never redirect the wheel operation.
-        CrossSchedSignal::SelectedTimerAccess { .. } => None,
+        CrossSchedSignal::SelectedTimerAccess { .. }
+        | CrossSchedSignal::SelectedTimerPause { .. } => None,
         CrossSchedSignal::SelectedSchedulerOnlineComplete { target, .. }
         | CrossSchedSignal::SelectedReceiveTimeout { target, .. }
         | CrossSchedSignal::SelectedFiberWake { target, .. }

@@ -3725,7 +3725,9 @@ pub enum ResidentSignalFoldSnapshot {
 #[doc(hidden)]
 pub enum ResidentBifTimer {
     /// The sole payload remains in the reference's original home wheel.
-    Active,
+    Active {
+        wheel: dreamvm_timer::TimerWheelRetirementReceipt,
+    },
     /// First suspension moved the sole payload out of its original wheel.
     Paused(dreamvm_timer::PausedTimer),
 }
@@ -3733,7 +3735,9 @@ pub enum ResidentBifTimer {
 impl ResidentBifTimer {
     fn assert_detached_root_contract(&self) {
         match self {
-            Self::Active => {}
+            Self::Active { wheel } => {
+                let _: &dreamvm_timer::TimerWheelRetirementReceipt = wheel;
+            }
             Self::Paused(timer) => timer.assert_detached_root_contract(),
         }
     }
@@ -3772,7 +3776,10 @@ impl dreamvm_timer::RecipientTimerRetirement for RecipientBifTimerCohort {
         let mut entries = self.entries.lock().expect("recipient timer cohort lock");
         // Only scalar active membership may retire here. Paused payloads stay
         // with the recipient and never drop under this lock.
-        if matches!(entries.get(reference), Some(ResidentBifTimer::Active)) {
+        if matches!(
+            entries.get(reference),
+            Some(ResidentBifTimer::Active { .. })
+        ) {
             let _ = entries.remove(reference);
         }
     }
@@ -3801,11 +3808,12 @@ mod recipient_timer_tests {
                     DeliveryKind::Bare,
                 )
                 .unwrap();
-            cohort
-                .entries
-                .lock()
-                .unwrap()
-                .insert(reference.clone(), ResidentBifTimer::Active);
+            cohort.entries.lock().unwrap().insert(
+                reference.clone(),
+                ResidentBifTimer::Active {
+                    wheel: wheel.retirement_receipt(),
+                },
+            );
             let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = cohort.clone();
             wheel.attach_recipient_retirement(&reference, Arc::downgrade(&owner));
             reference
@@ -3828,7 +3836,7 @@ mod recipient_timer_tests {
         assert_eq!(wheel.cancel(&paused, 30), None);
         assert!(matches!(
             cohort.entries.lock().unwrap().get(&paused),
-            Some(ResidentBifTimer::Active)
+            Some(ResidentBifTimer::Active { .. })
         ));
         cohort
             .entries
@@ -3908,10 +3916,20 @@ impl ResidentSignalFoldMessagePlan {
 struct ResidentSignalFoldHolder {
     request: ResidentSignalFoldRequest,
     signal: Signal,
+    timer_pauses: Option<Vec<crate::table::PreparedResidentTimerPause>>,
 }
 
 impl ResidentSignalFoldHolder {
     fn root_count(&self) -> usize {
+        let Self {
+            request,
+            signal: _,
+            timer_pauses,
+        } = self;
+        let _: &ResidentSignalFoldRequest = request;
+        let _: &Option<Vec<crate::table::PreparedResidentTimerPause>> = timer_pauses;
+        let _: fn(&crate::table::PreparedResidentTimerPause) =
+            crate::table::PreparedResidentTimerPause::assert_detached_root_contract;
         let mut count = 0usize;
         self.signal.execution_root_count(|_| {
             count = count
@@ -6656,7 +6674,11 @@ impl Process {
         };
         let request = ResidentSignalFoldRequest { generation };
         rare.resident_signal_fold_generation = next_generation;
-        rare.resident_signal_fold = Some(ResidentSignalFoldHolder { request, signal });
+        rare.resident_signal_fold = Some(ResidentSignalFoldHolder {
+            request,
+            signal,
+            timer_pauses: None,
+        });
         ResidentSignalFoldAdmission::Accepted(request)
     }
 
@@ -9800,6 +9822,142 @@ impl Process {
         drop(entries);
         let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = Arc::clone(cohort) as Arc<_>;
         Arc::downgrade(&owner)
+    }
+
+    /// Snapshot only active timer identities before admitting a complete pause.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_recipient_timer_pause_snapshot(
+        &self,
+    ) -> Result<Vec<(DreamRef, dreamvm_timer::TimerWheelRetirementReceipt)>, ()> {
+        let Some(cohort) = self
+            .rare_opt()
+            .and_then(|rare| rare.recipient_bif_timers.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
+        let entries = cohort.entries.lock().expect("recipient timer cohort lock");
+        let mut timers = Vec::new();
+        timers.try_reserve_exact(entries.len()).map_err(|_| ())?;
+        for (reference, timer) in entries.iter() {
+            if let ResidentBifTimer::Active { wheel } = timer {
+                timers.push((reference.clone(), wheel.clone()));
+            }
+        }
+        Ok(timers)
+    }
+
+    /// Settle the exact original wheel removal outside the cohort lock.
+    #[doc(hidden)]
+    pub fn commit_recipient_timer_pause(
+        &mut self,
+        reference: &DreamRef,
+        timer: Option<dreamvm_timer::PausedTimer>,
+    ) {
+        let Some(cohort) = self
+            .rare_opt()
+            .and_then(|rare| rare.recipient_bif_timers.as_ref())
+        else {
+            assert!(
+                timer.is_none(),
+                "a live original recipient retains its admitted cohort"
+            );
+            return;
+        };
+        let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
+        if let Some(timer) = timer {
+            assert_eq!(timer.original_ref(), reference);
+            assert!(
+                matches!(
+                    entries.get(reference),
+                    Some(ResidentBifTimer::Active { .. })
+                ),
+                "successful pause retains exact original active membership"
+            );
+            entries.insert(reference.clone(), ResidentBifTimer::Paused(timer));
+        } else {
+            assert!(!matches!(
+                entries.get(reference),
+                Some(ResidentBifTimer::Paused(_))
+            ));
+            entries.remove(reference);
+        }
+    }
+
+    /// Retain old-home pause requests under the original signal-fold owner.
+    #[doc(hidden)]
+    pub fn install_resident_timer_pauses(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        pauses: Vec<crate::table::PreparedResidentTimerPause>,
+    ) {
+        let holder = self
+            .rare_mut()
+            .resident_signal_fold
+            .as_mut()
+            .expect("original suspension fold");
+        assert_eq!(holder.request, request);
+        assert!(holder.timer_pauses.is_none());
+        holder.timer_pauses = Some(pauses);
+    }
+
+    /// Borrow no foreign owner while advancing the exact original pause receipts.
+    #[doc(hidden)]
+    pub fn take_resident_timer_pauses(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+    ) -> Option<Vec<crate::table::PreparedResidentTimerPause>> {
+        let holder = self
+            .rare_mut()
+            .resident_signal_fold
+            .as_mut()
+            .expect("original suspension fold");
+        assert_eq!(holder.request, request);
+        holder.timer_pauses.take()
+    }
+
+    /// Number of sole paused payloads to admit before final release.
+    #[doc(hidden)]
+    pub fn recipient_paused_timer_count(&self) -> usize {
+        self.rare_opt()
+            .and_then(|rare| rare.recipient_bif_timers.as_ref())
+            .map_or(0, |cohort| {
+                cohort
+                    .entries
+                    .lock()
+                    .expect("recipient timer cohort lock")
+                    .values()
+                    .filter(|timer| matches!(timer, ResidentBifTimer::Paused(_)))
+                    .count()
+            })
+    }
+
+    /// Move the original paused cohort only after complete rearm admission.
+    #[doc(hidden)]
+    pub fn take_recipient_paused_timers(&mut self, timers: &mut Vec<dreamvm_timer::PausedTimer>) {
+        let Some(cohort) = self
+            .rare_opt()
+            .and_then(|rare| rare.recipient_bif_timers.as_ref())
+        else {
+            return;
+        };
+        let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
+        assert!(
+            entries
+                .values()
+                .all(|timer| matches!(timer, ResidentBifTimer::Paused(_))),
+            "final release follows every original active pause receipt"
+        );
+        assert!(
+            timers.capacity() - timers.len() >= entries.len(),
+            "complete paused payload capacity"
+        );
+        for (_, timer) in entries.drain() {
+            let ResidentBifTimer::Paused(timer) = timer else {
+                unreachable!("qualified original paused cohort")
+            };
+            timers.push(timer);
+        }
     }
 
     /// Total suspend count across all suspenders.

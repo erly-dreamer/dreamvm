@@ -502,3 +502,6 @@ pub fn alias_owner_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     table::alias_owner_perf::run();
 }
+
+#[doc(hidden)]
+pub use table::PreparedResidentTimerPause;

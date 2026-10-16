@@ -90591,6 +90591,303 @@ impl ProcessKernel {
         Ok(())
     }
 
+    /// Release the original fold only after its accepted timer frontier settles.
+    fn finish_selected_suspension_fold(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        outcome: Option<(dreamvm_resources::ProcessSuspensionResult, bool)>,
+    ) -> SelectedSignalFoldService {
+        use dreamvm_resources::ProcessSuspensionResult as Result;
+        let signal = self
+            .with_resident_mut(pid, |process| {
+                process.take_discarded_resident_signal_fold(request)
+            })
+            .expect("original suspension resident")
+            .expect("original suspension fold");
+        let Signal::ProcessSuspensionRequest {
+            mut reply,
+            mut tag_reply,
+            ..
+        } = signal
+        else {
+            unreachable!("original suspension source")
+        };
+        if let Some((result, suspended)) = outcome {
+            reply.select_process_suspension_result(result);
+            if let Some(tag) = tag_reply.as_mut() {
+                tag.select_suspension_tag_status(erly_symbols::Atom::known(if suspended {
+                    "suspended"
+                } else {
+                    "not_suspended"
+                }));
+            }
+            // Count refusal generates no asynchronous status reply.
+            if result == Result::SystemLimit
+                && let Some(tag) = tag_reply.take()
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        let mut incident = None;
+        if let Some(tag) = tag_reply
+            && let Err(error) = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
+            })
+        {
+            incident = Some(error);
+        }
+        if let Err(error) = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+        }) && let Some(previous) = incident.replace(error)
+        {
+            crate::host_attachment::retire_panic_contained(previous);
+        }
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
+        }
+        SelectedSignalFoldService::Progressed
+    }
+
+    fn rearm_recipient_bif_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
+        let count = self
+            .with_resident(pid, dreamvm_process::Process::recipient_paused_timer_count)
+            .ok_or(())?;
+        let mut timers = Vec::new();
+        timers.try_reserve_exact(count).map_err(|_| ())?;
+        self.state.timers_mut().reserve_selected_insertions(count)?;
+        self.with_resident_mut(pid, |process| {
+            process.take_recipient_paused_timers(&mut timers)
+        })
+        .ok_or(())?;
+        timers.sort_unstable_by_key(|timer| (timer.remaining_ms(), timer.sequence()));
+        let now = dreamvm_timer::now_ms();
+        for timer in timers {
+            let reference = self
+                .state
+                .timers_mut()
+                .commit_selected_rearm(timer, now)
+                .expect("complete recipient rearm capacity is preadmitted");
+            let wheel = self.state.timers_mut().retirement_receipt();
+            let retirement = self
+                .with_resident_mut(pid, |process| {
+                    process.commit_recipient_bif_timer(
+                        reference.clone(),
+                        dreamvm_process::ResidentBifTimer::Active { wheel },
+                    )
+                })
+                .expect("original recipient survives local timer rearm");
+            self.state
+                .timers_mut()
+                .attach_recipient_retirement(&reference, retirement);
+        }
+        Ok(())
+    }
+
+    fn drive_selected_suspension_fold(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        requester: DreamPid,
+        control: dreamvm_process::signal_queue::ProcessSuspensionControl,
+    ) -> SelectedSignalFoldService {
+        use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+        use dreamvm_resources::ProcessSuspensionResult as Result;
+        if let Some(mut pauses) = self
+            .with_resident_mut(pid, |process| process.take_resident_timer_pauses(request))
+            .flatten()
+        {
+            let mut index = 0;
+            while index < pauses.len() {
+                match pauses[index].commit() {
+                    Ok(Some(home)) => self.state.wake_timer_cancellation_home(home),
+                    Ok(None) => {}
+                    Err(()) => {
+                        index += 1;
+                        continue;
+                    }
+                }
+                match pauses[index].try_take() {
+                    dreamvm_resources::SelectedTimerPausePoll::Ready(timer) => {
+                        self.with_resident_mut(pid, |process| {
+                            process.commit_recipient_timer_pause(pauses[index].reference(), timer)
+                        });
+                        pauses.swap_remove(index);
+                    }
+                    dreamvm_resources::SelectedTimerPausePoll::Pending => index += 1,
+                    dreamvm_resources::SelectedTimerPausePoll::Closed => {
+                        unreachable!("receipt qualifies original wheel retirement")
+                    }
+                }
+            }
+            if !pauses.is_empty() {
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, pauses)
+                });
+                return SelectedSignalFoldService::Retry;
+            }
+            let suspended = self
+                .with_resident(pid, |process| process.is_suspended())
+                .unwrap_or(false);
+            if !suspended && self.rearm_recipient_bif_timers(pid).is_err() {
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, pauses)
+                });
+                return SelectedSignalFoldService::Retry;
+            }
+            return self.finish_selected_suspension_fold(
+                pid,
+                request,
+                Some((Result::True, suspended)),
+            );
+        }
+        let alive = self.state.live_set_handle().contains(&requester)
+            && self
+                .with_resident(pid, |process| {
+                    !matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
+                })
+                .unwrap_or(false);
+        if !alive {
+            return self.finish_selected_suspension_fold(pid, request, None);
+        }
+        match control {
+            Control::Suspend {
+                increment: false, ..
+            } => {
+                let suspended = self
+                    .with_resident(pid, |process| process.is_suspended())
+                    .unwrap_or(false);
+                self.finish_selected_suspension_fold(pid, request, Some((Result::False, suspended)))
+            }
+            Control::Suspend {
+                increment: true, ..
+            } => {
+                let first = self
+                    .with_resident(pid, |process| process.suspend_count() == 0)
+                    .unwrap_or(false);
+                let prepared = self.with_resident_mut(pid, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(requester)
+                        .map_err(|_| ())?;
+                    let timers = if first {
+                        process.prepare_recipient_timer_pause_snapshot()?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, ()>((hold, timers))
+                });
+                let Some(Ok((hold, timers))) = prepared else {
+                    return self.finish_selected_suspension_fold(
+                        pid,
+                        request,
+                        Some((Result::SystemLimit, false)),
+                    );
+                };
+                let mut local = Vec::new();
+                let mut remote = Vec::new();
+                if local.try_reserve_exact(timers.len()).is_err()
+                    || remote.try_reserve_exact(timers.len()).is_err()
+                {
+                    return self.finish_selected_suspension_fold(
+                        pid,
+                        request,
+                        Some((Result::SystemLimit, false)),
+                    );
+                }
+                for (reference, wheel) in timers {
+                    if dreamvm_timer::arming_home_of_ref(&reference)
+                        == self.state.cross_sched_home()
+                    {
+                        local.push(reference);
+                    } else {
+                        let pause = match self
+                            .state
+                            .prepare_recipient_timer_pause(pid, reference, wheel)
+                        {
+                            Ok(pause) => pause,
+                            Err(()) => {
+                                return self.finish_selected_suspension_fold(
+                                    pid,
+                                    request,
+                                    Some((Result::SystemLimit, false)),
+                                );
+                            }
+                        };
+                        remote.push(pause);
+                    }
+                }
+                self.with_rescheduled_resident_mut(pid, |process| {
+                    let total = process.commit_selected_suspend_hold(hold);
+                    if total == 1
+                        && matches!(
+                            process.status,
+                            ProcessStatus::Created
+                                | ProcessStatus::Runnable
+                                | ProcessStatus::Running
+                                | ProcessStatus::Waiting
+                                | ProcessStatus::TrapWaiting
+                        )
+                    {
+                        process.status = ProcessStatus::Suspended;
+                    }
+                })
+                .expect("prepared original suspension recipient");
+                let now = dreamvm_timer::now_ms();
+                for reference in local {
+                    let timer = self
+                        .state
+                        .timers_mut()
+                        .take_selected_for_pause(&reference, pid, now);
+                    self.with_resident_mut(pid, |process| {
+                        process.commit_recipient_timer_pause(&reference, timer)
+                    });
+                }
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, remote)
+                });
+                SelectedSignalFoldService::Retry
+            }
+            Control::Resume => {
+                let final_release = self
+                    .with_resident(pid, |process| {
+                        process.suspend_count() == 1
+                            && process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.suspenders.get(&requester) == Some(&1))
+                    })
+                    .unwrap_or(false);
+                if final_release && self.rearm_recipient_bif_timers(pid).is_err() {
+                    return SelectedSignalFoldService::Retry;
+                }
+                let outcome = self.with_rescheduled_resident_mut(pid, |process| {
+                    let result = match process.remove_suspender(&requester) {
+                        Some(total) => {
+                            if total == 0
+                                && !process.has_suspend_hold()
+                                && process.status == ProcessStatus::Suspended
+                            {
+                                process.status = if process.pending_trap.is_some() {
+                                    ProcessStatus::TrapWaiting
+                                } else {
+                                    ProcessStatus::Runnable
+                                };
+                            }
+                            Result::True
+                        }
+                        None => Result::Badarg,
+                    };
+                    (result, process.status == ProcessStatus::Suspended)
+                });
+                self.finish_selected_suspension_fold(pid, request, outcome)
+            }
+        }
+    }
+
     fn drive_next_selected_signal_fold(
         &mut self,
         pid: &DreamPid,
@@ -90639,6 +90936,22 @@ impl ProcessKernel {
             ResidentSignalFoldAdmission::Retry => return SelectedSignalFoldService::Retry,
             ResidentSignalFoldAdmission::Accepted(request) => request,
         };
+        let suspension = self
+            .with_resident(pid, |process| {
+                process
+                    .with_resident_signal_fold(request, |signal| match signal {
+                        Signal::ProcessSuspensionRequest {
+                            requester, control, ..
+                        } => Some((requester.clone(), *control)),
+                        _ => None,
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        if let Some((requester, control)) = suspension {
+            return self.drive_selected_suspension_fold(pid, request, requester, control);
+        }
         let Some(snapshot) = self
             .with_resident(pid, |process| {
                 process.resident_signal_fold_snapshot(request)
@@ -93981,7 +94294,9 @@ impl ProcessKernel {
                                     .expect("the exact recipient owns its newly committed timer"),
                             )
                         } else {
-                            dreamvm_process::ResidentBifTimer::Active
+                            dreamvm_process::ResidentBifTimer::Active {
+                                wheel: self.state.timers_mut().retirement_receipt(),
+                            }
                         };
                         let retirement = self
                             .with_rescheduled_resident_mut(pid, |process| {
@@ -93997,112 +94312,10 @@ impl ProcessKernel {
                     }
                 }
 
-                Signal::ProcessSuspensionRequest {
-                    requester,
-                    control,
-                    mut reply,
-                    mut tag_reply,
-                } => {
-                    use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
-                    use dreamvm_resources::ProcessSuspensionResult as Result;
-                    // A release can outrun a routed request only after the origin
-                    // has closed. Rechecking the canonical live set under this
-                    // sole target owner prevents a late hold after that release.
-                    let requester_alive = self.state.live_set_handle().contains(&requester);
-                    let outcome = self
-                        .with_rescheduled_resident_mut(pid, |process| {
-                            if !requester_alive
-                                || matches!(
-                                    process.status,
-                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                                )
-                            {
-                                return None;
-                            }
-                            let result = match control {
-                                Control::Suspend {
-                                    increment: false, ..
-                                } => Result::False,
-                                Control::Suspend {
-                                    increment: true, ..
-                                } => {
-                                    match process.prepare_selected_suspend_hold(requester.clone()) {
-                                        Ok(hold) => {
-                                            let total = process.commit_selected_suspend_hold(hold);
-                                            if total == 1
-                                                && matches!(
-                                                    process.status,
-                                                    ProcessStatus::Created
-                                                        | ProcessStatus::Runnable
-                                                        | ProcessStatus::Running
-                                                        | ProcessStatus::Waiting
-                                                        | ProcessStatus::TrapWaiting
-                                                )
-                                            {
-                                                process.status = ProcessStatus::Suspended;
-                                            }
-                                            Result::True
-                                        }
-                                        Err(_) => Result::SystemLimit,
-                                    }
-                                }
-                                Control::Resume => match process.remove_suspender(&requester) {
-                                    Some(total) => {
-                                        if total == 0
-                                            && !process.has_suspend_hold()
-                                            && process.status == ProcessStatus::Suspended
-                                        {
-                                            process.status = if process.pending_trap.is_some() {
-                                                ProcessStatus::TrapWaiting
-                                            } else {
-                                                ProcessStatus::Runnable
-                                            };
-                                        }
-                                        Result::True
-                                    }
-                                    None => Result::Badarg,
-                                },
-                            };
-                            Some((result, process.status == ProcessStatus::Suspended))
-                        })
-                        .flatten();
-                    if let Some((result, suspended)) = outcome {
-                        reply.select_process_suspension_result(result);
-                        if let Some(tag) = tag_reply.as_mut() {
-                            tag.select_suspension_tag_status(erly_symbols::Atom::known(
-                                if suspended {
-                                    "suspended"
-                                } else {
-                                    "not_suspended"
-                                },
-                            ));
-                        }
-                        // Count refusal generates no asynchronous status reply.
-                        if result == Result::SystemLimit
-                            && let Some(tag) = tag_reply.take()
-                            && let Err(incident) =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag)))
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                    let mut incident = None;
-                    if let Some(tag) = tag_reply
-                        && let Err(error) = self.with_resident_owner(|owner| {
-                            dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
-                        })
-                    {
-                        incident = Some(error);
-                    }
-                    if let Err(error) = self.with_resident_owner(|owner| {
-                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
-                    }) && let Some(previous) = incident.replace(error)
-                    {
-                        crate::host_attachment::retire_panic_contained(previous);
-                    }
-                    if let Some(incident) = incident {
-                        std::panic::resume_unwind(incident);
-                    }
+                Signal::ProcessSuspensionRequest { .. } => {
+                    unreachable!(
+                        "the original suspension request remains in its signal-fold holder"
+                    )
                 }
 
                 Signal::SuspendTargetGone { target } => {

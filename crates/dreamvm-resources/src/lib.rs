@@ -181,7 +181,8 @@ pub use cross_sched::{
     ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason,
     SelectedEtfSeqTraceToken, SelectedMessageFrom, SelectedTimerAccessAck,
     SelectedTimerAccessCompletion, SelectedTimerAccessWait, SelectedTimerArmAck,
-    SelectedTimerArmResult, SelectedTimerArmWait, SocketRegistryAction, SocketSelectEvent,
+    SelectedTimerArmResult, SelectedTimerArmWait, SelectedTimerPauseAck, SelectedTimerPausePoll,
+    SelectedTimerPauseWait, SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};
