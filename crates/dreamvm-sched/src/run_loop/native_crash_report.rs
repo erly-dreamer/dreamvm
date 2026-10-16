@@ -552,7 +552,10 @@ impl Neighbours {
                 Read::Done(None) => {
                     retire(module);
                     retire(function);
-                    self.next_report += 1;
+                    // A matching tuple with unusable arity is not the raw
+                    // fallback case. proc_lib's report construction fails;
+                    // retain the original terminal without a partial report.
+                    return Err(());
                 }
             },
         }
@@ -646,7 +649,11 @@ impl crate::process_kernel::ProcessKernel {
             return (true, false);
         };
         let (complete, advanced) = match pending.neighbours.advance() {
-            Ok(Progress::Complete) | Err(()) => (true, true),
+            Err(()) => {
+                retire(pending);
+                return (true, true);
+            }
+            Ok(Progress::Complete) => (true, true),
             Ok(Progress::Advanced) => (false, true),
             Ok(Progress::Waiting) => (false, false),
             Ok(Progress::Query { target, purpose }) => {
