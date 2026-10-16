@@ -198,9 +198,8 @@ impl Scenario {
                             .min(std::time::Duration::from_millis(10))
                             .min(deadline.saturating_duration_since(std::time::Instant::now()));
                         if !wait.is_zero() {
-                            let wait_ms = u64::try_from(wait.as_millis())
-                                .unwrap_or(u64::MAX)
-                                .max(1);
+                            let wait_ms =
+                                u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
                             self.scheduler.park_for_io_public(wait_ms);
                         }
                     } else {
@@ -656,7 +655,9 @@ fn terminate_process_uses_its_vm_clock_under_another_vm_context() {
     let foreign_virtual_clock = dreamvm_timer::snapshot_virtual_clock()
         .expect("foreign scheduler drive installs its virtual clock");
 
-    target.scheduler.terminate_process(&dead, ExitReason::Normal);
+    target
+        .scheduler
+        .terminate_process(&dead, ExitReason::Normal);
 
     assert_eq!(
         target.scheduler.time_until_next_timer(),
@@ -673,8 +674,7 @@ fn terminate_process_uses_its_vm_clock_under_another_vm_context() {
     assert!(
         Arc::ptr_eq(
             &foreign_virtual_clock,
-            &dreamvm_timer::snapshot_virtual_clock()
-                .expect("foreign virtual clock is restored"),
+            &dreamvm_timer::snapshot_virtual_clock().expect("foreign virtual clock is restored"),
         ),
         "the target termination scope restores the foreign virtual clock",
     );
