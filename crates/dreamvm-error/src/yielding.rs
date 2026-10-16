@@ -2835,6 +2835,15 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// cannot cross that owner boundary. Shared concurrent access is not required.
 #[doc(hidden)]
 pub trait YieldingBifContinuation: Send + 'static {
+    /// Project the current trap export for a scheduling observation.
+    ///
+    /// The original owner supplies the validated public BIF identity only for
+    /// call admissions. A continuation with an OTP-private trap export can
+    /// project that identity without changing its source or exception origin.
+    fn scheduling_mfa(&self, original: erly_symbols::Mfa) -> erly_symbols::Mfa {
+        original
+    }
+
     /// Run one bounded selected slice under the exact resident destination.
     fn resume(
         &mut self,

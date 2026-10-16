@@ -224,18 +224,11 @@ pub(super) fn selected_schedule_mfa(
     process: &dreamvm_interp::Process,
     fallback: &ActivatedExecutionModule,
 ) -> Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa> {
-    if let Some(bif) = process.resident_yielding_bif_scheduling_origin() {
-        let entry = process
-            .bif_table
-            .as_deref()
-            .and_then(|table| table.entry_view(bif))
-            .expect("a resident yielding BIF retains its original dispatch row");
+    if let Some(mfa) = process.resident_yielding_bif_scheduling_mfa() {
         return Some(dreamvm_bif_erlang::system_profile::SelectedProfileMfa {
-            module: erly_symbols::Atom::from_utf8(entry.module.as_bytes())
-                .expect("the registered BIF module is a canonical atom"),
-            function: erly_symbols::Atom::from_utf8(entry.function.as_bytes())
-                .expect("the registered BIF function is a canonical atom"),
-            arity: entry.arity,
+            module: mfa.module,
+            function: mfa.function,
+            arity: mfa.arity,
         });
     }
     let module = process
