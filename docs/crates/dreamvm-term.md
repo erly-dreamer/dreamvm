@@ -211,6 +211,12 @@ remain the original qualified completed source until canonical inline output
 is installed. Its pinned backing and charge remain accounted through normal
 root retirement; an inline result contains no active writer epoch.
 
+Safe binary-match source, cursor and extraction operations live in the
+`execution_word/region_set/storage/binary_match.rs` child with unsafe code
+forbidden. The parent storage kernel retains raw descriptors, checked owner
+admission, cursor installation and the shared preparation values. Existing
+public reexports and evidence modules keep their paths.
+
 BEAM binary-match extraction preserves a qualified large carrier's original
 bit offset and backing, including byte-sized views beginning between bytes.
 The pinned sub-bitstring copy law applies at or below the ordinary inline limit.
