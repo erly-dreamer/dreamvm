@@ -408,6 +408,8 @@ impl SelectedEtsCompiledMatchSpec {
     }
 
     /// Recover only the exact local payload in its original VM domain.
+    /// The program borrows from the payload; clone its `Arc` while this borrow
+    /// is live if retaining it beyond the payload access.
     #[must_use]
     pub fn from_reference<'payload>(
         vm: &dreamvm_term::VmIdentityDomain,
