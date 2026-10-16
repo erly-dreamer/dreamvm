@@ -148,7 +148,12 @@ priority_trace_readback() ->
     {self(), get(handoff_dictionary), true}.
 
 start_priority_trace_control(Target) ->
-    spawn(fun() -> priority_trace_control(Target) end).
+    spawn(fun() ->
+        try priority_trace_control(Target)
+        catch Class:Reason:Stack ->
+            Target ! {handoff_control, {Class, Reason, Stack}}
+        end
+    end).
 
 priority_trace_control(Target) ->
     receive {handoff_ready, Target, Alias} ->
