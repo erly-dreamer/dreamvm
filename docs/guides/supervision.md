@@ -176,9 +176,11 @@ The native report includes `pid`, `error_info`, `ancestors`, and a valid
 `initial_call` from the dying process dictionary. It retains the original
 BEAM stack through nested linked Rust callbacks. The neighbour list contains
 `{neighbour, Fields}` reports for nontrapping linked local processes, including
-processes on other scheduler homes. Collection follows proc_lib's bound of
-fifteen neighbours and omits unavailable snapshots. Connected foreign-node
-neighbours are not collected by native reports. OTP's logger
+processes on other scheduler homes. Connected visible foreign neighbours use
+ordinary RPC under the dying process's PID. Collection follows proc_lib's bound
+of fifteen neighbours and omits hidden, disconnected or unavailable targets.
+RPC uses its ordinary infinite timeout; killing the process or closing the VM
+still retires the diagnostic without waiting for a remote reply. OTP's logger
 continues to own filtering, handler dispatch and formatting, and the supervisor
 publishes its ordinary child-termination report separately.
 
