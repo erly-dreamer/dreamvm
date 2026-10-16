@@ -6041,36 +6041,32 @@ outside resident and table loans. Rust-host sends use the same prefix while
 their original host FIFO holder is withdrawn. No final disposition or idle
 retirement field is added, and a completed trace never returns to publication.
 
-The default prepared-send path restarts ordinary trace preparation at the first
-route after a later trace retries. A private, default-off scheduler candidate
-stores the next route index in the move-only Prepared-send trace owner and
-advances it only when a route becomes Ready; a retry keeps that index with its
-unfinished route. The candidate still owns the complete Vec and retains the
-existing completion validation, final scans, callback indices, root inventory,
-and publication order. It trades one scalar plus transfer/rollback
-bookkeeping for skipping already completed prefix visits, so it must be
-qualified against ordinary zero- and one-route sends as well as a later-route
-retry before adoption. Its private owning-crate bench runs the committed
-`trace_session_smoke` fixture through `dreamvm-sched` with the same
-`prepared-send-trace-cursor-bench` feature in both peers; only the candidate
-peer also enables `prepared-send-trace-cursor`. Run it with
+Prepared-send ordinary traces carry a next-route cursor in their move-only
+owner alongside the complete trace Vec. Settlement advances it only after a
+route becomes Ready; when a later route retries, the cursor remains with that
+unfinished route through owner transfer and restore. Both BEAM and Rust-host
+send settlement use the cursor while preserving existing completion
+validation, final scans, callback indices, root inventory, and publication
+order. This skips visits to an already completed prefix when a later trace
+retries.
+
+The private owning-crate bench runs the committed `trace_session_smoke`
+fixture through `dreamvm-sched`. Run it with
 `cargo bench -p dreamvm-sched --bench prepared_send_trace_cursor --features
-prepared-send-trace-cursor-bench`, adding the direct candidate feature only to
-the candidate leg. The fixture entry accepts a mode, send count, complete
-binary payload size, and trace-file path. Its payload size includes the
-eight-byte sequence header. N=8 with 8192-byte payloads is for functional
-controls; the fixed timed workload is N=2048 with the same payload size in all
-four modes and both peers. Process tracing uses the default Process route,
-Port tracing uses the explicit session route, and mixed tracing checks the
-Process prefix followed by the Port suffix. Every payload is checked at the
-receiver and in each enabled trace stream. Port
-output is flushed, closed, decoded one frame at a time, and required to end
-exactly at EOF. The workload retains only bounded counts and digests for
-comparison. It runs through the standard `dreamvm-test-harness::Harness` and
-public `Vm` composition, including preloads, fixture loading, runtime setup,
-validation, and teardown; it does not measure isolated retry latency or
-application throughput. Regenerate the registered fixture bytes from its
-edited source before running the bench.
+prepared-send-trace-cursor-bench`. The fixture entry accepts a mode, send
+count, complete binary payload size, and trace-file path. Its payload size
+includes the eight-byte sequence header. N=8 with 8192-byte payloads is for
+functional controls; the fixed timed workload is N=2048 with the same payload
+size in all four modes. Process tracing uses the default Process route, Port
+tracing uses the explicit session route, and mixed tracing checks the Process
+prefix followed by the Port suffix. Every payload is checked at the receiver
+and in each enabled trace stream. Port output is flushed, closed, decoded one
+frame at a time, and required to end exactly at EOF. The workload retains only
+bounded counts and digests for comparison. It runs through the standard
+`dreamvm-test-harness::Harness` and public `Vm` composition, including
+preloads, fixture loading, runtime setup, validation, and teardown; it does
+not measure isolated retry latency or application throughput. Regenerate the
+registered fixture bytes from its edited source before running the bench.
 
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a

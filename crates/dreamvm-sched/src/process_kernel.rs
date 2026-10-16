@@ -27195,10 +27195,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("one selected send is prepared before destination settlement")
         };
-        #[cfg(feature = "prepared-send-trace-cursor")]
         let first_ordinary = ordinary.next_to_advance();
-        #[cfg(not(feature = "prepared-send-trace-cursor"))]
-        let first_ordinary = 0;
 
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task.interp.validate_selected_send(request)
@@ -27243,7 +27240,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     ordinary[index] = next;
-                    #[cfg(feature = "prepared-send-trace-cursor")]
                     ordinary.advance_after_ready(index);
                 }
                 RunningOrdinarySendTraceAdvance::Retry(next, work_charged, observed) => {
@@ -27928,10 +27924,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("one RustHost send normalizes to prepared publication")
         };
-        #[cfg(feature = "prepared-send-trace-cursor")]
         let first_ordinary = ordinary.next_to_advance();
-        #[cfg(not(feature = "prepared-send-trace-cursor"))]
-        let first_ordinary = 0;
         if !matches!(completion, PendingResidentSendCompletion::RustHost) {
             return RustHostResidentSendSettlement::FatalRetiring {
                 retirement_incident: false,
@@ -27956,7 +27949,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             {
                 RunningOrdinarySendTraceAdvance::Ready(next, _) => {
                     ordinary[index] = next;
-                    #[cfg(feature = "prepared-send-trace-cursor")]
                     ordinary.advance_after_ready(index);
                 }
                 RunningOrdinarySendTraceAdvance::Retry(next, _, _) => {
@@ -103445,7 +103437,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "prepared-send-trace-cursor")]
     #[test]
     fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
         use crate::task::{

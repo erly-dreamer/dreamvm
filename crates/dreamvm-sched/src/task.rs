@@ -2528,17 +2528,15 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Dropped,
 }
 
-/// Ordinary traces retained by the prepared-send phase. The candidate cursor
-/// belongs to this existing move-only owner so retries and owner transfers
-/// preserve progress with the trace sources themselves.
-#[cfg(feature = "prepared-send-trace-cursor")]
+/// Ordinary traces retained by the prepared-send phase. The cursor belongs to
+/// this move-only owner so retries and owner transfers preserve progress with
+/// the trace sources themselves.
 #[derive(Default)]
 pub(crate) struct PreparedResidentSendTraces {
     events: Vec<PendingResidentOrdinarySendTrace>,
     next_to_advance: usize,
 }
 
-#[cfg(feature = "prepared-send-trace-cursor")]
 impl PreparedResidentSendTraces {
     pub(crate) fn next_to_advance(&self) -> usize {
         self.next_to_advance
@@ -2553,7 +2551,6 @@ impl PreparedResidentSendTraces {
     }
 }
 
-#[cfg(feature = "prepared-send-trace-cursor")]
 impl From<Vec<PendingResidentOrdinarySendTrace>> for PreparedResidentSendTraces {
     fn from(events: Vec<PendingResidentOrdinarySendTrace>) -> Self {
         Self {
@@ -2563,7 +2560,6 @@ impl From<Vec<PendingResidentOrdinarySendTrace>> for PreparedResidentSendTraces 
     }
 }
 
-#[cfg(feature = "prepared-send-trace-cursor")]
 impl std::ops::Deref for PreparedResidentSendTraces {
     type Target = Vec<PendingResidentOrdinarySendTrace>;
 
@@ -2572,14 +2568,12 @@ impl std::ops::Deref for PreparedResidentSendTraces {
     }
 }
 
-#[cfg(feature = "prepared-send-trace-cursor")]
 impl std::ops::DerefMut for PreparedResidentSendTraces {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.events
     }
 }
 
-#[cfg(feature = "prepared-send-trace-cursor")]
 impl IntoIterator for PreparedResidentSendTraces {
     type Item = PendingResidentOrdinarySendTrace;
     type IntoIter = std::vec::IntoIter<PendingResidentOrdinarySendTrace>;
@@ -2589,26 +2583,12 @@ impl IntoIterator for PreparedResidentSendTraces {
     }
 }
 
-/// The ordinary scheduler build keeps the original Vec field and layout.
-#[cfg(not(feature = "prepared-send-trace-cursor"))]
-pub(crate) type PreparedResidentSendTraces = Vec<PendingResidentOrdinarySendTrace>;
-
 /// Wrap a newly prepared trace list at the boundary where it first becomes a
-/// prepared send owner. The feature-off owner remains the original Vec.
+/// prepared send owner.
 pub(crate) fn prepared_resident_send_traces_from_fresh(
     events: Vec<PendingResidentOrdinarySendTrace>,
 ) -> PreparedResidentSendTraces {
-    #[cfg(feature = "prepared-send-trace-cursor")]
-    {
-        PreparedResidentSendTraces {
-            events,
-            next_to_advance: 0,
-        }
-    }
-    #[cfg(not(feature = "prepared-send-trace-cursor"))]
-    {
-        events
-    }
+    events.into()
 }
 
 impl PendingResidentOrdinarySendTrace {

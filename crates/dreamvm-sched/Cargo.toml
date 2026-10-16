@@ -82,9 +82,7 @@ lists-seq-admission-bench = ["beam"]
 # Private real-BEAM subtraction consumer; no decision forwarding.
 lists-subtract-roots-bench = ["beam"]
 mailbox-await-bench = ["beam"]
-# Private direct-crate measurement candidate for prepared ordinary-send trace retries.
-prepared-send-trace-cursor = ["beam"]
-# Owning-crate fixed-work consumer for the prepared ordinary-send trace candidate.
+# Owning-crate fixed-work consumer for prepared ordinary-send trace retries.
 prepared-send-trace-cursor-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
