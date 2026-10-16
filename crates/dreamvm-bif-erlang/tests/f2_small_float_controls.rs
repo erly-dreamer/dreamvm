@@ -81,7 +81,12 @@ fn erlang_float_and_division_cover_small_operands_on_both_sides() {
         0x3ca0_0000_0000_0000,
     );
     assert_error(
-        small_call("erlang", "/", &[9_007_199_254_740_993], &[Term::SmallInteger(0)]),
+        small_call(
+            "erlang",
+            "/",
+            &[9_007_199_254_740_993],
+            &[Term::SmallInteger(0)],
+        ),
         ExceptionSpec::Badarith,
     );
 }

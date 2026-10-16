@@ -445,15 +445,26 @@ fn erlang_float_coercion_preserves_integer_rounding_bits() {
         (i64::MIN, 0xc3e0_0000_0000_0000),
     ] {
         assert_float_bits(&e1("float", bigint(integer.into())).unwrap(), expected);
-        assert_float_bits(&call("erlang", "/", 2,
-            &[bigint(integer.into()), int(1)]).unwrap(), expected);
-        assert_float_bits(&call("erlang", "/", 2,
-            &[bigint(integer.into()), float(1.0)]).unwrap(), expected);
+        assert_float_bits(
+            &call("erlang", "/", 2, &[bigint(integer.into()), int(1)]).unwrap(),
+            expected,
+        );
+        assert_float_bits(
+            &call("erlang", "/", 2, &[bigint(integer.into()), float(1.0)]).unwrap(),
+            expected,
+        );
     }
     assert_float_bits(&e1("float", float(-0.0)).unwrap(), 0x8000_0000_0000_0000);
-    assert_reason(&call("erlang", "/", 2, &[int(1), int(0)]).unwrap_err(),
-        Class::Error, "badarith");
-    assert_reason(&e1("float", atom("bad")).unwrap_err(), Class::Error, "badarg");
+    assert_reason(
+        &call("erlang", "/", 2, &[int(1), int(0)]).unwrap_err(),
+        Class::Error,
+        "badarith",
+    );
+    assert_reason(
+        &e1("float", atom("bad")).unwrap_err(),
+        Class::Error,
+        "badarg",
+    );
 }
 
 #[test]
