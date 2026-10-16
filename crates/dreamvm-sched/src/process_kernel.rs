@@ -60038,13 +60038,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
         #[cfg(all(test, feature = "beam", feature = "test-observability"))]
         bitstring_window_tests::observe_window(self, root, start, len);
-        self.task.interp.visit_resident_yielding_binary_window(
+        let available = self.task.interp.visit_resident_yielding_binary_window(
             self.heap_scope,
             root,
             start,
             len,
             visitor,
-        )
+        );
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        bitstring_window_tests::observe_window_result(
+            self,
+            root,
+            start,
+            len,
+            available.as_ref().ok().copied(),
+        );
+        available
     }
 
     fn visit_binary_window_pair(

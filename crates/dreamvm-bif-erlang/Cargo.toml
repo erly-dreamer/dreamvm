@@ -9,6 +9,9 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
+# Private measured peer for bounded bitstring-to-list fallback projections.
+bitstring-list-small-chunk-fallback = []
+
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
 

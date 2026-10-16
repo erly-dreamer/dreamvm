@@ -2757,6 +2757,21 @@ retained source's existing bitstring-chunk API. Tail-first construction, source
 and accumulator roots, continuation cursor commit after successful root
 replacement, and byte-based reduction receipts are unchanged.
 
+
+A separate private direct default-off `bitstring-list-small-chunk-fallback`
+peer groups declined-window projections into at most 56 unsigned bits (seven
+bytes), which fit the resident small-integer projection path. It keeps the
+4096-byte scratch reservation and byte order, with tail-first construction,
+source and accumulator roots, cursor commit after successful root replacement,
+and byte-based reductions unchanged. The default build retains the original
+one-byte projection loop. This measured peer is unselected; qualification needs
+real fixture coverage for seven-byte and 4096-byte boundaries, all partial-tail
+widths, and order, plus an actual selected scheduler MatchContext law for every
+backing-bit offset with refusal/retry, root, cursor, and reduction assertions.
+The ordinary OTP differential covers reachable Erlang values; the constructed
+MatchContext law checks the internal retained-source boundary and is not an OTP
+oracle.
+
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
 list, tuple, function, and flat versus large map inputs. The current selected

@@ -47,19 +47,25 @@ fn large_binary_to_list_preserves_every_byte_across_selected_slices() {
 }
 
 #[test]
-fn bitstring_to_list_preserves_complete_bytes_and_partial_tail_across_slices() {
+fn bitstring_to_list_preserves_complete_bytes_and_every_partial_tail_across_slices() {
     let mut harness = Harness::new();
     harness
         .load_fixture("fun_call_test")
         .expect("load real apply wrapper");
-    for size in [0_usize, 1, 4095, 4096, 4097, 8193] {
-        for partial in [false, true] {
-            let mut bytes: Vec<u8> = (0..size).map(|index| index as u8).collect();
-            let input = if partial {
-                bytes.push(0xa0);
-                Term::BitBinary(erly_etf::BitBinary::new(bytes, 3).unwrap())
+    for size in [0_usize, 1, 6, 7, 8, 4095, 4096, 4097, 8193] {
+        for tail_bits in 0_u8..=7 {
+            let bytes: Vec<u8> = (0..size)
+                .map(|index| (index.wrapping_mul(73).wrapping_add(19) % 251) as u8)
+                .collect();
+            let input = if tail_bits == 0 {
+                Term::Binary(bytes.clone())
             } else {
-                Term::Binary(bytes)
+                let tail_value = 0b101_0111_u8 & ((1_u8 << tail_bits) - 1);
+                let mut bitstring_bytes = bytes.clone();
+                bitstring_bytes.push(tail_value << (8 - tail_bits));
+                Term::BitBinary(
+                    erly_etf::BitBinary::new(bitstring_bytes, tail_bits).unwrap(),
+                )
             };
             let result = harness
                 .call(
@@ -87,13 +93,18 @@ fn bitstring_to_list_preserves_complete_bytes_and_partial_tail_across_slices() {
                     Term::List { elements, tail } => {
                         for value in elements {
                             if observed < size {
-                                assert_eq!(value, &Term::SmallInteger(observed as u8));
+                                assert_eq!(value, &Term::SmallInteger(bytes[observed]));
                             } else {
-                                assert!(partial && observed == size, "extra list element");
+                                assert!(tail_bits != 0 && observed == size, "extra list element");
+                                let tail_value = 0b101_0111_u8 & ((1_u8 << tail_bits) - 1);
                                 assert_eq!(
                                     value,
                                     &Term::BitBinary(
-                                        erly_etf::BitBinary::new(vec![0xa0], 3).unwrap()
+                                        erly_etf::BitBinary::new(
+                                            vec![tail_value << (8 - tail_bits)],
+                                            tail_bits,
+                                        )
+                                        .unwrap()
                                     )
                                 );
                             }
@@ -104,7 +115,7 @@ fn bitstring_to_list_preserves_complete_bytes_and_partial_tail_across_slices() {
                     _ => panic!("expected proper byte list"),
                 }
             }
-            assert_eq!(observed, size + usize::from(partial));
+            assert_eq!(observed, size + usize::from(tail_bits != 0));
         }
     }
 }
