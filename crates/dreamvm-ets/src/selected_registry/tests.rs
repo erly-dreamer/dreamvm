@@ -7,6 +7,9 @@ use crate::{AccessMode, TableType, WriteConcurrency};
 
 use super::*;
 
+// @generated-imports
+use super::handles::MAX_TID_SEQUENCE;
+
 #[cfg(feature = "fixation-exit-presence")]
 mod exit_presence_laws {
     use super::*;
