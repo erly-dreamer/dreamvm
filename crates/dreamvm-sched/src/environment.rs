@@ -420,14 +420,14 @@ impl Default for SharedHaltCell {
 // BifDispatch -- frozen-after-build BIF dispatch tables
 // ---------------------------------------------------------------------------
 
-/// The 7 BIF dispatch tables that are built once in `Scheduler::build` and
+/// The two BIF dispatch tables, built once during scheduler construction and
 /// never mutated during execution.
 ///
 /// Grouping them here makes the "frozen, no lock needed" contract explicit in
 /// the type and allows the tables to be shared across scheduler threads via
 /// `Arc<BifDispatch>` without any lock.
 ///
-/// Accessors: `env.bifs.bif_table`, `env.bifs.process_bif_table`, etc.
+/// Accessors: `env.bifs.bif_table`, `env.bifs.process_bif_table`.
 pub struct BifDispatch {
     /// BIF dispatch table.
     ///
@@ -685,10 +685,11 @@ pub struct Environment {
     // -----------------------------------------------------------------------
     // BIF dispatch tables (built once; read-only after construction)
     // -----------------------------------------------------------------------
-    /// All 7 BIF dispatch tables, frozen after `Scheduler::build`.
+    /// The two BIF dispatch tables, frozen after scheduler construction.
     ///
     /// Behind `Arc` so scheduler threads can share them by clone
-    /// without locking. Access via `self.env.bifs.bif_table` etc.
+    /// without locking. Access via `self.env.bifs.bif_table` or
+    /// `self.env.bifs.process_bif_table`.
     pub bifs: Arc<BifDispatch>,
 
     // -----------------------------------------------------------------------

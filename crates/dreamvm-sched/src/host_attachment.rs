@@ -374,7 +374,6 @@ pub(crate) struct HostAttachmentKey {
 
 impl HostAttachmentKey {
     /// The directory generation this key was validated against.
-    #[allow(dead_code)]
     pub(crate) const fn directory_generation(self) -> DirectoryGeneration {
         self.directory
     }
@@ -454,7 +453,6 @@ pub(crate) enum DetachedHostAttachment {
     },
 }
 
-#[allow(dead_code)]
 impl DetachedHostAttachment {
     /// Destroy the payload without letting its destructor panic escape.
     pub(crate) fn drop_contained(self) -> Result<(), HostPanic> {
@@ -489,7 +487,6 @@ enum PreparedHostTerminalPhase {
 /// This token carries no payload authority. It can only be consumed by the
 /// scheduler-local store which minted it, after the resident close has passed
 /// every other preflight.
-#[allow(dead_code)]
 pub(crate) struct PreparedHostTerminalAttachment {
     pid: Pid,
     directory: DirectoryGeneration,
@@ -497,7 +494,6 @@ pub(crate) struct PreparedHostTerminalAttachment {
     phase: PreparedHostTerminalPhase,
 }
 
-#[allow(dead_code)]
 impl PreparedHostTerminalAttachment {
     pub(crate) fn is_live(&self) -> bool {
         self.phase == PreparedHostTerminalPhase::Live
@@ -687,14 +683,12 @@ impl Drop for PreparedHostAttachment {
 /// Dropping the guard removes the exact entry again and destroys the user
 /// payload contained, so a failed admission never leaves an ownerless host
 /// installed. [`Self::commit`] disarms it once the resident is published.
-#[allow(dead_code)]
 pub(crate) struct CommittedPendingHostAttachment<'store> {
     store: Option<&'store mut HostAttachmentStore>,
     key: HostAttachmentKey,
     pid: Pid,
 }
 
-#[allow(dead_code)]
 impl CommittedPendingHostAttachment<'_> {
     pub(crate) fn commit(mut self) -> HostAttachmentKey {
         self.store = None;
@@ -740,19 +734,13 @@ impl Drop for CommittedPendingHostAttachment<'_> {
 /// Drop removes the exact attachment before user payload destruction. The
 /// caller declares the PID publication before this guard and the resident
 /// guard after it, yielding resident, attachment, then `+P` rollback order.
-#[allow(dead_code)]
 pub(crate) struct CommittedActiveHostAttachment<'store> {
     store: Option<&'store mut HostAttachmentStore>,
     key: HostAttachmentKey,
     pid: Pid,
 }
 
-#[allow(dead_code)]
 impl CommittedActiveHostAttachment<'_> {
-    pub(crate) const fn key(&self) -> HostAttachmentKey {
-        self.key
-    }
-
     pub(crate) fn commit(mut self) -> HostAttachmentKey {
         self.store = None;
         self.key
@@ -808,7 +796,6 @@ pub(crate) struct PreparedActiveHostAttachment {
     host: Option<Box<dyn DriveRustProcess>>,
 }
 
-#[allow(dead_code)]
 impl PreparedActiveHostAttachment {
     pub(crate) const fn key(&self) -> HostAttachmentKey {
         self.key
@@ -1073,7 +1060,6 @@ impl HostAttachmentStore {
     }
 
     /// Install one pending host behind an armed private rollback guard.
-    #[allow(dead_code)]
     pub(crate) fn install_private_pending(
         &mut self,
         prepared: PreparedHostAttachment,
@@ -1089,7 +1075,6 @@ impl HostAttachmentStore {
     }
 
     /// Install one active host behind an armed private rollback guard.
-    #[allow(dead_code)]
     pub(crate) fn install_private_active(
         &mut self,
         prepared: PreparedActiveHostAttachment,
@@ -1454,7 +1439,7 @@ impl HostAttachmentStore {
     }
 
     /// Validate the exact payload or deferred tombstone named by a resident.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn exact_terminal_matches(
         &self,
         pid: &Pid,
@@ -1473,7 +1458,6 @@ impl HostAttachmentStore {
     /// Composite resident preflight uses this to reject an opposite-kind or
     /// attachment-free resident before lifecycle authority is claimed. Unlike
     /// [`Self::contains`], terminal tombstones deliberately count here.
-    #[allow(dead_code)]
     pub(crate) fn has_terminal_entry(&self, pid: &Pid) -> bool {
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
@@ -2047,10 +2031,9 @@ impl HostAttachmentStore {
 
     /// Detach one exact host payload or deferred tombstone.
     ///
-    /// The kernel calls this only after `exact_terminal_matches` and after its
-    /// directory close claim. Exclusive scheduler ownership makes this an
+    /// The kernel calls this only after validating the exact terminal key and
+    /// after its directory close claim. Exclusive scheduler ownership makes this an
     /// infallible consuming tail.
-    #[allow(dead_code)]
     fn take_exact_terminal(
         &mut self,
         pid: &Pid,
