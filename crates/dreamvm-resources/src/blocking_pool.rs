@@ -291,17 +291,6 @@ pub struct BlockingPoolAccounting {
 }
 
 impl BlockingPoolAccounting {
-    /// Create accounting for a runtime whose configured ceiling is known.
-    pub fn with_known_pool_size(pool_size: usize) -> Self {
-        Self {
-            pool_size: RwLock::new(Some(pool_size)),
-            cpu_observer: OnceLock::new(),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            admitted: AtomicUsize::new(0),
-            fallback: Mutex::new(None),
-        }
-    }
-
     /// Create accounting for a host-supplied runtime whose ceiling is unknown.
     pub fn with_unknown_pool_size() -> Self {
         Self {
@@ -509,6 +498,14 @@ pub fn current() -> Option<Arc<BlockingPoolAccounting>> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
+/// The one process-wide bounded owner shared by focused attributed tests that
+/// did not install VM accounting; production scheduler paths install their
+/// VM's handle before dispatch.
+fn unattributed_accounting() -> &'static Arc<BlockingPoolAccounting> {
+    static UNATTRIBUTED: OnceLock<Arc<BlockingPoolAccounting>> = OnceLock::new();
+    UNATTRIBUTED.get_or_init(|| Arc::new(BlockingPoolAccounting::default()))
+}
+
 /// Reserve a bounded Tokio submission against the installed VM.
 ///
 /// Focused attributed tests which do not install a VM accounting handle share
@@ -518,14 +515,8 @@ pub fn current() -> Option<Arc<BlockingPoolAccounting>> {
 pub fn admit_tokio(
     accounting: Option<Arc<BlockingPoolAccounting>>,
 ) -> Result<BlockingAdmission, BlockingAdmissionError> {
-    static UNATTRIBUTED: OnceLock<Arc<BlockingPoolAccounting>> = OnceLock::new();
     accounting
-        .unwrap_or_else(|| {
-            Arc::clone(
-                UNATTRIBUTED
-                    .get_or_init(|| Arc::new(BlockingPoolAccounting::with_unknown_pool_size())),
-            )
-        })
+        .unwrap_or_else(|| Arc::clone(unattributed_accounting()))
         .try_admit_tokio()
 }
 
@@ -550,9 +541,8 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    static UNATTRIBUTED: OnceLock<BlockingPoolAccounting> = OnceLock::new();
     accounting
-        .unwrap_or_else(|| UNATTRIBUTED.get_or_init(BlockingPoolAccounting::default))
+        .unwrap_or_else(|| unattributed_accounting())
         .spawn_fallback(cancel, work)
 }
 
@@ -581,6 +571,12 @@ mod tests {
     use std::sync::mpsc;
     use std::task::{Wake, Waker};
     use std::time::{Duration, Instant};
+
+    fn accounting_with_pool_size(pool_size: usize) -> BlockingPoolAccounting {
+        let accounting = BlockingPoolAccounting::default();
+        accounting.configure_pool_size(Some(pool_size));
+        accounting
+    }
 
     fn wait_for<T>(mut task: FallbackTask<T>) -> Result<T, FallbackTaskError> {
         struct ThreadWake(std::thread::Thread);
@@ -615,10 +611,7 @@ mod tests {
 
     #[test]
     fn known_and_unknown_ceilings_are_explicit() {
-        assert_eq!(
-            BlockingPoolAccounting::with_known_pool_size(17).pool_size(),
-            Some(17)
-        );
+        assert_eq!(accounting_with_pool_size(17).pool_size(), Some(17));
         assert_eq!(
             BlockingPoolAccounting::with_unknown_pool_size().pool_size(),
             None
@@ -627,7 +620,7 @@ mod tests {
 
     #[test]
     fn tokio_submission_admission_is_bounded_and_reusable() {
-        let accounting = Arc::new(BlockingPoolAccounting::with_known_pool_size(1));
+        let accounting = Arc::new(accounting_with_pool_size(1));
         let mut reservations = Vec::new();
         for _ in 0..=TOKIO_QUEUE_CAPACITY {
             reservations.push(
@@ -647,7 +640,7 @@ mod tests {
 
     #[test]
     fn tracked_work_is_isolated_and_releases_on_unwind() {
-        let a = BlockingPoolAccounting::with_known_pool_size(3);
+        let a = accounting_with_pool_size(3);
         let b = BlockingPoolAccounting::with_unknown_pool_size();
         let metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
         let other_metrics = Arc::new(crate::runtime_metrics::RuntimeMetrics::new());
@@ -671,7 +664,7 @@ mod tests {
 
     #[test]
     fn captured_handle_survives_cleared_context_and_recreation_is_empty() {
-        let old = Arc::new(BlockingPoolAccounting::with_known_pool_size(5));
+        let old = Arc::new(accounting_with_pool_size(5));
         set_current(Arc::clone(&old));
         let captured = current().expect("installed accounting");
         clear_current();
@@ -688,13 +681,13 @@ mod tests {
         drop(old);
         drop(captured);
 
-        let recreated = BlockingPoolAccounting::with_known_pool_size(5);
+        let recreated = accounting_with_pool_size(5);
         assert_eq!(recreated.in_flight(), 0);
     }
 
     #[test]
     fn concurrent_vms_count_only_their_own_work() {
-        let a = Arc::new(BlockingPoolAccounting::with_known_pool_size(2));
+        let a = Arc::new(accounting_with_pool_size(2));
         let b = Arc::new(BlockingPoolAccounting::with_unknown_pool_size());
         let entered = Arc::new(std::sync::Barrier::new(3));
         let release = Arc::new(std::sync::Barrier::new(3));
@@ -888,7 +881,7 @@ mod tests {
 
     #[test]
     fn poisoned_ceiling_lock_does_not_disable_pool_sizing() {
-        let accounting = std::sync::Arc::new(BlockingPoolAccounting::with_known_pool_size(8));
+        let accounting = std::sync::Arc::new(accounting_with_pool_size(8));
 
         let owner = std::sync::Arc::clone(&accounting);
         assert!(

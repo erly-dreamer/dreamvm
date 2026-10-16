@@ -204,6 +204,7 @@ impl Drop for PreparedAutoConnect {
     }
 }
 
+#[cfg(test)]
 impl Default for ConnectState {
     fn default() -> Self {
         Self::new()
@@ -221,9 +222,10 @@ impl ConnectState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Construct empty state for one VM.
+    /// Construct empty state over a throwaway VM identity, for tests.
+    #[cfg(test)]
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_identity(VmIdentityDomain::new())
     }
 

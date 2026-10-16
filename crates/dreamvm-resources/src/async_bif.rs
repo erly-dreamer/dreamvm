@@ -204,24 +204,12 @@ pub fn current_or_fallback() -> Arc<AsyncBifVmState> {
     current_vm_state().unwrap_or_else(fallback_vm_state)
 }
 
-/// Install the scheduler slot's attribution state and pid in one hot-path step.
-///
-/// This is the scheduler-facing variant of `set_current_vm_state` plus
-/// `set_current_pid`. It preserves the per-VM executing bit for scheduler
-/// statistics while keeping the pid payload in thread-local storage, avoiding a
-/// lock write on every compute slot.
-pub fn set_current_slot(state: Arc<AsyncBifVmState>, pid: Pid) {
-    state.mark_executing();
-    CURRENT_VM_STATE.with(|c| *c.borrow_mut() = Some(state));
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid));
-}
-
 /// Lightweight per-slot PID update when [`set_current_vm_state`] has already
 /// installed the `Arc<AsyncBifVmState>` for the outer loop lifetime.
 ///
-/// Avoids the per-slot `Arc::clone` + `RefCell` swap that
-/// [`set_current_slot`] pays, at the cost of requiring the caller to guarantee
-/// the slot state is already installed via [`set_current_vm_state`]. The
+/// Avoids a per-slot `Arc::clone` + `RefCell` swap, at the cost of requiring
+/// the caller to guarantee the slot state is already installed via
+/// [`set_current_vm_state`]. The
 /// `executing` flag is toggled directly on
 /// `state` without going through the thread-local.
 #[inline]
@@ -235,18 +223,6 @@ pub fn set_slot_pid_only(state: &AsyncBifVmState, pid: Pid) {
 #[inline]
 pub fn clear_slot_pid_only(state: &AsyncBifVmState) {
     state.clear_executing();
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
-}
-
-/// Clear the scheduler slot installed by [`set_current_slot`].
-pub fn clear_current_slot() {
-    CURRENT_VM_STATE.with(|c| {
-        let mut slot = c.borrow_mut();
-        if let Some(state) = slot.as_ref() {
-            state.clear_executing();
-        }
-        *slot = None;
-    });
     CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
 }
 
@@ -361,7 +337,8 @@ mod tests {
         let vm = Arc::new(AsyncBifVmState::new());
         let p = pid(42);
 
-        set_current_slot(Arc::clone(&vm), p.clone());
+        set_current_vm_state(Arc::clone(&vm));
+        set_slot_pid_only(&vm, p.clone());
         assert_eq!(owning_pid_attribution(), Some(p));
         assert!(vm.is_executing());
         assert_eq!(
@@ -370,7 +347,8 @@ mod tests {
             "the scheduler hot path keeps the pid in CURRENT_SLOT_PID"
         );
 
-        clear_current_slot();
+        clear_slot_pid_only(&vm);
+        clear_current_vm_state();
         assert_eq!(owning_pid_attribution(), None);
         assert!(!vm.is_executing());
     }
