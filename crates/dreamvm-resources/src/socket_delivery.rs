@@ -57,7 +57,7 @@
 #[cfg(not(loom))]
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 // Under `cfg(loom)` the Arc + Mutex are replaced by loom's model-checked
@@ -105,6 +105,7 @@ impl From<&ResourceRef> for SocketIdentity {
         Self::Resource(resource.clone())
     }
 }
+
 impl From<&SocketIdentity> for SocketIdentity {
     fn from(identity: &SocketIdentity) -> Self {
         identity.clone()
@@ -141,7 +142,7 @@ impl SocketIdentity {
 /// One byte becomes one cons cell and costs one reduction. The complete byte
 /// vector remains process owned, so this bounds each turn without imposing a
 /// total message-size cap.
-pub const SOCKET_CHARLIST_CELLS_PER_SLICE: usize = 256;
+pub(crate) const SOCKET_CHARLIST_CELLS_PER_SLICE: usize = 256;
 
 /// A datum produced by a socket reader task, awaiting delivery to the owner.
 ///
@@ -828,13 +829,6 @@ pub struct SocketDeliveryRegistry {
     /// wakeup seam). Empty until a scheduler installs one via
     /// [`Self::register_waker`]; the reader fans out via [`Self::waker`].
     wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
-    /// Total active-mode messages ever delivered across all sockets.
-    delivered_total: AtomicU64,
-    /// Largest number of messages pulled in a single [`Self::drain_where`] call
-    /// (monotonic gauge). For an `{active, true}` socket a drain pulls the whole
-    /// buffered backlog, so this gauge is the peak observed channel depth -- the
-    /// backpressure-free flood signal a per-socket bound would otherwise cap.
-    drain_burst_high_water: AtomicUsize,
 }
 
 struct RegistryInner {
@@ -1052,8 +1046,6 @@ impl SocketDeliveryRegistry {
             registered_count: AtomicUsize::new(0),
             pending_passive_count: AtomicUsize::new(0),
             wakers: Arc::new(Mutex::new(Vec::new())),
-            delivered_total: AtomicU64::new(0),
-            drain_burst_high_water: AtomicUsize::new(0),
         }
     }
 
@@ -1090,19 +1082,6 @@ impl SocketDeliveryRegistry {
     #[must_use]
     pub fn accepts_owner(&self, owner: &Pid) -> bool {
         owner.local_parts(&self.identity_domain).is_some()
-    }
-
-    /// Total active-mode messages ever delivered across all sockets on this
-    /// registry (monotonic).
-    pub fn delivered_total(&self) -> u64 {
-        self.delivered_total.load(Ordering::Relaxed)
-    }
-
-    /// The largest single-drain burst ever seen -- the peak observed backlog
-    /// depth (monotonic gauge). A climbing value under load is the flood signal
-    /// for the per-socket delivery channels.
-    pub fn drain_burst_high_water(&self) -> usize {
-        self.drain_burst_high_water.load(Ordering::Relaxed)
     }
 
     /// Install a scheduler wakeup callback (the active-mode delivery wakeup
@@ -1928,18 +1907,6 @@ impl SocketDeliveryRegistry {
             }
         }
 
-        // Record the resilience depth metrics. `out.len()` is the
-        // number of messages pulled off the per-socket channels this slot; for
-        // an `{active, true}` socket that is the whole buffered backlog, so the
-        // high-water gauge is the peak observed channel depth.
-        let burst = out.len();
-        if burst > 0 {
-            self.delivered_total
-                .fetch_add(burst as u64, Ordering::Relaxed);
-            self.drain_burst_high_water
-                .fetch_max(burst, Ordering::Relaxed);
-        }
-
         out
     }
 }
@@ -2011,51 +1978,12 @@ pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
     current_registry().unwrap_or_else(fallback_registry)
 }
 
-/// Register a socket on the currently-installed per-VM registry.
-///
-/// See [`SocketDeliveryRegistry::register`].
-#[cfg(not(loom))]
-pub fn register(owner: Pid, socket: impl Into<SocketIdentity>, kind: SocketKind) -> Option<u64> {
-    current_or_fallback().register(owner, socket, kind)
-}
-
-/// Arm (or re-arm) active-mode delivery on a registered socket.
-///
-/// See [`SocketDeliveryRegistry::arm`].
-#[cfg(not(loom))]
-pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMessage>>) -> bool {
-    current_or_fallback().arm(id, active, owner, rx)
-}
-
-/// Queue the immediate passive notification produced by a numeric active-count
-/// update reaching zero.
-#[cfg(not(loom))]
-pub fn notify_passive(owner: Pid, socket: impl Into<SocketIdentity>, kind: SocketKind) -> bool {
-    current_or_fallback().notify_passive(owner, socket, kind)
-}
-
 /// Read the current active mode of a registration, if it exists.
 ///
 /// See [`SocketDeliveryRegistry::active_mode`].
 #[cfg(not(loom))]
 pub fn active_mode(id: u64) -> Option<ActiveMode> {
     current_or_fallback().active_mode(id)
-}
-
-/// Refresh just the owner pid (called by `controlling_process/2`).
-///
-/// See [`SocketDeliveryRegistry::set_owner`].
-#[cfg(not(loom))]
-pub fn set_owner(id: u64, owner: Pid) -> bool {
-    current_or_fallback().set_owner(id, owner)
-}
-
-/// Return the number of registered sockets on the current registry.
-///
-/// See [`SocketDeliveryRegistry::registration_count`].
-#[cfg(not(loom))]
-pub fn registration_count() -> usize {
-    current_or_fallback().registration_count()
 }
 
 /// Remove a socket from the registry (on close / owner exit).
@@ -4463,12 +4391,10 @@ mod tests {
         assert!(reg.drain().is_empty());
     }
 
-    /// The delivery depth metrics track a flood: a burst of buffered
-    /// messages on an `{active, true}` socket is pulled in one drain, so the
-    /// burst high-water equals the backlog and the delivered total accumulates.
-    /// The gauge is monotonic -- a later, smaller burst does not lower it.
+    /// A flood of buffered messages on an `{active, true}` socket is pulled in
+    /// one drain: there is no per-socket bound on the backlog.
     #[test]
-    fn drain_burst_high_water_tracks_flood_depth() {
+    fn active_true_drains_the_whole_flooded_backlog() {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
@@ -4476,44 +4402,11 @@ mod tests {
             .expect("local owner");
         reg.arm(id, ActiveMode::True, test_pid(&reg, 20), Some(rx));
 
-        // Flood the channel, then drain the whole backlog in one slot.
         let flood = 2000;
         for i in 0..flood {
             tx.send(SocketMessage::Data(vec![i as u8])).unwrap();
         }
-        let delivered = reg.drain();
-        assert_eq!(
-            delivered.len(),
-            flood,
-            "active:true drains the whole backlog"
-        );
-        assert_eq!(
-            reg.drain_burst_high_water(),
-            flood,
-            "burst high-water equals the flooded depth"
-        );
-        assert_eq!(
-            reg.delivered_total(),
-            flood as u64,
-            "delivered total accumulates the flood"
-        );
-
-        // A smaller later burst accumulates the total but does not lower the peak.
-        for i in 0..10 {
-            tx.send(SocketMessage::Data(vec![i as u8])).unwrap();
-        }
-        let more = reg.drain();
-        assert_eq!(more.len(), 10);
-        assert_eq!(
-            reg.drain_burst_high_water(),
-            flood,
-            "high-water is a monotonic peak gauge"
-        );
-        assert_eq!(
-            reg.delivered_total(),
-            (flood + 10) as u64,
-            "delivered total keeps accumulating"
-        );
+        assert_eq!(reg.drain().len(), flood);
         reg.deregister(id);
     }
 

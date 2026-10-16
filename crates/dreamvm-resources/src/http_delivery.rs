@@ -45,7 +45,7 @@ use crate::socket_delivery::SocketKind;
 /// One cell is charged as one reduction. The bound is deliberately much
 /// smaller than the ordinary 4,000-reduction process turn so a single large
 /// request target or header value cannot monopolise the scheduler.
-pub const HTTP_CHARLIST_CELLS_PER_SLICE: usize = 256;
+pub(crate) const HTTP_CHARLIST_CELLS_PER_SLICE: usize = 256;
 
 /// A parsed HTTP version `{Major, Minor}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
