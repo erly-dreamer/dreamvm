@@ -261,19 +261,7 @@ impl YieldingBifContinuation for Query {
                 else {
                     return self.error(context, "einval", work);
                 };
-                // The owner may close the socket between lookup and snapshot;
-                // OTP answers a closed port with einval.
-                let values = if let Some(socket) = crate::tcp::lookup_socket(&resource) {
-                    snapshot(&socket, |socket| socket.inner().stats.snapshot())
-                } else if crate::tcp::lookup_listener(&resource).is_some() {
-                    Some([0; 10])
-                } else if let Some(socket) = crate::udp::lookup_udp(&resource) {
-                    // packet_inet_output never enqueues into the driver output queue.
-                    snapshot(&socket, |socket| socket.inner().stats.snapshot())
-                } else {
-                    None
-                };
-                let Some(values) = values else {
+                let Some(values) = stats_values(&resource) else {
                     return self.error(context, "einval", work);
                 };
                 self.values = Some(values);
@@ -314,6 +302,23 @@ impl YieldingBifContinuation for Query {
     }
 }
 
+/// The ten driver counters for a live TCP socket, listener or UDP socket.
+/// `None` when the socket is unknown or closed, including a close that lands
+/// between the registry lookup and the read: OTP answers a closed port with
+/// `einval`.
+fn stats_values(resource: &dreamvm_term::ResourceRef) -> Option<[u64; 10]> {
+    if let Some(socket) = crate::tcp::lookup_socket(resource) {
+        snapshot(&socket, |socket| socket.inner().stats.snapshot())
+    } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
+        snapshot(&listener, |_| [0; 10])
+    } else if let Some(socket) = crate::udp::lookup_udp(resource) {
+        // packet_inet_output never enqueues into the driver output queue.
+        snapshot(&socket, |socket| socket.inner().stats.snapshot())
+    } else {
+        None
+    }
+}
+
 fn snapshot<T: ResourceState>(
     resource: &Resource<T>,
     read: impl FnOnce(&T) -> [u64; 10],
@@ -346,5 +351,25 @@ mod tests {
         assert_eq!(snapshot(&socket, read), Some([0; 10]));
         socket.close();
         assert_eq!(snapshot(&socket, read), None);
+    }
+
+    #[tokio::test]
+    async fn listener_closed_after_lookup_has_no_stats() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = crate::resource::ListenerState::new(
+            crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+            crate::resource::Endpoint::Inet(address),
+            None,
+            crate::resource::SoftOpts::default(),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        );
+        let resource = Resource::new_unregistered(state);
+        let registry = crate::tcp::current_or_standalone_tcp_registry();
+        let rref = crate::tcp::test_register_listener_on(&registry, resource.clone());
+        assert_eq!(stats_values(&rref), Some([0; 10]));
+        // The close lands after the registry still answers the lookup.
+        resource.close();
+        assert_eq!(stats_values(&rref), None);
     }
 }
