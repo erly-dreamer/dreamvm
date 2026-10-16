@@ -18,26 +18,9 @@ fixation-exit-presence = []
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-trace = { path = "../dreamvm-trace" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-indexmap = { workspace = true }
-rustc-hash = { workspace = true }
-erly-disk-log = { workspace = true }
-erly-etf = { workspace = true }
-erly-ets-snapshot = { workspace = true }
 erly-symbols = { workspace = true }
-num-bigint = { workspace = true }
-num-traits = { workspace = true }
-tracing = { workspace = true }
-
-[dev-dependencies]
-criterion = { workspace = true }
-serde = { workspace = true }
-stats_alloc = "0.1"
-toml = { workspace = true }
 
 [lints]
 workspace = true

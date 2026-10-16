@@ -353,8 +353,9 @@ pinned OTP.
 
 The crate depends on canonical identities in `erly-symbols` and selected term
 storage in `dreamvm-term`. It does not depend on the interpreter, scheduler, or
-process heap. Direct selected tests cover directory publication, immutable
-versions, heir transfer, binary-info traversal, and trace compilation. The
+process heap. Unit tests embedded in the source modules cover directory publication and
+owner exit, immutable store versions, heir transfer, binary-info cursors, and
+match-spec compilation. The
 real `.beam` ETS differentials exercise observable OTP behavior after the
 scheduler and interpreter are linked.
 

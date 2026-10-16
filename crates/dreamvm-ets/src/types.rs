@@ -8,7 +8,8 @@
 ///
 /// Controls uniqueness and deduplication semantics for objects stored in the
 /// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
-/// use an `IndexMap`; `ordered_set` uses a private topology-preserving AVL.
+/// use the term-owned persistent hash store; `ordered_set` uses a private
+/// topology-preserving AVL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     /// Unique key; one entry per key. Unordered.

@@ -1014,7 +1014,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
- "tokio",
 ]
 
 [[package]]
@@ -1152,20 +1151,9 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
- "dreamvm-error",
- "dreamvm-etf",
- "dreamvm-process",
  "dreamvm-term",
  "dreamvm-trace",
- "erly-disk-log",
- "erly-etf",
- "erly-ets-snapshot",
  "erly-symbols",
- "indexmap",
- "num-bigint",
- "num-traits",
- "rustc-hash",
- "tracing",
 ]
 
 [[package]]
@@ -2029,15 +2017,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-disk-log"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "md-5",
- "thiserror",
-]
-
-[[package]]
 name = "erly-dist-pool-blocking"
 version = "0.1.0"
 dependencies = [
@@ -2247,17 +2226,6 @@ dependencies = [
  "erly-term-hash",
  "flate2",
  "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "erly-ets-snapshot"
-version = "0.1.0"
-dependencies = [
- "erly-disk-log",
- "erly-etf",
- "erly-symbols",
- "md-5",
  "thiserror",
 ]
 
