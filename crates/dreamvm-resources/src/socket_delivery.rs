@@ -562,6 +562,28 @@ pub enum SocketKind {
     Sctp,
 }
 
+impl SocketKind {
+    /// The atom that tags a delivered data message: `tcp`, `ssl`, `udp`, `sctp`.
+    pub(crate) const fn data_tag(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Ssl => "ssl",
+            Self::Udp => "udp",
+            Self::Sctp => "sctp",
+        }
+    }
+
+    /// The atom that tags a passive-mode notification: `tcp_passive`, ...
+    pub(crate) const fn passive_tag(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp_passive",
+            Self::Ssl => "ssl_passive",
+            Self::Udp => "udp_passive",
+            Self::Sctp => "sctp_passive",
+        }
+    }
+}
+
 /// Active-mode state, mirroring OTP's `inet_drv.c` active-state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMode {
@@ -2163,31 +2185,15 @@ impl SelectedDeferredSocketDataBuilder {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let data_tag = erly_symbols::Atom::from_utf8(
-                match kind {
-                    SocketKind::Tcp => "tcp",
-                    SocketKind::Ssl => "ssl",
-                    SocketKind::Udp => "udp",
-                    SocketKind::Sctp => "sctp",
-                }
-                .as_bytes(),
-            )
-            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
             let socket = socket.build(builder)?;
             let payload = builder.binary(OwnedBinaryBytes::from_vec(data))?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    }
-                    .as_bytes(),
-                )
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let passive_tag = builder.atom(passive_tag)?;
                 let passive = builder.tuple(&[passive_tag, socket])?;
                 builder.tuple(&[data, passive])?
@@ -2307,12 +2313,7 @@ impl SelectedDeferredSocketPassiveBuilder {
                 } else if matches!(notice, PreparedSocketNoticeKind::EmptyOut) {
                     "empty_out_q"
                 } else {
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    }
+                    kind.passive_tag()
                 }
                 .as_bytes(),
             )
@@ -2454,16 +2455,8 @@ impl SelectedDeferredSocketPortDataBuilder {
             let data = builder.tuple(&[data_tag, payload])?;
             let port_data = builder.tuple(&[socket, data])?;
             let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    }
-                    .as_bytes(),
-                )
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let passive_tag = builder.atom(passive_tag)?;
                 let passive = builder.tuple(&[passive_tag, socket])?;
                 builder.tuple(&[port_data, passive])?
@@ -2856,7 +2849,7 @@ impl From<&SelectedOwnedSctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
     }
 }
 
-fn selected_socket_atom<'build>(
+pub(crate) fn selected_socket_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &str,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
@@ -3718,30 +3711,14 @@ impl SelectedDeferredSocketFramedBuilder {
             if !complete {
                 return builder.select_result(payload);
             }
-            let data_tag = erly_symbols::Atom::from_utf8(
-                match kind {
-                    SocketKind::Tcp => "tcp",
-                    SocketKind::Ssl => "ssl",
-                    SocketKind::Udp => "udp",
-                    SocketKind::Sctp => "sctp",
-                }
-                .as_bytes(),
-            )
-            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
             let socket = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    }
-                    .as_bytes(),
-                )
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let passive_tag = builder.atom(passive_tag)?;
                 let passive = builder.tuple(&[passive_tag, socket])?;
                 builder.tuple(&[data, passive])?
@@ -3863,30 +3840,14 @@ impl SelectedDeferredSocketListBuilder {
             if !complete {
                 return builder.select_result(list);
             }
-            let data_tag = erly_symbols::Atom::from_utf8(
-                match kind {
-                    SocketKind::Tcp => "tcp",
-                    SocketKind::Ssl => "ssl",
-                    SocketKind::Udp => "udp",
-                    SocketKind::Sctp => "sctp",
-                }
-                .as_bytes(),
-            )
-            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
             let socket = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, socket, list])?;
             let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    }
-                    .as_bytes(),
-                )
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let passive_tag = builder.atom(passive_tag)?;
                 let passive = builder.tuple(&[passive_tag, socket])?;
                 builder.tuple(&[data, passive])?

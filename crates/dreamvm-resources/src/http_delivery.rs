@@ -38,7 +38,7 @@ use dreamvm_term::{
     TermBuilder,
 };
 
-use crate::socket_delivery::SocketKind;
+use crate::socket_delivery::{SocketKind, selected_socket_atom};
 
 /// Maximum HTTP charlist cells built by one owner-process continuation slice.
 ///
@@ -177,38 +177,29 @@ fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
     }
 }
 
-fn selected_http_atom<'build>(
-    builder: &mut TermBuilder<'build>,
-    name: &str,
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
-        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-    builder.atom(atom)
-}
-
 fn selected_http_uri<'build>(
     builder: &mut TermBuilder<'build>,
     uri: &HttpUri,
     strings: &mut impl Iterator<Item = BuiltTerm<'build>>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     match uri {
-        HttpUri::Star => selected_http_atom(builder, "*"),
+        HttpUri::Star => selected_socket_atom(builder, "*"),
         HttpUri::AbsPath(_) => {
-            let tag = selected_http_atom(builder, "abs_path")?;
+            let tag = selected_socket_atom(builder, "abs_path")?;
             let path = strings
                 .next()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             builder.tuple(&[tag, path])
         }
         HttpUri::AbsoluteUri { https, port, .. } => {
-            let tag = selected_http_atom(builder, "absoluteURI")?;
-            let scheme = selected_http_atom(builder, if *https { "https" } else { "http" })?;
+            let tag = selected_socket_atom(builder, "absoluteURI")?;
+            let scheme = selected_socket_atom(builder, if *https { "https" } else { "http" })?;
             let host = strings
                 .next()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let port = match port {
                 Some(port) => builder.unsigned_integer(u64::from(*port))?,
-                None => selected_http_atom(builder, "undefined")?,
+                None => selected_socket_atom(builder, "undefined")?,
             };
             let path = strings
                 .next()
@@ -216,7 +207,7 @@ fn selected_http_uri<'build>(
             builder.tuple(&[tag, scheme, host, port, path])
         }
         HttpUri::Scheme { .. } => {
-            let tag = selected_http_atom(builder, "scheme")?;
+            let tag = selected_socket_atom(builder, "scheme")?;
             let scheme = strings
                 .next()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -243,9 +234,9 @@ fn selected_http_payload<'build>(
             uri,
             version,
         } => {
-            let tag = selected_http_atom(builder, "http_request")?;
+            let tag = selected_socket_atom(builder, "http_request")?;
             let method = match method {
-                Ok(method) => selected_http_atom(builder, method)?,
+                Ok(method) => selected_socket_atom(builder, method)?,
                 Err(_) => strings
                     .next()
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
@@ -259,7 +250,7 @@ fn selected_http_payload<'build>(
         HttpParsed::Response {
             version, status, ..
         } => {
-            let tag = selected_http_atom(builder, "http_response")?;
+            let tag = selected_socket_atom(builder, "http_response")?;
             let major = builder.unsigned_integer(u64::from(version.major))?;
             let minor = builder.unsigned_integer(u64::from(version.minor))?;
             let version = builder.tuple(&[major, minor])?;
@@ -270,14 +261,14 @@ fn selected_http_payload<'build>(
             builder.tuple(&[tag, version, status, phrase])?
         }
         HttpParsed::Header { field, .. } => {
-            let tag = selected_http_atom(builder, "http_header")?;
+            let tag = selected_socket_atom(builder, "http_header")?;
             let (field_num, field) = match field {
                 Ok((field_num, field)) => (
                     builder.unsigned_integer(
                         u64::try_from(*field_num)
                             .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     )?,
-                    selected_http_atom(builder, field)?,
+                    selected_socket_atom(builder, field)?,
                 ),
                 Err(_) => (
                     builder.small(0)?,
@@ -294,9 +285,9 @@ fn selected_http_payload<'build>(
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             builder.tuple(&[tag, field_num, field, reserved, value])?
         }
-        HttpParsed::Eoh => selected_http_atom(builder, "http_eoh")?,
+        HttpParsed::Eoh => selected_socket_atom(builder, "http_eoh")?,
         HttpParsed::Error(_) => {
-            let tag = selected_http_atom(builder, "http_error")?;
+            let tag = selected_socket_atom(builder, "http_error")?;
             let line = strings
                 .next()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -338,7 +329,7 @@ pub fn prepare_selected_http_bin_message_plan(
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
         }
         let payload = selected_http_payload(builder, parsed, &fields)?;
-        let tag = selected_http_atom(
+        let tag = selected_socket_atom(
             builder,
             if matches!(kind, SocketKind::Ssl) {
                 "https"
@@ -364,15 +355,7 @@ pub fn prepare_selected_http_passive_plan(
         if !roots.is_empty() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let tag = selected_http_atom(
-            builder,
-            match kind {
-                SocketKind::Tcp => "tcp_passive",
-                SocketKind::Ssl => "ssl_passive",
-                SocketKind::Udp => "udp_passive",
-                SocketKind::Sctp => "sctp_passive",
-            },
-        )?;
+        let tag = selected_socket_atom(builder, kind.passive_tag())?;
         let socket = socket.build(builder)?;
         let message = builder.tuple(&[tag, socket])?;
         builder.select_result(message)
@@ -530,7 +513,7 @@ impl SelectedDeferredHttpMessageBuilder {
                 fields.push(tail);
             }
             let payload = selected_http_payload(builder, parsed, &fields)?;
-            let data_tag = selected_http_atom(
+            let data_tag = selected_socket_atom(
                 builder,
                 if matches!(kind, SocketKind::Ssl) {
                     "https"
@@ -541,15 +524,7 @@ impl SelectedDeferredHttpMessageBuilder {
             let socket = socket.build(builder)?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
-                let passive_tag = selected_http_atom(
-                    builder,
-                    match kind {
-                        SocketKind::Tcp => "tcp_passive",
-                        SocketKind::Ssl => "ssl_passive",
-                        SocketKind::Udp => "udp_passive",
-                        SocketKind::Sctp => "sctp_passive",
-                    },
-                )?;
+                let passive_tag = selected_socket_atom(builder, kind.passive_tag())?;
                 let passive = builder.tuple(&[passive_tag, socket])?;
                 builder.tuple(&[data, passive])?
             } else {
