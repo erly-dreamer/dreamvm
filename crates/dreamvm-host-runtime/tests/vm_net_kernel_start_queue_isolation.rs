@@ -102,7 +102,7 @@ fn drive_until_request(
             // Without the original reply, no successful startup terminal exists.
             assert_eq!(
                 scheduler.test_with_resident(caller, |process| process.status.clone()),
-                Some(ProcessStatus::Waiting),
+                Some(ProcessStatus::TrapWaiting),
                 "actual child initialization suspends its original requester",
             );
             return request;
@@ -197,7 +197,7 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
     assert!(!matches!(pending_b, RunResult::Exited(ref pid, _, _) if pid == &caller_b));
     assert_eq!(
         b.test_with_resident(&caller_b, |process| process.status.clone()),
-        Some(ProcessStatus::Waiting),
+        Some(ProcessStatus::TrapWaiting),
         "A readiness must not resume B behind its original pending reply",
     );
     request_b
