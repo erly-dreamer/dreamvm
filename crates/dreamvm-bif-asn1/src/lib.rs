@@ -80,8 +80,10 @@ pub mod ber_document;
 mod iolist;
 mod per;
 
+use crate::iolist::SelectedIolistFailure;
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome,
 };
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
@@ -119,6 +121,37 @@ fn selected_access_failure<'call>(
     };
     call.raise(exception)
         .expect("a rejected lexical projection leaves the exception terminal available")
+}
+
+fn selected_iolist_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: SelectedIolistFailure,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        SelectedIolistFailure::Invalid => ExceptionSpec::Badarg,
+        SelectedIolistFailure::Allocation
+        | SelectedIolistFailure::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        SelectedIolistFailure::Projection(_) => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("an iolist projection failure leaves the exception terminal available")
+}
+
+/// Returns the `{error, Code}` tuple as the BIF result.
+fn selected_error_code<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    code: i64,
+) -> NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let error = builder.atom("error".parse().expect("static error atom"))?;
+        let code = builder.small(code)?;
+        let result = builder.tuple(&[error, code])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
 /// Retain both selected ASN.1 lexical provider modules in the final binary.

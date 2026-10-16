@@ -36,12 +36,13 @@
 //! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
 //! most-significant end.
 
-use crate::{selected_access_failure, selected_terminal_failure};
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+use crate::{
+    selected_access_failure, selected_error_code, selected_iolist_failure,
+    selected_terminal_failure,
+};
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 
-use dreamvm_term::RegionSetTermProjectionRejection;
-
-use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
+use crate::iolist::flatten_iolist_ref;
 
 /// The integer error code `encode_per_complete` surfaces in the
 /// `{error, Code}` tuple on a malformed instruction stream.
@@ -67,24 +68,7 @@ pub fn encode_per_complete_selected<'call>(
 ) -> NativeOutcome<'call> {
     let bytes = match args.with_term_ref(0, flatten_iolist_ref) {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(SelectedIolistFailure::Invalid)) => {
-            return call
-                .raise(ExceptionSpec::Badarg)
-                .expect("an invalid iolist leaves the exception terminal available");
-        }
-        Ok(Err(
-            SelectedIolistFailure::Allocation
-            | SelectedIolistFailure::Projection(RegionSetTermProjectionRejection::Allocation),
-        )) => {
-            return call
-                .raise(ExceptionSpec::SystemLimit)
-                .expect("an iolist resource failure leaves the exception terminal available");
-        }
-        Ok(Err(SelectedIolistFailure::Projection(_))) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("an iolist invariant failure leaves the exception terminal available");
-        }
+        Ok(Err(failure)) => return selected_iolist_failure(call, failure),
         Err(failure) => return selected_access_failure(call, failure),
     };
     let output = if bytes.is_empty() {
@@ -92,24 +76,11 @@ pub fn encode_per_complete_selected<'call>(
     } else {
         match per_complete(&bytes) {
             Ok(output) => output,
-            Err(()) => return selected_per_error(call, args),
+            Err(()) => return selected_error_code(call, args, PER_ASN1_ERROR_CODE),
         }
     };
     call.return_binary(args, output)
         .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
-}
-
-fn selected_per_error<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    call.return_built(args, &[], |builder| {
-        let error = builder.atom("error".parse().expect("static error atom"))?;
-        let code = builder.small(PER_ASN1_ERROR_CODE)?;
-        let result = builder.tuple(&[error, code])?;
-        builder.select(result)
-    })
-    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
 // ---------------------------------------------------------------------------

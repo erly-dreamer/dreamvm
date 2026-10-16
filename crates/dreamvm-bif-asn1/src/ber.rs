@@ -40,7 +40,10 @@
 //! itself, so on malformed input it returns `{error, -1}` as a normal value,
 //! not an exception.
 
-use crate::{selected_access_failure, selected_terminal_failure};
+use crate::{
+    selected_access_failure, selected_error_code, selected_iolist_failure,
+    selected_terminal_failure,
+};
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeCall, NativeCallInstallRejection, NativeOutcome,
     RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
@@ -55,7 +58,7 @@ use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection
 
 use crate::ber_document::{BerDecodeFailure, BerDocument, BerForm};
 
-use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
+use crate::iolist::flatten_iolist_ref;
 
 // ---------------------------------------------------------------------------
 // Decode error model
@@ -111,22 +114,6 @@ fn selected_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildReject
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     copy.extend_from_slice(bytes);
     Ok(copy)
-}
-
-fn selected_iolist_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: SelectedIolistFailure,
-) -> NativeOutcome<'call> {
-    let exception = match failure {
-        SelectedIolistFailure::Invalid => ExceptionSpec::Badarg,
-        SelectedIolistFailure::Allocation
-        | SelectedIolistFailure::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        SelectedIolistFailure::Projection(_) => ExceptionSpec::RustPanic,
-    };
-    call.raise(exception)
-        .expect("an iolist projection failure leaves the exception terminal available")
 }
 
 struct BerDecodeFailureRecipe(BerDecodeFailure);
@@ -424,7 +411,7 @@ pub fn encode_ber_tlv_selected<'call>(
     let plan = match args.with_term_ref(0, SelectedEncodePlan::build) {
         Ok(Ok(plan)) => plan,
         Ok(Err(SelectedEncodeFailure::Invalid)) => {
-            return selected_encode_error(call, args);
+            return selected_error_code(call, args, -1);
         }
         Ok(Err(SelectedEncodeFailure::Allocation | SelectedEncodeFailure::Capacity)) => {
             return call
@@ -456,19 +443,6 @@ pub fn encode_ber_tlv_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("validated encode emission has not installed a terminal"),
     }
-}
-
-fn selected_encode_error<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    call.return_built(args, &[], |builder| {
-        let error = builder.atom("error".parse().expect("static error atom"))?;
-        let code = builder.small(-1)?;
-        let result = builder.tuple(&[error, code])?;
-        builder.select(result)
-    })
-    .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
 /// Total encoded size for one already-sized TLV.
