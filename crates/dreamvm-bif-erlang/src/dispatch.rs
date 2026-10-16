@@ -317,6 +317,43 @@ fn resolve_registration_cost(
     (resolved.model, resolved.provenance)
 }
 
+/// Original OTP dispatch behavior consulted by saved-call activation only.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedCallDispatch {
+    /// Preserve the ordinary registered callback boundary.
+    Ordinary,
+    /// OTP invokes this builtin without the light-BIF reduction checkpoint.
+    Heavy,
+    /// Only a static import is rewritten to a yield instruction by OTP.
+    YieldInstruction,
+}
+
+fn original_saved_call_dispatch(
+    module: &str,
+    function: &str,
+    arity: u32,
+    native_impl: &str,
+) -> SavedCallDispatch {
+    // A user-authored Rust callback does not acquire OTP builtin policy merely
+    // by resolving through a process-aware registration pole.
+    if native_impl != env!("CARGO_PKG_NAME") {
+        return SavedCallDispatch::Ordinary;
+    }
+    // OTP 29.0.5 erts/emulator/beam/bif.tab marks exactly these as hbif.
+    // ops.tab rewrites only static erlang:yield/0 imports to i_yield.
+    match (module, function, arity) {
+        ("erlang", "erase", 1)
+        | ("erts_internal", "garbage_collect", 1)
+        | ("erlang", "process_info", 1 | 2)
+        | ("erlang", "put", 2)
+        | ("erts_internal", "check_process_code", 1)
+        | ("erlang", "hibernate", 3) => SavedCallDispatch::Heavy,
+        ("erlang", "yield", 0) => SavedCallDispatch::YieldInstruction,
+        _ => SavedCallDispatch::Ordinary,
+    }
+}
+
 /// BIF dispatch table built from the inventory-collected BIF registrations
 /// (all `#[bif]`-annotated functions in linked crates), plus any additional
 /// entries registered at runtime via [`BifTable::extend_entries`].
@@ -693,6 +730,34 @@ impl BifTable {
     /// an invalid opcode classification because OTP marks none as `gcbif`.
     pub fn is_pdict_bif(&self, bif: BifRef) -> bool {
         self.pdict_bifs.contains(&bif)
+    }
+
+    /// Inspect the original registered row, never a shared function address.
+    ///
+    /// This private runtime contract is used only while refreshing saved-call
+    /// dispatch. A yield export remains an ordinary export at dynamic sites.
+    #[doc(hidden)]
+    pub fn saved_call_dispatch(&self, bif: BifRef) -> Option<SavedCallDispatch> {
+        if let Some(entry) = self.entry_view(bif) {
+            return Some(original_saved_call_dispatch(
+                entry.module,
+                entry.function,
+                entry.arity,
+                entry.native_impl,
+            ));
+        }
+        let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)? as usize;
+        let (module, function, arity) = self.process_symbols.get(offset)?;
+        let entry = crate::process::SELECTED_PROCESS_BIF_REGISTRY.get(offset)?;
+        if module != entry.module || function != entry.function || *arity != entry.arity {
+            return None;
+        }
+        Some(original_saved_call_dispatch(
+            entry.module,
+            entry.function,
+            entry.arity,
+            entry.native_impl,
+        ))
     }
 
     /// Return `true` if `bif` may return a

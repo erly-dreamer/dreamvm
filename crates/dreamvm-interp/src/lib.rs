@@ -77116,6 +77116,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
+    fn replays_saved_call_entry(
+        &self,
+        site: DispatchSite,
+        arity: u32,
+        original_lender: Option<&ExecutionModuleDispatchBorrow>,
+    ) -> bool {
+        let caller = self.cur_module.owner().dispatch_borrow();
+        let caller = original_lender.unwrap_or(&caller);
+        let resident_site = if site.is_tail() {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        self.process
+            .resident_stateless_bif
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.process.ip
+                    && holder.site == resident_site
+                    && holder.tail == site.is_tail()
+                    && holder.arguments.len() == arity as usize
+                    && holder.owner.same_dispatch_owner(caller)
+            })
+            || self
+                .process
+                .resident_module_info
+                .as_ref()
+                .is_some_and(|holder| {
+                    holder.resume_ip == self.process.ip
+                        && holder.site == site.into()
+                        && holder.owner.same_dispatch_owner(caller)
+                })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_resolved_mfa_after_preflight(
         &mut self,
@@ -77130,6 +77164,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
+        let is_apply_instruction = site.is_direct()
+            && matches!(
+                native_entry_intercept_kind(module_name, func_name, arity),
+                Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
+            );
+        let is_yield_instruction = self.process.save_calls_depth.is_some()
+            && site.is_direct()
+            && self
+                .bif_table
+                .resolve_bif(module, function, arity)
+                .and_then(|bif| self.bif_table.saved_call_dispatch(bif))
+                == Some(dreamvm_bif_erlang::SavedCallDispatch::YieldInstruction);
+        if self.process.save_calls_depth.is_some()
+            && !is_apply_instruction
+            && !is_yield_instruction
+            && !self.replays_saved_call_entry(site, arity, original_lender)
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            ctx.resident_ops.record_saved_call(
+                &self.process.pid,
+                dreamvm_process::SavedCallEvent::Mfa(module.clone(), function.clone(), arity),
+            );
+        }
         let MfaDispatchHints {
             static_bif: static_bif_hint,
             process_bif: process_bif_hint,
@@ -77195,12 +77252,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // instructions. They trace the actual target, not an outer apply
         // entry competing with that target's same-IP trace continuation.
         // Dynamic invocation of an apply export keeps its ordinary entry.
-        let is_apply_instruction =
-            matches!(site, DispatchSite::CallExt | DispatchSite::CallExtOnly)
-                && matches!(
-                    native_entry_intercept_kind(module_name, func_name, arity),
-                    Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
-                );
         if !is_apply_instruction
             && let Err(error) =
                 self.selected_named_call_trace_preflight(module, function, dest_arity, is_tail)
@@ -78799,32 +78850,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module_name: &str = target_module.atom().as_str();
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
-        // #ep-5 (Phase 8b): record EVERY CallExt onto the last_calls ring
-        // buffer when `save_calls > 0`, regardless of which dispatch path
-        // (intercept / BIF / user-module / autoload) the call takes.
-        // Recording at the head of op_call_ext makes the ring symmetric
-        // across BIF and user-module sites. Fast-path: `None` is the 99%
-        // case (same gate as trace_flags).
-
-        let ready_module_info_replay = module_name == "erlang"
-            && func_name == "get_module_info"
-            && matches!(dest_arity, 1 | 2)
-            && self
-                .process
-                .is_ready_module_info_replay(self.process.ip, ModuleInfoDispatchSite::CallExt);
-
-        if !ready_module_info_replay
-            && self.process.save_calls_depth.is_some()
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            let cur_pid = &self.process.pid;
-            ctx.resident_ops.record_last_call(
-                cur_pid,
-                target_module.clone(),
-                target_function.clone(),
-                dest_arity,
-            );
-        }
         // Resolve the MFA through the shared dispatch choke-point: the
         // ordered intercept chain + static BIF / process-BIF / HO tables /
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
@@ -79192,17 +79217,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         debug_assert_eq!(*arity, dest.arity);
         let target_module = module.atom(dest.module);
         let target_function = module.atom(dest.function);
-        if self.process.save_calls_depth.is_some()
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            let cur_pid = &self.process.pid;
-            ctx.resident_ops.record_last_call(
-                cur_pid,
-                target_module.clone(),
-                target_function.clone(),
-                dest.arity,
-            );
-        }
         // Resolve the MFA through the shared dispatch choke-point (tail
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.

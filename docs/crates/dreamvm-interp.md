@@ -3683,3 +3683,11 @@ when the original timeout opcode runs, and matched removal records through
 the canonical resident removal commit. Scanning an unmatched message and a
 canceled timeout append no corresponding event. History changes add no
 reduction charge or alternate trace queue.
+
+Saved external-call history uses the common actual-target dispatch funnel for
+static imports, dynamic apply and external funs. Existing admitted stateless-BIF
+and module-info receipts qualify replay by original caller owner, instruction
+and site, so their continuation does not append another attempted MFA. Static
+apply and yield instructions retain their loader provenance; dynamically
+invoking their export remains an ordinary named call. Deferred self-enable
+activation still requires its original scheduling-boundary qualification.

@@ -606,6 +606,8 @@ pub use stdlib::test_take_selected_map_size_invocations;
 #[doc(hidden)]
 pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 
+#[doc(hidden)]
+pub use dispatch::SavedCallDispatch;
 pub use dispatch::StatelessDispatchFault;
 pub use dispatch::{
     BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry, BifEntryView, BifFn,

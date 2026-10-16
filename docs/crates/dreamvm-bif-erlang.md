@@ -3245,3 +3245,10 @@ admission. Postfix compound assembly preserves source map pair order,
 list tails, local-fun metadata and native-record definition ordinals. Trusted
 export decoding retains the runtime arity width, including arities beyond
 callable BEAM function limits; safe decoding still requires an active export.
+
+Saved-call activation inspects the exact resolved table row for OTP's heavy-BIF
+property from `bif.tab`. The static yield alias is qualified separately by its
+original direct callsite, matching `ops.tab`; dynamic export invocation keeps
+its MFA. Package provenance and row identity prevent ordinary Rust callbacks
+or shared code addresses from inheriting a builtin's classification. This is
+private interpreter dispatch metadata, not an authoring option.
