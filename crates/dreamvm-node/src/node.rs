@@ -2540,7 +2540,7 @@ impl DreamNode {
         &mut self,
         acceptor: InboundAcceptor,
     ) -> Result<(), InboundAcceptorReattachError> {
-        if !self.owns_acceptor_source(&acceptor.source()) {
+        if !self.owns_acceptor_source(&acceptor.detached_admission.0) {
             return Err(InboundAcceptorReattachError {
                 reason: NodeCoordError::ForeignInboundAcceptor,
                 acceptor: Box::new(acceptor),

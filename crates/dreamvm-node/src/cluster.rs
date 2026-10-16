@@ -669,21 +669,14 @@ impl LocalCluster {
     #[allow(clippy::result_large_err)]
     pub fn restart_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         let index = self.prepare_restart(name)?;
-        let boot_name = self.members[index].name.clone();
+        let boot_name = &self.members[index].name;
         let base_config = self.members[index].base_config.clone();
-        let cookie = self.cookie.clone();
-        let handle = self.runtime_handle.clone();
+        let cookie = &self.cookie;
+        let handle = &self.runtime_handle;
         let epmd_address = self.epmd_address();
         let peers = self.running_snapshot();
         let (vm, control) = dreamvm_host_runtime::blocking::run(move || {
-            restart_member_blocking(
-                &boot_name,
-                base_config,
-                &cookie,
-                &handle,
-                epmd_address,
-                peers,
-            )
+            restart_member_blocking(boot_name, base_config, cookie, handle, epmd_address, peers)
         })
         .map_err(|source| LocalClusterMemberError::Restart { source })?;
         self.members[index].state = MemberState::Running {
@@ -1230,7 +1223,7 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
     }
     let mut names = HashSet::with_capacity(config.members.len());
     for member in &config.members {
-        if !names.insert(member.name.clone()) {
+        if !names.insert(&member.name) {
             return Err(LocalClusterStartError::DuplicateNode {
                 node: member.name.clone(),
             });
