@@ -11087,13 +11087,13 @@ impl Drop for PreparedResidentSignalCommit<'_> {
 }
 
 /// One producer admission held after its paired reply notice is prepared.
-pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
+pub(crate) struct PreparedResidentEntryCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
     staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
 }
 
-impl PreparedResidentSystemTaskReplyCommit<'_> {
+impl PreparedResidentEntryCommit<'_> {
     /// Recover the original user message before arrival publication.
     /// The ingress guard is released before its source is returned.
     pub(crate) fn into_uncommitted_message(mut self) -> PreparedResidentMessageBatch {
@@ -11146,7 +11146,7 @@ impl PreparedResidentSystemTaskReplyCommit<'_> {
     }
 }
 
-impl Drop for PreparedResidentSystemTaskReplyCommit<'_> {
+impl Drop for PreparedResidentEntryCommit<'_> {
     fn drop(&mut self) {
         drop(self.staged.take());
         drop(self.batch.take());
@@ -12252,17 +12252,17 @@ impl ArrivalIngress {
         })
     }
 
-    /// Admit one allocation-complete system-task reply with its paired wake.
-    pub(crate) fn begin_prepared_system_task_reply_commit(
+    /// Admit one allocation-complete entry batch with its paired wake.
+    ///
+    /// The caller converts its typed prepared batch with `try_into_batch`; a
+    /// refused conversion or a closed ingress returns `None` and drops the
+    /// input.
+    pub(crate) fn begin_prepared_entry_commit<P>(
         self: &Arc<Self>,
-        prepared: PreparedResidentSystemTaskReplyBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
+        prepared: Result<PreparedOwnedBatch<StagedEntry>, P>,
+    ) -> Option<PreparedResidentEntryCommit<'_>> {
+        let Ok(batch) = prepared else {
+            return None;
         };
         let guard = self
             .staged
@@ -12273,7 +12273,7 @@ impl ArrivalIngress {
             drop(batch);
             return None;
         }
-        Some(PreparedResidentSystemTaskReplyCommit {
+        Some(PreparedResidentEntryCommit {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
@@ -12284,7 +12284,7 @@ impl ArrivalIngress {
     pub(crate) fn begin_prepared_resident_message_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
+    ) -> Option<PreparedResidentEntryCommit<'_>> {
         self.begin_prepared_resident_message_commit_recover(prepared)
             .ok()
     }
@@ -12297,13 +12297,13 @@ impl ArrivalIngress {
     pub(crate) fn begin_prepared_resident_message_commit_recover(
         self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
-    ) -> Result<PreparedResidentSystemTaskReplyCommit<'_>, PreparedResidentMessageBatch> {
+    ) -> Result<PreparedResidentEntryCommit<'_>, PreparedResidentMessageBatch> {
         let batch = prepared.try_into_batch()?;
         let guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let commit = PreparedResidentSystemTaskReplyCommit {
+        let commit = PreparedResidentEntryCommit {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
@@ -12339,146 +12339,6 @@ impl ArrivalIngress {
                 .expect("arrival wake generation exhausted");
         }
         Ok(commit)
-    }
-
-    /// Admit one allocation-complete call trace with its paired wake.
-    pub(crate) fn begin_prepared_call_trace_commit(
-        self: &Arc<Self>,
-        prepared: PreparedResidentCallTraceBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
-        let guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
-            producer: self,
-            staged: Some(guard),
-            batch: Some(batch),
-        })
-    }
-
-    /// Admit one allocation-complete ordinary send trace with its paired wake.
-    pub(crate) fn begin_prepared_send_trace_commit(
-        self: &Arc<Self>,
-        prepared: PreparedResidentSendTraceBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
-        let guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
-            producer: self,
-            staged: Some(guard),
-            batch: Some(batch),
-        })
-    }
-
-    /// Admit one allocation-complete sequential SEND with its paired wake.
-    pub(crate) fn begin_prepared_seq_trace_send_commit(
-        self: &Arc<Self>,
-        prepared: PreparedResidentSeqTraceSendBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
-        let guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
-            producer: self,
-            staged: Some(guard),
-            batch: Some(batch),
-        })
-    }
-
-    /// Admit one allocation-complete exit trace with its paired wake.
-    pub(crate) fn begin_prepared_exit_trace_commit(
-        self: &Arc<Self>,
-        prepared: PreparedResidentExitTraceBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
-        let guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
-            producer: self,
-            staged: Some(guard),
-            batch: Some(batch),
-        })
-    }
-
-    /// Admit one allocation-complete receive trace with its paired wake.
-    pub(crate) fn begin_prepared_seq_trace_receive_commit(
-        self: &Arc<Self>,
-        prepared: PreparedResidentSeqTraceReceiveBatch,
-    ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
-        let guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
-            producer: self,
-            staged: Some(guard),
-            batch: Some(batch),
-        })
     }
 
     /// Fence and take one selected owner-side staged batch.
@@ -17304,21 +17164,22 @@ mod migration_tests {
             mode: crate::GcRequest::Major,
         };
         let reply = ingress
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "arrival_request",
-                &gc,
-                true,
-            ))
+            .begin_prepared_entry_commit(
+                system_task_reply_batch("arrival_request", &gc, true).try_into_batch(),
+            )
             .expect("the open ingress admits the reply");
         let wake = reply
             .commit()
             .expect("the first message mints one wake claim");
         let trace = ingress
-            .begin_prepared_exit_trace_commit(exit_trace_batch(
-                "arrival_reason",
-                tracee.clone(),
-                TraceTimestampSnapshot::Monotonic(49),
-            ))
+            .begin_prepared_entry_commit(
+                exit_trace_batch(
+                    "arrival_reason",
+                    tracee.clone(),
+                    TraceTimestampSnapshot::Monotonic(49),
+                )
+                .try_into_batch(),
+            )
             .expect("the nonquiet ingress admits the trace");
         assert!(trace.commit().is_none());
 

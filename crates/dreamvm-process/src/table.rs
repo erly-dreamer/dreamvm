@@ -8160,22 +8160,22 @@ fn commit_prepared_resident_signal_delivery_after_source(
             commit_selected_owner_exit_publication(owner, Some(route), signal)
         }
         PreparedResidentDeliveryBatch::SystemTaskReply(reply) => {
-            commit_selected_system_task_reply(owner, route, reply)
+            commit_selected_entry(owner, route, reply.try_into_batch())
         }
         PreparedResidentDeliveryBatch::CallTrace(trace) => {
-            commit_selected_call_trace(owner, route, trace)
+            commit_selected_entry(owner, route, trace.try_into_batch())
         }
         PreparedResidentDeliveryBatch::SendTrace(trace) => {
-            commit_selected_send_trace(owner, route, trace)
+            commit_selected_entry(owner, route, trace.try_into_batch())
         }
         PreparedResidentDeliveryBatch::SeqTraceSend(trace) => {
-            commit_selected_seq_trace_send(owner, route, trace)
+            commit_selected_entry(owner, route, trace.try_into_batch())
         }
         PreparedResidentDeliveryBatch::ExitTrace(trace) => {
-            commit_selected_exit_trace(owner, route, trace)
+            commit_selected_entry(owner, route, trace.try_into_batch())
         }
         PreparedResidentDeliveryBatch::SeqTraceReceive(trace) => {
-            commit_selected_seq_trace_receive(owner, route, trace)
+            commit_selected_entry(owner, route, trace.try_into_batch())
         }
     }
 }
@@ -9047,10 +9047,12 @@ fn retire_unpublished_selected_signal_entry(
     }
 }
 
-fn commit_selected_system_task_reply(
+/// Commit one prepared entry batch (system-task reply or trace event) through
+/// its resolved local or routed wake. `Ok(false)` means the ingress refused it.
+fn commit_selected_entry<P>(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
-    reply: crate::inbox::PreparedResidentSystemTaskReplyBatch,
+    prepared: Result<PreparedOwnedBatch<crate::inbox::StagedEntry>, P>,
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
@@ -9063,7 +9065,7 @@ fn commit_selected_system_task_reply(
             request,
             action,
             storage,
-            || producer.begin_prepared_system_task_reply_commit(reply),
+            || producer.begin_prepared_entry_commit(prepared),
             |commit| commit.commit(),
         ),
         SelectedOwnerExitWake::Routed {
@@ -9078,192 +9080,7 @@ fn commit_selected_system_task_reply(
             route,
             (action, storage),
             batch,
-            || producer.begin_prepared_system_task_reply_commit(reply),
-            |commit| commit.commit(),
-        ),
-    }
-}
-
-fn commit_selected_exit_trace(
-    owner: &mut impl ResidentOwner,
-    route: SelectedOwnerExitPublicationRoute,
-    trace: crate::inbox::PreparedResidentExitTraceBatch,
-) -> std::thread::Result<bool> {
-    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
-    match wake {
-        SelectedOwnerExitWake::Local {
-            route: request,
-            action,
-            storage,
-        } => commit_selected_local_publication(
-            owner,
-            request,
-            action,
-            storage,
-            || producer.begin_prepared_exit_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-        SelectedOwnerExitWake::Routed {
-            home,
-            route,
-            action,
-            storage,
-            batch,
-        } => commit_selected_routed_publication(
-            owner,
-            home,
-            route,
-            (action, storage),
-            batch,
-            || producer.begin_prepared_exit_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-    }
-}
-
-fn commit_selected_call_trace(
-    owner: &mut impl ResidentOwner,
-    route: SelectedOwnerExitPublicationRoute,
-    trace: crate::inbox::PreparedResidentCallTraceBatch,
-) -> std::thread::Result<bool> {
-    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
-    match wake {
-        SelectedOwnerExitWake::Local {
-            route: request,
-            action,
-            storage,
-        } => commit_selected_local_publication(
-            owner,
-            request,
-            action,
-            storage,
-            || producer.begin_prepared_call_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-        SelectedOwnerExitWake::Routed {
-            home,
-            route,
-            action,
-            storage,
-            batch,
-        } => commit_selected_routed_publication(
-            owner,
-            home,
-            route,
-            (action, storage),
-            batch,
-            || producer.begin_prepared_call_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-    }
-}
-
-fn commit_selected_send_trace(
-    owner: &mut impl ResidentOwner,
-    route: SelectedOwnerExitPublicationRoute,
-    trace: crate::inbox::PreparedResidentSendTraceBatch,
-) -> std::thread::Result<bool> {
-    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
-    match wake {
-        SelectedOwnerExitWake::Local {
-            route: request,
-            action,
-            storage,
-        } => commit_selected_local_publication(
-            owner,
-            request,
-            action,
-            storage,
-            || producer.begin_prepared_send_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-        SelectedOwnerExitWake::Routed {
-            home,
-            route,
-            action,
-            storage,
-            batch,
-        } => commit_selected_routed_publication(
-            owner,
-            home,
-            route,
-            (action, storage),
-            batch,
-            || producer.begin_prepared_send_trace_commit(trace),
-            |commit| commit.commit(),
-        ),
-    }
-}
-
-fn commit_selected_seq_trace_send(
-    owner: &mut impl ResidentOwner,
-    route: SelectedOwnerExitPublicationRoute,
-    trace: crate::inbox::PreparedResidentSeqTraceSendBatch,
-) -> std::thread::Result<bool> {
-    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
-    match wake {
-        SelectedOwnerExitWake::Local {
-            route: request,
-            action,
-            storage,
-        } => commit_selected_local_publication(
-            owner,
-            request,
-            action,
-            storage,
-            || producer.begin_prepared_seq_trace_send_commit(trace),
-            |commit| commit.commit(),
-        ),
-        SelectedOwnerExitWake::Routed {
-            home,
-            route,
-            action,
-            storage,
-            batch,
-        } => commit_selected_routed_publication(
-            owner,
-            home,
-            route,
-            (action, storage),
-            batch,
-            || producer.begin_prepared_seq_trace_send_commit(trace),
-            |commit| commit.commit(),
-        ),
-    }
-}
-
-fn commit_selected_seq_trace_receive(
-    owner: &mut impl ResidentOwner,
-    route: SelectedOwnerExitPublicationRoute,
-    trace: crate::inbox::PreparedResidentSeqTraceReceiveBatch,
-) -> std::thread::Result<bool> {
-    let SelectedOwnerExitPublicationRoute { producer, wake } = route;
-    match wake {
-        SelectedOwnerExitWake::Local {
-            route: request,
-            action,
-            storage,
-        } => commit_selected_local_publication(
-            owner,
-            request,
-            action,
-            storage,
-            || producer.begin_prepared_seq_trace_receive_commit(trace),
-            |commit| commit.commit(),
-        ),
-        SelectedOwnerExitWake::Routed {
-            home,
-            route,
-            action,
-            storage,
-            batch,
-        } => commit_selected_routed_publication(
-            owner,
-            home,
-            route,
-            (action, storage),
-            batch,
-            || producer.begin_prepared_seq_trace_receive_commit(trace),
+            || producer.begin_prepared_entry_commit(prepared),
             |commit| commit.commit(),
         ),
     }
