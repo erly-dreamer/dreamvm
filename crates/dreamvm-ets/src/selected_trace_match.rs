@@ -2045,7 +2045,9 @@ fn parse_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompile
 // OTP erl_db_util.c::db_is_variable accumulates labels in a C int. The pinned
 // oracle observes wrapping arithmetic; a negative final value is a literal.
 // ETS slots follow numeric label order without allocating through that label.
-fn parse_ets_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
+pub(super) fn parse_ets_dollar_var(
+    name: &str,
+) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
     let Some(digits) = name.strip_prefix('$') else {
         return Ok(None);
     };

@@ -1,6 +1,7 @@
 //! Bounded qualified literal projection into the existing term build session.
 
 use erly_symbols::Atom;
+use std::sync::Arc;
 
 use crate::{
     SelectedTraceProgramLiteralCapacity, SelectedTraceProgramLiteralCursor,
@@ -18,6 +19,7 @@ pub enum Failure {
     RetainedStorage,
     Semantic,
     Resource,
+    MapKeyCollision,
 }
 
 fn build_failure(failure: RegionSetTermBuildRejection) -> Failure {
@@ -89,6 +91,7 @@ pub struct LiteralBuild {
     frames: Vec<Frame>,
     close: Option<Frame>,
     session: SelectedTermBuildSession,
+    atom_rewrite: Option<Arc<[(u32, Atom)]>>,
 }
 
 /// Inert exact custody of the current immutable literal build.
@@ -100,6 +103,7 @@ pub struct LiteralBuildTransfer {
     frames: Vec<Frame>,
     close: Option<Frame>,
     session: dreamvm_term::SelectedTermBuildSessionTransfer,
+    atom_rewrite: Option<Arc<[(u32, Atom)]>>,
 }
 
 impl LiteralBuild {
@@ -112,6 +116,7 @@ impl LiteralBuild {
             frames,
             close,
             session,
+            atom_rewrite,
         } = self;
         let session = session.into_transfer();
         LiteralBuildTransfer {
@@ -122,6 +127,7 @@ impl LiteralBuild {
             frames,
             close,
             session,
+            atom_rewrite,
         }
     }
 }
@@ -136,6 +142,7 @@ impl LiteralBuildTransfer {
             frames,
             close,
             session,
+            atom_rewrite,
         } = self;
         let session = session.restore();
         LiteralBuild {
@@ -146,6 +153,7 @@ impl LiteralBuildTransfer {
             frames,
             close,
             session,
+            atom_rewrite,
         }
     }
 }
@@ -160,7 +168,17 @@ impl LiteralBuild {
             frames: Vec::new(),
             close: None,
             session: SelectedTermBuildSession::new(),
+            atom_rewrite: None,
         }
+    }
+
+    pub(crate) fn for_source_rewrite(
+        cursor: SelectedTraceProgramLiteralCursor,
+        atoms: Arc<[(u32, Atom)]>,
+    ) -> Self {
+        let mut build = Self::new(cursor);
+        build.atom_rewrite = Some(atoms);
+        build
     }
 
     pub fn with_session(
@@ -286,6 +304,20 @@ impl LiteralBuild {
         match self.session.apply_bounded(step, 1).map_err(build_failure)? {
             SelectedTermBuildProgress::Pending { .. } => {}
             SelectedTermBuildProgress::Complete { .. } => {
+                if self.atom_rewrite.is_some()
+                    && let Frame::Map(expected) = frame
+                {
+                    let actual = self
+                        .session
+                        .completed_map_pair_count()
+                        .ok_or(Failure::Semantic)?;
+                    if actual < *expected {
+                        return Err(Failure::MapKeyCollision);
+                    }
+                    if actual != *expected {
+                        return Err(Failure::Semantic);
+                    }
+                }
                 self.close = None;
             }
         }
@@ -423,7 +455,24 @@ impl LiteralBuild {
         };
         let step = match &simple {
             Event::Small(value) => Step::Small(*value),
-            Event::Atom(atom) => Step::Atom(atom),
+            Event::Atom(atom) => {
+                let atom = if let Some(atoms) = &self.atom_rewrite {
+                    match crate::selected_trace_match::parse_ets_dollar_var(atom.as_str())
+                        .map_err(|_| Failure::Semantic)?
+                    {
+                        Some(label) => {
+                            let ordinal = atoms
+                                .binary_search_by_key(&label, |(original, _)| *original)
+                                .map_err(|_| Failure::Semantic)?;
+                            atoms[ordinal].1.clone()
+                        }
+                        None => atom,
+                    }
+                } else {
+                    atom
+                };
+                Step::Atom(atom)
+            }
             Event::Nil => Step::Nil,
             Event::Float(value) => Step::Float(*value),
             Event::Reference(value) => Step::Reference(value),

@@ -3435,6 +3435,27 @@ impl SelectedTermBuildSession {
         }
     }
 
+    /// Inspect the pair count of the completed map at the top of this session.
+    ///
+    /// Pending work and non-map values return `None`. This exposes no builder
+    /// handle or destination word. Source transformations can use the count to
+    /// refuse accidental key collapse after canonical map construction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn completed_map_pair_count(&self) -> Option<usize> {
+        if self.pending.is_some() || self.seal.is_some() {
+            return None;
+        }
+        let value = self.stack.last()?;
+        let TermBuildValue::Node(node) = self.builder.values.get(value.value)? else {
+            return None;
+        };
+        match self.builder.nodes.get(*node)? {
+            TermBuildNode::FlatMap { pair_count, .. } => Some(*pair_count),
+            _ => None,
+        }
+    }
+
     /// Push one retained canonical source root as one bounded postfix step.
     ///
     /// Refusal leaves the stack and source mapping unchanged, allowing the
