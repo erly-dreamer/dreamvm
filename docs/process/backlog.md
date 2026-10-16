@@ -928,15 +928,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   Old register-storage and call-convention tournaments are no longer blockers.
   Use current interpreter state and logical native reconstruction.
 
-- **Name the `SessionMap` fields.** `SessionMap` is
-  `SessionMap(pub HashMap<u64, TraceRegistry>, u64, u64)`; the next
-  registration order and the publication-revision clock are reached as
-  `.1` / `.2` (about 40 uses in `dreamvm-trace`). Reshape to a named struct
-  (`sessions`, `next_registration_order`, `publication_revision`). The map is
-  the one `pub` field and `.0` is used across `dreamvm-bif-erlang` and
-  `dreamvm-sched`, so land it as one cross-crate rename when those files are
-  quiet.
-
 - **Message-delivery observability counters have no producers.** Under
   `test-observability`, the local-delivery, mailbox-enqueue, payload/off-heap
   copy, alias-stage, and I/O-reply-intercept counters in

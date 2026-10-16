@@ -156,7 +156,7 @@ fn retire_selected_trace_session_locked(
         decrement_session_counter(&vm.sessions_with_on_load);
     }
     vm.system_monitor_features.store(
-        sessions.0.values().fold(0, |mask, session| {
+        sessions.sessions.values().fold(0, |mask, session| {
             mask | system_monitor_snapshot_mask(&session.system_monitor)
         }),
         Ordering::Relaxed,
@@ -559,7 +559,7 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
                 .trace
                 .write()
                 .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-            if sessions.0.try_reserve(1).is_err() {
+            if sessions.sessions.try_reserve(1).is_err() {
                 return Err(YieldingResumeFailure::Allocation);
             }
             publish_return()?;
@@ -572,7 +572,7 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
                 registry.session_tracer = Some(pid.clone());
             }
-            sessions.0.insert(self.identity.id(), registry);
+            sessions.sessions.insert(self.identity.id(), registry);
             handle.arm_after_publish();
             Ok(())
         });
@@ -710,7 +710,7 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
         }
     };
     let has_candidate_owner = sessions
-        .0
+        .sessions
         .get(&id)
         .is_some_and(|row| row.selected_session_handle.is_some());
     let mut active = false;
@@ -1024,7 +1024,7 @@ pub fn publish_selected_on_load_pattern_if_generation(
             storage_refused: false,
         });
     }
-    if !sessions.0.contains_key(&session_id) && sessions.0.try_reserve(1).is_err() {
+    if !sessions.sessions.contains_key(&session_id) && sessions.sessions.try_reserve(1).is_err() {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
             current_generation: generation,
@@ -1289,7 +1289,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
         for (id, modules) in self.replays.drain(..) {
             let registry = self
                 .sessions
-                .0
+                .sessions
                 .get_mut(&id)
                 .expect("prepared session remains locked");
             let before = ordinary_patterns_active(registry);
@@ -1471,20 +1471,22 @@ pub fn prepare_selected_module_trace_publication<'a>(
         .checked_add(1)
         .expect("selected trace-pattern generation exhausted");
     let mut replays = Vec::new();
-    replays.try_reserve_exact(sessions.0.len())?;
-    let retired_capacity = sessions.0.values().fold(0usize, |total, registry| {
+    replays.try_reserve_exact(sessions.sessions.len())?;
+    let retired_capacity = sessions.sessions.values().fold(0usize, |total, registry| {
         total
             .saturating_add(registry.patterns.len())
             .saturating_add(registry.local_patterns.len())
     });
     let mut retired_meta = Vec::new();
-    retired_meta.try_reserve_exact(sessions.0.values().fold(0usize, |total, registry| {
-        total.saturating_add(registry.meta_patterns.len())
-    }))?;
+    retired_meta.try_reserve_exact(
+        sessions.sessions.values().fold(0usize, |total, registry| {
+            total.saturating_add(registry.meta_patterns.len())
+        }),
+    )?;
     let mut retired = Vec::new();
     let mut retired_capacity = retired_capacity;
     retired.try_reserve_exact(retired_capacity)?;
-    for (id, registry) in &mut sessions.0 {
+    for (id, registry) in &mut sessions.sessions {
         let mut rows = Vec::new();
         rows.try_reserve_exact(modules.len())?;
         let mut global_capacity = 0usize;
@@ -2147,7 +2149,7 @@ pub fn remove_selected_meta_pattern_if_generation(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
-    let registry = sessions.0.get_mut(&session_id)?;
+    let registry = sessions.sessions.get_mut(&session_id)?;
     if registry.meta_patterns.get(key)?.revision != expected_revision {
         return None;
     }
@@ -3571,7 +3573,7 @@ pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, mod
         .trace
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for registry in sessions.0.values_mut() {
+    for registry in sessions.sessions.values_mut() {
         let before = ordinary_patterns_active(registry);
         let count_before = profile_patterns_have_active(&registry.call_count_patterns);
         forget_module_in_ordinary_surface(&mut registry.patterns, module);
@@ -3708,14 +3710,14 @@ fn selected_trace_info_pin_sessions(
     call: &mut NativeCall<'_>,
     map: &SessionMap,
 ) -> Result<(), ExceptionSpec> {
-    call.prepare_trace_session_retirements(map.0.len())
+    call.prepare_trace_session_retirements(map.sessions.len())
         .map_err(|error| match error {
             dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
                 ExceptionSpec::SystemLimit
             }
             dreamvm_bif_traits::NativeCallBackendRejection::Invariant => ExceptionSpec::RustPanic,
         })?;
-    for &id in map.0.keys() {
+    for &id in map.sessions.keys() {
         if id != SESSION_DEFAULT {
             call.retain_trace_session_handle_with(|| map.selected_session_handle(id))
                 .map_err(|_| ExceptionSpec::RustPanic)?;
@@ -3774,9 +3776,9 @@ fn selected_trace_info_sessions(
 ) -> Result<Vec<(Atom, Option<u64>)>, ExceptionSpec> {
     let mut sessions = Vec::new();
     sessions
-        .try_reserve_exact(map.0.len() + 1)
+        .try_reserve_exact(map.sessions.len() + 1)
         .map_err(|_| ExceptionSpec::SystemLimit)?;
-    for (&id, registry) in &map.0 {
+    for (&id, registry) in &map.sessions {
         if !include(id, registry) {
             continue;
         }
@@ -5675,7 +5677,7 @@ impl SelectedLegacySystemMonitorContinuation {
             .trace
             .write()
             .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-        if sessions.0.try_reserve(1).is_err() {
+        if sessions.sessions.try_reserve(1).is_err() {
             return Ok(YieldingBifStep::Yielded {
                 reductions: reductions.max(1),
             });
@@ -5758,7 +5760,7 @@ impl SelectedLegacySystemMonitorContinuation {
             Err(error) => return Err(error),
         }
         sessions.get_or_default_mut(session_id).system_monitor = next;
-        let feature_mask = sessions.0.values().fold(0, |mask, session| {
+        let feature_mask = sessions.sessions.values().fold(0, |mask, session| {
             mask | system_monitor_snapshot_mask(&session.system_monitor)
         });
         self.vm
@@ -6108,9 +6110,9 @@ pub fn system_monitor_sessions_on(
     let sessions = vm.trace.read().unwrap();
     let mut active = Vec::new();
     active
-        .try_reserve(sessions.0.len())
+        .try_reserve(sessions.sessions.len())
         .map_err(|_| SystemMonitorSnapshotAllocationFailure)?;
-    for (id, session) in &sessions.0 {
+    for (id, session) in &sessions.sessions {
         active.push((*id, session.system_monitor.clone()));
     }
     // OTP walks the implicit default session first, then custom sessions
@@ -6134,7 +6136,7 @@ pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> 
     vm.trace
         .read()
         .unwrap()
-        .0
+        .sessions
         .values()
         .any(|session| session.system_monitor.long_msgq_on > 0)
 }
@@ -6152,14 +6154,14 @@ pub fn retire_system_monitor_receiver_on(
 ) {
     let mut sessions = vm.trace.write().unwrap();
     let mut changed = false;
-    for session in sessions.0.values_mut() {
+    for session in sessions.sessions.values_mut() {
         if session.system_monitor.pid.as_ref() == Some(exiting) {
             session.system_monitor.pid = None;
             changed = true;
         }
     }
     if changed {
-        let feature_mask = sessions.0.values().fold(0, |mask, session| {
+        let feature_mask = sessions.sessions.values().fold(0, |mask, session| {
             mask | system_monitor_snapshot_mask(&session.system_monitor)
         });
         vm.system_monitor_features
@@ -6438,9 +6440,9 @@ pub fn admit_selected_call_profiles(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rows = Vec::new();
-    rows.try_reserve_exact(sessions.0.len())?;
-    marks.try_reserve_exact(sessions.0.len().saturating_mul(2))?;
-    for (session, registry) in &mut sessions.0 {
+    rows.try_reserve_exact(sessions.sessions.len())?;
+    marks.try_reserve_exact(sessions.sessions.len().saturating_mul(2))?;
+    for (session, registry) in &mut sessions.sessions {
         let count = if profile_pattern_is_active(&registry.call_count_patterns, &concrete) {
             registry.call_counts.try_reserve(1)?;
             Some(key(module, function, arity)?)
@@ -6537,7 +6539,7 @@ pub fn admit_selected_call_profiles(
     let now = monotonic_micros();
     for row in rows {
         let registry = sessions
-            .0
+            .sessions
             .get_mut(&row.session)
             .expect("admitted session remains locked");
         if let Some(count) = row.count {
@@ -6603,7 +6605,7 @@ pub fn restore_selected_call_profiles(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for mark in marks.drain(..).rev() {
-        let Some(registry) = sessions.0.get_mut(&mark.session_id) else {
+        let Some(registry) = sessions.sessions.get_mut(&mark.session_id) else {
             continue;
         };
         if matches!(mark.kind, SelectedCallProfileKind::Memory) {
@@ -6710,7 +6712,7 @@ impl SelectedCallTimeSlot {
                 .trace
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for registry in sessions.0.values_mut() {
+            for registry in sessions.sessions.values_mut() {
                 if let Some(frame) = registry.call_time_cursors.get_mut(&pid) {
                     frame.entered_us = now;
                 }
@@ -6731,7 +6733,7 @@ impl Drop for SelectedCallTimeSlot {
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for registry in sessions.0.values_mut() {
+        for registry in sessions.sessions.values_mut() {
             call_time_flush_cursor(registry, &self.pid, now);
             if let Some(frame) = registry.call_time_cursors.get_mut(&self.pid) {
                 frame.entered_us = now;

@@ -53,7 +53,7 @@ fn call_fixture(
                 SelectedSessionTracer::Pid(tracer.clone()),
                 |_| {},
             );
-            sessions.0.insert(
+            sessions.sessions.insert(
                 id,
                 TraceRegistry {
                     selected_session_handle: Some(Arc::downgrade(&handle)),
@@ -89,7 +89,7 @@ fn call_fixture(
                 .unwrap(),
         );
         drop(reservation);
-        let row = sessions.0.get_mut(&id).unwrap();
+        let row = sessions.sessions.get_mut(&id).unwrap();
         let function = MfaKey {
             arity: u32::MAX,
             ..key.clone()
@@ -434,7 +434,7 @@ fn link_fixture(
     Vec<Arc<SelectedTraceSessionHandle>>,
 ) {
     let (mut sessions, tracee, _key, handles) = call_fixture("empty", count, 8);
-    for (&id, row) in &mut sessions.0 {
+    for (&id, row) in &mut sessions.sessions {
         let flags = &mut row.selected_tracees.get_mut(&tracee).unwrap().0;
         *flags |= crate::flags::TRACE_PROCS;
         if case == "persistent" {
@@ -479,7 +479,7 @@ fn link_iteration(
     assert_eq!(flags, expected);
     for change in &inheritance.changes {
         sessions
-            .0
+            .sessions
             .get_mut(&change.session_id)
             .unwrap()
             .selected_tracees
@@ -556,9 +556,9 @@ fn link_source_threaded_fixed_work() {
 #[test]
 fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once() {
     let (mut sessions, tracee, inheritance, _handles) = link_fixture("sparse", 8);
-    let before_revision = sessions.2;
+    let before_revision = sessions.publication_revision;
     let registration = &mut sessions
-        .0
+        .sessions
         .get_mut(&SESSION_DEFAULT)
         .unwrap()
         .selected_tracees
@@ -571,13 +571,13 @@ fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once(
         sessions.prepare_selected_link_trace_source_clear(&tracee, &inheritance),
         Err(SelectedTraceePublicationRejection::MissingSession)
     ));
-    assert_eq!(sessions.2, before_revision);
+    assert_eq!(sessions.publication_revision, before_revision);
     assert_ne!(
-        sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0 & crate::flags::TRACE_SOL1,
+        sessions.sessions[&SESSION_DEFAULT].selected_tracees[&tracee].0 & crate::flags::TRACE_SOL1,
         0
     );
     sessions
-        .0
+        .sessions
         .get_mut(&SESSION_DEFAULT)
         .unwrap()
         .selected_tracees
@@ -586,7 +586,7 @@ fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once(
         .2
         .registration_order = order;
     sessions
-        .0
+        .sessions
         .get_mut(&1)
         .unwrap()
         .selected_tracees
@@ -603,7 +603,7 @@ fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once(
         flags,
         crate::flags::TRACE_CALLS | crate::flags::TRACE_PROCS | crate::flags::TRACE_SEND
     );
-    assert_eq!(sessions.2, before_revision + 1);
+    assert_eq!(sessions.publication_revision, before_revision + 1);
     let second = sessions
         .prepare_selected_link_trace_source(&tracee)
         .unwrap();
@@ -617,7 +617,7 @@ fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once(
         sessions.commit_selected_link_trace_source(&tracee, &second),
         flags
     );
-    assert_eq!(sessions.2, before_revision + 1);
+    assert_eq!(sessions.publication_revision, before_revision + 1);
 }
 
 fn message_fixture(
@@ -657,7 +657,7 @@ fn message_fixture(
         );
         Arc::downgrade(&handle)
     };
-    for (&id, row) in &mut sessions.0 {
+    for (&id, row) in &mut sessions.sessions {
         let (flags, association, _) = row.selected_tracees.get_mut(&tracee).unwrap();
         *flags = if usize::try_from(id).unwrap() < eligible {
             crate::flags::TRACE_SEND | crate::flags::TRACE_RECEIVE

@@ -65131,7 +65131,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sessions.0.values().all(|registry| {
+        if sessions.sessions.values().all(|registry| {
             registry.patterns.is_empty()
                 && registry.local_patterns.is_empty()
                 && registry.meta_patterns.is_empty()
@@ -65147,7 +65147,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             return true;
         }
-        let has_routes = sessions.0.values().any(|registry| {
+        let has_routes = sessions.sessions.values().any(|registry| {
             !registry.meta_patterns.is_empty()
                 || registry
                     .selected_tracees

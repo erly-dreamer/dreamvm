@@ -2527,7 +2527,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let call_routes = sessions.0.values().any(|registry| {
+        let call_routes = sessions.sessions.values().any(|registry| {
             !registry.meta_patterns.is_empty()
                 || registry
                     .selected_tracees

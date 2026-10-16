@@ -1031,10 +1031,15 @@ impl ErasedResource for TraceSessionHandle {
 ///
 /// OTP analog: the `erts_trace_session_list` linked list rooted at
 /// `erts_trace_session_0`.
-/// The second field is the next selected per-tracee registration ordinal.
-/// The third supplies non-repeating publication revisions for canonical rows.
 #[derive(Debug, Default)]
-pub struct SessionMap(pub HashMap<u64, TraceRegistry>, u64, u64);
+pub struct SessionMap {
+    /// Registries by session id.
+    pub sessions: HashMap<u64, TraceRegistry>,
+    /// Next selected per-tracee registration ordinal.
+    next_registration_order: u64,
+    /// Supplies non-repeating publication revisions for canonical rows.
+    publication_revision: u64,
+}
 
 /// Selected tracee admission rejected before any trace flag publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1294,9 +1299,9 @@ impl SessionMap {
         use crate::flags::{TRACE_SOL, TRACE_SOL1, TRACEE_FLAGS};
         let mut changes = Vec::new();
         changes
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        for (&session_id, row) in &self.0 {
+        for (&session_id, row) in &self.sessions {
             let Some((flags, association, registration_order)) = row.selected_tracees.get(source)
             else {
                 continue;
@@ -1329,7 +1334,7 @@ impl SessionMap {
         // OTP prepends each trace-change signal while visiting source newest
         // first. The target therefore applies oldest first and prepends newer
         // memberships ahead of it.
-        self.2
+        self.publication_revision
             .checked_add(
                 u64::try_from(
                     changes
@@ -1360,9 +1365,9 @@ impl SessionMap {
         use crate::flags::{TRACE_SOL, TRACE_SOL1, TRACE_SOS, TRACE_SOS1, TRACEE_FLAGS};
         let mut changes = Vec::new();
         changes
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        for (&session_id, row) in &self.0 {
+        for (&session_id, row) in &self.sessions {
             let inherited = row.selected_tracees.get(source).filter(|(flags, _, _)| {
                 flags & (TRACE_SOS | TRACE_SOS1) != 0
                     || linked && flags & (TRACE_SOL | TRACE_SOL1) != 0
@@ -1408,7 +1413,7 @@ impl SessionMap {
                 session_handle,
             });
         }
-        self.2
+        self.publication_revision
             .checked_add(
                 u64::try_from(
                     changes
@@ -1439,7 +1444,7 @@ impl SessionMap {
     ) -> Result<(), SelectedTraceePublicationRejection> {
         let mut count = 0u64;
         for change in &inheritance.changes {
-            let Some(row) = self.0.get(&change.session_id) else {
+            let Some(row) = self.sessions.get(&change.session_id) else {
                 continue;
             };
             let Some((_, _, registration)) = row.selected_tracees.get(source) else {
@@ -1454,7 +1459,7 @@ impl SessionMap {
                     .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
             }
         }
-        self.2
+        self.publication_revision
             .checked_add(count)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         Ok(())
@@ -1477,7 +1482,7 @@ impl SessionMap {
     ) -> u32 {
         for change in &inheritance.changes {
             if change.flags_off != 0 {
-                let Some(row) = self.0.get_mut(&change.session_id) else {
+                let Some(row) = self.sessions.get_mut(&change.session_id) else {
                     // Explicit destruction removes registry membership without
                     // invalidating an already accepted immutable signal source.
                     continue;
@@ -1487,14 +1492,14 @@ impl SessionMap {
                     .get_mut(source)
                     .expect("the source trace guard retains its exact membership");
                 *flags &= !change.flags_off;
-                registration.publication_revision = self.2;
-                self.2 = self
-                    .2
+                registration.publication_revision = self.publication_revision;
+                self.publication_revision = self
+                    .publication_revision
                     .checked_add(1)
                     .expect("source revisions were admitted");
             }
         }
-        self.0.values().fold(0, |flags, row| {
+        self.sessions.values().fold(0, |flags, row| {
             flags
                 | row
                     .selected_tracees
@@ -1550,7 +1555,7 @@ impl SessionMap {
             .try_reserve_exact(inheritance.changes.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         routes
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         let revisions = inheritance
             .changes
@@ -1564,12 +1569,12 @@ impl SessionMap {
             )
             .and_then(|count| u64::try_from(count).ok())
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.2
+        self.publication_revision
             .checked_add(revisions)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        let mut next_order = self.1;
+        let mut next_order = self.next_registration_order;
         for change in &inheritance.changes {
-            let Some(row) = self.0.get(&change.session_id) else {
+            let Some(row) = self.sessions.get(&change.session_id) else {
                 continue;
             };
             let exact_session = match (&row.selected_session_handle, &change.session_handle) {
@@ -1610,9 +1615,9 @@ impl SessionMap {
                 SelectedTraceePublication::Set { flags, association },
             ));
         }
-        let next_order = self.1;
+        let next_order = self.next_registration_order;
         let mut aggregate_flags = 0;
-        for (&session_id, row) in &self.0 {
+        for (&session_id, row) in &self.sessions {
             let update = changes
                 .iter()
                 .find(|(reservation, _)| reservation.session_id == session_id);
@@ -1627,7 +1632,7 @@ impl SessionMap {
                                 .take_while(|(r, _)| r.session_id != session_id)
                                 .filter(|(r, publication)| {
                                     matches!(publication, SelectedTraceePublication::Set { .. })
-                                        && !self.0[&r.session_id]
+                                        && !self.sessions[&r.session_id]
                                             .selected_tracees
                                             .contains_key(target)
                                 })
@@ -1799,7 +1804,7 @@ impl SessionMap {
         ) -> Result<bool, ProbeFailure>,
     ) -> Result<SelectedTraceePreparedChange, SelectedTraceePrepareRejection<ProbeFailure>> {
         let row = self
-            .0
+            .sessions
             .get(&session_id)
             .ok_or(SelectedTraceePrepareRejection::MissingSession)?;
         let previous = row.selected_tracees.get(target);
@@ -1856,7 +1861,7 @@ impl SessionMap {
                 association: (*association).clone(),
             }
         };
-        let aggregate_process_flags = self.0.iter().fold(0, |flags, (&id, row)| {
+        let aggregate_process_flags = self.sessions.iter().fold(0, |flags, (&id, row)| {
             flags
                 | if id == session_id {
                     effective_session_flags
@@ -1887,22 +1892,22 @@ impl SessionMap {
         session_id: u64,
         additional: usize,
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
-        self.2
+        self.publication_revision
             .checked_add(1)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         let additional = u64::try_from(additional)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        self.1
+        self.next_registration_order
             .checked_add(additional)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        if session_id == SESSION_DEFAULT && !self.0.contains_key(&session_id) {
-            self.0
+        if session_id == SESSION_DEFAULT && !self.sessions.contains_key(&session_id) {
+            self.sessions
                 .try_reserve(1)
                 .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-            self.0.insert(session_id, TraceRegistry::default());
+            self.sessions.insert(session_id, TraceRegistry::default());
         }
         let row = self
-            .0
+            .sessions
             .get_mut(&session_id)
             .ok_or(SelectedTraceePublicationRejection::MissingSession)?;
         row.selected_tracees
@@ -1931,7 +1936,7 @@ impl SessionMap {
         tracee: &ErlPid,
     ) -> SelectedTraceeSnapshot {
         let previous = self
-            .0
+            .sessions
             .get(&reservation.session_id)
             .and_then(|row| row.selected_tracees.get(tracee))
             .cloned();
@@ -1947,7 +1952,7 @@ impl SessionMap {
         snapshot: &SelectedTraceeSnapshot,
         tracee: &ErlPid,
     ) -> bool {
-        let Some(row) = self.0.get(&snapshot.reservation.session_id) else {
+        let Some(row) = self.sessions.get(&snapshot.reservation.session_id) else {
             return false;
         };
         selected_tracee_reservation_matches(row, &snapshot.reservation)
@@ -1981,7 +1986,7 @@ impl SessionMap {
         tracee: ErlPid,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let row = match admitted_session_row(&mut self.0, reservation) {
+        let row = match admitted_session_row(&mut self.sessions, reservation) {
             Ok(row) => row,
             Err(rejection) => {
                 return Err(SelectedTraceePublicationFailure {
@@ -1990,16 +1995,16 @@ impl SessionMap {
                 });
             }
         };
-        let publication_revision = self.2;
-        self.2 = self
-            .2
+        let publication_revision = self.publication_revision;
+        self.publication_revision = self
+            .publication_revision
             .checked_add(1)
             .expect("publication revision was admitted");
         Ok(publish_tracee_row(
             &mut row.selected_tracees,
             &tracee,
             publication,
-            &mut self.1,
+            &mut self.next_registration_order,
             publication_revision,
         ))
     }
@@ -2043,9 +2048,9 @@ impl SessionMap {
     ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
         let mut routes = Vec::new();
         routes
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedProcTraceSnapshotRejection::Allocation)?;
-        for (&session_id, registry) in &self.0 {
+        for (&session_id, registry) in &self.sessions {
             let Some((flags, association, registration_order)) =
                 registry.selected_tracees.get(tracee)
             else {
@@ -2080,7 +2085,10 @@ impl SessionMap {
         &self,
         session_id: u64,
     ) -> Option<&(u32, SelectedTraceeAssociation)> {
-        self.0.get(&session_id)?.selected_new_process_trace.as_ref()
+        self.sessions
+            .get(&session_id)?
+            .selected_new_process_trace
+            .as_ref()
     }
 
     /// Publish a prepared future-process change after its count terminal is
@@ -2099,7 +2107,7 @@ impl SessionMap {
         reservation: &SelectedTraceeReservation,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let row = match admitted_session_row(&mut self.0, reservation) {
+        let row = match admitted_session_row(&mut self.sessions, reservation) {
             Ok(row) => row,
             Err(rejection) => {
                 return Err(SelectedTraceePublicationFailure {
@@ -2120,7 +2128,7 @@ impl SessionMap {
     /// if absent (lazy init for the default session and for newly-created
     /// sessions whose first write arrives before any explicit initialisation).
     pub fn get_or_default_mut(&mut self, session_id: u64) -> &mut TraceRegistry {
-        self.0.entry(session_id).or_default()
+        self.sessions.entry(session_id).or_default()
     }
 
     /// Borrow the registry for `session_id` immutably; returns `None` if
@@ -2130,7 +2138,7 @@ impl SessionMap {
     /// static default rather than `None` so legacy read paths always
     /// succeed without prior writes.
     pub fn get(&self, session_id: u64) -> Option<&TraceRegistry> {
-        self.0.get(&session_id)
+        self.sessions.get(&session_id)
     }
 
     /// Remove and return the registry for `session_id` (called by
@@ -2142,7 +2150,7 @@ impl SessionMap {
     /// counters derived from that session without duplicating map access.
     pub fn destroy(&mut self, session_id: u64) -> Option<TraceRegistry> {
         if session_id != SESSION_DEFAULT {
-            self.0.remove(&session_id)
+            self.sessions.remove(&session_id)
         } else {
             None
         }
@@ -2158,7 +2166,7 @@ impl SessionMap {
         if session_id == SESSION_DEFAULT {
             return None;
         }
-        self.0
+        self.sessions
             .get(&session_id)?
             .selected_session_handle
             .as_ref()?
@@ -2169,7 +2177,7 @@ impl SessionMap {
     /// The caller must upgrade and retain that exact handle to qualify liveness.
     #[must_use]
     pub fn selected_weak_session_candidate(&self, name: &Atom, weak_id: u64) -> Option<u64> {
-        self.0.iter().find_map(|(&id, row)| {
+        self.sessions.iter().find_map(|(&id, row)| {
             (id != SESSION_DEFAULT
                 && row.selected_weak_id == Some(weak_id)
                 && row.name.as_deref() == Some(name.as_str()))
@@ -2181,7 +2189,7 @@ impl SessionMap {
     /// time. `None` when the session has no state yet or was created without
     /// a tracer (the legacy default-session path).
     pub fn session_tracer(&self, session_id: u64) -> Option<ErlPid> {
-        self.0
+        self.sessions
             .get(&session_id)
             .and_then(|r| r.session_tracer.clone())
     }
@@ -2238,7 +2246,7 @@ impl SessionMap {
         let mut key = None;
 
         let mut routes = Vec::new();
-        for (session_id, registry) in &self.0 {
+        for (session_id, registry) in &self.sessions {
             // Meta breakpoints do not require process call flags. Ordinary
             // routes require the exact tracee row, while profiles are admitted
             // separately by the caller after this route snapshot.
@@ -2347,8 +2355,8 @@ impl SessionMap {
             SelectedMessageTraceClass::Receive => crate::flags::TRACE_RECEIVE,
         };
         let mut routes = Vec::new();
-        routes.try_reserve_exact(self.0.len())?;
-        for (session_id, registry) in &self.0 {
+        routes.try_reserve_exact(self.sessions.len())?;
+        for (session_id, registry) in &self.sessions {
             let (flags, association) = match registry.selected_tracees.get(tracee) {
                 Some((flags, association, _)) if flags & flag != 0 => (*flags, association),
                 Some(_) => continue,
@@ -2672,7 +2680,7 @@ impl SessionMap {
     /// Observe authoritative future-Port defaults without allocating a cohort.
     #[must_use]
     pub fn has_selected_new_port_trace(&self) -> bool {
-        self.0
+        self.sessions
             .values()
             .any(|registry| registry.selected_new_port_trace.is_some())
     }
@@ -2691,7 +2699,7 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "same original Port trace VM"
         );
-        self.0.values().any(|row| {
+        self.sessions.values().any(|row| {
             row.selected_port_tracees
                 .get(identity.port())
                 .is_some_and(|(flags, _, _)| flags & crate::flags::TRACE_RECEIVE != 0)
@@ -2712,7 +2720,7 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "same original Port trace VM"
         );
-        self.0.values().any(|row| {
+        self.sessions.values().any(|row| {
             row.selected_port_tracees
                 .get(identity.port())
                 .is_some_and(|(flags, _, _)| flags & crate::flags::TRACE_SCHED_PORTS != 0)
@@ -2733,7 +2741,7 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "same original Port trace VM"
         );
-        self.0.values().any(|row| {
+        self.sessions.values().any(|row| {
             row.selected_port_tracees
                 .get(identity.port())
                 .is_some_and(|(flags, _, _)| {
@@ -2757,7 +2765,7 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "Port trace observation requires its original VM"
         );
-        self.0
+        self.sessions
             .values()
             .any(|registry| registry.selected_port_tracees.contains_key(identity.port()))
     }
@@ -2776,7 +2784,7 @@ impl SessionMap {
             "Port trace snapshot requires its original VM"
         );
         let previous = self
-            .0
+            .sessions
             .get(&reservation.session_id)
             .and_then(|row| row.selected_port_tracees.get(identity.port()))
             .cloned();
@@ -2797,7 +2805,7 @@ impl SessionMap {
         if !identity.belongs_to_vm(domain) {
             return false;
         }
-        let Some(row) = self.0.get(&snapshot.reservation.session_id) else {
+        let Some(row) = self.sessions.get(&snapshot.reservation.session_id) else {
             return false;
         };
         selected_tracee_reservation_matches(row, &snapshot.reservation)
@@ -2845,7 +2853,7 @@ impl SessionMap {
             "Port trace preparation requires its original VM"
         );
         let row = self
-            .0
+            .sessions
             .get(&session_id)
             .ok_or(SelectedTraceePrepareRejection::MissingSession)?;
         let previous = row.selected_port_tracees.get(identity.port());
@@ -2901,13 +2909,13 @@ impl SessionMap {
         additional: usize,
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
         let reservation = self.reserve_selected_tracee(session_id, 0)?;
-        self.1
+        self.next_registration_order
             .checked_add(
                 u64::try_from(additional)
                     .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
             )
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.0
+        self.sessions
             .get_mut(&session_id)
             .expect("reserved session")
             .selected_port_tracees
@@ -2937,7 +2945,7 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "Port trace publication requires its original VM"
         );
-        let row = match admitted_session_row(&mut self.0, reservation) {
+        let row = match admitted_session_row(&mut self.sessions, reservation) {
             Ok(row) => row,
             Err(rejection) => {
                 return Err(SelectedTraceePublicationFailure {
@@ -2946,16 +2954,16 @@ impl SessionMap {
                 });
             }
         };
-        let revision = self.2;
-        self.2 = self
-            .2
+        let revision = self.publication_revision;
+        self.publication_revision = self
+            .publication_revision
             .checked_add(1)
             .expect("admitted Port publication revision");
         Ok(publish_tracee_row(
             &mut row.selected_port_tracees,
             identity.port(),
             publication,
-            &mut self.1,
+            &mut self.next_registration_order,
             revision,
         ))
     }
@@ -2965,7 +2973,10 @@ impl SessionMap {
         &self,
         session_id: u64,
     ) -> Option<&(u32, SelectedTraceeAssociation)> {
-        self.0.get(&session_id)?.selected_new_port_trace.as_ref()
+        self.sessions
+            .get(&session_id)?
+            .selected_new_port_trace
+            .as_ref()
     }
     /// Replace a prepared future-Port default after return admission. The same
     /// reserved session and guard must cover paired process-default publication.
@@ -2979,7 +2990,7 @@ impl SessionMap {
         reservation: &SelectedTraceeReservation,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let row = match admitted_session_row(&mut self.0, reservation) {
+        let row = match admitted_session_row(&mut self.sessions, reservation) {
             Ok(row) => row,
             Err(rejection) => {
                 return Err(SelectedTraceePublicationFailure {
@@ -3020,12 +3031,12 @@ impl SessionMap {
         let mut retired = Vec::new();
         let mut session_ids = Vec::new();
         session_ids
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        session_ids.extend(self.0.keys().copied());
+        session_ids.extend(self.sessions.keys().copied());
         session_ids.sort_unstable();
         let count = self
-            .0
+            .sessions
             .values()
             .filter(|row| row.selected_new_port_trace.is_some())
             .count();
@@ -3043,16 +3054,16 @@ impl SessionMap {
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         let count64 = u64::try_from(count)
             .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.1
+        self.next_registration_order
             .checked_add(count64)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.2
+        self.publication_revision
             .checked_add(count64)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         // Reserve every original session map before retaining arbitrary module
         // state. Failed capacity admission leaves the defaults untouched.
         for row in self
-            .0
+            .sessions
             .values_mut()
             .filter(|row| row.selected_new_port_trace.is_some())
         {
@@ -3060,9 +3071,9 @@ impl SessionMap {
                 .try_reserve(1)
                 .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         }
-        let mut order = self.1;
+        let mut order = self.next_registration_order;
         for session_id in session_ids {
-            let row = self.0.get(&session_id).expect("same registry guard");
+            let row = self.sessions.get(&session_id).expect("same registry guard");
             let Some((flags, association)) = &row.selected_new_port_trace else {
                 continue;
             };
@@ -3157,7 +3168,7 @@ impl SessionMap {
                 .all(|(_, publication)| publication.is_none())
         );
         for (reservation, _) in &prepared.changes {
-            let Some(row) = self.0.get_mut(&reservation.session_id) else {
+            let Some(row) = self.sessions.get_mut(&reservation.session_id) else {
                 continue;
             };
             if !selected_tracee_reservation_matches(row, reservation) {
@@ -3198,9 +3209,9 @@ impl SessionMap {
         };
         let mut routes = Vec::new();
         let mut pins = Vec::new();
-        routes.try_reserve_exact(self.0.len())?;
-        pins.try_reserve_exact(self.0.len())?;
-        for (&session_id, row) in &self.0 {
+        routes.try_reserve_exact(self.sessions.len())?;
+        pins.try_reserve_exact(self.sessions.len())?;
+        for (&session_id, row) in &self.sessions {
             let Some((flags, association, registration)) =
                 row.selected_port_tracees.get(identity.port())
             else {
@@ -3256,14 +3267,14 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "Port close requires its original VM"
         );
-        let count = u64::try_from(self.0.len())
+        let count = u64::try_from(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.2
+        self.publication_revision
             .checked_add(count)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         let mut retired = Vec::new();
         retired
-            .try_reserve_exact(self.0.len())
+            .try_reserve_exact(self.sessions.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         Ok(PreparedSelectedPortTraceRetirement { identity, retired })
     }
@@ -3282,12 +3293,12 @@ impl SessionMap {
             prepared.identity.belongs_to_vm(domain),
             "Port close retains its original VM"
         );
-        for row in self.0.values_mut() {
+        for row in self.sessions.values_mut() {
             if let Some((flags, association, _)) =
                 row.selected_port_tracees.remove(prepared.identity.port())
             {
-                self.2 = self
-                    .2
+                self.publication_revision = self
+                    .publication_revision
                     .checked_add(1)
                     .expect("Port withdrawal revision was admitted");
                 prepared.retired.push((flags, association));
@@ -3376,9 +3387,9 @@ impl SessionMap {
         session_id: u64,
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
         let reservation = self.reserve_selected_tracee(session_id, 0)?;
-        let count = u64::try_from(self.0[&session_id].selected_port_tracees.len())
+        let count = u64::try_from(self.sessions[&session_id].selected_port_tracees.len())
             .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.2
+        self.publication_revision
             .checked_add(count)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         Ok(reservation)
@@ -3394,7 +3405,7 @@ impl SessionMap {
         reservation: &SelectedTraceeReservation,
     ) -> SelectedPortTraceRetirement {
         let row = self
-            .0
+            .sessions
             .get_mut(&reservation.session_id)
             .expect("same prepared session");
         assert!(
@@ -3403,8 +3414,8 @@ impl SessionMap {
         );
         let count =
             u64::try_from(row.selected_port_tracees.len()).expect("admitted Port revision count");
-        self.2 = self
-            .2
+        self.publication_revision = self
+            .publication_revision
             .checked_add(count)
             .expect("admitted Port disable revisions");
         row.take_selected_port_trace_retirement()
@@ -3552,7 +3563,7 @@ mod selected_proc_route_tests {
         let tracer = pid(2);
         let custom = session(1, "link-source", tracer.clone());
         let mut sessions = SessionMap::default();
-        sessions.0.insert(
+        sessions.sessions.insert(
             custom.identity().id(),
             TraceRegistry {
                 selected_session_handle: Some(Arc::downgrade(&custom)),
@@ -3571,7 +3582,7 @@ mod selected_proc_route_tests {
             &tracee,
             SelectedTraceeAssociation::Session(Arc::downgrade(&custom)),
         );
-        for row in sessions.0.values_mut() {
+        for row in sessions.sessions.values_mut() {
             row.selected_tracees.get_mut(&tracee).unwrap().0 |= TRACE_SOL | TRACE_SOL1;
         }
         let inheritance = sessions
@@ -3584,18 +3595,18 @@ mod selected_proc_route_tests {
             2,
             "the frozen target state stays owned"
         );
-        let before_flags = sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0;
-        let revision = sessions.2;
-        sessions.2 = u64::MAX;
+        let before_flags = sessions.sessions[&SESSION_DEFAULT].selected_tracees[&tracee].0;
+        let revision = sessions.publication_revision;
+        sessions.publication_revision = u64::MAX;
         assert!(matches!(
             sessions.prepare_selected_link_trace_source_clear(&tracee, &inheritance),
             Err(SelectedTraceePublicationRejection::IdentityExhausted)
         ));
         assert_eq!(
-            sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0,
+            sessions.sessions[&SESSION_DEFAULT].selected_tracees[&tracee].0,
             before_flags
         );
-        sessions.2 = revision;
+        sessions.publication_revision = revision;
         sessions
             .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
             .unwrap();
@@ -3604,7 +3615,7 @@ mod selected_proc_route_tests {
             TRACE_PROCS
         );
         assert_eq!(
-            sessions.2,
+            sessions.publication_revision,
             revision + 1,
             "only the surviving row consumes a revision"
         );
@@ -3631,7 +3642,7 @@ mod selected_proc_route_tests {
                 )),
             );
             sessions
-                .0
+                .sessions
                 .get_mut(&SESSION_DEFAULT)
                 .unwrap()
                 .selected_tracees
@@ -3651,7 +3662,8 @@ mod selected_proc_route_tests {
             let (aggregate, _) =
                 sessions.commit_selected_link_trace_target(child.clone(), prepared);
             assert_eq!(aggregate, 0, "no flag bit survives to the process");
-            let (flags, association, _) = &sessions.0[&SESSION_DEFAULT].selected_tracees[&child];
+            let (flags, association, _) =
+                &sessions.sessions[&SESSION_DEFAULT].selected_tracees[&child];
             assert_eq!(*flags, 0, "one-shot flags are consumed");
             assert!(
                 matches!(
@@ -3672,7 +3684,7 @@ mod selected_proc_route_tests {
         let weak = Arc::downgrade(&custom);
         let id = custom.identity().id();
         let mut sessions = SessionMap::default();
-        sessions.0.insert(
+        sessions.sessions.insert(
             id,
             TraceRegistry {
                 selected_session_handle: Some(weak.clone()),
@@ -3690,11 +3702,11 @@ mod selected_proc_route_tests {
         let reservation = sessions.reserve_selected_port_tracee(id, 0).unwrap();
         let snapshot = sessions.snapshot_selected_port_tracee(reservation, &identity, &domain);
         assert!(sessions.selected_port_tracee_snapshot_matches(&snapshot, &identity, &domain));
-        let next_unused = sessions.2;
+        let next_unused = sessions.publication_revision;
         let retired_capacity = birth.retired.capacity();
-        sessions.2 = u64::MAX;
+        sessions.publication_revision = u64::MAX;
         sessions.retire_failed_selected_port_trace_birth(&mut birth, &domain);
-        assert_eq!(sessions.2, u64::MAX);
+        assert_eq!(sessions.publication_revision, u64::MAX);
         assert!(!sessions.selected_port_tracee_snapshot_matches(&snapshot, &identity, &domain));
         assert_eq!(birth.retired.capacity(), retired_capacity);
         assert!(
@@ -3704,7 +3716,7 @@ mod selected_proc_route_tests {
 
         // Restore only the injected clock fault. A supported reinsertion uses
         // the same next unused revision, never the removed registration's stamp.
-        sessions.2 = next_unused;
+        sessions.publication_revision = next_unused;
         {
             let reservation = sessions.reserve_selected_port_tracee(id, 1).unwrap();
             let displaced = sessions
@@ -3720,7 +3732,7 @@ mod selected_proc_route_tests {
                 .unwrap();
             assert!(displaced.is_none());
             assert_eq!(
-                sessions.0[&id].selected_port_tracees[&port]
+                sessions.sessions[&id].selected_port_tracees[&port]
                     .2
                     .publication_revision,
                 next_unused
@@ -3753,7 +3765,7 @@ mod selected_proc_route_tests {
                 selected_session_handle: Some(Arc::downgrade(handle)),
                 ..TraceRegistry::default()
             };
-            sessions.0.insert(handle.identity().id(), row);
+            sessions.sessions.insert(handle.identity().id(), row);
         }
         publish(
             &mut sessions,
