@@ -60245,7 +60245,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let deferred_saved_call_refresh = self.process.saved_call_refresh_pending;
-            self.process.consume_native_instruction_debit(ip);
+            let consumed_native_debit = self.process.consume_native_instruction_debit(
+                ip,
+                self.cur_module.owner(),
+                deferred_saved_call_refresh,
+            );
             match self.dispatch_instr(
                 instr,
                 &module_arc,
@@ -60275,6 +60279,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // This original call/receive checkpoint has not executed
                     // its body or admitted history/trace work. Its replay pays
                     // the sole opcode charge, as with other pre-body service.
+                    let restored =
+                        consumed_native_debit.restore(self.process, ip, self.cur_module.owner());
+                    assert!(
+                        restored,
+                        "a pre-body checkpoint retains its original native debit"
+                    );
                     self.process.ip = ip;
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
@@ -86471,7 +86481,7 @@ mod tests {
         DreamModule::with_defaults(atom_image, name, Vec::new(), instructions, label_offsets)
     }
 
-    fn activated_empty_test_module(
+    pub(super) fn activated_empty_test_module(
         name: &str,
         instructions: Vec<Instruction>,
         label_offsets: dreamvm_ir::LabelOffsets,

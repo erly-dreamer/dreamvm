@@ -342,6 +342,54 @@ pub(super) struct NativeLocalCallState {
     paid: Option<u32>,
     returned_x_clobber: bool,
 }
+// One instruction's move-only debit retirement, retained only across a
+// deferred pre-body scheduling checkpoint. It owns no resident word roots.
+pub(super) struct ConsumedNativeInstructionDebit {
+    active: Option<NativeLocalCallState>,
+    pending_external: Option<(core::num::NonZeroU64, u32)>,
+}
+
+impl ConsumedNativeInstructionDebit {
+    pub(super) fn restore<P: SchedulingPolicy>(
+        self,
+        process: &mut ProcessImpl<P>,
+        ip: usize,
+        owner: &ExecutionModuleOwner,
+    ) -> bool {
+        if self.active.is_some() && process.native_local_call.active.is_some() {
+            return false;
+        }
+        if let Some((generation, _)) = self.pending_external
+            && !process
+                .native_local_call
+                .pending_external
+                .as_ref()
+                .and_then(|attachment| attachment.state.as_ref())
+                .is_some_and(|state| {
+                    state.generation == generation
+                        && state.source.offset.index() == ip
+                        && state.owner.same_owner(owner)
+                        && state.paid.is_none()
+                })
+        {
+            return false;
+        }
+        if let Some(active) = self.active {
+            process.native_local_call.active = Some(active);
+        }
+        if let Some((_, paid)) = self.pending_external {
+            process
+                .native_local_call
+                .pending_external
+                .as_mut()
+                .and_then(|attachment| attachment.state.as_mut())
+                .expect("the exact original caller debit was qualified")
+                .paid = Some(paid);
+        }
+        true
+    }
+}
+
 /// Scoped lender of the original interpreter and its current term owner.
 #[doc(hidden)]
 pub struct NativeLocalCallLoan<'loan, 'heap, P: SchedulingPolicy> {
@@ -2174,7 +2222,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.native_local_call.active = None;
         }
     }
-    pub(super) fn consume_native_instruction_debit(&mut self, ip: usize) {
+    pub(super) fn consume_native_instruction_debit(
+        &mut self,
+        ip: usize,
+        owner: &ExecutionModuleOwner,
+        preserve: bool,
+    ) -> ConsumedNativeInstructionDebit {
+        let mut consumed = ConsumedNativeInstructionDebit {
+            active: None,
+            pending_external: None,
+        };
         if let Some(state) = self
             .native_local_call
             .pending_external
@@ -2182,7 +2239,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(|attachment| attachment.state.as_mut())
             && state.source.offset.index() == ip
         {
-            state.paid = None;
+            let paid = state.paid.take();
+            if preserve && state.owner.same_owner(owner) {
+                consumed.pending_external = paid.map(|paid| (state.generation, paid));
+            }
         }
         if self
             .native_local_call
@@ -2196,10 +2256,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }) {
                 // A canonical pending operation may retry at this exact source.
                 // Its original debit remains consumed until actual completion.
-                return;
+                return consumed;
             }
-            self.native_local_call.active = None;
+            let active = self.native_local_call.active.take();
+            if preserve
+                && active
+                    .as_ref()
+                    .is_some_and(|state| state.owner.same_owner(owner))
+            {
+                consumed.active = active;
+            }
         }
+        consumed
     }
 }
 impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
@@ -4561,5 +4629,95 @@ mod call_ext_successor_tests {
 
         assert_eq!(result, Err(NativeLocalCallEntryRefusal::Publication));
         assert!(!effect_called, "successor validation must precede CallExt");
+    }
+}
+
+#[cfg(test)]
+mod deferred_history_debit_tests {
+    use super::*;
+
+    #[test]
+    fn pre_body_history_yield_retains_original_native_debit() {
+        // Constructed source-custody control, not native admission: execute the
+        // actual dispatcher checkpoint before Send can inspect any payload.
+        let module = crate::tests::activated_empty_test_module(
+            "deferred_history_debit",
+            vec![Instruction::Send],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let owner = ExecutionModuleOwner::activated(Arc::clone(&module));
+        let source = InstructionSource {
+            function: FunctionSourceIdentity {
+                module: owner.module().semantic_identity(),
+                entry: Label::NO_FAIL,
+            },
+            offset: InstructionOffset::new(0),
+        };
+        let state = |mode| NativeLocalCallState {
+            owner: owner.dispatch_borrow(),
+            generation: core::num::NonZeroU64::MIN,
+            entry_ip: 0,
+            arity: 0,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: mode,
+            base_y: 0,
+            base_words: 0,
+            base_calls: 0,
+            capacity: 0,
+            parents: 0,
+            frame_words: 0,
+            resume: 1,
+            source,
+            observed: 0,
+            paid: Some(7),
+            returned_x_clobber: false,
+        };
+        let table = dreamvm_bif_erlang::BifTable::new();
+        let mut modes = vec![
+            (false, NativeLocalCallEntryMode::Direct),
+            (true, NativeLocalCallEntryMode::Direct),
+        ];
+        #[cfg(feature = "scoped-term-control-jit")]
+        modes.push((false, NativeLocalCallEntryMode::TermControl));
+        for (external, mode) in modes.drain(..) {
+            let pid = dreamvm_term::VmIdentityDomain::new()
+                .mint_pid(0, 0)
+                .unwrap();
+            let mut process =
+                crate::Process::new_with_nil(pid, dreamvm_term::execution_word_proof().nil());
+            process.seed_activated_dispatch_module(&module);
+            process.fcalls = 100;
+            process.defer_saved_call_refresh();
+            if external {
+                let mut attachment = NativeExternalCallerAttachmentBox::try_new(None).unwrap();
+                attachment.state = Some(state(mode));
+                process.native_local_call.pending_external = Some(attachment);
+            } else {
+                process.native_local_call.active = Some(state(mode));
+            }
+            assert!(matches!(
+                Dispatcher::new(&mut process, &module, &table, None).run_in_place(),
+                Err(InterpError::Yielded { resume_ip: 0 }),
+            ));
+            assert_eq!(process.fcalls, 100);
+            assert!(!process.saved_call_refresh_pending);
+            assert!(process.native_instruction_already_paid(0, &owner));
+            let retained = if external {
+                process
+                    .native_local_call
+                    .pending_external
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .as_ref()
+                    .unwrap()
+            } else {
+                process.native_local_call.active.as_ref().unwrap()
+            };
+            assert_eq!(retained.generation, core::num::NonZeroU64::MIN);
+            assert_eq!(retained.source, source);
+            assert_eq!(retained.paid, Some(7));
+            assert_eq!(retained.resume, 1);
+        }
     }
 }
