@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 
 use dreamvm_term::OwnedTerm;
 
-// @generated-imports
 use super::NEXT_SELECTED_TRACE_EVALUATION_ID;
 use super::opcodes::{
     SelectedTraceCallOpcode, SelectedTraceExpressionOpcode, SelectedTracePatternOpcode,
@@ -17,6 +16,7 @@ use super::program::{
     SelectedTraceValueRecipeId, SelectedTraceValueShape, SourceEdge, SourceNode, SourceNodeId,
     SourceNodeKind,
 };
+
 /// One lexical semantic request over evaluator-owned path and recipe IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -147,7 +147,7 @@ pub struct SelectedTraceMatchEvaluationCapacity {
 }
 
 impl SelectedTraceMatchEvaluationCapacity {
-    fn merge(self, other: Self) -> Self {
+    pub(crate) fn merge(self, other: Self) -> Self {
         Self {
             tasks: self.tasks.max(other.tasks),
             paths: self.paths.max(other.paths),

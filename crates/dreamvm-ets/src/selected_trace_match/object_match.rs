@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use dreamvm_term::OwnedTermBoundedVisitEvent;
 
-// @generated-imports
 use super::opcodes::SelectedTracePatternOpcode;
 use super::program::{
     SelectedTraceMatchProgram, SelectedTraceProgramNode, SourceEdge, SourceNode, SourceNodeId,

@@ -11,12 +11,9 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
-// @generated-imports
+use super::MAX_SELECTED_TRACE_PATTERN_NODES;
+use super::compile::{SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileRejection};
 use super::opcodes::{SelectedTraceExpressionOpcode, SelectedTracePatternOpcode};
-use super::{
-    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedTraceMatchCompileCapacity,
-    SelectedTraceMatchCompileRejection,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SourceNodeId(pub(crate) u32);

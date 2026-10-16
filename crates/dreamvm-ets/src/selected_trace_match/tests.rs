@@ -9,7 +9,11 @@ use erly_symbols::Atom;
 
 use super::*;
 
-// @generated-imports
+use super::compile::{
+    MAX_SELECTED_EXPRESSION_DESCENTS, ValidationTask, ets_pattern_opcode_for,
+    install_validation_opcode, replace_key_expansion, required_variable_capacity,
+    validation_expansion,
+};
 use super::opcodes::{SelectedTracePatternOpcode, selected_trace_call_opcode};
 use super::program::SourceIndexBuilder;
 
