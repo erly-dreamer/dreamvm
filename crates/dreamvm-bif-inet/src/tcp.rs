@@ -1146,6 +1146,126 @@ impl ConnectKernelOpt {
         )
     }
 
+    pub(crate) fn apply_external(&self, fd: crate::socket_descriptor::Nonowning) -> std::io::Result<()> {
+        let (level, option, value) = match self {
+            Self::NoDelay(v) => (libc::IPPROTO_TCP, libc::TCP_NODELAY, i32::from(*v)),
+            Self::KeepAlive(v) => (libc::SOL_SOCKET, libc::SO_KEEPALIVE, i32::from(*v)),
+            Self::RecvBuffer(v) => (libc::SOL_SOCKET, libc::SO_RCVBUF, *v as i32),
+            Self::SendBuffer(v) => (libc::SOL_SOCKET, libc::SO_SNDBUF, *v as i32),
+            Self::ReuseAddr(v) => (libc::SOL_SOCKET, libc::SO_REUSEADDR, i32::from(*v)),
+            Self::Linger(on, seconds) => {
+                return crate::raw_sockopt::write_linger_ordinal(fd.0, *on, *seconds as i32);
+            }
+            Self::Tos(v) => (libc::IPPROTO_IP, libc::IP_TOS, *v as i32),
+            Self::Priority(v) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    return fd.write_integer_option(libc::SOL_SOCKET, libc::SO_PRIORITY, *v);
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let _ = v;
+                    return Ok(());
+                }
+            }
+            Self::DontRoute(v) => (libc::SOL_SOCKET, libc::SO_DONTROUTE, i32::from(*v)),
+            Self::Broadcast(v) => (libc::SOL_SOCKET, libc::SO_BROADCAST, i32::from(*v)),
+            Self::ReusePort(v) => {
+                #[cfg(not(any(
+                    target_os = "solaris",
+                    target_os = "illumos",
+                    target_os = "cygwin"
+                )))]
+                {
+                    return fd.write_integer_option(
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEPORT,
+                        i32::from(*v),
+                    );
+                }
+                #[cfg(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))]
+                {
+                    let _ = v;
+                    return Ok(());
+                }
+            }
+            Self::Ipv6Only(v) => (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, i32::from(*v)),
+            Self::RecvTos(v) => (libc::IPPROTO_IP, libc::IP_RECVTOS, i32::from(*v)),
+            Self::RecvTclass(v) => (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, i32::from(*v)),
+            Self::RecvTtl(v) => (libc::IPPROTO_IP, libc::IP_RECVTTL, i32::from(*v)),
+            Self::NoPush(v) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    return fd.write_integer_option(
+                        libc::IPPROTO_TCP,
+                        libc::TCP_CORK,
+                        i32::from(*v),
+                    );
+                }
+                #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+                {
+                    return fd.write_integer_option(
+                        libc::IPPROTO_TCP,
+                        libc::TCP_NOPUSH,
+                        i32::from(*v),
+                    );
+                }
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                )))]
+                {
+                    let _ = v;
+                    return Ok(());
+                }
+            }
+            Self::Ttl(v) => (libc::IPPROTO_IP, libc::IP_TTL, *v as i32),
+            Self::Tclass(v) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, *v as i32),
+            Self::KeepIdle(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, *v as i32),
+            Self::KeepInterval(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, *v as i32),
+            Self::KeepCount(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, *v as i32),
+            Self::UserTimeout(v) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    return fd.write_integer_option(
+                        libc::IPPROTO_TCP,
+                        libc::TCP_USER_TIMEOUT,
+                        *v as i32,
+                    );
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let _ = v;
+                    return Ok(());
+                }
+            }
+            Self::BindToDevice(bytes) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    return crate::raw_sockopt::raw_setsockopt_ordinal(
+                        fd.0,
+                        libc::SOL_SOCKET,
+                        libc::SO_BINDTODEVICE,
+                        bytes,
+                    );
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let _ = bytes;
+                    return Err(std::io::ErrorKind::Unsupported.into());
+                }
+            }
+            Self::Raw {
+                level,
+                optname,
+                value,
+            } => return crate::raw_sockopt::raw_setsockopt_ordinal(fd.0, *level, *optname, value),
+        };
+        fd.write_integer_option(level, option, value)
+    }
+
     pub(crate) fn apply(&self, fd: impl std::os::fd::AsFd) -> Result<(), std::io::Error> {
         match self {
             Self::NoDelay(value) => socket_set_nodelay(fd, *value),
@@ -4650,7 +4770,7 @@ fn tcp_setopt_from_original(
                 let fd = socket
                     .with_value(|state| state.inner().socket_fd.clone())
                     .map_err(|_| atom_einval())?;
-                let applied = kernel.apply(fd.as_ref());
+                let applied = fd.apply_option(kernel);
                 if applied.is_err() && kernel.propagates_setopt_error() {
                     return Err(atom_einval());
                 }

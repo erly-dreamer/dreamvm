@@ -48,18 +48,80 @@ use tokio::sync::Mutex as TokioMutex;
 pub(crate) enum SocketDescriptor {
     Owned(OwnedFd),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
 }
-impl AsFd for SocketDescriptor {
-    fn as_fd(&self) -> BorrowedFd<'_> {
+impl SocketDescriptor {
+    pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
-            Self::Owned(fd) => fd.as_fd(),
-            Self::Registered(io) => io.get_ref().as_fd(),
+            Self::Owned(fd) => Some(fd.as_fd()),
+            Self::Registered(io) => Some(io.get_ref().as_fd()),
+            Self::External(_) => None,
+        }
+    }
+
+    pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => io.descriptor().shutdown(how),
+            _ => socket2::SockRef::from(&self.owned_fd().expect("owned descriptor variant"))
+                .shutdown(how),
+        }
+    }
+
+    fn shutdown_terminal(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::External(_) => Ok(()),
+            _ => self.shutdown(how),
+        }
+    }
+
+    pub(crate) fn apply_option(
+        &self,
+        option: &crate::tcp::ConnectKernelOpt,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => option.apply_external(io.descriptor()),
+            _ => option.apply(self.owned_fd().expect("owned descriptor variant")),
+        }
+    }
+
+    pub(crate) fn raw_getopt_buffer(
+        &self,
+        level: i32,
+        name: i32,
+        bytes: Vec<u8>,
+    ) -> std::io::Result<Vec<u8>> {
+        crate::raw_sockopt::raw_getsockopt_buffer_ordinal(self.as_raw_fd(), level, name, bytes)
+    }
+
+    #[cfg(any(test, not(feature = "getopts-requested-kernel")))]
+    pub(crate) fn kernel_opts(&self) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(
+                io.descriptor(),
+                #[cfg(feature = "getopts-requested-kernel")]
+                KernelOptMask(u32::MAX),
+            ),
+            _ => read_kernel_opts(self.owned_fd().expect("owned descriptor variant")),
+        }
+    }
+
+    #[cfg(feature = "getopts-requested-kernel")]
+    pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(io.descriptor(), mask),
+            _ => {
+                read_requested_kernel_opts(self.owned_fd().expect("owned descriptor variant"), mask)
+            }
         }
     }
 }
 impl std::os::fd::AsRawFd for SocketDescriptor {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.as_fd().as_raw_fd()
+        match self {
+            Self::Owned(fd) => fd.as_raw_fd(),
+            Self::Registered(io) => io.get_ref().as_raw_fd(),
+            Self::External(io) => io.as_raw_fd(),
+        }
     }
 }
 
@@ -94,6 +156,7 @@ pub(crate) enum OwnedReadHalf {
     Tcp(TcpOwnedReadHalf),
     Unix(UnixOwnedReadHalf),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
 }
 
 impl AsyncRead for OwnedReadHalf {
@@ -106,6 +169,11 @@ impl AsyncRead for OwnedReadHalf {
         poll_retrying_transient(cx, |cx| match this {
             OwnedReadHalf::Tcp(s) => Pin::new(&mut *s).poll_read(cx, buf),
             OwnedReadHalf::Unix(s) => Pin::new(&mut *s).poll_read(cx, buf),
+            OwnedReadHalf::External(socket) => {
+                let length = std::task::ready!(socket.poll_read(cx, buf.initialize_unfilled()))?;
+                buf.advance(length);
+                Poll::Ready(Ok(()))
+            }
             OwnedReadHalf::Registered(_) if buf.remaining() == 0 => Poll::Ready(Ok(())),
             OwnedReadHalf::Registered(socket) => loop {
                 let mut ready = std::task::ready!(socket.poll_read_ready(cx))?;
@@ -126,22 +194,13 @@ impl AsyncRead for OwnedReadHalf {
 
 /// The concrete write half behind [`OwnedWriteHalf`].
 enum WriteHalfKind {
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
     Tcp(TcpOwnedWriteHalf),
     Unix(UnixOwnedWriteHalf),
     Registered(
         Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
         Arc<std::sync::atomic::AtomicBool>,
     ),
-}
-
-impl AsFd for WriteHalfKind {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            WriteHalfKind::Tcp(s) => s.as_ref().as_fd(),
-            WriteHalfKind::Unix(s) => s.as_ref().as_fd(),
-            WriteHalfKind::Registered(s, _) => s.get_ref().as_fd(),
-        }
-    }
 }
 
 impl WriteHalfKind {
@@ -151,6 +210,7 @@ impl WriteHalfKind {
             WriteHalfKind::Tcp(s) => s.forget(),
             WriteHalfKind::Unix(s) => s.forget(),
             WriteHalfKind::Registered(s, _) => drop(s),
+            WriteHalfKind::External(s) => drop(s),
         }
     }
 }
@@ -179,8 +239,13 @@ impl Drop for OwnedWriteHalf {
         let Some(kind) = self.0.take() else {
             return;
         };
-        let abortive = socket2::SockRef::from(&kind)
-            .linger()
+        let linger = match &kind {
+            WriteHalfKind::External(_) => return,
+            WriteHalfKind::Tcp(s) => socket2::SockRef::from(s.as_ref()).linger(),
+            WriteHalfKind::Unix(s) => socket2::SockRef::from(s.as_ref()).linger(),
+            WriteHalfKind::Registered(s, _) => socket2::SockRef::from(s.get_ref()).linger(),
+        };
+        let abortive = linger
             .ok()
             .flatten()
             .is_some_and(|duration| duration.is_zero());
@@ -211,6 +276,7 @@ impl AsyncWrite for OwnedWriteHalf {
         poll_retrying_transient(cx, |cx| match this.0.as_mut() {
             Some(WriteHalfKind::Tcp(s)) => Pin::new(&mut *s).poll_write(cx, buf),
             Some(WriteHalfKind::Unix(s)) => Pin::new(&mut *s).poll_write(cx, buf),
+            Some(WriteHalfKind::External(s)) => s.poll_write(cx, buf),
             Some(WriteHalfKind::Registered(socket, _)) => loop {
                 let mut ready = std::task::ready!(socket.poll_write_ready(cx))?;
                 match ready.try_io(|socket| std::io::Write::write(&mut socket.get_ref(), buf)) {
@@ -226,13 +292,18 @@ impl AsyncWrite for OwnedWriteHalf {
         match self.get_mut().0.as_mut() {
             Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_flush(cx),
             Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_flush(cx),
-            Some(WriteHalfKind::Registered(_, _)) => Poll::Ready(Ok(())),
+            Some(WriteHalfKind::Registered(_, _) | WriteHalfKind::External(_)) => {
+                Poll::Ready(Ok(()))
+            }
             None => Poll::Ready(Err(write_half_gone())),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut().0.as_mut() {
+            Some(WriteHalfKind::External(s)) => {
+                Poll::Ready(s.descriptor().shutdown(std::net::Shutdown::Write))
+            }
             Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_shutdown(cx),
             Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_shutdown(cx),
             Some(WriteHalfKind::Registered(socket, _)) => {
@@ -246,17 +317,19 @@ impl AsyncWrite for OwnedWriteHalf {
 /// A freshly connected or accepted classic stream, before it is split into
 /// halves and wrapped in a [`SocketState`].
 pub(crate) enum AcceptedStream {
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
     Tcp(TcpStream),
     Unix(UnixStream),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
-impl AsFd for AcceptedStream {
-    fn as_fd(&self) -> BorrowedFd<'_> {
+impl AcceptedStream {
+    fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
-            AcceptedStream::Tcp(s) => s.as_fd(),
-            AcceptedStream::Unix(s) => s.as_fd(),
-            AcceptedStream::Registered(s) => s.get_ref().as_fd(),
+            Self::Tcp(s) => Some(s.as_fd()),
+            Self::Unix(s) => Some(s.as_fd()),
+            Self::Registered(s) => Some(s.get_ref().as_fd()),
+            Self::External(_) => None,
         }
     }
 }
@@ -1645,7 +1718,7 @@ impl PreparedDeferredShutdown {
         if !socket_driver_is_connected(&inner) {
             return;
         }
-        match socket2::SockRef::from(&*inner.socket_fd).shutdown(self.how) {
+        match inner.socket_fd.shutdown(self.how) {
             Ok(()) => {
                 inner
                     .io_terminal
@@ -1688,8 +1761,7 @@ impl PreparedDeferredShutdown {
                         terminal.delayed_write = Some(reason);
                     }
                 }
-                let _ =
-                    socket2::SockRef::from(&*inner.socket_fd).shutdown(std::net::Shutdown::Both);
+                let _ = inner.socket_fd.shutdown_terminal(std::net::Shutdown::Both);
                 inner.shutdown.notify_waiters();
                 let close_port = active
                     && inner
@@ -2391,11 +2463,26 @@ impl SocketState {
         // synchronous socket-option reads/writes via socket2::SockRef.
         let socket_fd = Arc::new(SocketDescriptor::Owned(
             stream
-                .as_fd()
+                .owned_fd()
+                .expect("ordinary stream owns its descriptor")
                 .try_clone_to_owned()
                 .expect("fd dup for socket options"),
         ));
         Self::with_descriptor(stream, owner, io_accounting, socket_fd)
+    }
+
+    pub(crate) fn from_external(
+        stream: Arc<crate::socket_descriptor::ClassicExternalSocket>,
+        owner: Option<Pid>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    ) -> Self {
+        let descriptor = Arc::new(SocketDescriptor::External(Arc::clone(&stream)));
+        Self::with_descriptor(
+            AcceptedStream::External(stream),
+            owner,
+            io_accounting,
+            descriptor,
+        )
     }
 
     pub(crate) fn from_registered(
@@ -2437,6 +2524,24 @@ impl SocketState {
                     .map(|a| Endpoint::Unix(unix_addr_path(&a)));
                 let (r, w) = stream.into_split();
                 (OwnedReadHalf::Unix(r), OwnedWriteHalf::unix(w), peer, local)
+            }
+            AcceptedStream::External(stream) => {
+                let peer = stream
+                    .descriptor()
+                    .address(true)
+                    .ok()
+                    .and_then(socket2_endpoint);
+                let local = stream
+                    .descriptor()
+                    .address(false)
+                    .ok()
+                    .and_then(socket2_endpoint);
+                (
+                    OwnedReadHalf::External(Arc::clone(&stream)),
+                    OwnedWriteHalf(Some(WriteHalfKind::External(stream))),
+                    peer,
+                    local,
+                )
             }
             AcceptedStream::Registered(stream) => {
                 let peer = stream.get_ref().peer_addr().ok().and_then(socket2_endpoint);
@@ -2851,7 +2956,7 @@ impl SocketInner {
         };
 
         if newly_terminal {
-            let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+            let _ = self.socket_fd.shutdown_terminal(shutdown);
             self.shutdown.notify_waiters();
         }
         (result, true)
@@ -2911,7 +3016,7 @@ impl SocketInner {
             )
         };
 
-        let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+        let _ = self.socket_fd.shutdown_terminal(shutdown);
         self.shutdown.notify_waiters();
         result
     }
@@ -2980,7 +3085,7 @@ impl SocketInner {
             )
         };
 
-        let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+        let _ = self.socket_fd.shutdown_terminal(shutdown);
         self.shutdown.notify_waiters();
         result
     }
@@ -4926,7 +5031,7 @@ pub(crate) fn socket_shutdown_driver_immediate(
 }
 
 pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io::Result<()> {
-    let result = socket2::SockRef::from(&*inner.socket_fd).shutdown(how);
+    let result = inner.socket_fd.shutdown(how);
 
     if matches!(how, std::net::Shutdown::Read | std::net::Shutdown::Both) {
         // Broadcast for the same reason `socket_close` does. No durable flag
@@ -5756,6 +5861,121 @@ pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> 
         multicast_loop: mask.read(KernelOptField::MulticastLoop, || {
             read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP).map(|v| v != 0)
         }),
+    }
+}
+
+// FDOPEN ordinals have no Rust borrow. Keep owned descriptor queries on
+// their original socket2 path and use the same bounded raw kernel boundary
+// only for the externally owned alternative.
+fn read_external_kernel_opts(
+    fd: crate::socket_descriptor::Nonowning,
+    #[cfg(feature = "getopts-requested-kernel")] mask: KernelOptMask,
+) -> KernelOptSnapshot {
+    macro_rules! read {
+        ($field:ident, $value:expr) => {{
+            #[cfg(feature = "getopts-requested-kernel")]
+            {
+                mask.read(KernelOptField::$field, || $value)
+            }
+            #[cfg(not(feature = "getopts-requested-kernel"))]
+            {
+                $value
+            }
+        }};
+    }
+    let integer = |level, option| fd.read_integer_option(level, option).ok();
+    let boolean = |level, option| integer(level, option).map(|value| value != 0);
+    let unsigned = |level, option| integer(level, option).map(|value| value as u32);
+    #[cfg(feature = "getopts-requested-kernel")]
+    let multicast_requested = mask.requests(KernelOptField::MulticastIf);
+    #[cfg(not(feature = "getopts-requested-kernel"))]
+    let multicast_requested = true;
+    let multicast_if = if multicast_requested {
+        match fd.address(false) {
+            Ok(address) if address.is_ipv4() => {
+                let mut bytes = [0; 4];
+                match crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                    fd.0,
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    &mut bytes,
+                ) {
+                    Ok(4) => MulticastInterface::Ipv4(bytes),
+                    _ => MulticastInterface::Unavailable,
+                }
+            }
+            Ok(address) if address.is_ipv6() => {
+                unsigned(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
+                    .map_or(MulticastInterface::Unavailable, MulticastInterface::Ipv6)
+            }
+            Ok(_) => MulticastInterface::Unsupported,
+            Err(_) => MulticastInterface::Unavailable,
+        }
+    } else {
+        MulticastInterface::Unavailable
+    };
+    KernelOptSnapshot {
+        recbuf: read!(
+            Recbuf,
+            integer(libc::SOL_SOCKET, libc::SO_RCVBUF).map(|v| v as usize)
+        ),
+        sndbuf: read!(
+            Sndbuf,
+            integer(libc::SOL_SOCKET, libc::SO_SNDBUF).map(|v| v as usize)
+        ),
+        nodelay: read!(Nodelay, boolean(libc::IPPROTO_TCP, libc::TCP_NODELAY)),
+        keepalive: read!(Keepalive, boolean(libc::SOL_SOCKET, libc::SO_KEEPALIVE)),
+        reuseaddr: read!(Reuseaddr, boolean(libc::SOL_SOCKET, libc::SO_REUSEADDR)),
+        linger: read!(
+            Linger,
+            crate::raw_sockopt::read_linger_ordinal(fd.0)
+                .ok()
+                .map(|(on, secs)| (on, secs as u32))
+        ),
+        tos: read!(Tos, unsigned(libc::IPPROTO_IP, libc::IP_TOS)),
+        priority: read!(Priority, {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                integer(libc::SOL_SOCKET, libc::SO_PRIORITY)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                None
+            }
+        }),
+        reuseport: read!(Reuseport, {
+            #[cfg(not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin")))]
+            {
+                boolean(libc::SOL_SOCKET, libc::SO_REUSEPORT)
+            }
+            #[cfg(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))]
+            {
+                None
+            }
+        }),
+        broadcast: read!(Broadcast, boolean(libc::SOL_SOCKET, libc::SO_BROADCAST)),
+        dontroute: read!(Dontroute, boolean(libc::SOL_SOCKET, libc::SO_DONTROUTE)),
+        ttl: read!(Ttl, unsigned(libc::IPPROTO_IP, libc::IP_TTL)),
+        recvtos: read!(Recvtos, boolean(libc::IPPROTO_IP, libc::IP_RECVTOS)),
+        recvttl: read!(Recvttl, boolean(libc::IPPROTO_IP, libc::IP_RECVTTL)),
+        keepidle: read!(Keepidle, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)),
+        keepintvl: read!(Keepintvl, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)),
+        keepcnt: read!(Keepcnt, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)),
+        only_v6: read!(OnlyV6, boolean(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),
+        recvtclass: read!(
+            Recvtclass,
+            boolean(libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)
+        ),
+        tclass: read!(Tclass, unsigned(libc::IPPROTO_IPV6, libc::IPV6_TCLASS)),
+        multicast_if,
+        multicast_ttl: read!(
+            MulticastTtl,
+            unsigned(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
+        ),
+        multicast_loop: read!(
+            MulticastLoop,
+            boolean(libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
+        ),
     }
 }
 
