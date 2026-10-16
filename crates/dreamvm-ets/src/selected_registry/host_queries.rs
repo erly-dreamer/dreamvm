@@ -8,7 +8,7 @@ use dreamvm_term::{
 use erly_symbols::Atom;
 
 // @generated-imports
-use super::ResidentEtsBinaryInfoSource;
+use super::cursors::ResidentEtsBinaryInfoSource;
 
 /// The two atom-tuple keys read by the scheduler from OTP's `ac_tab`.
 ///
