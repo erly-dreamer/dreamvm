@@ -370,15 +370,17 @@ impl InetDriverPort {
     }
 
     /// OTP `erts_raw_port_command` sends profiler ETF bytes through the
-    /// driver's ordinary output callback. No selected linked descriptor can
-    /// reach TCP's `IS_CONNECTED` state yet; UDP's current OPEN/BIND state
-    /// likewise has no complete send-address command. Those callbacks produce
-    /// no output for the profiler bytes. Keep this match exhaustive so a later
-    /// connected state cannot silently inherit the no-output disposition.
+    /// driver's ordinary output callback. Only a connected TCP descriptor can
+    /// produce stream output. Keep the state match exhaustive so a connected
+    /// descriptor cannot inherit the no-output disposition.
     #[must_use]
     pub fn selected_profile_output_is_unconnected(&self) -> bool {
         match self.state {
-            InetDriverState::Unopened | InetDriverState::Open | InetDriverState::Listening => true,
+            InetDriverState::Unopened
+            | InetDriverState::Open
+            | InetDriverState::Listening
+            | InetDriverState::Connecting => true,
+            InetDriverState::Connected => false,
         }
     }
 
@@ -718,11 +720,12 @@ impl InetDriverPort {
         if self.protocol != InetDriverProtocol::Tcp || self.state == InetDriverState::Unopened {
             return Err(InetDriverBindError::BadPort);
         }
-        if matches!(
-            self.state,
-            InetDriverState::Connecting | InetDriverState::Connected
-        ) || data.len() < 6
-        {
+        if self.state == InetDriverState::Connected {
+            return Err(InetDriverBindError::Host(
+                std::io::Error::from_raw_os_error(libc::EISCONN),
+            ));
+        }
+        if self.state == InetDriverState::Connecting || data.len() < 6 {
             return Err(InetDriverBindError::Invalid);
         }
         let timeout = u32::from_be_bytes(data[..4].try_into().expect("checked timeout bytes"));
@@ -773,12 +776,33 @@ impl InetDriverPort {
         });
         let wait = Box::pin(async move {
             let ready = async {
-                match waiting_io.writable().await {
-                    Ok(_ready) => match waiting_io.get_ref().take_error() {
-                        Ok(None) => InetDriverConnectOutcome::Connected,
-                        Ok(Some(error)) | Err(error) => InetDriverConnectOutcome::Failed(error),
-                    },
-                    Err(error) => InetDriverConnectOutcome::Failed(error),
+                loop {
+                    let mut readiness = match waiting_io.writable().await {
+                        Ok(ready) => ready,
+                        Err(error) => return InetDriverConnectOutcome::Failed(error),
+                    };
+                    match waiting_io.get_ref().take_error() {
+                        Ok(None) => {}
+                        Ok(Some(error)) | Err(error) => {
+                            return InetDriverConnectOutcome::Failed(error);
+                        }
+                    }
+                    match waiting_io.get_ref().peer_addr() {
+                        Ok(_) => return InetDriverConnectOutcome::Connected,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                || matches!(
+                                    error.raw_os_error(),
+                                    Some(libc::ENOTCONN) | Some(libc::EINVAL)
+                                ) =>
+                        {
+                            // Registration or an earlier refused attempt can leave
+                            // cached writability. Only the connected descriptor
+                            // grants promotion; otherwise await a fresh event.
+                            readiness.clear_ready();
+                        }
+                        Err(error) => return InetDriverConnectOutcome::Failed(error),
+                    }
                 }
             };
             match deadline {
