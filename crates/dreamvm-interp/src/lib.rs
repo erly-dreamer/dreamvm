@@ -28707,35 +28707,72 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Withdraw the completed plan with its exact local source seats.
+    /// Pin the exact source seats before withdrawing the completed plan.
+    ///
+    /// The plan remains in its holder until every field and the key are
+    /// pinned. A projection refusal therefore leaves it for ordinary holder
+    /// cancellation; a final pin-vector reservation refusal resets the plan to
+    /// the existing Build retry phase.
     #[doc(hidden)]
     pub fn take_ets_counter_build(
         &mut self,
         request: &ResidentEtsRequest,
-    ) -> Result<(Vec<ProcessWord>, PreparedTermBuildPlan), ResidentEtsFailure> {
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<(Vec<RegionSetPinnedTerm>, PreparedTermBuildPlan), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        let holder = self.resident_ets.as_mut().unwrap();
-        let key = holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)?;
-        let counter = holder
-            .counter
-            .as_mut()
-            .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if counter.phase != ResidentEtsCounterPhase::Import || counter.prepared_plan.is_none() {
-            return Err(ResidentEtsFailure::StaleRequest);
-        }
-        let mut sources = Vec::new();
-        sources
-            .try_reserve_exact(
+        let (source_count, key) = {
+            let holder = self.resident_ets.as_ref().unwrap();
+            let key = holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)?;
+            let counter = holder
+                .counter
+                .as_ref()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            if counter.phase != ResidentEtsCounterPhase::Import || counter.prepared_plan.is_none() {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+            (
                 counter
                     .fields
                     .len()
                     .checked_add(1)
                     .ok_or(ResidentEtsFailure::Allocation)?,
+                key,
             )
-            .map_err(|_| ResidentEtsFailure::Allocation)?;
-        sources.extend_from_slice(&counter.fields);
-        sources.push(key);
-        Ok((sources, counter.prepared_plan.take().expect("ready plan")))
+        };
+
+        let mut pins = Vec::new();
+        if pins.try_reserve_exact(source_count).is_err() {
+            // The former final-pin reservation reset the completed plan after
+            // withdrawal. Preserve that retry phase and its reduction charges.
+            self.retry_ets_counter_build(request)?;
+            return Err(ResidentEtsFailure::Allocation);
+        }
+
+        let counter = self
+            .resident_ets
+            .as_ref()
+            .unwrap()
+            .counter
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        for source in counter.fields.iter().copied().chain(std::iter::once(key)) {
+            let pin = scope
+                .with_term_ref(source, |term| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&term)
+                })
+                .map_err(|_| ResidentEtsFailure::Projection)?
+                .map_err(|_| ResidentEtsFailure::Projection)?;
+            pins.push(pin);
+        }
+
+        let counter = self
+            .resident_ets
+            .as_mut()
+            .unwrap()
+            .counter
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        Ok((pins, counter.prepared_plan.take().expect("ready plan")))
     }
 
     /// Rebuild only a refused numeric import plan, never the arithmetic.

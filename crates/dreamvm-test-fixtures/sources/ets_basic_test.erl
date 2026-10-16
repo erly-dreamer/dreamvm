@@ -14,6 +14,7 @@ run() ->
     pass = delete_objects(),
     pass = sparse_fixed_snapshot(),
     pass = hash_pending_roundtrip(),
+    pass = counter_updates(),
     Tid = ets:new(test_table, [set]),
     ets:insert(Tid, {key, 42}),
     [{key, Value}] = ets:lookup(Tid, key),
@@ -108,6 +109,22 @@ hash_pending_roundtrip() ->
     true = ets:insert(Tid, {Key, hash_value}),
     [{Key, hash_value}] = ets:lookup(Tid, Key),
     true = ets:delete(Tid),
+    pass.
+
+%% Existing and default-object counter updates preserve compound source roots.
+counter_updates() ->
+    Key = {counter_key, {nested, key}},
+    Untouched = {keep, [nested, {value, 7}]},
+    Existing = ets:new(counter_existing, [set]),
+    true = ets:insert(Existing, {Key, 5, Untouched}),
+    8 = ets:update_counter(Existing, Key, {2, 3}),
+    [{Key, 8, Untouched}] = ets:lookup(Existing, Key),
+    true = ets:delete(Existing),
+
+    Default = ets:new(counter_default, [set]),
+    4 = ets:update_counter(Default, Key, {2, 4}, {ignored_key, 0, Untouched}),
+    [{Key, 4, Untouched}] = ets:lookup(Default, Key),
+    true = ets:delete(Default),
     pass.
 
 deep_key(0, Tail) -> Tail;

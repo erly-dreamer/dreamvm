@@ -36288,7 +36288,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Action::BuildCounterResult => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
-                let (sources, plan) = match task.interp.take_ets_counter_build(&request) {
+                let (pins, plan) = match task.interp.take_ets_counter_build(&request, heap_scope) {
                     Ok(build) => build,
                     Err(Failure::Allocation | Failure::RootInventory) => {
                         return RunningResidentMaterialization::Retry(request);
@@ -36310,18 +36310,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
-                        let mut pins = Vec::new();
-                        pins.try_reserve_exact(sources.len())
-                            .map_err(|_| Failure::Allocation)?;
-                        for source in &sources {
-                            let pin = heap_scope
-                                .with_term_ref(*source, |term| {
-                                    dreamvm_gc::ProcessTermScope::pin_term_ref(&term)
-                                })
-                                .map_err(|_| Failure::Projection)?
-                                .map_err(|_| Failure::Projection)?;
-                            pins.push(pin);
-                        }
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope
                             .prepare_term_build_with_pins(
