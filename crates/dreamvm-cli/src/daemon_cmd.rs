@@ -2421,7 +2421,7 @@ where
 {
     let context = dreamvm_alloc::capture_context()
         .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other));
-    let future = crate::health_probe::AccountedFuture::new(future, context.clone());
+    let future = crate::accounted_future::AccountedFuture::new(future, context.clone());
     match context {
         Some(context) => context.with_scope(|| tokio::spawn(future)),
         None => tokio::spawn(future),
@@ -2460,7 +2460,8 @@ fn run_node_on_scheduler_thread(
                     composition,
                     resources,
                 );
-                crate::health_probe::AccountedFuture::new(future, Some(accounting.clone())).await
+                crate::accounted_future::AccountedFuture::new(future, Some(accounting.clone()))
+                    .await
             });
 
             // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
@@ -9102,12 +9103,25 @@ fn run_boot_executor_with_distribution(
     boot_distribution: Option<&mut DistributionRuntime>,
     publishes_boot_status: bool,
 ) -> Result<(), dreamvm_sched::BootExecError> {
-    let executor = dreamvm_sched::BootExecutor::new(scheduler);
-    let executor = if publishes_boot_status {
-        executor.with_init_status_lifecycle()
-    } else {
-        executor
-    };
+    run_configured_boot_executor(scheduler, script, boot_distribution, |executor| {
+        if publishes_boot_status {
+            executor.with_init_status_lifecycle()
+        } else {
+            executor
+        }
+    })
+}
+
+/// Build a boot executor, let `configure` set it up, and run `script`,
+/// attaching the `-master` distribution progress hook when a boot distribution
+/// runtime is serving. The single home of that hook.
+fn run_configured_boot_executor(
+    scheduler: &mut Scheduler,
+    script: &dreamvm_code_server::BootScript,
+    boot_distribution: Option<&mut DistributionRuntime>,
+    configure: impl for<'a> FnOnce(dreamvm_sched::BootExecutor<'a>) -> dreamvm_sched::BootExecutor<'a>,
+) -> Result<(), dreamvm_sched::BootExecError> {
+    let executor = configure(dreamvm_sched::BootExecutor::new(scheduler));
     let Some(distribution) = boot_distribution else {
         return executor.run(script);
     };
@@ -9130,8 +9144,6 @@ fn run_boot_script(
     boot_distribution: Option<&mut DistributionRuntime>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
-
-    use dreamvm_sched::BootExecutor;
 
     let Some(raw) = &args.boot else {
         daemon_enote!(
@@ -9246,10 +9258,6 @@ fn run_boot_script(
         script.instructions.len()
     );
 
-    let mut executor = BootExecutor::new(scheduler).with_init_status_lifecycle();
-    if let Some(root) = root_dir {
-        executor = executor.with_root_dir(root);
-    }
     // Thread `--boot-var VAR VALUE` pairs into the executor so `{path,Dirs}`
     // directives that reference `$VAR` (notably `$RELEASE_LIB` for an embedded
     // mix/rebar3 release) resolve. clap captures the flag as a flat `[VAR,
@@ -9259,20 +9267,16 @@ fn run_boot_script(
         .chunks_exact(2)
         .map(|pair| (pair[0].clone(), std::path::PathBuf::from(&pair[1])))
         .collect();
-    if !boot_vars.is_empty() {
-        executor = executor.with_boot_vars(boot_vars);
-    }
-    let result = if let Some(distribution) = boot_distribution {
-        let runtime = tokio::runtime::Handle::current();
-        let mut progress_hook = move |scheduler: &mut Scheduler| {
-            tokio::task::block_in_place(|| {
-                runtime.block_on(serve_master_distribution_boot_step(distribution, scheduler));
-            });
-        };
-        executor.with_progress_hook(&mut progress_hook).run(&script)
-    } else {
-        executor.run(&script)
-    };
+    let result = run_configured_boot_executor(scheduler, &script, boot_distribution, |executor| {
+        let mut executor = executor.with_init_status_lifecycle();
+        if let Some(root) = root_dir {
+            executor = executor.with_root_dir(root);
+        }
+        if !boot_vars.is_empty() {
+            executor = executor.with_boot_vars(boot_vars);
+        }
+        executor
+    });
     result.map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
 
     daemon_note!("dreamvm daemon: .boot script complete");
@@ -10079,6 +10083,32 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
         .cloned()
 }
 
+/// Whether the registered name `name` is free for a native host to claim.
+///
+/// If OTP's own process (e.g. `kernel_sup`'s `file_server_2` or `code_server`
+/// child) or a prior install already holds the name, it stays the front door:
+/// installing a second owner would double-register and destabilise a working
+/// boot. Also `false` when the atom cannot be interned, which only happens on an
+/// exhausted atom table where the native host is the least of the node's
+/// problems.
+fn native_host_name_is_free(scheduler: &Scheduler, name: &str) -> bool {
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
+    let Ok(atom) = Atom::from_utf8(name.as_bytes()) else {
+        return false;
+    };
+    if scheduler
+        .process_services()
+        .whereis_name(&AtomIndex::pack(atom, 0, 0))
+        .is_some()
+    {
+        tracing::info!("{name} already registered; native host not installed");
+        return false;
+    }
+    true
+}
+
 /// Install a live native `file_server_2` host (ADR 0015 C3) iff OTP's own
 /// `file_server` is NOT already serving it.
 ///
@@ -10133,36 +10163,12 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
 /// gives the full-filesystem view a BEAM `file_server_2` provides.
 fn install_native_file_server_2(scheduler: &mut Scheduler) {
     use dreamvm_host_runtime::install_file_server_2;
-    use dreamvm_term::AtomIndex;
     use erly_file_host_core::{FileHostConfig, FileRoot};
-    use erly_symbols::Atom;
 
-    let name = match Atom::from_utf8(b"file_server_2") {
-        Ok(a) => a,
-        // `from_utf8` of a static ASCII byte string only fails on an exhausted
-        // atom table; if that happens the node is already in deep trouble and
-        // the file host is the least of its problems -- skip silently.
-        Err(_) => return,
-    };
-    let name_index = AtomIndex::pack(name, 0, 0);
-
-    // No-collide guard: if OTP's kernel_sup file_server (or any process)
-    // already holds `file_server_2`, it is the front door, so do not install.
-    if scheduler
-        .process_services()
-        .whereis_name(&name_index)
-        .is_some()
-    {
-        tracing::info!(
-            "file_server_2 already registered (OTP file_server or a prior \
-             install); native host not installed"
-        );
+    if !native_host_name_is_free(scheduler, "file_server_2") {
         return;
     }
 
-    // Bare-VM path: nothing registered file_server_2. Install the native host
-    // so a `dreamvm` run that reaches it (without booting kernel) has a live
-    // server instead of a `noproc`.
     let runtime = tokio::runtime::Handle::current();
     let Ok(supervisor_pid) = install_file_server_2(
         scheduler,
@@ -10242,24 +10248,8 @@ fn install_native_io_host(scheduler: &mut Scheduler) {
 /// `HostOp::Register` so `whereis(code_server)` resolves immediately.
 fn install_native_code_host(scheduler: &mut Scheduler) {
     use dreamvm_host_runtime::install_code_host;
-    use dreamvm_term::AtomIndex;
-    use erly_symbols::Atom;
 
-    let name = match Atom::from_utf8(b"code_server") {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    let name_index = AtomIndex::pack(name, 0, 0);
-
-    // No-collide guard: skip if OTP's code_server (or any prior install) holds
-    // the name. Installing twice would double-register and destabilise a
-    // working boot.
-    if scheduler
-        .process_services()
-        .whereis_name(&name_index)
-        .is_some()
-    {
-        tracing::info!("code_server already registered; native code query host not installed");
+    if !native_host_name_is_free(scheduler, "code_server") {
         return;
     }
 
@@ -10299,25 +10289,8 @@ fn install_native_code_host(scheduler: &mut Scheduler) {
 /// boot-SIGTERM-watchdog abort. One scheduler slot settles the registration.
 fn install_native_global_host(scheduler: &mut Scheduler) {
     use dreamvm_host_runtime::install_global_host;
-    use dreamvm_term::AtomIndex;
-    use erly_symbols::Atom;
 
-    let name = match Atom::from_utf8(b"global_name_server") {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    let name_index = AtomIndex::pack(name, 0, 0);
-
-    // No-collide guard: skip if a prior install or OTP's global application
-    // already registered the name.
-    if scheduler
-        .process_services()
-        .whereis_name(&name_index)
-        .is_some()
-    {
-        tracing::info!(
-            "global_name_server already registered; native global registry host not installed"
-        );
+    if !native_host_name_is_free(scheduler, "global_name_server") {
         return;
     }
 
@@ -10344,23 +10317,11 @@ fn install_native_global_host(scheduler: &mut Scheduler) {
 /// One scheduler slot settles the name registration before the listener opens.
 fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str, longnames: bool) {
     use dreamvm_host_runtime::install_net_kernel_host;
-    use dreamvm_term::AtomIndex;
     use erly_symbols::Atom;
-
-    let name = match Atom::from_utf8(b"net_kernel") {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    let name_index = AtomIndex::pack(name.clone(), 0, 0);
 
     // An existing registered service retains the canonical name.
     // Composition does not replace it or install a second query owner.
-    if scheduler
-        .process_services()
-        .whereis_name(&name_index)
-        .is_some()
-    {
-        tracing::info!("net_kernel already registered; native query host not installed");
+    if !native_host_name_is_free(scheduler, "net_kernel") {
         return;
     }
 
@@ -13188,7 +13149,7 @@ fn crashdump_calling_thread() -> String {
 /// into a Tokio task wakeup first; panic capture calls it on the panicking
 /// thread. Capture and encoding allocate, so the allocator-error hook retains
 /// its smaller ring-only path.
-pub fn write_crashdump_now(
+pub(crate) fn write_crashdump_now(
     slogan: &str,
     crashdump_handle: Option<&dreamvm_sched::CrashDumpHandle>,
     node: Option<&dreamvm_node::DreamNode>,
@@ -13498,7 +13459,7 @@ fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 ///   new inode with no subscriber rebuild. See [`reopen_stderr_log_fd`] for
 ///   details. `copytruncate` and systemd journal remain supported too.
 #[cfg(unix)]
-pub fn install_signal_handlers(
+pub(crate) fn install_signal_handlers(
     crashdump_path: Option<std::path::PathBuf>,
     erl_crash_dump_seconds: Option<u64>,
     crashdump_format: dreamvm_config::CrashdumpFormat,
@@ -13613,7 +13574,7 @@ pub fn install_signal_handlers(
 
 /// No-op stub on non-unix platforms.
 #[cfg(not(unix))]
-pub fn install_signal_handlers(
+pub(crate) fn install_signal_handlers(
     _crashdump_path: Option<std::path::PathBuf>,
     _erl_crash_dump_seconds: Option<u64>,
     _crashdump_format: dreamvm_config::CrashdumpFormat,
@@ -13701,7 +13662,7 @@ fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
 /// ## Reference
 ///
 /// `man 3 sd_notify` (systemd.io) -- the `READY=1` notification.
-pub fn sd_notify_ready() {
+pub(crate) fn sd_notify_ready() {
     #[cfg(unix)]
     {
         let socket_path = match std::env::var("NOTIFY_SOCKET") {
@@ -13731,7 +13692,7 @@ pub fn sd_notify_ready() {
 ///
 /// `man 3 sd_notify` (systemd.io) -- the `STOPPING=1` notification.
 /// `man 5 systemd.service` -- `Type=notify` + `TimeoutStopSec`.
-pub fn sd_notify_stopping() {
+pub(crate) fn sd_notify_stopping() {
     #[cfg(unix)]
     {
         let socket_path = match std::env::var("NOTIFY_SOCKET") {

@@ -39,8 +39,6 @@ Generated application binaries use the library target instead of copying its
 command implementation. The public seam consists of:
 
 - `run()` for the stock executable;
-- `run_with_bundle()` for an executable with an explicit runtime and
-  application payload;
 - `dispatch_compat_tool_with_bundle()` for a custom Rust executable which
   exposes bundled language tools to its embedded VMs;
 - `compiled_runtime_bundle()` for binding a runtime profile to the OTP and
@@ -224,8 +222,7 @@ the live code-affecting feature set independently from the features compiled
 into the generated executable, rather than copying the expectation. It threads
 the resulting bundle-bound input through `run`, daemon, OTP-tool, peer-child,
 and compatibility entry points. Each VM completes the identity from its actual
-BIF table. The stock CLI and generic `run_with_bundle()` path carry no
-expectation.
+BIF table. The stock CLI carries no expectation.
 
 When an input finalizes, the CLI composition root also supplies
 the Cranelift backend's stateless native-code service factory. Each VM

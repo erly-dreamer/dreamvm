@@ -5,8 +5,7 @@
 //! (`scan.rs`) implements a rule for every entry whose `tier` is `A`; the
 //! `B` entries are cataloged here -- stable ID, tier annotation, explain page --
 //! but carry NO Tier-A rule, because detecting them without type information
-//! would ship the false positives that kill lint adoption (13-lints.md's own
-//! "near-zero false positives for warn-by-default" discipline). Their explain
+//! would ship the false positives that kill lint adoption (the "near-zero false positives for warn-by-default" discipline). Their explain
 //! pages say so. The IDs are stable from day one: they appear in user
 //! conversations and MUST NOT renumber.
 
@@ -16,7 +15,7 @@ pub enum Tier {
     /// Detected by the syn-based scanner in this crate.
     A,
     /// Cataloged here, but detection needs type information / call-graph
-    /// reasoning; it belongs to the (not-yet-shipped) Dylint pack. No Tier-A
+    /// reasoning, so the ID and explanation page are reserved and no Tier-A
     /// rule fires for it.
     B,
 }
@@ -387,7 +386,7 @@ Deciding \"un-replied\" soundly needs reply-state flow analysis (was the\n\
 approximation would false-positive on the correct reply-then-await shape, so\n\
 this is scoped to Tier-B. The Tier-A scanner does not emit it.\n\
 \n\
-Blessed: the defer discipline (04-messaging.md) -- issue the outbound as\n\
+Blessed: the defer discipline -- issue the outbound as\n\
 `call_nb`, STASH the `ReplyTo`, return, and reply when the non-blocking answer\n\
 arrives.",
     },
@@ -444,7 +443,7 @@ pub fn find(query: &str) -> Option<&'static LintDef> {
 pub fn render_explain(def: &LintDef) -> String {
     let tier = match def.tier {
         Tier::A => "A (built into `dreamvm build` / `dreamvm lint`)",
-        Tier::B => "B (Dylint pack -- needs type information; not emitted by the Tier-A scanner)",
+        Tier::B => "B (reserved -- needs type information; not emitted by the Tier-A scanner)",
     };
     let default = match def.default {
         DefaultLevel::Warn => "warn (on by default)",
@@ -515,6 +514,18 @@ mod tests {
         }
         assert!(find("DVM-L999").is_none());
         assert!(find("nonsense").is_none());
+    }
+
+    #[test]
+    fn every_cataloged_id_is_named_in_the_public_reference() {
+        let reference = include_str!("../../../../docs/reference/native-lints.md");
+        for def in CATALOG {
+            assert!(
+                reference.contains(&format!("`{}`", def.id)),
+                "docs/reference/native-lints.md omits {}",
+                def.id
+            );
+        }
     }
 
     #[test]

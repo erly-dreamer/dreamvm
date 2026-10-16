@@ -491,6 +491,26 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
+- **`dreamvm-cli` flag-source and AOT-leg consolidation.**
+  (a) The effective flag source (`vm.args` plus inline `erl_flags`) is re-read
+  and re-parsed at about thirteen `daemon_cmd.rs` sites
+  (`read_vm_args` then `erl_flags_to_vm_args`). Compute one
+  `EffectiveFlags { vm_args, inline }` in `run_inner`/`run_node`, thread it where
+  `args` and `effective_vm_args` travel today, and drop `inline_runtime_vm_flags`.
+  (b) Two `-args_file` readers (`expand_erlexec_args_file`, token level with a
+  128-file depth cap and erlexec quoting, and `read_vm_args_recursive`, parsed
+  `VmArgs`) carry independent cycle and splice rules. Make one reader own cycle
+  and depth policy and convert through `erl_flags_to_vm_args`; the two tokenizers
+  differ today, so pin the shared behaviour with a differential first.
+  (c) `build_cmd.rs` still carries the static-artifact provenance and link-plan
+  encoders (`encode_static_artifact_provenance`, `linked_static_artifacts`,
+  `encode_static_artifact_link_plan`, `read_static_beam_entry`, their types and
+  magic constants) behind a call that always passes an empty application list.
+  Shrink `materialize_static_application_artifacts` to the empty catalog
+  production consumes and delete the rest with its unit tests, after confirming
+  what the generated `build.rs` and link probe read from `provenance.bin` and
+  `link-plan.txt`.
+
 - **`dreamvm-native-code` ABI quick-check and file splits.**
   `AbiHeader::check`, `AbiCompatibilityError` and `AbiVersion::supports` have
   no production caller; either route `manifest.rs` `validate_abi` and the jit

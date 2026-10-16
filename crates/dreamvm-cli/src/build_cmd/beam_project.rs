@@ -1437,22 +1437,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// The `mise.toml` pin for a producer tool, captured by `build.rs`.
 fn pinned_tool_version(key: &str) -> Option<String> {
-    let text = include_str!("../../../../mise.toml");
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix(key) else {
-            continue;
-        };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        if let Some(version) = rest.split('"').nth(1)
-            && !version.is_empty()
-        {
-            return Some(version.to_string());
-        }
-    }
-    None
+    let pin = match key {
+        "rebar" => env!("DREAM_MISE_PIN_REBAR"),
+        "gleam" => env!("DREAM_MISE_PIN_GLEAM"),
+        _ => return None,
+    };
+    (!pin.is_empty()).then(|| pin.to_owned())
 }
 
 fn resolve_mix_tool(

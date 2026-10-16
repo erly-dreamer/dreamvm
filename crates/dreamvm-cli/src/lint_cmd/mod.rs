@@ -9,7 +9,7 @@
 mod catalog;
 mod scan;
 
-pub use scan::Finding;
+use scan::Finding;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -329,7 +329,7 @@ mod tests {
     fn scanner_only_emits_tier_a_lints() {
         // A kitchen-sink of footguns: whatever the scanner reports, its catalog
         // entry must be Tier A. A Tier-B lint firing here would mean a weak
-        // syntactic approximation slipped in (the thing 13-lints.md forbids).
+        // syntactic approximation slipped in (the thing the Tier-A rules forbid).
         let dir = tempfile::tempdir().unwrap();
         let src = r#"
             struct R { env: E }

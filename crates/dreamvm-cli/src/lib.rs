@@ -24,8 +24,6 @@
 //! # Main entry points
 //!
 //! - [`run`] runs the stock `dreamvm` executable.
-//! - [`run_with_bundle`] runs with an explicit immutable runtime payload, the
-//!   form a `dreamvm build` output binary calls.
 //! - [`dispatch_compat_tool_with_bundle`] routes an OTP or Elixir tool selected
 //!   by `argv[0]` when the executable is started through a compatibility entry.
 //! - [`compiled_runtime_bundle`] binds a runtime profile to the OTP and Elixir
@@ -1329,6 +1327,7 @@ mod doctor_cmd;
 mod result_format;
 // HTTP health probe server for k8s deployments (#77).
 // Shared with `daemon_cmd` via the module path `crate::health_probe`.
+mod accounted_future;
 pub(crate) mod health_probe;
 // Build-time-embedded OTP set (the `embedded-otp` feature): lets the binary
 // boot with no OTP install on disk. Shared with `daemon_cmd`.
@@ -1631,7 +1630,7 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> Option<ExitCode> {
     // A custom Rust application may expose compatibility entries by calling
-    // this helper without using `run_with_bundle`. Its re-executed pipe
+    // this helper without going through `run`. Its re-executed pipe
     // supervisor must therefore be recognized here, before argv[0] dispatch.
     #[cfg(unix)]
     if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
@@ -1780,7 +1779,7 @@ fn initialize_runtime_support() {
 /// Generated `dreamvm build` executables pass their bundle here by value. The
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
-pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     let input = dreamvm_jit_cranelift::execution_word_jit_is_compiled().then(|| {
         let provenance = bundle.provenance();
         dreamvm_native_code::VmNativeTextPlanInput::from_runtime(

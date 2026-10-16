@@ -635,70 +635,20 @@ fn format_uptime(ms: u64) -> String {
 /// - `erlang:statistics(uptime)`: `erts/emulator/beam/erl_bif_info.c`,
 ///   returns `{WallClockMs, TimeSinceLastCallMs}`.
 async fn probe_status(args: ProbeArgs) -> u8 {
-    // --- Phase 1: parse node names and build a HandshakeIdentity. ---
-    let local_name = match NodeName::parse(&args.name) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("error: invalid prober node name {:?}: {e}", args.name);
-            return EXIT_USAGE;
-        }
-    };
-    let peer_name = match NodeName::parse(&args.peer) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("error: invalid peer node name {:?}: {e}", args.peer);
-            return EXIT_USAGE;
-        }
-    };
-
-    // The handshake identity: a hidden node (no Published flag) so the prober
-    // does not pollute the peer's `nodes/0`. Creation 0 is fine for the
-    // initiator -- the acceptor assigns a real creation; the LocalCaller will
-    // be built from the post-handshake identity (which has the negotiated
-    // creation). We set a non-zero creation here so `LocalCaller::try_from`
-    // succeeds if the handshake preserves it.
-    let dflags = DFlags::default();
-    let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
-
-    let opts = match connect_options(args.dial.epmd_address.as_deref()) {
-        Ok(opts) => opts,
+    // Connect as a hidden transient node (no Published flag, so the prober
+    // does not pollute the peer's `nodes/0`) and drive the connection with the
+    // erly-rpc-tokio AsyncClient, bypassing DreamNode.
+    let client = match connect_rpc_client(
+        &args.name,
+        &args.peer,
+        &args.dial.cookie,
+        args.dial.epmd_address.as_deref(),
+    )
+    .await
+    {
+        Ok(client) => client,
         Err(code) => return code,
     };
-
-    // --- Phase 2: connect via erly-erldist-tokio directly (bypassing DreamNode
-    //     so we can drive the connection with the erly-rpc-tokio AsyncClient). ---
-    let conn =
-        match erly_erldist_tokio::connect(&identity, &peer_name, &args.dial.cookie, &opts).await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: could not connect to {}: {e}", args.peer);
-                return EXIT_EXCEPTION;
-            }
-        };
-
-    // After the handshake the connection carries the negotiated creation;
-    // build the LocalCaller from it.
-    let creation = conn.local_creation();
-    let local_for_rpc = match LocalCaller::try_from_raw(conn.local_node_name().clone(), creation) {
-        Some(lc) => lc,
-        None => {
-            // creation == 0 means the peer did not assign one (hidden/local
-            // mode). Fall back to creation = 1 (non-zero sentinel; the peer's
-            // reply will arrive and be matched by alias/ref regardless).
-            LocalCaller::try_from_raw(conn.local_node_name().clone(), 1)
-                .expect("creation = 1 is non-zero")
-        }
-    };
-
-    // `spawn_negotiated` reflects whether DFLAG_SPAWN was negotiated; required
-    // for erpc_call. For the legacy rex path (rpc:call), it is irrelevant
-    // but Rpc::new requires the flag for safety.
-    let spawn_negotiated = conn.negotiated_flags().contains(DFlag::Spawn);
-    let rpc = Rpc::new(local_for_rpc, spawn_negotiated);
-
-    // Spawn the drive loop task and get an AsyncClient handle.
-    let client: AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError> =
-        AsyncClient::spawn(conn, rpc);
 
     // --- Phase 3: issue the RPC queries. ---
 
@@ -851,45 +801,17 @@ fn app_in_list(term: &Term, app_name: &str) -> bool {
 /// OTP refs: `application.erl::which_applications/0` +
 /// `application.erl::loaded_applications/0`.
 async fn probe_app_status(args: AppStatusArgs) -> u8 {
-    let local_name = match NodeName::parse(&args.name) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("error: invalid prober node name {:?}: {e}", args.name);
-            return EXIT_USAGE;
-        }
-    };
-    let peer_name = match NodeName::parse(&args.peer) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("error: invalid peer node name {:?}: {e}", args.peer);
-            return EXIT_USAGE;
-        }
-    };
-
-    let dflags = DFlags::default();
-    let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
-    let opts = match connect_options(args.dial.epmd_address.as_deref()) {
-        Ok(opts) => opts,
+    let client = match connect_rpc_client(
+        &args.name,
+        &args.peer,
+        &args.dial.cookie,
+        args.dial.epmd_address.as_deref(),
+    )
+    .await
+    {
+        Ok(client) => client,
         Err(code) => return code,
     };
-
-    let conn =
-        match erly_erldist_tokio::connect(&identity, &peer_name, &args.dial.cookie, &opts).await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: could not connect to {}: {e}", args.peer);
-                return EXIT_EXCEPTION;
-            }
-        };
-
-    let creation = conn.local_creation();
-    let local_for_rpc = LocalCaller::try_from_raw(conn.local_node_name().clone(), creation)
-        .or_else(|| LocalCaller::try_from_raw(conn.local_node_name().clone(), 1))
-        .expect("creation = 1 is non-zero");
-    let spawn_negotiated = conn.negotiated_flags().contains(DFlag::Spawn);
-    let rpc = Rpc::new(local_for_rpc, spawn_negotiated);
-    let client: AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError> =
-        AsyncClient::spawn(conn, rpc);
 
     // application:which_applications/0 -- the running apps.
     let running = match rpc_call(

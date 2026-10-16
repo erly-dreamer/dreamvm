@@ -30,13 +30,13 @@ pub(super) fn maybe_run_internal_producer_supervisor() -> Option<ExitCode> {
 const EXIT_BUILD_FAILED: u8 = 5;
 
 /// Maximum application archives carried by one generated executable.
-pub const MAX_BUNDLED_APPLICATIONS: usize = 256;
+pub(crate) const MAX_BUNDLED_APPLICATIONS: usize = 256;
 /// Maximum aggregate compressed archive bytes carried by one executable.
-pub const MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum aggregate uncompressed bytes across all application archives.
-pub const MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum aggregate ZIP entries across every application archive.
-pub const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
+pub(crate) const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
 /// Default deadline for each command run by a BEAM project producer.
 const DEFAULT_PRODUCER_TIMEOUT_SECONDS: u64 = 30 * 60;
 
@@ -48,7 +48,7 @@ const DEFAULT_PRODUCER_TIMEOUT_SECONDS: u64 = 30 * 60;
 /// error, pointing a confused operator at the runtime/`dream.toml` split.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BuildManifest {
+pub(crate) struct BuildManifest {
     /// Runtime contents selected for the generated executable.
     pub runtime: RuntimeSection,
     /// Already-built OTP applications, in deterministic code-path order.
@@ -66,7 +66,7 @@ pub struct BuildManifest {
 /// canonical DREAM application packer still owns validation and embedding.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-pub enum BeamProjectSection {
+pub(crate) enum BeamProjectSection {
     /// A Mix project compiled with `MIX_ENV=prod`.
     Mix(MixProjectSection),
     /// A rebar3 project compiled under its selected profile.
@@ -78,7 +78,7 @@ pub enum BeamProjectSection {
 /// One production Mix project.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MixProjectSection {
+pub(crate) struct MixProjectSection {
     /// Project directory containing `mix.exs`, relative to the build manifest.
     /// Defaults to the manifest directory.
     #[serde(default = "default_mix_project")]
@@ -104,7 +104,7 @@ fn default_producer_timeout_seconds() -> u64 {
 /// One rebar3 project.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Rebar3ProjectSection {
+pub(crate) struct Rebar3ProjectSection {
     /// Project directory containing `rebar.config`, relative to the build
     /// manifest. Defaults to the manifest directory.
     #[serde(default = "default_beam_project")]
@@ -130,7 +130,7 @@ fn default_rebar3_profile() -> String {
 /// One Gleam project exported for the Erlang target.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GleamProjectSection {
+pub(crate) struct GleamProjectSection {
     /// Project directory containing `gleam.toml`, relative to the build
     /// manifest. Defaults to the manifest directory.
     #[serde(default = "default_beam_project")]
@@ -152,7 +152,7 @@ fn default_beam_project() -> PathBuf {
 /// Runtime selection for an assembled executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RuntimeSection {
+pub(crate) struct RuntimeSection {
     /// `minimal`, `otp`, or `elixir`.
     pub profile: ManifestRuntimeProfile,
 }
@@ -160,7 +160,7 @@ pub struct RuntimeSection {
 /// Strict manifest spelling for [`dreamvm_code_server::RuntimeProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ManifestRuntimeProfile {
+pub(crate) enum ManifestRuntimeProfile {
     /// No bundled OTP or Elixir; may carry a self-contained application.
     Minimal,
     /// OTP and optional application payloads.
@@ -182,7 +182,7 @@ impl ManifestRuntimeProfile {
 /// One already-built OTP application tree.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApplicationSection {
+pub(crate) struct ApplicationSection {
     /// OTP application atom name.
     pub name: String,
     /// Application version used in its virtual library directory.
@@ -195,7 +195,7 @@ pub struct ApplicationSection {
 /// The `[native]` section: the crate list to compile in.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct NativeSection {
+pub(crate) struct NativeSection {
     /// `crates = [ { name = "...", version = "..." }, ... ]`.
     pub crates: Vec<CrateEntry>,
 }
@@ -204,7 +204,7 @@ pub struct NativeSection {
 /// `version`, a `git` URL, or a local `path`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CrateEntry {
+pub(crate) struct CrateEntry {
     /// The crate name (the Rust crate that carries the `#[bif]`/inventory
     /// registrations linked in via `use <name> as _;`).
     pub name: String,
@@ -370,7 +370,7 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
 
 /// A `dreamvm build` failure.
 #[derive(Debug, thiserror::Error)]
-pub enum BuildError {
+pub(crate) enum BuildError {
     /// The manifest did not parse or carried an unknown key.
     #[error("dream.build.toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
@@ -630,7 +630,7 @@ fn valid_application_identity(value: &str) -> bool {
 /// but a `-C panic=abort` in `RUSTFLAGS` / `CARGO_BUILD_RUSTFLAGS` overrides
 /// the profile, so it is checked explicitly. `rustflags` is the concatenation
 /// of those env vars (empty when neither is set).
-pub fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
+pub(crate) fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
     // Match `panic=abort` and `panic="abort"`, with or without surrounding
     // whitespace: `-C panic=abort`, `-Cpanic="abort"`.
     let normalized: String = rustflags.chars().filter(|c| !c.is_whitespace()).collect();
@@ -648,7 +648,7 @@ pub fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
 
 /// Lowercase-hex SHA-256 of `bytes` -- the manifest / lockfile provenance
 /// stamp.
-pub fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_digest(Sha256::digest(bytes))
 }
 
@@ -680,6 +680,21 @@ fn cli_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The Cargo features a generated executable carries, in manifest order. The
+/// emitted `Cargo.toml` and the stamped runtime identity both derive from this.
+fn generated_runtime_features(profile: ManifestRuntimeProfile) -> Vec<&'static str> {
+    let mut features = vec!["alloc-jemalloc"];
+    match profile {
+        ManifestRuntimeProfile::Minimal => {}
+        ManifestRuntimeProfile::Otp => features.push("embedded-otp"),
+        ManifestRuntimeProfile::Elixir => features.extend(["embedded-otp", "embedded-elixir"]),
+    }
+    if cfg!(feature = "test-observability") {
+        features.push("test-observability");
+    }
+    features
+}
+
 /// The `dreamvm-cli` dependency line the generated crate carries.
 ///
 /// DREAM's crates are not published yet, so the distributed CLI carries a
@@ -688,18 +703,13 @@ fn cli_version() -> &'static str {
 /// repository without retaining a path to the generator's build machine.
 /// Once the crates are published this becomes a bare exact registry pin.
 fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
-    let runtime_features = match profile {
-        ManifestRuntimeProfile::Minimal => "",
-        ManifestRuntimeProfile::Otp => ", \"embedded-otp\"",
-        ManifestRuntimeProfile::Elixir => ", \"embedded-otp\", \"embedded-elixir\"",
-    };
-    let observation_feature = if cfg!(feature = "test-observability") {
-        ", \"test-observability\""
-    } else {
-        ""
-    };
+    let features = generated_runtime_features(profile)
+        .iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"alloc-jemalloc\"{runtime_features}{observation_feature}] }}\n\
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [{features}] }}\n\
          dreamvm-native-code = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native-code\" }}\n",
         cli_version(),
         cli_version(),
@@ -951,7 +961,7 @@ fn materialize_runtime_archives_from(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MaterializedRuntimeArchives {
+pub(crate) struct MaterializedRuntimeArchives {
     otp_sha256: Option<String>,
     elixir_sha256: Option<String>,
 }
@@ -993,7 +1003,7 @@ fn remove_generated_file(path: &Path) -> Result<(), String> {
 /// writes registry and git native sources verbatim, rebases local paths
 /// relative to the generated crate, and pins `panic = "unwind"` in the release
 /// profile so a workspace-inherited abort cannot apply.
-pub fn generate_cargo_toml(
+pub(crate) fn generate_cargo_toml(
     manifest: &BuildManifest,
     manifest_dir: &Path,
     generated_dir: &Path,
@@ -1086,7 +1096,7 @@ fn generate_static_build_rs() -> &'static str {
 ///
 /// The selected Rust target and the manifest and lockfile hashes are threaded
 /// in here so the running binary reports its own provenance.
-pub fn generate_main_rs(
+pub(crate) fn generate_main_rs(
     manifest: &BuildManifest,
     rust_target: &str,
     manifest_sha256: &str,
@@ -2173,20 +2183,10 @@ fn static_artifact_runtime_identity(
             parse_artifact_fingerprint("Elixir", digest)?,
         );
     }
-    let mut features = std::collections::BTreeSet::from(["alloc-jemalloc".to_owned()]);
-    match profile {
-        ManifestRuntimeProfile::Minimal => {}
-        ManifestRuntimeProfile::Otp => {
-            features.insert("embedded-otp".to_owned());
-        }
-        ManifestRuntimeProfile::Elixir => {
-            features.insert("embedded-otp".to_owned());
-            features.insert("embedded-elixir".to_owned());
-        }
-    }
-    if cfg!(feature = "test-observability") {
-        features.insert("test-observability".to_owned());
-    }
+    let features = generated_runtime_features(profile)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     Ok(dreamvm_native_code::RuntimeIdentity {
         otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: profile.runtime_profile().as_str().to_owned(),
