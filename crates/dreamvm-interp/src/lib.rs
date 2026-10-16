@@ -32841,6 +32841,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 argument_count,
             );
         }
+        #[cfg(feature = "stateless-x-prefix-argument-reuse-experiment")]
+        let mut arguments = self
+            .stateless_vacant
+            .as_mut()
+            .and_then(|storage| storage.take_arguments(argument_count))
+            .unwrap_or_default();
+        #[cfg(not(feature = "stateless-x-prefix-argument-reuse-experiment"))]
         let mut arguments = Vec::new();
         arguments
             .try_reserve_exact(argument_count)
