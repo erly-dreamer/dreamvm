@@ -201,6 +201,7 @@ impl YieldingBifSeed for RegexSeed {
             source: None,
             initialized: false,
             import_tag: None,
+            import_validation: ImportValidation::Header,
             options_done: false,
             source_root: None,
             options_root: None,
@@ -660,6 +661,18 @@ fn install_failure(
     }
 }
 
+enum ImportValidation {
+    Header,
+    Checksum {
+        root: YieldingRootId,
+        len: usize,
+        offset: usize,
+        expected: u32,
+        checksum: crc32fast::Hasher,
+    },
+    Complete,
+}
+
 struct InputContinuation {
     operation: Operation,
     arguments: Vec<YieldingRootId>,
@@ -673,6 +686,7 @@ struct InputContinuation {
     source: Option<Vec<u8>>,
     initialized: bool,
     import_tag: Option<YieldingRootId>,
+    import_validation: ImportValidation,
     options_done: bool,
     source_root: Option<YieldingRootId>,
     options_root: Option<YieldingRootId>,
@@ -681,14 +695,81 @@ struct InputContinuation {
 }
 
 impl InputContinuation {
+    fn validate_import(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: &mut u32,
+    ) -> Result<bool, YieldingResumeFailure> {
+        if matches!(self.import_validation, ImportValidation::Header) {
+            let root = context.retain_tuple_element(self.arguments[0], 1)?;
+            let mut header = [0; 14];
+            let valid = context
+                .binary_len(root)?
+                .is_some_and(|len| len >= header.len())
+                && context.copy_binary_window(root, 0, &mut header)?;
+            context.release_root(root)?;
+            *work += 14;
+            if !valid || &header[..8] != b"re-PCRE2" {
+                self.failure = Some(WorkerFailure::Badarg);
+                return Ok(true);
+            }
+            // erl_bif_re.c ignores the encoded field entirely for unknown
+            // versions, including its type and checksum.
+            if header[12] != 1 {
+                self.import_validation = ImportValidation::Complete;
+                return Ok(true);
+            }
+            let root = context.retain_tuple_element(self.arguments[0], 4)?;
+            let Some(len) = context.binary_len(root)? else {
+                context.release_root(root)?;
+                self.failure = Some(WorkerFailure::Badarg);
+                return Ok(true);
+            };
+            self.import_validation = ImportValidation::Checksum {
+                root,
+                len,
+                offset: 0,
+                expected: u32::from_be_bytes(header[8..12].try_into().expect("fixed checksum")),
+                checksum: crc32fast::Hasher::new(),
+            };
+        }
+        if let ImportValidation::Checksum {
+            root,
+            len,
+            offset,
+            expected,
+            checksum,
+        } = &mut self.import_validation
+        {
+            while *offset < *len && *work < SLICE_WORK {
+                let count = (*len - *offset).min((SLICE_WORK - *work) as usize);
+                context
+                    .with_binary_window(*root, *offset, count, |bytes| checksum.update(bytes))?
+                    .ok_or(YieldingResumeFailure::Projection)?;
+                *offset += count;
+                *work += count as u32;
+            }
+            if *offset != *len {
+                return Ok(false);
+            }
+            if checksum.clone().finalize() != *expected {
+                self.failure = Some(WorkerFailure::Badarg);
+            }
+            context.release_root(*root)?;
+            self.import_validation = ImportValidation::Complete;
+        }
+        Ok(true)
+    }
+
     fn initialize(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-    ) -> Result<(), YieldingResumeFailure> {
+        work: &mut u32,
+    ) -> Result<bool, YieldingResumeFailure> {
         if matches!(self.operation, Operation::Import) {
             if context.tuple_arity(self.arguments[0])? != Some(5) {
                 self.failure = Some(WorkerFailure::Badarg);
-                return Ok(());
+                return Ok(true);
             }
             if self.import_tag.is_none() {
                 self.import_tag = Some(context.retain_tuple_element(self.arguments[0], 0)?);
@@ -701,7 +782,13 @@ impl InputContinuation {
             self.import_tag = None;
             if !valid {
                 self.failure = Some(WorkerFailure::Badarg);
-                return Ok(());
+                return Ok(true);
+            }
+            if !self.validate_import(context, work)? {
+                return Ok(false);
+            }
+            if self.failure.is_some() {
+                return Ok(true);
             }
             if self.source_root.is_none() {
                 self.source_root = Some(context.retain_tuple_element(self.arguments[0], 2)?)
@@ -741,7 +828,7 @@ impl InputContinuation {
             self.options_done = true
         }
         self.initialized = true;
-        Ok(())
+        Ok(true)
     }
 
     fn resume_inner(
@@ -750,8 +837,13 @@ impl InputContinuation {
         work: &mut u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if !self.initialized {
-            self.initialize(context)?;
-            *work += 8
+            *work += 8;
+            let initialized = self.initialize(context, work)?;
+            if !initialized {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: work.div_ceil(8).max(1),
+                });
+            }
         }
         if self.failure.is_none() && !self.options_done {
             let parser = self
