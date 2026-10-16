@@ -153,6 +153,24 @@ is not inherently valid. Use an independent call-count profile from `cprof`,
 `eprof` or `tprof` with `:call_count` when investigating an unexpected report,
 and include the workload when reporting a difference.
 
+### Busy Port sends
+
+A send to an OS child Port can appear repeatedly in a send trace when the
+Port is busy. Each event represents an actual attempt: the unsent command
+waits for drain, then the sender resolves its original destination and tries
+again. An accepted command is written once.
+
+While that wait remains parked, `process_info(Sender, status)` reports
+`suspended`. A busy-port monitor notification can arrive after drain has
+already resumed the sender, so the notification alone does not prove its
+current status. Ordinary trapped exits preserve the pending command.
+
+For `Port ! {Owner, {command, Data}}`, busy admission precedes iodata and packet
+validation. Invalid iodata produces `badsig` after retry; an oversized packet
+closes the original OS driver with `einval`. A nonbusy oversized packet also
+closes that driver; `port_command` returns its accepted result before the
+linked exit is received.
+
 ### File traces
 
 Add `--trace-to-file` to save the trace through OTP's `trace_file_drv`

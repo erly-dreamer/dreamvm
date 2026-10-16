@@ -1,5 +1,15 @@
 # dreamvm-sched
 
+Busy-port sends seat the original drain-only trap before committing their
+preadmitted monitor observation to the existing caller-home FIFO. Refusal
+publishes no busy event. Frozen foreign recipients use the existing system
+message publication lane; local absence is not global death. The cursor
+advances only after accepted publication. Trappable exits retain the same
+unsent wait through original signal folding; fatal exits keep their ordinary
+teardown precedence. Packet overflow executes the canonical Port exit
+transaction after input admission, retaining its original close trace and
+link cohort through refusal and completion.
+
 The private direct `process-info-selected-fields` comparator derives five
 collection fields from already parsed introspection keys only in its candidate
 callers. Running and parked BEAM, taskless and RustHost target observations use

@@ -1,5 +1,10 @@
 # dreamvm-node-substrate
 
+A busy bang result retains a drain-only wait for the original Port, distinct
+from an accepted command completion. Trap-seat refusal returns that same wait;
+accepted resumption nominates the original sender's retained request. Home
+request identity continues to qualify scalar packet-failure callbacks.
+
 Trusted VM host-effect lanes retain the original System allocation context
 supplied by their process kernel. Resident effects expose that same context
 for asynchronous host work without consulting another VM's ambient scope.

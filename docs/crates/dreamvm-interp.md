@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+An unsent busy-port send retains the same selected send holder and original
+argument roots. Its non-reusable attempt generation and instruction position
+qualify the drain-only resume. Successful resumption retires that attempt and
+returns to ordinary dispatch, which resolves the authored destination and
+emits the next actual send attempt. Accepted writes are never replayed.
+
 Fixed BIF opcodes resolved through a process-provider alias retain the original
 inline call owner during scheduler settlement. Exact replay validation precedes
 consumption of a completed terminal; only unfinished calls materialize and invoke

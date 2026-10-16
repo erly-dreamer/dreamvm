@@ -1,5 +1,10 @@
 # dreamvm-error
 
+Busy-port retry carries only the original selected send attempt's generation
+and instruction position through the existing resume protocol. It grants no
+new target authority. The interpreter qualifies that exact holder before
+releasing its unsent request back to ordinary dispatch.
+
 Layer: 5
 
 `dreamvm-error` defines BEAM exception metadata and the selected native

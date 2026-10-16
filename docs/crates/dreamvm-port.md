@@ -38,9 +38,10 @@ exit preparation retains the same flat command source for retry.
 Flat command admission preserves the original OS busy snapshot and dormant
 worker when releasing the preparation's table loan. An idle bang command
 uses the original detached start-latch worker and returns its accepted
-receipt without awaiting pipe flush. Already-busy bang commands retain the
-original completion trap and busy-suspend attribution, as in OTP io.c port
-output. The same owned command seat retains either dormant source until
+receipt without awaiting pipe flush. Already-busy bang commands accept no bytes. Their original caller retains
+its rooted command while a drain-only wait observes the same Port. Resumption
+repeats ordinary send dispatch, including destination resolution and tracing.
+Queue accounting marks busy at the high watermark, matching the OS driver. The same owned command seat retains either dormant source until
 callback admission; refused start sources retire through the existing
 carrier. The owned command remains in one operation-admitted cold source
 seat through its Home input callback; `nosuspend` refusal admits no RECEIVE

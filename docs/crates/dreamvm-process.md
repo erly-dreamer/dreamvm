@@ -1,5 +1,11 @@
 # dreamvm-process
 
+The original I/O trap records the exact selected busy-port send purpose beside
+its mailbox-wait purpose. Process-info snapshots report `suspended` while that
+busy send is parked. This does not create an explicit suspension hold or pause
+recipient timers. Owner transfer preserves the same attempt coordinate; trap
+replacement and completion clear only the original purpose.
+
 Remote save-calls changes use one typed control in the original signal
 queue, alongside the immutable owned cohort of original flag and value
 inputs. Those inputs retain off-heap resources until target callback or
