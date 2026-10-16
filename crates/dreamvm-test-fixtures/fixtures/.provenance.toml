@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T06:17:21Z"
-git_commit       = "57dbd716a1fe77b4d7e7d758ad037a1a6613822e"
+generated_at     = "2026-10-16T09:31:19Z"
+git_commit       = "aa11d49b23b9628152c97ef51e92d401d3467a54"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -116,7 +116,7 @@ erl_debugger_autohit_test = "638a2f86d6404f5557a369c107ff8dfc90ff612c7af0510262f
 erl_debugger_breakpoints_test = "638a2f86d6404f5557a369c107ff8dfc90ff612c7af0510262f07e5cb1c7f186"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
 erts_internal_integer_oracle = "eae9be22af4d7ed0a4bda5d4ad42fcd4d882e0203d85a866bd015c30890fa731"
-ets_basic_test = "ed3d186fcf3bcbf0186ae271ae451ff3c3eab4bf379af1eaa31b707f29ff45e0"
+ets_basic_test = "f7f645782ef79fb1220bed965755fc5e64376afb204588a2d1771b459ce32052"
 ets_binding_scope_probe = "41b779fd2203b7cedba7e41c7343c938722d845210330847bbaac7fedf097a31"
 ets_fixation_exit_perf = "81b83178fd159f6f533faa724afd76ff9840a935abeeea39fd3838afcb9485fa"
 ets_foldl_deep_acc_test = "892992593f3fb20a56d6a1e200eb20e2c483f1f68fc217216cacdc785bbf45e2"

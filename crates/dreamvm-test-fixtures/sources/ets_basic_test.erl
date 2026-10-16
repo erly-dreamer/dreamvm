@@ -10,6 +10,7 @@
 
 run() ->
     pass = delete_objects(),
+    pass = sparse_fixed_snapshot(),
     Tid = ets:new(test_table, [set]),
     ets:insert(Tid, {key, 42}),
     [{key, Value}] = ets:lookup(Tid, key),
@@ -51,3 +52,47 @@ delete_objects() ->
     [] = ets:lookup(KeyPosition, key),
     true = ets:delete(KeyPosition),
     pass.
+
+%% Individual deletion under fixation retains empty key anchors between the
+%% surviving objects. Snapshot consumers must skip them without changing values.
+sparse_fixed_snapshot() ->
+    Table = ets:new(sparse_snapshot, [set]),
+    try
+        lists:foreach(fun(Key) ->
+            Value = case Key of
+                1 -> <<1:32, 0:992>>;
+                96 -> <<96:32, 0:992>>;
+                _ -> deleted
+            end,
+            true = ets:insert(Table, {Key, Value})
+        end, lists:seq(1, 96)),
+        true = ets:safe_fixtable(Table, true),
+        %% OTP keeps deleted binary payloads until unfix. Delete scalar rows
+        %% here so binary-info observes only the surviving payloads.
+        lists:foreach(fun(Key) -> true = ets:delete(Table, Key) end,
+                      lists:seq(2, 95)),
+        Expected = [{1, <<1:32, 0:992>>}, {96, <<96:32, 0:992>>}],
+        Expected = lists:sort(ets:foldl(fun(Object, Acc) -> [Object | Acc] end,
+                                       [], Table)),
+        Expected = lists:sort(ets:select(Table, [{'_', [], ['$_']}])),
+        [128, 128] = lists:sort([Size || {_Address, Size, _Refs} <-
+                                        ets:info(Table, binary)]),
+        true = ets:info(Table, fixed),
+        true = ets:safe_fixtable(Table, false),
+        true = ets:delete_all_objects(Table),
+        lists:foreach(fun(Key) -> true = ets:insert(Table, {Key, deleted}) end,
+                      lists:seq(1, 96)),
+        true = ets:safe_fixtable(Table, true),
+        lists:foreach(fun(Key) -> true = ets:delete(Table, Key) end,
+                      lists:seq(1, 96)),
+        untouched = ets:foldl(fun(_, _) -> error(deleted_object_visible) end,
+                             untouched, Table),
+        [] = ets:select(Table, [{'_', [], ['$_']}]),
+        [] = ets:info(Table, binary),
+        true = ets:info(Table, fixed),
+        true = ets:safe_fixtable(Table, false),
+        false = ets:info(Table, fixed),
+        pass
+    after
+        ets:delete(Table)
+    end.

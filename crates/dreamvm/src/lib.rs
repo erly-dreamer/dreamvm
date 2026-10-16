@@ -3027,6 +3027,8 @@ mod tests {
         );
 
         let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+            .expect("sparse snapshot setup and order normalization use pinned lists");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_basic_test"))
             .expect("ets_basic_test.beam must load and lower to IR");
 
