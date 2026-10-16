@@ -5680,7 +5680,8 @@ mod tests {
         let (inbox, _receiver) =
             dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
         for failure in failures {
-            node.fail_uncertain_connection(&failure.peer, &inbox);
+            node.fail_uncertain_connection(&failure.peer, &inbox)
+                .expect("publish node-down fanout before retiring the saturated peer");
         }
         assert!(!node.pool.contains_key(&saturated));
         assert!(node.pool.contains_key(&healthy));
