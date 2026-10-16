@@ -665,6 +665,11 @@ compiler, and publication, rejection, cancellation, and fatal containment each
 consume the trace holder once. The initial scheduler handoff restores the
 pre-instruction reduction budget; bounded detachment and compilation retain
 their own work charges, while same-instruction replay pays the call cost once.
+The original compiler may request materialization of its normalized execution
+source after conditional whole-source match-variable rewriting. That plan
+uses the same generation and resume-IP-qualified source handoff. Generic
+semantic service does not replace this request. Trace readback retains the
+original specification while execution uses the normalized immutable source.
 The selected call-count flag joins the same plan and publication generation.
 Canonical matched function rows come from the existing export projection;
 its snapshot holds the module writer while reading the published callable
@@ -1748,6 +1753,9 @@ intentionally leaves them at the ordinary call baseline. The selected
 `match_spec_test/3` provider yields during bounded source detach, lint,
 compilation, evaluation, and diagnostic rendering. Its original arguments
 and result remain in one process-owned root cohort across retries.
+Lint and compilation nominate a ready normalized source through this same
+owner's source request. The numeric diagnostic translation retains original
+variable labels; term-bearing diagnostics render the normalized source.
 The complete match-spec transaction uses one lazy, fallibly admitted boxed
 owner. Admission reserves its storage before advancing the generation clock
 or publishing the call trace. Refusal leaves the original argument registers,

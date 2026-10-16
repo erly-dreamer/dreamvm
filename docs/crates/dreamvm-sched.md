@@ -1499,6 +1499,15 @@ subject for publication. The compiler therefore applies OTP's target-specific
 form permissions without an internal string sentinel becoming publication
 authority.
 
+Conditional match-variable rewriting materializes its prepared source plan
+through the original ETS, trace-pattern or match-spec-test request. The
+scheduler validates that owner before taking the plan, builds an immutable
+execution source under the same VM term domain, and restores the exact plan on
+recoverable allocation refusal. No process words or extra root bank enter the
+normalizer; its partial literal builder and completed plan retain their
+existing inert transfer custody between service turns. Original trace source
+readback and inverse numeric lint diagnostics remain distinct from execution.
+
 Assembly also installs the trace code barrier in every sibling ProcessState:
 the VM's code-load epoch bump, which a successful
 `trace_pattern` publication invokes. OTP schedules a code barrier for every

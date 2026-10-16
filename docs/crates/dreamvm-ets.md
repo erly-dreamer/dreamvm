@@ -162,12 +162,31 @@ construction scratch.
 
 `match_spec_compile/1` detaches its qualified source through the complete-root
 ETS transaction and uses the table-dialect compiler without resolving a table.
-The table compiler keeps sparse numeric variable labels in one sorted compact
-slot map shared by head binding, guard and body references, and evaluation.
-The `$$` result enumerates compact slots in that order; numeric-label
-references resolve the original label rather than treating it as a slot.
+The table and trace compilers keep numbered variable labels in one sorted
+compact slot map shared by head binding, guard and body references, and
+execution. The trace binding bound counts bound labels, not literal-only
+labels in the source. The `$$` result enumerates compact slots in label order;
+references resolve an execution label rather than treating it as a slot.
 Per-clause binding generations prevent a previous clause from satisfying an
 unbound reference in the next one.
+
+When a recognized head variable reaches the initial OTP slot threshold of 25,
+the compiler follows `erl_db_util.c::match_compact`: one sorted mapping rewrites
+numbered atoms throughout every clause, including guards, bodies, constant
+payloads and map keys. Signed wrapping and leading-zero recognition use the
+same variable parser. Without that trigger the original source is reused.
+The bounded syntax index and shared literal-plan builder prepare one canonical
+execution source through the original process materializer. Build refusal
+returns the same plan to its validated request. Inert builder and plan custody
+preserves transfer between service turns without retaining a runtime lease.
+
+Trace readback retains the original source. Lint renders term-bearing errors
+from the execution source and translates numeric variable diagnostics back to
+the original labels. Rewriting that collapses map keys returns a typed compiler
+refusal instead of publishing a silently shortened canonical map. OTP's
+malformed duplicate-key result remains an explicit parity gap, alongside its
+in-place large-map hash footgun.
+
 The completed program is retained in the canonical magic-reference payload;
 result import builds the reference before the source holder retires.
 `is_compiled_ms/1` checks the local reference and concrete program payload in
