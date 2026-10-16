@@ -4158,13 +4158,12 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessOwnedTupleElementDetachFailure::Detach)
     }
 
-    /// Preadmit one exact ordered cohort for bounded immutable detachment.
-    #[doc(hidden)]
-    pub fn start_owned_term_cohort_detach(
+    /// Classify every root of a cohort, reserving exact output scratch before
+    /// any compound detach begins.
+    fn project_cohort_roots(
         &mut self,
-        lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+    ) -> Result<CohortRootProjection, ProcessOwnedTermCohortDetachFailure> {
         if roots.is_empty() {
             return Err(ProcessOwnedTermCohortDetachFailure::Empty);
         }
@@ -4217,6 +4216,25 @@ impl ProcessTermScope<'_> {
             }
             roles.push(projection);
         }
+        Ok(CohortRootProjection {
+            roles,
+            compound_roots,
+            outputs,
+        })
+    }
+
+    /// Preadmit one exact ordered cohort for bounded immutable detachment.
+    #[doc(hidden)]
+    pub fn start_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+        let CohortRootProjection {
+            roles,
+            compound_roots,
+            outputs,
+        } = self.project_cohort_roots(roots)?;
         let compound_count = compound_roots.len();
         let detach = if compound_roots.is_empty() {
             None
@@ -4436,58 +4454,11 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
     ) -> Result<OwnedTermCohort, ProcessOwnedTermCohortDetachFailure> {
-        if roots.is_empty() {
-            return Err(ProcessOwnedTermCohortDetachFailure::Empty);
-        }
-        let root_count = roots.len();
-        let mut roles = Vec::new();
-        roles
-            .try_reserve_exact(root_count)
-            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
-        let mut compound_roots = Vec::new();
-        compound_roots
-            .try_reserve_exact(root_count)
-            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
-        let mut outputs = OwnedTermCohort::reserve_exact_storage(root_count)
-            .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
-        for (index, root) in roots.iter().copied().enumerate() {
-            let projection = self
-                .heap
-                .region_set
-                .with_owner_term_ref(root, |term| {
-                    if let Some(value) = term.as_small() {
-                        return OwnedTerm::portable_small(value)
-                            .map(ProcessOwnedTermCohortProjection::Inline)
-                            .map_err(|rejection| {
-                                ProcessOwnedTermCohortDetachFailure::PortableImmediate {
-                                    index,
-                                    rejection,
-                                }
-                            });
-                    }
-                    if let Some(atom) = term.as_atom().map_err(|rejection| {
-                        ProcessOwnedTermCohortDetachFailure::Projection { index, rejection }
-                    })? {
-                        return Ok(ProcessOwnedTermCohortProjection::Inline(
-                            OwnedTerm::portable_atom(atom),
-                        ));
-                    }
-                    if term.is_nil() {
-                        return Ok(ProcessOwnedTermCohortProjection::Inline(
-                            OwnedTerm::portable_nil(),
-                        ));
-                    }
-                    Ok(ProcessOwnedTermCohortProjection::Compound)
-                })
-                .map_err(|rejection| ProcessOwnedTermCohortDetachFailure::Source {
-                    index,
-                    rejection,
-                })??;
-            if matches!(projection, ProcessOwnedTermCohortProjection::Compound) {
-                compound_roots.push(root);
-            }
-            roles.push(projection);
-        }
+        let CohortRootProjection {
+            roles,
+            compound_roots,
+            mut outputs,
+        } = self.project_cohort_roots(roots)?;
         let expected = compound_roots.len();
         let mut compounds = if compound_roots.is_empty() {
             None
@@ -8870,6 +8841,13 @@ pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
     prepared: PreparedOwnedTermImportBatch,
     output_slots: &'outputs mut [ExecutionWord],
+}
+
+/// Per-root classification of one detaching cohort and its exact output scratch.
+struct CohortRootProjection {
+    roles: Vec<ProcessOwnedTermCohortProjection>,
+    compound_roots: Vec<ExecutionWord>,
+    outputs: Vec<OwnedTerm>,
 }
 
 /// Irreversible process-heap publication of one owned-value cohort.
