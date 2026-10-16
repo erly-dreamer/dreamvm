@@ -85,6 +85,7 @@ mod handles;
 mod ipread_selected;
 #[path = "ops_selected.rs"]
 mod ops;
+mod path_collector;
 mod pread_pwrite;
 mod reply;
 mod selected;
