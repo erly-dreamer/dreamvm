@@ -510,14 +510,14 @@ impl DistributionRuntime {
         };
         self.node.fail_unpublished_dist_spawns(primary);
         let requests = primary.dist_outbox().take_spawn_requests();
-        DreamNode::fail_unpublished_dist_spawn_requests(requests, primary);
-        self.node.fail_unpublished_dist_spawns(primary);
+        self.node
+            .fail_unpublished_dist_spawn_requests(requests, primary);
         if let Some(coordinator) = coordinator {
             while let Some(requests) = coordinator.take_spawn_requests() {
                 // Extraction releases the original queue lock before publication
                 // or retirement of any owned request graph.
-                DreamNode::fail_unpublished_dist_spawn_requests(requests, primary);
-                self.node.fail_unpublished_dist_spawns(primary);
+                self.node
+                    .fail_unpublished_dist_spawn_requests(requests, primary);
             }
         }
         Ok(())
