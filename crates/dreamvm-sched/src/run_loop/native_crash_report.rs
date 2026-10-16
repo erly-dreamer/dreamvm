@@ -758,17 +758,17 @@ impl crate::process_kernel::ProcessKernel {
                 dreamvm_resources::IntrospectItems::KeyList(source)
             }
         };
-        let (ack, wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
-        let reply = self
-            .state()
-            .prepare_resident_delivery_route(requester)
-            .ok()??
-            .prepare_introspect_reply(ack)
-            .ok()?;
         let target = self
             .state()
             .prepare_resident_delivery_route(target)
             .ok()??;
+        let (ack, wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
+        let reply = self
+            .state()
+            .prepare_transferable_resident_delivery_route(requester)
+            .ok()??
+            .prepare_introspect_reply(ack)
+            .ok()?;
         let request = target
             .prepare_introspect_request(request, reply, false)
             .ok()?;
