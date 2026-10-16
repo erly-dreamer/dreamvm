@@ -9050,7 +9050,7 @@ struct PendingSelectedReceiveTraceFilterResult {
 #[cfg(feature = "beam")]
 struct PendingSelectedReceiveTraceFilters {
     next_route: usize,
-    timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
+    timestamps: Vec<Option<dreamvm_trace::message::TraceTimestampSnapshot>>,
     results: Vec<PendingSelectedReceiveTraceFilterResult>,
     evaluation: Option<crate::selected_message_trace::PendingMessageTraceEvaluation>,
 }
@@ -9137,6 +9137,9 @@ fn advance_selected_receive_trace_filters(
     };
     let route = route.clone();
     let Some(program) = route.program.as_ref() else {
+        filters.timestamps[filters.next_route] = Some(dreamvm_trace::message::snapshot_timestamp(
+            dreamvm_trace::flags::ts_type(route.flags),
+        ));
         filters
             .results
             .push(PendingSelectedReceiveTraceFilterResult {
@@ -9259,6 +9262,12 @@ fn advance_selected_receive_trace_filters(
                 .map_or(route.flags, |(flags, _, _)| *flags)
                 & dreamvm_trace::flags::TRACE_SILENT
                 != 0;
+            if outcome.emit && !silent {
+                filters.timestamps[filters.next_route] =
+                    Some(dreamvm_trace::message::snapshot_timestamp(
+                        dreamvm_trace::flags::ts_type(route.flags),
+                    ));
+            }
             filters
                 .results
                 .push(PendingSelectedReceiveTraceFilterResult {
@@ -9407,10 +9416,8 @@ fn prepare_selected_receive_trace_batch(
         {
             return SelectedReceiveTracePreparation::Pending;
         }
-        for route in &holder.routes {
-            timestamps.push(dreamvm_trace::message::snapshot_timestamp(
-                dreamvm_trace::flags::ts_type(route.flags),
-            ));
+        for _ in &holder.routes {
+            timestamps.push(None);
         }
         let bookmark = holder.bookmark;
         let mut holder = process
@@ -9444,7 +9451,10 @@ fn prepare_selected_receive_trace_batch(
                     route.flags,
                 ))
             },
-            |filtered| filtered.timestamps[index],
+            |filtered| {
+                filtered.timestamps[index]
+                    .expect("one emitted receive route retains its post-evaluation timestamp")
+            },
         );
         let result = filtered.and_then(|filtered| filtered.results[index].result.clone());
         let message = holder

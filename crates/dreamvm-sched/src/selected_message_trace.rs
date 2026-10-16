@@ -10,7 +10,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ets::{
     SelectedTraceBodyOutcome, SelectedTraceMatchEvaluationProgress as EvaluationProgress,
     SelectedTraceMatchEvaluationRejection as EvaluationRejection,
-    SelectedTraceMatchEvaluationWorkspace, SelectedTraceMatchProgram, SelectedTraceSemanticRequest,
+    SelectedTraceMatchEvaluationWorkspace, SelectedTraceMatchProgram,
 };
 use dreamvm_interp::selected_trace_expression::{
     ExpressionBuild, ExpressionContext, ExpressionPrimitive, Failure, Progress, SourceCache,
@@ -212,10 +212,6 @@ pub(crate) enum MessageTraceEvaluationStep {
         failure: Failure,
         work_charged: usize,
     },
-    Rootless {
-        request: SelectedTraceSemanticRequest,
-        work_charged: usize,
-    },
     Ready {
         outcome: SelectedTraceBodyOutcome,
         result: Option<OwnedTerm>,
@@ -229,7 +225,6 @@ pub(crate) enum MessageTraceServiceStep {
         allocation_retry: bool,
     },
     Import {
-        request: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRootRequest,
         index: usize,
         source: OwnedTerm,
     },
@@ -354,7 +349,6 @@ impl PendingMessageTraceEvaluation {
                 .map_err(|_| (Failure::Semantic, 0))?;
             if primitive.next_argument < primitive.arguments.len() {
                 return Ok(Step::Import {
-                    request: primitive.roots.clone(),
                     index: primitive.next_argument,
                     source: primitive.arguments[primitive.next_argument].clone(),
                 });
@@ -436,23 +430,7 @@ impl PendingMessageTraceEvaluation {
                 result,
                 work: work_charged,
             }),
-            MessageTraceEvaluationStep::Rootless { work_charged, .. } => {
-                // Every message input role belongs to the captured argument
-                // list. A foreign role cannot borrow a fabricated call frame.
-                Err((Failure::Semantic, work_charged))
-            }
         }
-    }
-
-    pub(crate) fn accept_rootless_reply(
-        &mut self,
-        reply: dreamvm_ets::SelectedTraceSemanticReply,
-    ) -> Result<(), Failure> {
-        self.workspace
-            .accept_reply(reply)
-            .map_err(|_| Failure::Semantic)?;
-        self.source = None;
-        Ok(())
     }
 
     /// Advance only the existing evaluator and source projection owners.
@@ -578,12 +556,9 @@ impl PendingMessageTraceEvaluation {
                         allocation_retry,
                     });
                 }
-                Progress::Rootless {
-                    work_charged,
-                    request,
-                } => {
-                    return Ok(MessageTraceEvaluationStep::Rootless {
-                        request,
+                Progress::Rootless { work_charged, .. } => {
+                    return Ok(MessageTraceEvaluationStep::Rejected {
+                        failure: Failure::Semantic,
                         work_charged,
                     });
                 }
