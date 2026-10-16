@@ -17797,10 +17797,23 @@ mod selected_apply_route_fail_close_tests {
         let signal = CrossSchedSignal::PortMonitorDown(
             dreamvm_resources::CrossSchedPortMonitorDown::new(target, restored_ref, object, reason),
         );
+        let signal = scheduler
+            .apply_selected_cross_sched_delivery(signal)
+            .expect_err("the earlier process DOWN retains the original Port DOWN for retry");
+        assert!(scheduler.kernel.drain_native_process_signals(&observer));
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging(&observer, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&observer));
         assert!(
             scheduler
                 .apply_selected_cross_sched_delivery(signal)
-                .expect("the live destination accepts the restored source")
+                .expect("the live destination accepts the same restored source after its prefix")
                 .is_none()
         );
         assert!(scheduler.kernel.drain_native_process_signals(&observer));
@@ -19234,7 +19247,9 @@ mod resident_locality_tests {
             scheduler
                 .kernel
                 .drain_selected_resident_staging(&watcher, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+            crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            }
         ));
         for _ in 0..64 {
             if scheduler
@@ -19257,6 +19272,15 @@ mod resident_locality_tests {
                 .unwrap(),
             "the original ackless DOWN fold settles"
         );
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging(&watcher, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&watcher));
         assert_eq!(
             scheduler.test_with_resident(&watcher, |process| process.inbox.message_len()),
             Some(1),

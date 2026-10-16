@@ -1434,9 +1434,10 @@ mod selected_node_teardown_tests {
             scheduler
                 .kernel
                 .drain_selected_resident_staging(&target, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+            crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            }
         ));
-        assert!(!scheduler.kernel.resident_has_staged_ingress(&target));
 
         let (status, signals) = scheduler
             .test_with_resident(&target, |process| {
@@ -1464,6 +1465,7 @@ mod selected_node_teardown_tests {
             !scheduler.test_contains_resident(&target),
             "the original shutdown signal physically closes the taskless target"
         );
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&target));
     }
 }
 

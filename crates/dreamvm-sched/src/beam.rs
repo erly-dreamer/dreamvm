@@ -11028,7 +11028,9 @@ mod tests {
         assert!(
             matches!(
                 staged,
-                crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+                crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident: false,
+                }
             ),
             "the accepted Port exit reaches the original arrival-ordered inbox"
         );
@@ -16390,7 +16392,7 @@ mod tests {
             sched
                 .kernel
                 .drain_selected_resident_staging(&message_limited, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+            crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
                 retirement_incident: false,
             }
         ));
