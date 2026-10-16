@@ -1,10 +1,12 @@
 //! Portable atom-image closure checks for relocatable schema 10.
 
 use dreamvm_ir::{BifResolver, lower};
-use dreamvm_loader::{BeamSourceIdentity, ModuleRepr, PortableModuleLiteralImage};
+use dreamvm_loader::{ModuleRepr, PortableModuleLiteralImage};
 use dreamvm_term::BifRef;
 use erly_beam_disasm::{Function, Instruction, Opcode, Operand};
 use erly_symbols::Atom;
+
+mod support;
 
 struct NoBifs;
 
@@ -34,12 +36,7 @@ fn lowering_adds_an_atom_hidden_in_nested_etf_to_the_complete_image() {
         location: None,
     };
     let repr = ModuleRepr {
-        source_identity: BeamSourceIdentity::Synthetic,
-        name: module_name.clone(),
         atoms: vec![module_name.clone(), function_name.clone()],
-        exports: Vec::new(),
-        imports: Vec::new(),
-        locals: Vec::new(),
         functions: vec![Function {
             name: function_name.clone(),
             arity: 0,
@@ -49,8 +46,6 @@ fn lowering_adds_an_atom_hidden_in_nested_etf_to_the_complete_image() {
                 instruction("return", 19, Vec::new()),
             ],
         }],
-        lambdas: Vec::new(),
-        type_chunk_version: None,
         literal_image: PortableModuleLiteralImage::new(vec![erly_etf::Term::Tuple(vec![
             erly_etf::Term::List {
                 elements: vec![erly_etf::Term::Map(vec![(
@@ -60,11 +55,7 @@ fn lowering_adds_an_atom_hidden_in_nested_etf_to_the_complete_image() {
                 tail: Box::new(erly_etf::Term::Nil),
             },
         ])]),
-        line_table: None,
-        attributes: None,
-        compile_info: None,
-        md5: [0; 16],
-        records: Vec::new(),
+        ..support::empty_module_repr(module_name.clone())
     };
 
     let module = lower(&repr, &NoBifs).unwrap();

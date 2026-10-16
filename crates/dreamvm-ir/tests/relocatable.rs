@@ -13,6 +13,8 @@ use dreamvm_term::{BifRef, BifResolver, BifSymbolizer};
 use erly_beam_disasm::{Function as DisasmFunction, Instruction as DisasmInstruction, Lambda};
 use erly_symbols::{Atom, Mfa};
 
+mod support;
+
 struct CorpusBifs;
 
 impl BifResolver for CorpusBifs {
@@ -54,8 +56,6 @@ fn schema_atom_image_and_local_funs() -> (PortableModuleAtomImage, dreamvm_ir::L
         location: None,
     };
     let repr = dreamvm_loader::ModuleRepr {
-        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
-        name: module.clone(),
         atoms: [
             "sample",
             "run",
@@ -73,9 +73,6 @@ fn schema_atom_image_and_local_funs() -> (PortableModuleAtomImage, dreamvm_ir::L
         .into_iter()
         .map(atom)
         .collect(),
-        exports: Vec::new(),
-        imports: Vec::new(),
-        locals: Vec::new(),
         functions: vec![DisasmFunction {
             name: function.clone(),
             arity: 0,
@@ -83,7 +80,7 @@ fn schema_atom_image_and_local_funs() -> (PortableModuleAtomImage, dreamvm_ir::L
             instructions: vec![label],
         }],
         lambdas: vec![Lambda {
-            module,
+            module: module.clone(),
             function,
             arity: 1,
             label: 1,
@@ -92,13 +89,7 @@ fn schema_atom_image_and_local_funs() -> (PortableModuleAtomImage, dreamvm_ir::L
             num_free: 1,
             old_uniq: 3,
         }],
-        type_chunk_version: None,
-        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
-        line_table: None,
-        attributes: None,
-        compile_info: None,
-        md5: [0; 16],
-        records: Vec::new(),
+        ..support::empty_module_repr(module.clone())
     };
     let module = lower(&repr, &BifTable::new()).expect("lower the private schema fixture");
     (module.atom_image, module.metadata.local_funs)

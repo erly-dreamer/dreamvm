@@ -22,27 +22,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{Instruction, lower};
-use dreamvm_loader::{Opcode, Operand as DisasmOperand};
+use dreamvm_loader::Operand as DisasmOperand;
 use dreamvm_term::{BifRef, BifResolver};
-use erly_beam_disasm::{Function, Instruction as DisasmInstruction};
+use erly_beam_disasm::Function;
 use erly_symbols::Atom;
+use support::{instr, opcode};
 
-fn opcode(name: &'static str, num: u8, arity: u8) -> Opcode {
-    Opcode {
-        num,
-        name,
-        arity,
-        deprecated: false,
-    }
-}
-
-fn instr(op: Opcode, args: Vec<DisasmOperand>) -> DisasmInstruction {
-    DisasmInstruction {
-        op,
-        args,
-        location: None,
-    }
-}
+mod support;
 
 // --- counting resolver -----------------------------------------------------
 
@@ -145,21 +131,8 @@ fn nif_plus_fillers(n_fillers: usize) -> dreamvm_loader::ModuleRepr {
     }
 
     dreamvm_loader::ModuleRepr {
-        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
-        name: module,
-        atoms: vec![],
-        exports: vec![],
-        imports: vec![],
-        locals: vec![],
         functions,
-        lambdas: vec![],
-        type_chunk_version: None,
-        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
-        line_table: None,
-        attributes: None,
-        compile_info: None,
-        md5: [0u8; 16],
-        records: vec![],
+        ..support::empty_module_repr(module)
     }
 }
 

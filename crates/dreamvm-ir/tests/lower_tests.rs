@@ -20,10 +20,13 @@ use dreamvm_ir::{
     SemanticEffectKind, StatepointReason, StatepointRoots, TypeFactKind, UnresolvedOutcomeProof,
     XRegisterClobber, encode_relocatable_module, lower,
 };
-use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
+use dreamvm_loader::{Operand as DisasmOperand, parse_beam};
 use dreamvm_term::BifResolver;
 use erly_beam_disasm::Instruction as DisasmInstruction;
 use erly_symbols::Atom;
+use support::{instr, opcode};
+
+mod support;
 
 fn portable_etf<'a>(module: &'a DreamModule, value: &ModuleValue) -> Option<&'a erly_etf::Term> {
     let ModuleValue::Image(index) = value else {
@@ -92,50 +95,17 @@ fn one_function_module(
     use std::str::FromStr;
 
     dreamvm_loader::ModuleRepr {
-        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
-        name: Atom::from_str(module_name).unwrap(),
         atoms: vec![
             Atom::from_str(module_name).unwrap(),
             Atom::from_str(func_name).unwrap(),
         ],
-        exports: vec![],
-        imports: vec![],
-        locals: vec![],
         functions: vec![Function {
             name: Atom::from_str(func_name).unwrap(),
             arity,
             entry,
             instructions,
         }],
-        lambdas: vec![],
-        type_chunk_version: None,
-        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
-        line_table: None,
-        attributes: None,
-        compile_info: None,
-        md5: [0u8; 16],
-        records: vec![],
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helper: build a minimal Opcode for constructing DisasmInstruction.
-// ---------------------------------------------------------------------------
-
-fn opcode(name: &'static str, num: u8, arity: u8) -> Opcode {
-    Opcode {
-        num,
-        name,
-        arity,
-        deprecated: false,
-    }
-}
-
-fn instr(op: Opcode, args: Vec<DisasmOperand>) -> DisasmInstruction {
-    DisasmInstruction {
-        op,
-        args,
-        location: None,
+        ..support::empty_module_repr(Atom::from_str(module_name).unwrap())
     }
 }
 
@@ -2485,9 +2455,6 @@ fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
 
 #[test]
 fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
-    let (atom_image, loci) = test_atom_image(&["restore_shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -2527,21 +2494,8 @@ fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
         Instruction::Deallocate { n: 5 },
         Instruction::Return,
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    labels.insert(Label(2), 8);
-    labels.insert(Label(3), 11);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module =
+        single_function_module("restore_shape", 0, instructions, &[(1, 0), (2, 8), (3, 11)]);
     let facts = module
         .analyze_function(&module.functions[0])
         .expect("nested trimmed handlers analyze");
@@ -2701,9 +2655,6 @@ fn catch_end_fixture_reports_collector_safe_conditional_sparse_statepoints() {
 
 #[test]
 fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
-    let (atom_image, loci) = test_atom_image(&["nested_catch_sites", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -2726,20 +2677,11 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
         Instruction::Deallocate { n: 3 },
         Instruction::Return,
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    labels.insert(Label(2), 7);
-    labels.insert(Label(3), 5);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 2,
-            entry: Label(1),
-        }],
+    let module = single_function_module(
+        "nested_catch_sites",
+        2,
         instructions,
-        labels,
+        &[(1, 0), (2, 7), (3, 5)],
     );
     let facts = module
         .analyze_function(&module.functions[0])
@@ -3206,25 +3148,40 @@ fn compiler_execution_ir_keeps_unproved_command_statepoints_logical() {
     );
 }
 
+/// A module with one function `run/arity` entered at label 1, whose atoms
+/// are `module_name` and `run`. `labels` maps label number to instruction index.
+fn single_function_module(
+    module_name: &str,
+    arity: u32,
+    instructions: Vec<Instruction>,
+    labels: &[(u32, usize)],
+) -> DreamModule {
+    let (atom_image, loci) = test_atom_image(&[module_name, "run"]);
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    for &(label, offset) in labels {
+        label_offsets.insert(Label(label), offset);
+    }
+    DreamModule::with_defaults(
+        atom_image,
+        loci[0],
+        vec![dreamvm_ir::FunctionIr {
+            name: loci[1],
+            arity,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    )
+}
+
 fn constructed_bs_match_module_with_context(
     name: &str,
     ctx: Operand,
     commands: Vec<BsMatchCommand>,
 ) -> DreamModule {
-    let (atom_image, loci) = test_atom_image(&[name, "run"]);
-    let module_name = loci[0];
-    let function_name = loci[1];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    labels.insert(Label(2), 3);
-    DreamModule::with_defaults(
-        atom_image,
-        module_name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 1,
-            entry: Label(1),
-        }],
+    single_function_module(
+        name,
+        1,
         vec![
             Instruction::Label { n: 1 },
             Instruction::BsMatch {
@@ -3236,7 +3193,7 @@ fn constructed_bs_match_module_with_context(
             Instruction::Label { n: 2 },
             Instruction::Return,
         ],
-        labels,
+        &[(1, 0), (2, 3)],
     )
 }
 
@@ -3858,9 +3815,6 @@ fn never_matches_has_only_a_failure_edge_and_hides_its_suffix() {
 
 #[test]
 fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
-    let (atom_image, loci) = test_atom_image(&["folded_utf_site", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::BsMatch {
@@ -3876,20 +3830,7 @@ fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
         Instruction::Label { n: 2 },
         Instruction::Return,
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    labels.insert(Label(2), 3);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("folded_utf_site", 1, instructions, &[(1, 0), (2, 3)]);
     let facts = module
         .analyze_function(&module.functions[0])
         .expect("forward-looking command stays analyzable but unresolved");
@@ -3953,9 +3894,6 @@ fn module_semantic_identity_reuses_raw_digest_and_separates_synthetic_modules() 
 
 #[test]
 fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
-    let (atom_image, loci) = test_atom_image(&["shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -3968,19 +3906,7 @@ fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
             label: Label(1),
         },
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("shape", 0, instructions, &[(1, 0)]);
     assert!(
         !module.is_source_atomic_tail_call_deallocation(2),
         "synthetic adjacency has no source tail-call provenance"
@@ -3997,26 +3923,11 @@ fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
 
 #[test]
 fn wait_preserves_a_valid_no_frame_state() {
-    let (atom_image, loci) = test_atom_image(&["wait_shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Wait { start: Label(1) },
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("wait_shape", 0, instructions, &[(1, 0)]);
     let facts = module
         .analyze_function(&module.functions[0])
         .expect("wait is valid without an artificial frame");
@@ -4039,9 +3950,6 @@ fn wait_preserves_a_valid_no_frame_state() {
 
 #[test]
 fn static_calls_require_a_canonical_target_with_matching_arity() {
-    let (atom_image, loci) = test_atom_image(&["call_shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallOnly {
@@ -4049,19 +3957,7 @@ fn static_calls_require_a_canonical_target_with_matching_arity() {
             label: Label(1),
         },
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("call_shape", 0, instructions, &[(1, 0)]);
     assert!(matches!(
         module.analyze_function(&module.functions[0]),
         Err(AnalysisError::InvalidCallTarget {
@@ -4148,9 +4044,6 @@ fn control_flow_rejects_labels_owned_by_another_function() {
 
 #[test]
 fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
-    let (atom_image, loci) = test_atom_image(&["map_shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::PutMapAssoc {
@@ -4162,19 +4055,7 @@ fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
         },
         Instruction::Return,
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("map_shape", 1, instructions, &[(1, 0)]);
     let facts = module
         .analyze_function(&module.functions[0])
         .expect("put_map_assoc analyzes conservatively");
@@ -4451,9 +4332,6 @@ fn lowering_rejects_unknown_bs_start_match_atom() {
 
 #[test]
 fn incompatible_reachable_frame_join_is_not_pruned() {
-    let (atom_image, loci) = test_atom_image(&["join_shape", "run"]);
-    let name = loci[0];
-    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::IsInteger {
@@ -4470,21 +4348,7 @@ fn incompatible_reachable_frame_join_is_not_pruned() {
         Instruction::Label { n: 4 },
         Instruction::Return,
     ];
-    let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    labels.insert(Label(3), 4);
-    labels.insert(Label(4), 6);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![dreamvm_ir::FunctionIr {
-            name: function_name,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
+    let module = single_function_module("join_shape", 1, instructions, &[(1, 0), (3, 4), (4, 6)]);
     assert!(matches!(
         module.analyze_function(&module.functions[0]),
         Err(AnalysisError::IncompatibleJoin {
