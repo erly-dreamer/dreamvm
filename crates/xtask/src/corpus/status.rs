@@ -1,0 +1,440 @@
+//! Generated status documents: per-suite status, rendering, and the --check staleness gate.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::workspace::workspace_root;
+
+// @generated-imports
+use super::baseline::{IncompleteRecord, incomplete_record, suite_entry};
+use super::{SuiteId, baselined_suites, candidate_suites};
+
+/// Where the generated per-corpus status pages live.
+///
+/// A directory of their own, and named for the corpus alone inside it. There
+/// is one page per corpus and the set grows with every project the tier
+/// admits, so flat `corpus-status-<project>.md` files spend most of their name
+/// restating what they have in common and crowd out the hand-written reference
+/// pages they sit beside. The path carries the shared part exactly once.
+///
+/// `conformance/` rather than `ecosystem/`: these pages cover the TOOLCHAIN
+/// corpora (OTP, Elixir) as well as ecosystem packages, and the two are
+/// deliberately different objects -- `otp-matrix.toml` pins the toolchain's
+/// own suites to one version because they are the same artifact, while
+/// `ecosystem-matrix.toml` tracks packages whose published contract is a
+/// *range* of releases. Naming the directory for one of them would blur a
+/// distinction the manifests keep on purpose. The tier's own name covers both.
+const STATUS_DIR: &str = "docs/reference/conformance";
+
+/// One suite's contribution to a status page.
+pub(crate) struct SuiteStatus {
+    pub(super) name: String,
+    /// The suite's path inside its corpus -- printed alongside the name so a
+    /// repeated basename is still identifiable on the page.
+    pub(super) path: String,
+    pub(super) cases: usize,
+    pub(super) agreeing: usize,
+    /// Cases the ORACLE skipped, so DREAM's behaviour there is unknown.
+    ///
+    /// The upstream engine is the reference. When it skips a case there is no
+    /// reference verdict, so whatever DREAM did cannot be judged right or
+    /// wrong -- not agreement, not divergence, simply unmeasured. Keyed on the
+    /// oracle alone rather than on both engines skipping, because a case the
+    /// oracle skipped is unknowable even when DREAM ran it and produced a
+    /// confident-looking answer.
+    ///
+    /// This exists because folding these into the agreement count let a suite
+    /// that measured nothing report as perfect: `lists_property_test_SUITE`
+    /// read "109 cases, 109 agreeing, 0 divergent" while skipping all 109 for
+    /// want of an installed property-testing tool. The tier's own principle is
+    /// that a symmetric skip costs nothing *only when the symmetry is
+    /// genuinely environmental*; when it comes from setup the harness does not
+    /// perform, it turns real coverage into silence.
+    pub(super) unknown: usize,
+    pub(super) divergences: Vec<(String, String, String)>,
+    /// `Some` when the recorded run did not finish.
+    ///
+    /// A partial record cannot report agreement for the same reason a skipped
+    /// case cannot: nothing was measured end to end, so there is no result to
+    /// stand behind. Every case it recovered is counted as Unknown, and the page
+    /// names the suite in its own section rather than letting a truncated run
+    /// sit in the table looking like a small one.
+    pub(super) incomplete: Option<IncompleteRecord>,
+}
+
+/// `cargo xtask corpus status [--check]` -- regenerate the per-language status
+/// pages from the committed baselines.
+///
+/// Generated rather than hand-maintained. A status document written by hand
+/// rots within two toolchain bumps, and this project's own pitfall list names
+/// that failure mode; the baselines already carry the verdicts and the
+/// classifications the page needs, so the page is a projection of data that has
+/// to be correct anyway.
+///
+/// `--check` regenerates into memory and fails on any difference, which is what
+/// the integrity tier runs: a stale page is then a gate failure rather than
+/// something a reader has to notice.
+pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), String> {
+    let root = workspace_root()?;
+    // Coverage belongs on the page, not only behind a command. The count of
+    // suites WITHOUT a baseline is the number most easily lost track of, and a
+    // page that reports only what has been run overstates what is known.
+    let candidates = candidate_suites(&root).unwrap_or_default();
+    let mut by_project: BTreeMap<String, Vec<SuiteStatus>> = BTreeMap::new();
+    for suite in baselined_suites(&root)? {
+        let status = read_suite_status(&root, &suite)?;
+        by_project
+            .entry(suite.corpus.clone())
+            .or_default()
+            .push(status);
+    }
+
+    let mut stale = Vec::new();
+    let mut matched = false;
+    for (project, mut suites) in by_project {
+        // `--check` deliberately ignores the filter: the integrity tier asks
+        // whether ANY page has drifted, and a narrowed check that passes says
+        // nothing about the pages it skipped.
+        if !check && only.is_some_and(|wanted| wanted != project) {
+            continue;
+        }
+        matched = true;
+        suites.sort_by(|a, b| a.path.cmp(&b.path));
+        let available = candidates.get(&project).map_or(0, Vec::len);
+        let rendered = render_status(&project, &suites, available);
+        let path = root.join(STATUS_DIR).join(format!("{project}.md"));
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current == rendered {
+            continue;
+        }
+        if check {
+            stale.push(path.display().to_string());
+        } else {
+            // A new corpus's first page lands in a directory that may not
+            // exist yet -- the tier admits projects by manifest entry, and
+            // nothing else creates this.
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&path, &rendered)
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            eprintln!("corpus status: wrote {}", path.display());
+        }
+    }
+
+    // A filter that names no corpus is a typo, and silently doing nothing is
+    // the worst answer to one -- the caller believes a page was regenerated.
+    if let Some(wanted) = only
+        && !check
+        && !matched
+    {
+        return Err(format!(
+            "no corpus named {wanted:?} has a baseline; pass one of the corpora under \
+             crates/dreamvm-cli/tests/oracles/corpus/, or no argument to regenerate every page"
+        ));
+    }
+
+    if stale.is_empty() {
+        if check {
+            eprintln!("corpus status: generated pages are current -- ok");
+        }
+        return Ok(());
+    }
+    // Name the narrowest command that fixes each page. `corpus-status` with no
+    // argument still regenerates all of them.
+    let fixes: Vec<String> = stale
+        .iter()
+        .map(|path| {
+            let project = std::path::Path::new(path).file_stem().map_or_else(
+                || "<corpus>".to_owned(),
+                |stem| stem.to_string_lossy().into(),
+            );
+            format!("{path}\n      cargo xtask corpus-status {project}")
+        })
+        .collect();
+    Err(format!(
+        "generated corpus status pages are stale:\n  {}",
+        fixes.join("\n  ")
+    ))
+}
+
+fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String> {
+    let path = suite.baseline_path(root);
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    suite_status(&text, suite).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One suite's row on the status page, computed from its baseline text alone.
+pub(crate) fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, String> {
+    let parsed: toml::Value = toml::from_str(text).map_err(|e| format!("parsing: {e}"))?;
+    let entry =
+        suite_entry(&parsed, suite.name()).ok_or_else(|| format!("no entry for {suite}"))?;
+    let cases = entry
+        .get("dream")
+        .and_then(toml::Value::as_table)
+        .map_or(0, toml::map::Map::len);
+    let verdicts = |key: &str| {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (otp_v, dream_v) = (verdicts("otp"), verdicts("dream"));
+    let oracle_skipped =
+        |case: &str| otp_v.get(case).and_then(toml::Value::as_str) == Some("skipped");
+    // Over the UNION of both engines' case names: a case the oracle skipped
+    // and DREAM never listed is still unknown, and one DREAM alone reports is
+    // unknown too when the oracle had nothing to say about it.
+    let unknown = otp_v
+        .keys()
+        .chain(dream_v.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|case| oracle_skipped(case))
+        .count();
+    let divergences: Vec<(String, String, String)> = entry
+        .get("divergence")
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|d| {
+                    let field = |key: &str| {
+                        d.get(key)
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    (field("case"), field("classification"), field("note"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A run that did not finish measured NOTHING, whatever its recovered prefix
+    // happens to say. This is the same rule the `unknown` column already
+    // encodes for a case the oracle skipped, applied one level up: with no
+    // completed reference run there is no comparison, so agreement cannot be
+    // claimed and divergence cannot be asserted. Folding a truncated run into
+    // the agreement count is precisely how an aborted suite would come to read
+    // as a small, healthy one.
+    if let Some(incomplete) = incomplete_record(text) {
+        return Ok(SuiteStatus {
+            name: suite.name().to_owned(),
+            path: suite.path.clone(),
+            cases,
+            agreeing: 0,
+            unknown: cases,
+            divergences: Vec::new(),
+            incomplete: Some(incomplete),
+        });
+    }
+    Ok(SuiteStatus {
+        name: suite.name().to_owned(),
+        path: suite.path.clone(),
+        cases,
+        // Agreement is over COMPARED cases only, and so is the divergence
+        // count: a recorded difference on a case the oracle skipped is not a
+        // divergence either, because there was no reference to differ from.
+        // Leaving unknowns in the subtraction would let the page claim more
+        // agreements than comparisons.
+        agreeing: cases.saturating_sub(unknown).saturating_sub(
+            divergences
+                .iter()
+                .filter(|(c, _, _)| !oracle_skipped(c))
+                .count(),
+        ),
+        unknown,
+        divergences,
+        incomplete: None,
+    })
+}
+
+pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> String {
+    let label = match project {
+        "otp" => "Erlang/OTP",
+        "elixir" => "Elixir",
+        "gleam" => "Gleam",
+        other => other,
+    };
+    let total_cases: usize = suites.iter().map(|s| s.cases).sum();
+    let total_agree: usize = suites.iter().map(|s| s.agreeing).sum();
+    let total_unknown: usize = suites.iter().map(|s| s.unknown).sum();
+    let total_compared = total_cases.saturating_sub(total_unknown);
+    // A suite whose run aborted before it recovered a single case has zero
+    // divergences and zero unknowns, so it would otherwise be counted among the
+    // clean ones by arithmetic alone.
+    let clean = suites
+        .iter()
+        // `cases > 0` is load-bearing: a suite that defines no cases has no
+        // divergences and no unknowns, so bare arithmetic would file it as
+        // perfectly agreeing. Same trap the partial records already close.
+        .filter(|s| {
+            s.cases > 0 && s.divergences.is_empty() && s.unknown == 0 && s.incomplete.is_none()
+        })
+        .count();
+    let partial: Vec<&SuiteStatus> = suites.iter().filter(|s| s.incomplete.is_some()).collect();
+
+    let mut out = String::new();
+    out.push_str(&format!("# {label} conformance status\n\n"));
+    // The command that regenerates THIS page, not the one that regenerates
+    // every page. A reader who has just seen this file go stale wants the
+    // narrowest thing that fixes it, and the whole-tier command re-reads every
+    // baseline in the repo to rewrite one file. Note the hyphen: `corpus
+    // status` with a space is a different (and unrecognised) subcommand.
+    out.push_str(&format!(
+        "**Generated by `cargo xtask corpus-status {project}` — do not edit.** The source of \
+         truth is the\nper-case baselines under \
+         `crates/dreamvm-cli/tests/oracles/corpus/{project}/`, and the integrity\ntier fails \
+         when this page drifts from them.\n\n"
+    ));
+    out.push_str(&format!(
+        "Each suite below is {label}'s **own** test suite, run unmodified on both C BEAM and\n\
+         DREAM. A case only appears as a divergence when the two engines *disagree*: anything\n\
+         that fails identically on both — a missing host capability, an absent C artifact — is\n\
+         not DREAM's and is not listed.\n\n\
+         A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle\n\
+         is the reference, so when it skips there is nothing to compare against and\n\
+         DREAM's behaviour there cannot be called right or wrong — even if DREAM ran the\n\
+         case and produced a confident-looking answer. Folding those into the agreement\n\
+         count is how a suite that measured nothing reports as perfect.\n\n\
+         A suite whose run *did not finish* is a **partial record**, not a baseline. Its\n\
+         cases are all counted as Unknown for the same reason: with no completed reference\n\
+         run there is nothing to compare against, so a truncated run cannot report\n\
+         agreement. Those suites are listed under **Suites that did not finish** below.\n\n"
+    ));
+    out.push_str(&format!(
+        "{} suites, {total_cases} cases. **{total_compared} actually compared**, of which \
+         {total_agree} agree with C BEAM. {clean} suites are fully compared and fully \
+         agreeing.\n\n",
+        suites.len()
+    ));
+    if total_unknown > 0 {
+        out.push_str(&format!(
+            "**{total_unknown} case(s) are Unknown: the upstream engine skipped them, or the \
+             run they belong to did not finish, so nothing was measured.** Not a divergence \
+             and not a defect on its own — but not coverage either. A skip is only free when \
+             it is genuinely environmental, and when it comes from setup this harness does not \
+             perform it turns real coverage into silence. The `Unknown` column says which \
+             suites carry it.\n\n"
+        ));
+    }
+    if available > suites.len() {
+        out.push_str(&format!(
+            "**Coverage: {} of {available} suites in the fetched corpus have a baseline; \
+             {} do not.** A suite without one has not been run against DREAM at all, so \
+             nothing above speaks for it either way.\n\n",
+            suites.len(),
+            available - suites.len()
+        ));
+    }
+    if !partial.is_empty() {
+        out.push_str(&format!(
+            "**{} of those entries are partial record(s): the suite has a file, but the run \
+             behind it aborted.** Coverage counts them because a suite DREAM cannot finish is \
+             data about the suite and belongs in the corpus. Nothing else does: they report no \
+             agreement, no divergence, and `cargo xtask corpus run` will not compare against \
+             them.\n\n",
+            partial.len()
+        ));
+    }
+
+    // The in-corpus path, not just the basename: thirteen Elixir `_test.exs`
+    // names and five OTP `_SUITE.erl` names repeat across directories, so a
+    // table keyed by basename alone would show the same row label twice with
+    // no way to tell which suite each one is.
+    out.push_str(
+        "| Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |\n\
+         |---|---|---:|---:|---:|---:|---:|\n",
+    );
+    for suite in suites {
+        // The marker rides in the row itself rather than only in the section
+        // below, because the numbers on a partial row are all zeroes and zeroes
+        // read as "small and healthy" unless the row says otherwise.
+        let marker = if suite.incomplete.is_some() {
+            " (did not finish)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "| `{}`{marker} | `{}` | {} | {} | {} | {} | {} |\n",
+            suite.name,
+            suite.path,
+            suite.cases,
+            suite.cases.saturating_sub(suite.unknown),
+            suite.agreeing,
+            suite
+                .cases
+                .saturating_sub(suite.unknown)
+                .saturating_sub(suite.agreeing),
+            suite.unknown
+        ));
+    }
+
+    if !partial.is_empty() {
+        out.push_str("\n## Suites that did not finish\n\n");
+        out.push_str(
+            "An engine stopped part way through each of these, so the suite has a partial\n\
+             record instead of a baseline. The cases it reached are kept in the file because\n\
+             they are real measurements, but the run measured nothing end to end: none of it\n\
+             is counted as agreement anywhere on this page. The abort itself carries a\n\
+             register classification, exactly as a divergence does.\n\n",
+        );
+        for suite in &partial {
+            let Some(incomplete) = suite.incomplete.as_ref() else {
+                continue;
+            };
+            out.push_str(&format!("### `{}`\n\n`{}`\n\n", suite.name, suite.path));
+            for (engine, reason, recovered) in &incomplete.aborts {
+                out.push_str(&format!(
+                    "- `{engine}` stopped: **{reason}**, after {recovered} case(s).\n"
+                ));
+            }
+            let classification = if incomplete.classification.is_empty() {
+                "UNCLASSIFIED"
+            } else {
+                &incomplete.classification
+            };
+            // The note is its own paragraph rather than a list item. A note
+            // explaining why a suite cannot run is several sentences and often
+            // several paragraphs, and hanging that off a bullet turns its blank
+            // lines into a broken list.
+            out.push_str(&format!("\n**{classification}.** "));
+            // Baseline notes are written in the Rust/TOML house style, which
+            // spells an em-dash `--`; this page is checked by `check-doc-style`.
+            out.push_str(&incomplete.note.trim().replace(" -- ", " — "));
+            out.push('\n');
+        }
+    }
+
+    out.push_str("\n## Divergences\n\n");
+    out.push_str(
+        "Classified with the [parity register](otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a\n\
+         gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN** is a\n\
+         durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**\n\
+         still needs proof either way.\n\n",
+    );
+    if suites.iter().all(|s| s.divergences.is_empty()) {
+        out.push_str("None.\n");
+        return out;
+    }
+    for suite in suites {
+        if suite.divergences.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("### `{}`\n\n`{}`\n\n", suite.name, suite.path));
+        for (case, classification, note) in &suite.divergences {
+            out.push_str(&format!("- **`{case}`** — {classification}. "));
+            // Baseline notes are written in the Rust/TOML house style, which
+            // spells an em-dash `--`. This page is markdown and is checked by
+            // `check-doc-style`, so normalise on the way out rather than
+            // constraining how the notes are written.
+            out.push_str(&note.trim().replace(" -- ", " — "));
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}

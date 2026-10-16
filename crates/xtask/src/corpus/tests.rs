@@ -3,10 +3,9 @@ use std::time::Duration;
 use std::collections::BTreeMap;
 
 use super::{
-    Abort, AbortReason, DRIVER, Engine, SuiteId, SuiteLog, SuiteStatus, Verdict,
-    comparable_reasons, driver_verdict, engine_case_asymmetry, included_headers, normalise_reason,
-    parse_suite_log_text, qualified_modules, render_status, suite_status, toml_multiline,
-    unfinished_tail,
+    Abort, AbortReason, DRIVER, Engine, SuiteId, SuiteLog, Verdict, comparable_reasons,
+    driver_verdict, engine_case_asymmetry, included_headers, normalise_reason,
+    parse_suite_log_text, qualified_modules, toml_multiline, unfinished_tail,
 };
 
 // @generated-imports
@@ -14,6 +13,7 @@ use super::baseline::{
     BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
     parse_baseline, render_baseline,
 };
+use super::status::{SuiteStatus, render_status, suite_status};
 
 fn provenance() -> BaselineProvenance {
     BaselineProvenance {
@@ -203,7 +203,7 @@ fn the_status_page_names_a_suite_that_did_not_finish() {
             agreeing: 0,
             unknown: 41,
             divergences: Vec::new(),
-            incomplete: Some(super::IncompleteRecord {
+            incomplete: Some(super::baseline::IncompleteRecord {
                 classification: "ADDRESS".to_owned(),
                 note: "a process parks in `file_io_server`".to_owned(),
                 aborts: vec![("dream".to_owned(), "timeout".to_owned(), 41)],
