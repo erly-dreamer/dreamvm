@@ -168,8 +168,8 @@ current status. Ordinary trapped exits preserve the pending command.
 For `Port ! {Owner, {command, Data}}`, busy admission precedes iodata and packet
 validation. Invalid iodata produces `badsig` after retry; an oversized packet
 closes the original OS driver with `einval`. A nonbusy oversized packet also
-closes that driver; `port_command` returns its accepted result before the
-linked exit is received.
+closes that driver. With trapped exits, `port_command` returns `true` and
+the owner receives the linked `einval` exit.
 
 ### File traces
 
