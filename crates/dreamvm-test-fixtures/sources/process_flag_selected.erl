@@ -432,7 +432,8 @@ save_calls_activation() ->
      {timeout, save_calls_activation_case(timeout)},
      {yield, save_calls_activation_case(yield)},
      {remote, save_calls_activation_case(remote)},
-     {remote_bif, save_calls_activation_case(remote_bif)}].
+     {remote_bif, save_calls_activation_case(remote_bif)},
+     {remote_yield, save_calls_activation_case(remote_yield)}].
 
 save_calls_activation_case(Mode) ->
     Target = spawn(?MODULE, save_calls_activation_target, [self(), Mode]),
@@ -440,6 +441,7 @@ save_calls_activation_case(Mode) ->
     case Mode of
         remote -> 0 = process_flag(Target, save_calls, 32);
         remote_bif -> 0 = process_flag(Target, save_calls, 32);
+        remote_yield -> 0 = process_flag(Target, save_calls, 32);
         'receive' -> Target ! token;
         _ -> ok
     end,
@@ -452,6 +454,7 @@ save_calls_activation_target(Parent, Mode) ->
     case Mode of
         remote -> ok;
         remote_bif -> ok;
+        remote_yield -> ok;
         _ -> 0 = process_flag(save_calls, 32)
     end,
     case Mode of
@@ -485,6 +488,9 @@ save_calls_activation_target(Parent, Mode) ->
             two = ?MODULE:save_calls_mark(two);
         remote_bif ->
             undefined = put(activation, enabled),
+            one = ?MODULE:save_calls_mark(one);
+        remote_yield ->
+            true = erlang:yield(),
             one = ?MODULE:save_calls_mark(one)
     end,
     Result = process_info(self(), last_calls),
