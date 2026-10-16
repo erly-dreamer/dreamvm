@@ -4361,6 +4361,19 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
         return socket_recv_exact(inner, length).await;
     }
     let mut rh = passive_read_half(inner).await?;
+    // Bytes an earlier receive left buffered (an exact receive that timed out
+    // part-way, or a raw remainder from a framed mode) precede anything the
+    // kernel holds, as in OTP's `tcp_recv` with an input buffer. The read
+    // half is held, so no reader can add to the buffer meanwhile.
+    {
+        let mut buffered = inner.recv_buf.lock().await;
+        if !buffered.is_empty() {
+            let out = std::mem::take(&mut *buffered);
+            inner.stats.record_recv(out.len());
+            record_passive_port_body(inner, out.len());
+            return Ok(out);
+        }
+    }
     match &mut *rh {
         Some(s) => {
             {
@@ -7041,6 +7054,25 @@ mod tests {
                 .await
                 .expect("the first three bytes are still buffered");
         assert_eq!(resumed.unwrap(), [1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn any_length_recv_returns_bytes_an_exact_recv_left_buffered_first() {
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        peer.write_all(&[1, 2, 3]).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            socket_recv(&inner, 5),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        peer.write_all(&[4, 5]).await.unwrap();
+        let first = socket_recv(&inner, 0).await.unwrap();
+        assert_eq!(first, [1, 2, 3], "buffered bytes precede newer kernel data");
+        assert_eq!(socket_recv(&inner, 0).await.unwrap(), [4, 5]);
     }
 
     #[tokio::test]
