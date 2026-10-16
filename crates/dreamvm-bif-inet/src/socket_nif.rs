@@ -7465,7 +7465,7 @@ fn selected_sendto_address_arg(
                 .map_err(selected_option_projection_failure)? else { return Ok(None); };
             return Ok(crate::raw_sockopt::sendto_local_address(&path));
         }
-        match selected_endpoint_ref_with_pair_limit(value, usize::MAX)? {
+        match selected_endpoint_pairs(&pairs)? {
             Some(SocketEndpoint::Inet(address)) => Ok(Some(address.into())),
             Some(SocketEndpoint::Local(_)) | None => Ok(None),
         }
@@ -8182,15 +8182,21 @@ fn selected_sendmsg_vector(
             };
             if count >= limit {
                 inspected_tail_cell = true;
+                match item.with_binary_bytes(<[u8]>::is_empty) {
+                    Ok(Some(true)) => return true,
+                    Ok(Some(false) | None) => vector.has_tail = true,
+                    Err(error) => {
+                        failure = Some(SelectedSendVectorRejection::Exception(
+                            selected_option_projection_failure(error),
+                        ));
+                    }
+                }
+                return false;
             }
             let bytes = match item.as_binary_bytes() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
-                    if count >= limit {
-                        vector.has_tail = true;
-                    } else {
-                        failure = Some(SelectedSendVectorRejection::Invalid);
-                    }
+                    failure = Some(SelectedSendVectorRejection::Invalid);
                     return false;
                 }
                 Err(error) => {
@@ -8200,13 +8206,6 @@ fn selected_sendmsg_vector(
                     return false;
                 }
             };
-            if count >= limit {
-                if bytes.is_empty() {
-                    return true;
-                }
-                vector.has_tail = true;
-                return false;
-            }
             count += 1;
             let Some(length) = vector
                 .byte_len
@@ -11198,6 +11197,94 @@ mod tests {
         ) {
             SocketTestReply::Ref(reference) => reference,
             other => panic!("selected open did not return a socket reference: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selected_sendmsg_iov_boundary_retains_only_the_original_prefix() {
+        let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let limit = usize::try_from(host_iov_max().max(16)).unwrap_or(16);
+        // Tail sizes name real binary elements; None is a nonbinary element.
+        for (name, tail_sizes, improper, invalid_prefix, expected_tail) in [
+            ("exact", &[][..], false, false, Some(false)),
+            (
+                "empty proper tail",
+                &[Some(0)][..],
+                false,
+                false,
+                Some(false),
+            ),
+            (
+                "empty then large omitted binary",
+                &[Some(0), Some(65536)][..],
+                false,
+                false,
+                Some(true),
+            ),
+            (
+                "empty improper tail",
+                &[Some(0)][..],
+                true,
+                false,
+                Some(true),
+            ),
+            ("improper exactly at limit", &[][..], true, false, None),
+            ("invalid prefix", &[][..], false, true, None),
+            ("omitted nonbinary", &[None][..], false, false, Some(true)),
+        ] {
+            let iov = PreparedTermBuildPlan::build(0, |builder, _| {
+                let mut list = if improper {
+                    builder.atom(Atom::known("bad_tail"))?
+                } else {
+                    builder.nil()?
+                };
+                for size in tail_sizes.iter().rev() {
+                    let item = match size {
+                        Some(size) => builder
+                            .binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![9; *size]))?,
+                        None => builder.atom(Atom::known("not_binary"))?,
+                    };
+                    list = builder.cons(item, list)?;
+                }
+                for index in (0..limit).rev() {
+                    let item = if invalid_prefix && index == 0 {
+                        builder.atom(Atom::known("not_binary"))?
+                    } else {
+                        builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7]))?
+                    };
+                    list = builder.cons(item, list)?;
+                }
+                builder.select_result(list)
+            })
+            .unwrap();
+            assert_eq!(
+                selected_socket_test_call(
+                    &registry,
+                    vec![
+                        socket_test_atom("unused"),
+                        socket_test_atom("unused"),
+                        socket_test_atom("unused"),
+                        socket_test_atom("unused"),
+                        iov,
+                    ],
+                    |call, args| {
+                        match (selected_sendmsg_vector(args), expected_tail) {
+                            (Ok(vector), Some(expected_tail)) => {
+                                assert_eq!(vector.byte_len, limit, "{name}");
+                                assert_eq!(vector.chunks.len(), limit, "{name}");
+                                assert!(vector.chunks.iter().all(|chunk| chunk == &[7]), "{name}");
+                                assert_eq!(vector.has_tail, expected_tail, "{name}");
+                            }
+                            (Err(SelectedSendVectorRejection::Invalid), None) => {}
+                            _ => panic!("unexpected IOV boundary projection: {name}"),
+                        }
+                        call.return_atom(args, Atom::known("ok"))
+                            .expect("IOV boundary test terminal")
+                    },
+                ),
+                SocketTestReply::Atom("ok".into()),
+                "{name}"
+            );
         }
     }
 
