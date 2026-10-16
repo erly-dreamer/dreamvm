@@ -794,12 +794,10 @@ pub struct VmRegistries {
     /// only. No process-owned term or heap coordinate crosses scheduler slots.
     pub system_profile: RwLock<Option<SelectedSystemProfileConfig>>,
 
-    /// Unique source order across scheduler slots and selected port workers.
-    /// Only captured profile events consume an ordinal.
-    system_profile_capture_sequence: AtomicU64,
     /// Serializes timestamp sampling with ordinal assignment, like OTP's
-    /// system-message queue lock around `write_ts` and enqueue.
-    system_profile_capture_lock: std::sync::Mutex<()>,
+    /// system-message queue lock around `write_ts` and enqueue. The protected
+    /// scalar is the next ordinal; only captured profile events advance it.
+    system_profile_capture_lock: std::sync::Mutex<u64>,
     /// Global publication cursor. A canceled source leaves a tombstone so a
     /// surviving sibling scheduler never waits behind a dropped ordinal.
     system_profile_delivery: std::sync::Mutex<SelectedProfileDeliveryOrder>,
@@ -919,16 +917,14 @@ impl VmRegistries {
         &self,
         timestamp_flag: u32,
     ) -> (u64, dreamvm_trace::message::TraceTimestampSnapshot) {
-        let _guard = self
+        let mut guard = self
             .system_profile_capture_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let timestamp = dreamvm_trace::message::snapshot_timestamp(timestamp_flag);
-        let sequence = self
-            .system_profile_capture_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
+        let sequence = *guard;
+        *guard = sequence
+            .checked_add(1)
             .expect("a VM cannot capture u64::MAX system-profile events");
         (sequence, timestamp)
     }
@@ -1530,9 +1526,7 @@ impl VmRegistries {
                     system_profile_port_liveness: OnceLock::new(),
                     system_profile: RwLock::new(None),
 
-                    system_profile_capture_sequence: AtomicU64::new(0),
-
-                    system_profile_capture_lock: std::sync::Mutex::new(()),
+                    system_profile_capture_lock: std::sync::Mutex::new(0),
 
                     system_profile_delivery: std::sync::Mutex::new(
                         SelectedProfileDeliveryOrder::default(),
