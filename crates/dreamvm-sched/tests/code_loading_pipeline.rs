@@ -643,8 +643,6 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
                             && process
                                 .rare_opt()
                                 .is_none_or(|rare| rare.pending_purge_scan.is_none())
-                            && (process.has_pending_system_task_signal()
-                                || process.has_staged_arrival_system_task_request())
                     })
                     .unwrap_or(false);
                 let coordinator_wait = waiting_client
@@ -664,8 +662,10 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
                             .unwrap_or(false)
                     });
                 if coordinator_wait {
-                    // The failed coordinator already owns this unfinished CPC.
-                    // A genuine high-priority kill must not strand its reply.
+                    // The coordinator installs this wait after committing the
+                    // original CPC request. Its reply fence is still unsettled;
+                    // the target may already have scanned and queued its reply.
+                    // Admit the genuine kill before that coordinator settles.
                     sched
                         .dist_inbox_sender()
                         .push(dreamvm_resources::DistEvent::Exit {
