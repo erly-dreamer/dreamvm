@@ -2998,7 +2998,14 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                 binary_mode,
                 name,
                 ..
-            } => PreparedPortOpenSlot::Inet(InetDriverPort::new(protocol, name, binary_mode)),
+            } => PreparedPortOpenSlot::Inet(
+                InetDriverPort::new(protocol, name, binary_mode).with_activity_source(
+                    dreamvm_resources::port_profile::PortActivitySource::new(
+                        port.clone(),
+                        Arc::clone(&table.profile_activity),
+                    ),
+                ),
+            ),
             IpTracer {
                 listen_port,
                 queue_size,

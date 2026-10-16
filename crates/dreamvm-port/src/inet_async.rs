@@ -15,7 +15,7 @@ pub(super) type ConnectWait = Pin<Box<dyn Future<Output = InetDriverConnectOutco
 pub struct PendingClassicAsyncIo {
     port: DreamPort,
     caller: DreamPid,
-    reference: u16,
+    reference: Option<u16>,
     directory: Arc<dreamvm_process::PidDirectory>,
     generation: dreamvm_process::DirectoryGeneration,
     lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
@@ -26,6 +26,10 @@ pub struct PendingClassicAsyncIo {
     completion_credit: Option<PendingPortDeliveryCredit>,
     runtime: tokio::runtime::Handle,
     wake: Arc<ClassicAsyncAcceptWake>,
+    registry: Arc<dreamvm_bif_inet::TcpRegistry>,
+    monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+    deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    prepared: Option<dreamvm_bif_inet::PreparedClassicBirth>,
 }
 
 impl PendingClassicAsyncIo {
@@ -60,7 +64,26 @@ impl PendingClassicAsyncIo {
     /// Original recipient, Port identity and driver token.
     #[must_use]
     pub fn destination(&self) -> (&DreamPid, &DreamPort, u16) {
-        (&self.caller, &self.port, self.reference)
+        (
+            &self.caller,
+            &self.port,
+            self.reference.expect("accepted async token"),
+        )
+    }
+
+    /// Immediate CONNECT has already returned its synchronous driver result.
+    #[must_use]
+    pub fn needs_reply(&self) -> bool {
+        self.reference.is_some()
+    }
+
+    /// Activate only a still-live original Port after destination publication.
+    pub fn activate_ready(&mut self, live: bool) {
+        if let Some(prepared) = self.prepared.take() {
+            if live {
+                prepared.activate();
+            }
+        }
     }
 
     /// The same original recipient generation must still own the reply.
@@ -96,6 +119,10 @@ impl PendingClassicAsyncIo {
             completion_credit,
             runtime,
             wake,
+            registry,
+            monitors,
+            deliveries,
+            prepared,
         } = self;
         let mut incident = None;
         macro_rules! retire {
@@ -106,6 +133,10 @@ impl PendingClassicAsyncIo {
                 );
             };
         }
+        retire!(prepared);
+        retire!(registry);
+        retire!(monitors);
+        retire!(deliveries);
         retire!(future);
         retire!(outcome);
         retire!(delivery);
@@ -156,6 +187,17 @@ impl PortTable {
             Ok(request) => request,
             Err(error) => return selected_inet_bind_reply(Err(error)).map(Some),
         };
+        let registry = dreamvm_bif_inet::snapshot_current_tcp_registry().ok_or(Error::Badarg)?;
+        let monitors =
+            dreamvm_bif_inet::snapshot_current_monitor_registry().ok_or(Error::Badarg)?;
+        let context =
+            dreamvm_bif_inet::ClassicBirthContext::capture().map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(context.deliveries().identity_domain())
+            || !directory.belongs_to_vm(monitors.identity_domain())
+        {
+            return Err(Error::Badarg);
+        }
+        let deliveries = Arc::clone(context.deliveries());
         let reference = driver.async_reference();
         let generation = directory
             .directory_generation(caller)
@@ -179,10 +221,14 @@ impl PortTable {
         let mut operation = PendingClassicAsyncIo {
             port: port.clone(),
             caller: caller.clone(),
-            reference,
+            reference: Some(reference),
             directory,
             generation,
             lifecycle,
+            registry,
+            monitors,
+            deliveries,
+            prepared: None,
             future: None,
             outcome: None,
             status: None,
@@ -212,6 +258,11 @@ impl PortTable {
             }
             Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::Connected)) => {
                 reply.push(1);
+                operation.reference = None;
+                operation.outcome = Some(InetDriverConnectOutcome::Connected);
+                drop(_runtime);
+                *pending = Some(operation);
+                self.data_notify.notify_one();
                 Ok(Some(reply))
             }
             Ok(InetDriverConnectStart::Immediate(InetDriverConnectOutcome::Failed(error))) => {
@@ -231,28 +282,41 @@ impl PortTable {
         }
     }
 
-    /// Advance one original nominated descriptor operation outside its row loan.
+    /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {
-        let key = self
-            .inet_drivers
-            .iter()
-            .find_map(|(key, (_, _, _, pending))| {
-                pending
-                    .as_ref()
-                    .filter(|op| op.wake.nominated.load(Ordering::Acquire))
-                    .map(|_| *key)
-            });
-        let Some(key) = key else {
-            return;
+        let ready = |operation: &PendingClassicAsyncIo| {
+            operation.future.is_none() || operation.wake.nominated.load(Ordering::Acquire)
         };
-        let mut operation = self
+        let count = self
             .inet_drivers
-            .get_mut(&key)
-            .expect("same original row")
-            .3
-            .take()
-            .expect("same original operation");
+            .values()
+            .filter(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
+            .count();
+        if count == 0 {
+            return;
+        }
+        let mut cohort = Vec::new();
+        if cohort.try_reserve_exact(count).is_err() {
+            return;
+        }
+        // Capacity precedes withdrawal. No persistent cursor or second owner
+        // is needed to poll each original nominated seat once.
+        for (key, (_, _, _, pending)) in &mut self.inet_drivers {
+            if pending.as_ref().is_some_and(&ready) {
+                cohort.push((*key, pending.take().expect("same nominated operation")));
+            }
+        }
+        for (key, operation) in cohort {
+            self.advance_linked_tcp_connect_operation(key, operation);
+        }
+    }
+
+    fn advance_linked_tcp_connect_operation(
+        &mut self,
+        key: u64,
+        mut operation: PendingClassicAsyncIo,
+    ) {
         if operation.poll_host().is_pending() {
             self.inet_drivers
                 .get_mut(&key)
@@ -260,12 +324,71 @@ impl PortTable {
                 .3 = Some(operation);
             return;
         }
+        if matches!(operation.outcome, Some(InetDriverConnectOutcome::Connected)) {
+            if self.classic_ports.try_reserve(1).is_err() {
+                self.inet_drivers
+                    .get_mut(&key)
+                    .expect("same original row")
+                    .3 = Some(operation);
+                return;
+            }
+            let (driver, port, owner, _) = self.inet_drivers.get(&key).expect("same original row");
+            let activity = driver
+                .activity_source()
+                .expect("linked Port birth source")
+                .clone();
+            let context = dreamvm_bif_inet::ClassicBirthContext::for_linked_port(
+                owner.clone(),
+                port.clone(),
+                activity,
+                Arc::clone(&self.io_accounting),
+                Arc::clone(&operation.deliveries),
+                operation.runtime.clone(),
+            );
+            let prepared =
+                match driver.prepare_connected_backing(context, Arc::clone(&operation.registry)) {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        self.inet_drivers
+                            .get_mut(&key)
+                            .expect("same original row")
+                            .3 = Some(operation);
+                        return;
+                    }
+                };
+            let resource = dreamvm_bif_inet::ClassicPortResource::from_resource_ref(
+                prepared.resource(),
+                dreamvm_bif_inet::ClassicBirthRegistry::Tcp(Arc::clone(&operation.registry)),
+                port.clone(),
+                self.identity_domain.clone(),
+                Arc::clone(&self.membership),
+                Arc::clone(&operation.monitors),
+                Arc::clone(&operation.deliveries),
+            )
+            .expect("prepared connected backing has original typed resource");
+            let port = port.clone();
+            // Replace only the backing. Canonical Port membership, owner links,
+            // monitors and opaque port data remain at their original identity.
+            let old = self.inet_drivers.remove(&key).expect("same original row");
+            self.classic_ports.insert(
+                key,
+                ClassicPortSeat::Live {
+                    port,
+                    resource,
+                    accepts: ClassicListenerAccepts::default(),
+                },
+            );
+            drop(old);
+            operation.prepared = Some(prepared);
+        } else {
+            let result = operation.outcome.as_ref().expect("completed original wait");
+            self.inet_drivers
+                .get_mut(&key)
+                .expect("same original live descriptor")
+                .0
+                .finish_connect(result);
+        }
         let result = operation.outcome.as_ref().expect("completed original wait");
-        self.inet_drivers
-            .get_mut(&key)
-            .expect("same original live descriptor")
-            .0
-            .finish_connect(result);
         operation.status = Some(match result {
             InetDriverConnectOutcome::Connected => Ok(()),
             InetDriverConnectOutcome::TimedOut => Err(erly_symbols::Atom::known("timeout")),
@@ -303,6 +426,15 @@ impl PortTable {
             .push_back(SelectedPortDeliveryEntry::AsyncIo(operation));
         self.data_notify.notify_one();
         future
+    }
+
+    /// Check original live backing immediately before activating its reader.
+    #[doc(hidden)]
+    pub fn classic_async_io_is_live(&self, operation: &PendingClassicAsyncIo) -> bool {
+        let Ok(key) = self.require_local_port(&operation.port) else {
+            return false;
+        };
+        matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live {port, ..}) if port == &operation.port)
     }
 
     /// Observe only the existing ready FIFO's original async IO front.

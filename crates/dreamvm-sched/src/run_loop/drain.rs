@@ -14553,7 +14553,9 @@ impl Scheduler {
                 if self.io.port_table.classic_async_io_front().is_some() {
                     let mut operation = self.io.port_table.take_classic_async_io_front()
                         .expect("same original async IO front");
-                    if self.kernel.publish_classic_async_io(&mut operation) {
+                    if !operation.needs_reply() || self.kernel.publish_classic_async_io(&mut operation) {
+                        let live = self.io.port_table.classic_async_io_is_live(&operation);
+                        operation.activate_ready(live);
                         if let Err(incident) = operation.retire() {
                             crate::host_attachment::retire_panic_contained(incident);
                         }

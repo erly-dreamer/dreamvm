@@ -24,6 +24,7 @@ pub enum InetDriverProtocol {
 pub struct InetDriverPort {
     /// Shared runnable-task count for immediate controls on this descriptor.
     profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     protocol: InetDriverProtocol,
     name: String,
     binary_mode: bool,
@@ -327,6 +328,7 @@ impl InetDriverPort {
     pub fn new(protocol: InetDriverProtocol, name: String, binary_mode: bool) -> Self {
         Self {
             profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            activity: None,
             protocol,
             name,
             binary_mode,
@@ -338,6 +340,25 @@ impl InetDriverPort {
             local_options: InetDriverLocalOptions::default(),
             next_reference: 0,
         }
+    }
+
+    /// Bind the original Port's callback and later stream accounting at birth.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_activity_source(
+        mut self,
+        source: dreamvm_resources::port_profile::PortActivitySource,
+    ) -> Self {
+        self.profile_active_workers = source.active_workers();
+        self.activity = Some(source);
+        self
+    }
+
+    /// Borrow the same original source for a connected backing transition.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn activity_source(&self) -> Option<&dreamvm_resources::port_profile::PortActivitySource> {
+        self.activity.as_ref()
     }
 
     /// Share the exact port's immediate-control activity count with PortTable.
