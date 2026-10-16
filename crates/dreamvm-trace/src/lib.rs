@@ -31,7 +31,7 @@
 //!     arity: 2,
 //! };
 //! reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
-//! assert!(reg.is_call_traced(&key.module, &key.function, key.arity));
+//! assert!(matches!(reg.patterns.get(&key), Some(MatchSpecValue::Enable)));
 //!
 //! // The timestamp is sampled before destination-owned message construction.
 //! assert_eq!(message::snapshot_timestamp(0), message::TraceTimestampSnapshot::None);

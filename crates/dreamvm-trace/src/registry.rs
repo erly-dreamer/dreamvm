@@ -748,33 +748,6 @@ pub struct TraceRegistry {
     pub on_load: OnLoadPattern,
 }
 
-impl TraceRegistry {
-    /// Whether a call to `(module, function, arity)` should be traced.
-    ///
-    /// Matches the exact key only; a wildcard pattern
-    /// (`trace_pattern({M, '_', '_'}, ...)`) does not answer here.
-    pub fn is_call_traced(&self, module: &str, function: &str, arity: u32) -> bool {
-        // The overwhelmingly common state is a session with no patterns at
-        // all. Answering it from the map's length costs nothing, where
-        // building the owned key first allocates two `String`s per query.
-        if self.patterns.is_empty() && self.local_patterns.is_empty() {
-            return false;
-        }
-        let key = MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity,
-        };
-        for surface in [&self.local_patterns, &self.patterns] {
-            match surface.get(&key) {
-                Some(MatchSpecValue::Enable) | Some(MatchSpecValue::MatchSpec(_)) => return true,
-                Some(MatchSpecValue::Disable) | None => {}
-            }
-        }
-        false
-    }
-}
-
 /// Session ID for the legacy (session-less) `erlang:trace/3` path.
 ///
 /// OTP uses an implicit `erts_trace_session_0` as the default session for the
@@ -1239,6 +1212,67 @@ fn selected_tracee_reservation_matches(
                 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(handle))
         }
         _ => false,
+    }
+}
+
+/// The reserved session's row, or the refusal when that exact session is gone.
+fn admitted_session_row<'a>(
+    sessions: &'a mut HashMap<u64, TraceRegistry>,
+    reservation: &SelectedTraceeReservation,
+) -> Result<&'a mut TraceRegistry, SelectedTraceePublicationRejection> {
+    sessions
+        .get_mut(&reservation.session_id)
+        .filter(|row| selected_tracee_reservation_matches(row, reservation))
+        .ok_or(SelectedTraceePublicationRejection::MissingSession)
+}
+
+/// Apply one admitted publication to a per-session tracee map, assigning the
+/// next registration order to a new key. Returns the displaced membership.
+///
+/// # Panics
+///
+/// Panics if a set publication has no flags, lacks reserved capacity, or
+/// exhausts registration space that preparation already admitted.
+fn publish_tracee_row<K: Eq + std::hash::Hash + Clone>(
+    rows: &mut HashMap<K, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
+    key: &K,
+    publication: SelectedTraceePublication,
+    next_order: &mut u64,
+    publication_revision: u64,
+) -> Option<(u32, SelectedTraceeAssociation)> {
+    match publication {
+        SelectedTraceePublication::Remove => rows
+            .remove(key)
+            .map(|(flags, association, _)| (flags, association)),
+        SelectedTraceePublication::Set { flags, association } => {
+            assert_ne!(flags, 0, "a zero-flag tracee is removed, not installed");
+            assert!(
+                rows.contains_key(key) || rows.len() < rows.capacity(),
+                "tracee publication requires reserved capacity"
+            );
+            let registration_order = match rows.get(key) {
+                Some((_, _, registration)) => registration.registration_order,
+                None => {
+                    let order = *next_order;
+                    *next_order = order
+                        .checked_add(1)
+                        .expect("tracee registration was admitted before publication");
+                    order
+                }
+            };
+            rows.insert(
+                key.clone(),
+                (
+                    flags,
+                    association,
+                    SelectedTraceeRegistration {
+                        registration_order,
+                        publication_revision,
+                    },
+                ),
+            )
+            .map(|(flags, association, _)| (flags, association))
+        }
     }
 }
 
@@ -1947,61 +1981,27 @@ impl SessionMap {
         tracee: ErlPid,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let Some(row) = self.0.get_mut(&reservation.session_id) else {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
+        let row = match admitted_session_row(&mut self.0, reservation) {
+            Ok(row) => row,
+            Err(rejection) => {
+                return Err(SelectedTraceePublicationFailure {
+                    rejection,
+                    publication,
+                });
+            }
         };
-        if !selected_tracee_reservation_matches(row, reservation) {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
-        }
         let publication_revision = self.2;
         self.2 = self
             .2
             .checked_add(1)
             .expect("publication revision was admitted");
-        Ok(match publication {
-            SelectedTraceePublication::Set { flags, association } => {
-                assert_ne!(flags, 0, "a zero-flag tracee is removed, not installed");
-                assert!(
-                    row.selected_tracees.contains_key(&tracee)
-                        || row.selected_tracees.len() < row.selected_tracees.capacity(),
-                    "selected tracee publication requires reserved capacity"
-                );
-                let registration_order = match row.selected_tracees.get(&tracee) {
-                    Some((_, _, order)) => order.registration_order,
-                    None => {
-                        let order = self.1;
-                        self.1 = self
-                            .1
-                            .checked_add(1)
-                            .expect("selected tracee registration was admitted before publication");
-                        order
-                    }
-                };
-                row.selected_tracees
-                    .insert(
-                        tracee,
-                        (
-                            flags,
-                            association,
-                            SelectedTraceeRegistration {
-                                registration_order,
-                                publication_revision,
-                            },
-                        ),
-                    )
-                    .map(|(flags, association, _)| (flags, association))
-            }
-            SelectedTraceePublication::Remove => row
-                .selected_tracees
-                .remove(&tracee)
-                .map(|(flags, association, _)| (flags, association)),
-        })
+        Ok(publish_tracee_row(
+            &mut row.selected_tracees,
+            &tracee,
+            publication,
+            &mut self.1,
+            publication_revision,
+        ))
     }
 
     /// Snapshot process-event routes in the tracee's OTP linked-list order.
@@ -2099,18 +2099,15 @@ impl SessionMap {
         reservation: &SelectedTraceeReservation,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let Some(row) = self.0.get_mut(&reservation.session_id) else {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
+        let row = match admitted_session_row(&mut self.0, reservation) {
+            Ok(row) => row,
+            Err(rejection) => {
+                return Err(SelectedTraceePublicationFailure {
+                    rejection,
+                    publication,
+                });
+            }
         };
-        if !selected_tracee_reservation_matches(row, reservation) {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
-        }
         Ok(match publication {
             SelectedTraceePublication::Set { flags, association } => {
                 assert_ne!(flags, 0, "a zero-flag future trace is removed");
@@ -2187,77 +2184,6 @@ impl SessionMap {
         self.0
             .get(&session_id)
             .and_then(|r| r.session_tracer.clone())
-    }
-
-    /// The session name for `id`, falling back to the atom `session` when a
-    /// session was created without a name (the placeholder OTP uses for an
-    /// unnamed session).
-    fn session_name(&self, id: u64) -> String {
-        self.0
-            .get(&id)
-            .and_then(|r| r.name.clone())
-            .unwrap_or_else(|| "session".to_string())
-    }
-
-    /// The public weak ID for a live custom session. Selected sessions use
-    /// their monotonic identity. Inverse-only sessions retain their existing
-    /// list-rank representation until their raw producer is retired.
-    fn custom_session_index(&self, id: u64) -> Option<u64> {
-        if id == SESSION_DEFAULT {
-            return None;
-        }
-        let row = self.0.get(&id)?;
-        if let Some(handle) = &row.selected_session_handle {
-            return Some(handle.upgrade()?.identity().weak_id());
-        }
-        let rank = self
-            .0
-            .keys()
-            .filter(|&&k| k != SESSION_DEFAULT && k < id)
-            .count();
-        Some(rank as u64)
-    }
-
-    /// Enumerate the custom sessions matching `pred`, sorted by ascending
-    /// session id, as `(Name, WeakId)` pairs (`WeakId` per
-    /// [`Self::custom_session_index`]).
-    ///
-    /// The default session ([`SESSION_DEFAULT`]) is never included here; callers
-    /// that need it (the `any`-target `session_info(all)` probe) append
-    /// `{legacy, default}` themselves, matching OTP's
-    /// `erts_internal:trace_info(any, any, session)` shape.
-    fn custom_sessions_where<F>(&self, pred: F) -> Vec<(String, u64)>
-    where
-        F: Fn(u64, &TraceRegistry) -> bool,
-    {
-        let mut ids: Vec<u64> = self
-            .0
-            .iter()
-            .filter(|(id, reg)| **id != SESSION_DEFAULT && pred(**id, reg))
-            .map(|(id, _)| *id)
-            .collect();
-        ids.sort_unstable();
-        ids.into_iter()
-            .filter_map(|id| Some((self.session_name(id), self.custom_session_index(id)?)))
-            .collect()
-    }
-
-    /// `(Name, Index)` for every custom session that has any trace state at
-    /// all: the `session_info(all)` probe (excluding `{legacy, default}`,
-    /// which the caller appends). A session created via `session_create` is
-    /// included even before any `process/4` or `function/4` call, matching OTP
-    /// (the session exists from create until destroy).
-    pub fn all_custom_sessions(&self) -> Vec<(String, u64)> {
-        self.custom_sessions_where(|_, _| true)
-    }
-
-    /// `(Name, Index)` for every custom session with an active call pattern on
-    /// `mfa`: the `session_info(MFA)` probe. A session covers `mfa` when its
-    /// pattern table holds a non-`Disable` entry for the exact key.
-    pub fn custom_sessions_with_pattern(&self, mfa: &MfaKey) -> Vec<(String, u64)> {
-        self.custom_sessions_where(|_, reg| {
-            reg.is_call_traced(&mfa.module, &mfa.function, mfa.arity)
-        })
     }
 
     /// Publish one selected call breakpoint into its exact session surface.
@@ -2594,29 +2520,21 @@ impl SelectedPortTraceRouteSnapshot {
     pub fn retire(self) -> std::thread::Result<()> {
         let (routes, pins) = self.into_parts();
         let mut first = None;
-        let mut keep = |result: std::thread::Result<()>| {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    core::mem::forget(replacement);
-                }
-            }
-        };
         for route in routes {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(route.destination),
-            )));
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(route.program),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.destination))),
+            );
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.program))),
+            );
         }
         for pin in pins {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(pin),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pin))),
+            );
         }
         first.map_or(Ok(()), Err)
     }
@@ -2668,37 +2586,31 @@ impl PreparedSelectedPortTraceBirth {
     pub fn retire(self) -> std::thread::Result<()> {
         let (changes, routes, retired) = self.into_parts();
         let mut first = None;
-        let mut keep = |result: std::thread::Result<()>| {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    core::mem::forget(replacement);
-                }
-            }
-        };
         for (reservation, publication) in changes {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(publication),
-            )));
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(reservation),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publication))),
+            );
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reservation))),
+            );
         }
         for route in routes {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(route.destination),
-            )));
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(route.program),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.destination))),
+            );
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.program))),
+            );
         }
         for source in retired {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(source),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+            );
         }
         first.map_or(Ok(()), Err)
     }
@@ -3025,58 +2937,27 @@ impl SessionMap {
             identity.belongs_to_vm(domain),
             "Port trace publication requires its original VM"
         );
-        let Some(row) = self.0.get_mut(&reservation.session_id) else {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
+        let row = match admitted_session_row(&mut self.0, reservation) {
+            Ok(row) => row,
+            Err(rejection) => {
+                return Err(SelectedTraceePublicationFailure {
+                    rejection,
+                    publication,
+                });
+            }
         };
-        if !selected_tracee_reservation_matches(row, reservation) {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
-        }
         let revision = self.2;
         self.2 = self
             .2
             .checked_add(1)
             .expect("admitted Port publication revision");
-        Ok(match publication {
-            SelectedTraceePublication::Remove => row
-                .selected_port_tracees
-                .remove(identity.port())
-                .map(|(flags, association, _)| (flags, association)),
-            SelectedTraceePublication::Set { flags, association } => {
-                assert_ne!(flags, 0, "zero Port flags remove the association");
-                assert!(
-                    row.selected_port_tracees.contains_key(identity.port())
-                        || row.selected_port_tracees.len() < row.selected_port_tracees.capacity(),
-                    "Port association capacity was admitted"
-                );
-                let order = match row.selected_port_tracees.get(identity.port()) {
-                    Some((_, _, registration)) => registration.registration_order,
-                    None => {
-                        let order = self.1;
-                        self.1 = self.1.checked_add(1).expect("admitted Port registration");
-                        order
-                    }
-                };
-                row.selected_port_tracees
-                    .insert(
-                        identity.port().clone(),
-                        (
-                            flags,
-                            association,
-                            SelectedTraceeRegistration {
-                                registration_order: order,
-                                publication_revision: revision,
-                            },
-                        ),
-                    )
-                    .map(|(flags, association, _)| (flags, association))
-            }
-        })
+        Ok(publish_tracee_row(
+            &mut row.selected_port_tracees,
+            identity.port(),
+            publication,
+            &mut self.1,
+            revision,
+        ))
     }
     /// Borrow the exact session's future-Port default under its registry guard.
     #[must_use]
@@ -3098,18 +2979,15 @@ impl SessionMap {
         reservation: &SelectedTraceeReservation,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let Some(row) = self.0.get_mut(&reservation.session_id) else {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
+        let row = match admitted_session_row(&mut self.0, reservation) {
+            Ok(row) => row,
+            Err(rejection) => {
+                return Err(SelectedTraceePublicationFailure {
+                    rejection,
+                    publication,
+                });
+            }
         };
-        if !selected_tracee_reservation_matches(row, reservation) {
-            return Err(SelectedTraceePublicationFailure {
-                rejection: SelectedTraceePublicationRejection::MissingSession,
-                publication,
-            });
-        }
         Ok(match publication {
             SelectedTraceePublication::Remove => row.selected_new_port_trace.take(),
             SelectedTraceePublication::Set { flags, association } => {
@@ -3431,21 +3309,11 @@ impl PreparedSelectedPortTraceRetirement {
     /// Returns the first destructor panic after attempting every source.
     pub fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
-        let mut keep = |result: std::thread::Result<()>| {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    core::mem::forget(replacement);
-                }
-            }
-        };
         for (_, association) in self.into_retired() {
-            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(association),
-            )));
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(association))),
+            );
         }
         first.map_or(Ok(()), Err)
     }
@@ -3472,28 +3340,14 @@ impl SelectedPortTraceRetirement {
     /// # Errors
     /// Returns the first destructor panic after attempting every owner.
     pub fn retire(self) -> std::thread::Result<()> {
-        fn fold(
-            first: &mut Option<Box<dyn std::any::Any + Send>>,
-            result: std::thread::Result<()>,
-        ) {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    *first = Some(incident);
-                } else if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    std::mem::forget(replacement);
-                }
-            }
-        }
         let mut first = None;
         for (_, (_, association, _)) in self.rows {
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(association))),
             );
         }
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.future))),
         );
@@ -3563,90 +3417,76 @@ impl TraceRegistry {
     /// independently so a module resource finalizer cannot skip later sources.
     pub fn retire_selected_sources(self) -> std::thread::Result<()> {
         let mut registry = self;
-        fn fold(
-            first: &mut Option<Box<dyn std::any::Any + Send>>,
-            result: std::thread::Result<()>,
-        ) {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    *first = Some(incident);
-                } else if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    std::mem::forget(replacement);
-                }
-            }
-        }
         let mut first = None;
         for (_, pattern) in core::mem::take(&mut registry.patterns) {
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern))),
             );
         }
         for (_, pattern) in core::mem::take(&mut registry.local_patterns) {
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern))),
             );
         }
         for (_, pattern) in core::mem::take(&mut registry.meta_patterns) {
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.match_spec))),
             );
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.tracer))),
             );
         }
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.send_tracing.match_spec.take())
             })),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.recv_tracing.match_spec.take())
             })),
         );
         for (_, (_, association, _)) in core::mem::take(&mut registry.selected_tracees) {
-            fold(
+            retain_selected_retirement_failure(
                 &mut first,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(association))),
             );
         }
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.selected_new_process_trace.take())
             })),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             registry.take_selected_port_trace_retirement().retire(),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.on_load.match_spec.take())
             })),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.on_load.meta_match_spec.take())
             })),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(registry.on_load.meta_tracer.take())
             })),
         );
-        fold(
+        retain_selected_retirement_failure(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(registry))),
         );

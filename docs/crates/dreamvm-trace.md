@@ -117,8 +117,7 @@ Three modules, all pure (no per-VM container, no I/O):
     `erl_bif_trace.c`. Nonempty source is retained for `trace_info` read-back,
     but the current emission path still consults only the slot's `on` bit and
     does not evaluate the source.
-  - `TraceRegistry`: a session's name (for the `trace:session_info/1`
-    `{Name, Index}` read-back) + independent global, local, and meta pattern
+  - `TraceRegistry`: a session's name + independent global, local, and meta pattern
     tables + new-process flags + session-level tracer + call-profile pattern
     maps and accumulators + the per-process tracee membership map. Each
     call-profile map stores active, paused, and disabled states. A narrow
