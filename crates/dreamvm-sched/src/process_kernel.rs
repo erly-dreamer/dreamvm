@@ -91888,11 +91888,7 @@ impl ProcessKernel {
             drop(exclusive);
             return Ok(Ok(true));
         }
-        let vm = self
-            .vm_registries
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or(Outcome::Retired)?;
+        let vm = self.vm_registries.as_deref().ok_or(Outcome::Retired)?;
         let reservation;
         let mut publication;
         let mut displaced = None;
