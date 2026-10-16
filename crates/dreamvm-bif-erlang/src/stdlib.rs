@@ -7662,7 +7662,8 @@ impl BitstringToListContinuation {
                     .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 let width = u8::try_from(byte_count * 8)
                     .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                let Some(bits) = context.etf_bitstring_chunk(self.source, bit_offset, width)? else {
+                let Some(bits) = context.etf_bitstring_chunk(self.source, bit_offset, width)?
+                else {
                     return Err(YieldingResumeFailure::Projection);
                 };
                 let encoded = bits.to_be_bytes();

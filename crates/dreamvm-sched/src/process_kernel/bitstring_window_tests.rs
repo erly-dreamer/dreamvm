@@ -181,7 +181,10 @@ fn resume_observing_match_context(
     let address = core::ptr::from_mut(continuation).cast::<()>() as usize;
     let attempt = PROBE.with(|probe| {
         let (active, attempts, original_address) = probe.get();
-        assert!(active && attempts < 3, "three original match-context slices");
+        assert!(
+            active && attempts < 3,
+            "three original match-context slices"
+        );
         if attempts != 0 {
             assert_eq!(address, original_address);
         }
@@ -214,7 +217,12 @@ fn resume_observing_match_context(
         let expected_window = if attempt == 2 { (1, 4096) } else { (0, 1) };
         assert_eq!(
             WINDOW_RESULT.with(|result| result.get()),
-            Some((source_root, expected_window.0, expected_window.1, Some(false))),
+            Some((
+                source_root,
+                expected_window.0,
+                expected_window.1,
+                Some(false)
+            )),
             "the real partial MatchContext declines the selected byte window"
         );
     }
@@ -239,7 +247,10 @@ fn resume_observing_match_context(
     );
     match attempt {
         1 => {
-            assert!(matches!(&step, Ok(YieldingBifStep::Yielded { reductions: 0 })));
+            assert!(matches!(
+                &step,
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            ));
             assert!(matches!(&terminal, YieldingResumeTerminal::Active));
             assert_eq!(
                 before.1, after.1,
@@ -249,11 +260,17 @@ fn resume_observing_match_context(
             assert!(ACC.with(|acc| acc.get().is_some()));
         }
         2 => {
-            assert!(matches!(&step, Ok(YieldingBifStep::Yielded { reductions: 16 })));
+            assert!(matches!(
+                &step,
+                Ok(YieldingBifStep::Yielded { reductions: 16 })
+            ));
             assert!(matches!(&terminal, YieldingResumeTerminal::Active));
         }
         3 => {
-            assert!(matches!(&step, Ok(YieldingBifStep::Complete { reductions: 1 })));
+            assert!(matches!(
+                &step,
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            ));
             assert!(matches!(&terminal, YieldingResumeTerminal::Returned));
             PROBE.with(|probe| probe.set((false, attempt, address)));
         }
@@ -397,18 +414,15 @@ fn match_context_argument(
     for (byte_index, byte) in bytes.iter().copied().enumerate() {
         for bit_index in 0..8_u8 {
             if byte & (1 << (7 - bit_index)) != 0 {
-                let position = cursor
-                    + u64::try_from(byte_index).unwrap() * 8
-                    + u64::from(bit_index);
+                let position =
+                    cursor + u64::try_from(byte_index).unwrap() * 8 + u64::from(bit_index);
                 backing[usize::try_from(position / 8).unwrap()] |= 1 << (7 - (position % 8));
             }
         }
     }
     for bit_index in 0..tail_bits {
         if tail_value & (1 << (tail_bits - bit_index - 1)) != 0 {
-            let position = cursor
-                + u64::try_from(bytes.len()).unwrap() * 8
-                + u64::from(bit_index);
+            let position = cursor + u64::try_from(bytes.len()).unwrap() * 8 + u64::from(bit_index);
             backing[usize::try_from(position / 8).unwrap()] |= 1 << (7 - (position % 8));
         }
     }
@@ -627,7 +641,6 @@ fn actual_bitstring_window_retries_normalization_and_destination_refusals() {
     assert_eq!(count, expected.len());
 }
 
-
 #[test]
 #[ignore = "run `cargo test -p dreamvm-sched --features test-observability --lib process_kernel::bitstring_window_tests::actual_match_context_fallback_preserves_cursor_order_and_retry -- --ignored --exact`"]
 fn actual_match_context_fallback_preserves_cursor_order_and_retry() {
@@ -670,13 +683,8 @@ fn actual_match_context_fallback_preserves_cursor_order_and_retry() {
             })
             .unwrap(),
         );
-        let arguments = match_context_argument(
-            &scheduler,
-            cursor,
-            &expected,
-            tail_value,
-            tail_bits,
-        );
+        let arguments =
+            match_context_argument(&scheduler, cursor, &expected, tail_value, tail_bits);
         let bit_end = cursor + u64::try_from(LEN).unwrap() * 8 + u64::from(tail_bits);
         let pid = scheduler.spawn_activated_module(
             Arc::clone(&module),
@@ -738,10 +746,7 @@ fn actual_match_context_fallback_preserves_cursor_order_and_retry() {
                 erly_etf::Term::List { elements, tail } => {
                     for value in elements {
                         if observed < expected.len() {
-                            assert_eq!(
-                                value,
-                                &erly_etf::Term::SmallInteger(expected[observed])
-                            );
+                            assert_eq!(value, &erly_etf::Term::SmallInteger(expected[observed]));
                         } else {
                             assert_eq!(observed, expected.len());
                             assert_eq!(

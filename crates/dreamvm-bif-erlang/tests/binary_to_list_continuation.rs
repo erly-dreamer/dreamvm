@@ -63,9 +63,7 @@ fn bitstring_to_list_preserves_complete_bytes_and_every_partial_tail_across_slic
                 let tail_value = 0b101_0111_u8 & ((1_u8 << tail_bits) - 1);
                 let mut bitstring_bytes = bytes.clone();
                 bitstring_bytes.push(tail_value << (8 - tail_bits));
-                Term::BitBinary(
-                    erly_etf::BitBinary::new(bitstring_bytes, tail_bits).unwrap(),
-                )
+                Term::BitBinary(erly_etf::BitBinary::new(bitstring_bytes, tail_bits).unwrap())
             };
             let result = harness
                 .call(
