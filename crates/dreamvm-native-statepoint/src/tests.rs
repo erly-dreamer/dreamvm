@@ -7,14 +7,11 @@ use dreamvm_loader::parse_beam;
 
 use super::*;
 
-use crate::value::{
-    STATEPOINT_SCHEMA_VERSION, StatepointActionRequirement, StatepointEffectProtocol,
-    StatepointExceptionRequirement, StatepointExecutionField, StatepointInterruptRule,
-    StatepointLocation, StatepointLocationMutability, StatepointReductionRule,
-    StatepointResidentField, StatepointResidentSlot, StatepointSyncInput,
-    StatepointSyncInputSource, StatepointSyncOutput, StatepointSyncOutputWriter, StatepointValue,
-    StatepointValueLocation, StatepointValueRepresentation, StaticActionId, StaticEffectId,
-    StaticStatepointId,
+// @generated-imports
+use crate::compiler_evidence::{
+    CompilerActionReconstruction, CompilerAdditionalTermRootResult, CompilerDataflowRootResult,
+    CompilerEffectResolution, CompilerExceptionResolution, CompilerExceptionResolutionKind,
+    CompilerStatepointPolicy, CompilerStorageLayoutResolution, CompilerSynchronizationResolution,
 };
 
 fn fixture_module(name: &str) -> DreamModule {
