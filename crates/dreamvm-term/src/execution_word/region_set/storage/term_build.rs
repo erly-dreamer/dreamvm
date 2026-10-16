@@ -2474,7 +2474,7 @@ pub enum SelectedTermBuildStep<'a> {
 #[doc(hidden)]
 pub struct SelectedTermBuildSession {
     pub(super) builder: TermBuilder<'static>,
-    stack: BuildVec<BuiltTerm<'static>>,
+    pub(super) stack: BuildVec<BuiltTerm<'static>>,
     pub(super) pending: Option<SelectedTermBuildPending>,
     seal: Option<SelectedTermBuildSeal>,
 }
