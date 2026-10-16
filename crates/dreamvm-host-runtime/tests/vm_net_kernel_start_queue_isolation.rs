@@ -193,9 +193,12 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
         .send(Ok(child_a.clone()))
         .expect("original A readiness");
     assert_ok_pid(&drive_until_exit(&mut a, &runtime, &caller_a), &child_a);
-    assert!(
-        b.test_contains_resident(&caller_b),
-        "A reply cannot complete B"
+    let pending_b = b.run_one();
+    assert!(!matches!(pending_b, RunResult::Exited(ref pid, _, _) if pid == &caller_b));
+    assert_eq!(
+        b.test_with_resident(&caller_b, |process| process.status.clone()),
+        Some(ProcessStatus::Waiting),
+        "A readiness must not resume B behind its original pending reply",
     );
     request_b
         .reply
