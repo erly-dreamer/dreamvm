@@ -1264,6 +1264,18 @@ original term loan. Interpreter callers retain their activated-module capability
 resident message callers use their actual scheduler lease. Hash and other
 interpreter operations retain their existing owner methods.
 
+Selected message-trace primitive storage uses independent send and receive
+banks in one lazy process-owned allocation. A request qualifies the original
+process, bank kind and monotonic wrapper generation before accessing a seat.
+Each category inventories argument seats, the result placeholder, the original
+yielding slab and the semantic descendant suffix in that order. Collection
+retains each active pair's own source ordinals and workspace for refresh;
+message banks never reuse the interpreter's pair authority. Whole-owner
+transfer moves the same seats and workspace through its prepared forward and
+rollback storage. Rootless recipes and program progress remain in the original
+scheduler send or visible-receive transaction. Storage admission alone does
+not complete event-time pattern filtering.
+
 Selected arrival has one owner-side consumer. In a multi-scheduler VM, one
 lazy `ArrivalIngress` keeps the accepted batch, accepted and observed
 frontiers, and wake state under the same lock. A move-only claim becomes one

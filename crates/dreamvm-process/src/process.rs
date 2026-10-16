@@ -3971,6 +3971,8 @@ pub struct ProcessRareState {
     /// One already visible message awaiting its ordinary receive trace.
     /// The inbox entry remains the sole process root until settlement.
     selected_receive_trace: Option<SelectedPendingReceiveTrace>,
+    selected_message_trace_roots:
+        Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksOwner>,
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
@@ -4245,6 +4247,7 @@ impl ProcessRareState {
             selected_mailbox_await,
 
             selected_receive_trace,
+            selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -4329,6 +4332,8 @@ impl ProcessRareState {
         let _: &Option<SelectedMailboxAwaitState> = selected_mailbox_await;
 
         let _: &Option<SelectedPendingReceiveTrace> = selected_receive_trace;
+        let _: &Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksOwner> =
+            selected_message_trace_roots;
 
         let _: fn(&SelectedMailboxAwaitState) = SelectedMailboxAwaitState::assert_gc_field_contract;
         let _: &Option<PendingMessageTracker> = native_pending_messages;
@@ -4441,6 +4446,7 @@ impl ProcessRareState {
             selected_mailbox_await: None,
 
             selected_receive_trace: None,
+            selected_message_trace_roots: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
@@ -4895,10 +4901,14 @@ pub enum ProcessExecutionRootKind {
     ProcessDictionaryKey,
     /// Original dictionary value parked while a native home executes.
     ProcessDictionaryValue,
+    /// Resident primitive seats and descendants for an accepted send trace.
+    SelectedSendTrace,
+    /// Resident primitive seats and descendants for a visible receive trace.
+    SelectedReceiveTrace,
 }
 
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 22;
+    const COUNT: usize = 24;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4924,6 +4934,8 @@ impl ProcessExecutionRootKind {
             Self::ResidentMailboxAwaitMessage => 19,
             Self::ProcessDictionaryKey => 20,
             Self::ProcessDictionaryValue => 21,
+            Self::SelectedSendTrace => 22,
+            Self::SelectedReceiveTrace => 23,
         }
     }
 }
@@ -5907,6 +5919,23 @@ impl Process {
         self.inbox
             .resident_signal_root_counts(|kind| counts.increment(process_inbox_root_kind(kind)));
         if let Some(rare) = self.rare_opt() {
+            if let Some(owner) = &rare.selected_message_trace_roots {
+                let banks = owner.banks();
+                counts.set(
+                    ProcessExecutionRootKind::SelectedSendTrace,
+                    banks.send.as_ref().map_or(
+                        0,
+                        crate::selected_message_trace_roots::SelectedMessageTraceRoots::root_count,
+                    ),
+                );
+                counts.set(
+                    ProcessExecutionRootKind::SelectedReceiveTrace,
+                    banks.receive.as_ref().map_or(
+                        0,
+                        crate::selected_message_trace_roots::SelectedMessageTraceRoots::root_count,
+                    ),
+                );
+            }
             let dictionary = rare
                 .parked_process_dictionary
                 .as_ref()
@@ -7101,8 +7130,8 @@ impl Process {
     /// Visit every process-owned execution-word holder selected in this slice.
     ///
     /// The visitor covers the active sequential-trace label, resident inbox,
-    /// deferred-message builders, pending process-dictionary writes, and I/O
-    /// option values. No collection, word slice, or raw field is returned.
+    /// deferred-message builders, pending process-dictionary writes, message
+    /// trace primitive banks, and I/O option values. No collection, word slice, or raw field is returned.
     ///
     /// # Panics
     ///
@@ -7111,7 +7140,24 @@ impl Process {
     #[doc(hidden)]
     pub fn visit_execution_roots_mut<'roots>(
         &'roots mut self,
+        visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
+    ) -> ProcessSelectedExecutionRootCensus {
+        self.visit_execution_roots_with_message_trace_pairs_mut(visit, |_, _, _, _, _, _, _| {})
+    }
+
+    #[doc(hidden)]
+    pub fn visit_execution_roots_with_message_trace_pairs_mut<'roots>(
+        &'roots mut self,
         mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
+        mut retain_pair: impl FnMut(
+            ProcessExecutionRootKind,
+            u64,
+            usize,
+            usize,
+            usize,
+            usize,
+            &'roots mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        ),
     ) -> ProcessSelectedExecutionRootCensus {
         let expected = self.execution_root_counts();
         let inbox = &mut self.inbox;
@@ -7132,6 +7178,28 @@ impl Process {
             visited.increment(kind);
         });
         if let Some(rare) = rare.as_deref_mut() {
+            if let Some(owner) = &mut rare.selected_message_trace_roots {
+                let banks = owner.banks_mut();
+                for (kind, bank) in [
+                    (ProcessExecutionRootKind::SelectedSendTrace, &mut banks.send),
+                    (
+                        ProcessExecutionRootKind::SelectedReceiveTrace,
+                        &mut banks.receive,
+                    ),
+                ] {
+                    if let Some(bank) = bank {
+                        bank.visit_roots_mut(
+                            |slot| {
+                                visit(kind, slot);
+                                visited.increment(kind);
+                            },
+                            |generation, left, right, start, len, workspace| {
+                                retain_pair(kind, generation, left, right, start, len, workspace);
+                            },
+                        );
+                    }
+                }
+            }
             if let Some(dictionary) = rare.parked_process_dictionary.as_mut() {
                 for (key, value) in &mut dictionary[0] {
                     visit(ProcessExecutionRootKind::ProcessDictionaryKey, key);
@@ -7645,6 +7713,70 @@ impl Process {
                     .unwrap_or_else(|_| panic!("selected cold process state allocation failed"))
             })
         }
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_selected_message_trace_roots(
+        &mut self,
+        kind: crate::selected_message_trace_roots::SelectedMessageTraceKind,
+        argument_count: usize,
+        nil: ExecutionWord,
+    ) -> Result<
+        crate::selected_message_trace_roots::SelectedMessageTraceRootRequest,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?,
+            );
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("the original process cold holder is admitted");
+        if rare.selected_message_trace_roots.is_none() {
+            rare.selected_message_trace_roots = Some(
+                crate::selected_message_trace_roots::SelectedMessageTraceRootBanksOwner::prepare(
+                    self.pid.clone(),
+                )
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?,
+            );
+        }
+        rare.selected_message_trace_roots
+            .as_mut()
+            .expect("message bank storage was admitted")
+            .prepare_primitive(kind, argument_count, nil)
+    }
+
+    #[doc(hidden)]
+    pub fn selected_message_trace_roots_mut(
+        &mut self,
+        request: &crate::selected_message_trace_roots::SelectedMessageTraceRootRequest,
+    ) -> Result<
+        &mut crate::selected_message_trace_roots::SelectedMessageTraceRoots,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.rare
+            .as_deref_mut()
+            .and_then(|rare| rare.selected_message_trace_roots.as_mut())
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots_mut(request)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_selected_message_trace_roots(
+        &mut self,
+        request: &crate::selected_message_trace_roots::SelectedMessageTraceRootRequest,
+    ) -> Result<
+        crate::selected_message_trace_roots::SelectedMessageTraceRoots,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.rare
+            .as_deref_mut()
+            .and_then(|rare| rare.selected_message_trace_roots.as_mut())
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .finish_primitive(request)
     }
 
     /// Reserve the cold holder before an ordinary message becomes visible.
@@ -10605,6 +10737,8 @@ struct ProcessRareOwnerFlight {
     selected_mailbox_await_generation: u64,
     selected_mailbox_await: Option<SelectedMailboxAwaitState>,
     selected_receive_trace: Option<SelectedPendingReceiveTrace>,
+    selected_message_trace_roots:
+        Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksFlight>,
     native_pending_messages: Option<PendingMessageTracker>,
     deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
     next_deferred_message_id: u64,
@@ -10641,10 +10775,12 @@ struct ProcessRareOwnerFlight {
     fiber_wake_timer: Option<DreamRef>,
 }
 struct ProcessRareOwnerForward {
+    trace: Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksForward>,
     send: Option<crate::ResidentSendSourceDetachSessionOwnerTransferStorage>,
     native: Option<crate::ResidentNativeMailboxDetachSessionForward>,
 }
 struct ProcessRareOwnerInverse {
+    trace: Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksInverse>,
     original: Vec<ProcessRareState>,
     send: Option<crate::ResidentSendSourceDetachSessionOwnerRestoreStorage>,
     native: Option<crate::ResidentNativeMailboxDetachSessionInverse>,
@@ -10658,6 +10794,15 @@ impl ProcessRareStateBox {
         (ProcessRareOwnerForward, ProcessRareOwnerInverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
+        let trace = self
+            .selected_message_trace_roots
+            .as_ref()
+            .map(|owner| owner.prepare_owner_transfer_storage(scope, lease))
+            .transpose()?;
+        let (trace_forward, trace_inverse) = match trace {
+            Some((forward, inverse)) => (Some(forward), Some(inverse)),
+            None => (None, None),
+        };
         let send = self
             .resident_send_detach
             .as_ref()
@@ -10684,10 +10829,12 @@ impl ProcessRareStateBox {
         };
         Ok((
             ProcessRareOwnerForward {
+                trace: trace_forward,
                 send: send_forward,
                 native: native_forward,
             },
             ProcessRareOwnerInverse {
+                trace: trace_inverse,
                 original: Vec::new(),
                 send: send_inverse,
                 native: native_inverse,
@@ -10722,6 +10869,7 @@ impl ProcessRareStateBox {
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
+            selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -10772,6 +10920,17 @@ impl ProcessRareStateBox {
             (None, None) => None,
             _ => panic!("original native detach and forward storage must match"),
         };
+        let selected_message_trace_roots = match (
+            selected_message_trace_roots,
+            storage.trace,
+            inverse.trace.as_mut(),
+        ) {
+            (Some(owner), Some(forward), Some(inverse)) => {
+                Some(owner.into_prepared_owner_transfer(forward, inverse))
+            }
+            (None, None, None) => None,
+            _ => panic!("message trace roots retain their prepared owner transfer"),
+        };
         ProcessRareOwnerFlight {
             timer_cancellations,
             recipient_bif_timers,
@@ -10791,6 +10950,7 @@ impl ProcessRareStateBox {
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
+            selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -10835,6 +10995,11 @@ impl ProcessRareOwnerFlight {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<ProcessRareOwnerInverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection>
     {
+        let trace = self
+            .selected_message_trace_roots
+            .as_ref()
+            .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
         let send = self
             .resident_send_detach
             .as_ref()
@@ -10853,6 +11018,7 @@ impl ProcessRareOwnerFlight {
             return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation);
         }
         Ok(ProcessRareOwnerInverse {
+            trace,
             original,
             send,
             native,
@@ -10863,6 +11029,9 @@ impl ProcessRareOwnerFlight {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(owner) = &self.selected_message_trace_roots {
+            owner.validate_owner_restore(scope, lease)?;
+        }
         if let Some((_, owner)) = &self.resident_send_detach {
             owner.validate_owner_restore(scope, lease)?;
         }
@@ -10891,6 +11060,7 @@ impl ProcessRareOwnerFlight {
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
+            selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -10930,6 +11100,7 @@ impl ProcessRareOwnerFlight {
             mut original,
             send,
             native,
+            trace,
         } = inverse;
         let resident_send_detach = match (resident_send_detach, send) {
             (Some((request, owner)), Some(inverse)) => {
@@ -10944,6 +11115,11 @@ impl ProcessRareOwnerFlight {
             }
             (None, None) => None,
             _ => panic!("original native detach and inverse storage must match"),
+        };
+        let selected_message_trace_roots = match (selected_message_trace_roots, trace) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("message trace roots retain their prepared owner restoration"),
         };
         original.push(ProcessRareState {
             timer_cancellations,
@@ -10964,6 +11140,7 @@ impl ProcessRareOwnerFlight {
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
+            selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,

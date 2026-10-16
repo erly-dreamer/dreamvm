@@ -134,6 +134,8 @@ define_root_categories! {
     ResidentProcessSendDetach => (MutableSlots, "resident_process_send_detach"),
     ResidentNativeMailboxDetach => (MutableSlots, "resident_native_mailbox_detach"),
     ResidentMailboxAwaitMessage => (MutableSlots, "resident_mailbox_await_message"),
+    SelectedSendTrace => (MutableSlots, "selected_send_trace"),
+    SelectedReceiveTrace => (MutableSlots, "selected_receive_trace"),
     ResidentSignalFold => (MutableSlots, "resident_signal_fold"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
@@ -511,8 +513,10 @@ impl<'roots> InterpreterZeroRoots<'roots> {
     }
 }
 
-struct ProcessZeroRoots {
+struct ProcessZeroRoots<'roots> {
     complete: ProcessSelectedExecutionRootCensus,
+    send_pair: Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
+    receive_pair: Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 }
 
 enum ExecutionZeroRoots<'roots> {
@@ -528,7 +532,7 @@ enum ExecutionZeroRoots<'roots> {
 /// enumeration. Their owner borrows remain live beside the mutable slots until
 /// the inventory and collector view are dropped.
 pub(crate) struct RetainedZeroRoots<'roots> {
-    process: ProcessZeroRoots,
+    process: ProcessZeroRoots<'roots>,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
 
@@ -587,7 +591,7 @@ impl RetainedZeroRoots<'_> {
         let mut categories = RootZeroCategorySet::empty();
 
         {
-            let ProcessZeroRoots { complete } = &self.process;
+            let ProcessZeroRoots { complete, .. } = &self.process;
             complete.retain_selected();
         }
         categories.insert(RootCategory::OpaqueTrapCapture);
@@ -1966,6 +1970,14 @@ impl RootCountPlan {
                 (
                     ProcessExecutionRootKind::ResidentSignalFold,
                     RootCategory::ResidentSignalFold,
+                ),
+                (
+                    ProcessExecutionRootKind::SelectedSendTrace,
+                    RootCategory::SelectedSendTrace,
+                ),
+                (
+                    ProcessExecutionRootKind::SelectedReceiveTrace,
+                    RootCategory::SelectedReceiveTrace,
                 ),
             ] {
                 self.counts.record_n(category, counts.get(kind));
@@ -5904,6 +5916,20 @@ impl<'roots> RootInventory<'roots> {
             yielding_bif_range.len,
             _zero_roots.yielding_semantic_pair_post_collection.take(),
         );
+        let send_range = ranges.ranges[RootCategory::SelectedSendTrace.index()];
+        let receive_range = ranges.ranges[RootCategory::SelectedReceiveTrace.index()];
+        post_collection = post_collection.with_message_trace_semantic_pairs(
+            _zero_roots
+                .process
+                .send_pair
+                .take()
+                .map(|pair| (send_range.start, send_range.len, pair)),
+            _zero_roots
+                .process
+                .receive_pair
+                .take()
+                .map(|pair| (receive_range.start, receive_range.len, pair)),
+        );
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
 }
@@ -6252,59 +6278,101 @@ fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &RootWord) -> bool 
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
-) -> ProcessZeroRoots {
-    let complete = process.process.visit_execution_roots_mut(|kind, slot| {
-        let category = match kind {
-            ProcessExecutionRootKind::ProcessDictionaryKey => RootCategory::ProcessDictionaryKey,
-            ProcessExecutionRootKind::ProcessDictionaryValue => {
-                RootCategory::ProcessDictionaryValue
-            }
-            ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
-            ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
-            ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,
-            ProcessExecutionRootKind::InboxSignalExitReason => RootCategory::InboxSignalExitReason,
-            ProcessExecutionRootKind::InboxSignalSeqTraceLabel => {
-                RootCategory::InboxSignalSeqTraceLabel
-            }
-            ProcessExecutionRootKind::InboxSignalDownTag => RootCategory::InboxSignalDownTag,
-            ProcessExecutionRootKind::InboxSignalDownReason => RootCategory::InboxSignalDownReason,
-            ProcessExecutionRootKind::InboxSignalSystemTaskRequestId => {
-                RootCategory::InboxSignalSystemTaskRequestId
-            }
-            ProcessExecutionRootKind::PendingSystemGcRequestId => {
-                RootCategory::PendingSystemGcRequestId
-            }
-            ProcessExecutionRootKind::PendingSystemCodeCheckRequestId => {
-                RootCategory::PendingSystemCodeCheckRequestId
-            }
-            ProcessExecutionRootKind::InboxSignalAliasMessage => {
-                RootCategory::InboxSignalAliasMessage
-            }
-            ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel => {
-                RootCategory::InboxSignalAliasSeqTraceLabel
-            }
-            ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
-            ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
-            ProcessExecutionRootKind::PendingOwnerExitReason => {
-                RootCategory::PendingOwnerExitReason
-            }
-            ProcessExecutionRootKind::ResidentIntrospectSource => {
-                RootCategory::ResidentIntrospectSource
-            }
-            ProcessExecutionRootKind::ResidentProcessSendDetach => {
-                RootCategory::ResidentProcessSendDetach
-            }
-            ProcessExecutionRootKind::ResidentNativeMailboxDetach => {
-                RootCategory::ResidentNativeMailboxDetach
-            }
-            ProcessExecutionRootKind::ResidentMailboxAwaitMessage => {
-                RootCategory::ResidentMailboxAwaitMessage
-            }
-            ProcessExecutionRootKind::ResidentSignalFold => RootCategory::ResidentSignalFold,
-        };
-        sink.root(category, slot);
-    });
-    ProcessZeroRoots { complete }
+) -> ProcessZeroRoots<'roots> {
+    let mut send_pair = None;
+    let mut receive_pair = None;
+    let complete = process
+        .process
+        .visit_execution_roots_with_message_trace_pairs_mut(
+            |kind, slot| {
+                let category = match kind {
+                    ProcessExecutionRootKind::ProcessDictionaryKey => {
+                        RootCategory::ProcessDictionaryKey
+                    }
+                    ProcessExecutionRootKind::ProcessDictionaryValue => {
+                        RootCategory::ProcessDictionaryValue
+                    }
+                    ProcessExecutionRootKind::ActiveSeqTraceLabel => {
+                        RootCategory::ActiveSeqTraceLabel
+                    }
+                    ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
+                    ProcessExecutionRootKind::InboxSeqTraceLabel => {
+                        RootCategory::InboxSeqTraceLabel
+                    }
+                    ProcessExecutionRootKind::InboxSignalExitReason => {
+                        RootCategory::InboxSignalExitReason
+                    }
+                    ProcessExecutionRootKind::InboxSignalSeqTraceLabel => {
+                        RootCategory::InboxSignalSeqTraceLabel
+                    }
+                    ProcessExecutionRootKind::InboxSignalDownTag => {
+                        RootCategory::InboxSignalDownTag
+                    }
+                    ProcessExecutionRootKind::InboxSignalDownReason => {
+                        RootCategory::InboxSignalDownReason
+                    }
+                    ProcessExecutionRootKind::InboxSignalSystemTaskRequestId => {
+                        RootCategory::InboxSignalSystemTaskRequestId
+                    }
+                    ProcessExecutionRootKind::PendingSystemGcRequestId => {
+                        RootCategory::PendingSystemGcRequestId
+                    }
+                    ProcessExecutionRootKind::PendingSystemCodeCheckRequestId => {
+                        RootCategory::PendingSystemCodeCheckRequestId
+                    }
+                    ProcessExecutionRootKind::InboxSignalAliasMessage => {
+                        RootCategory::InboxSignalAliasMessage
+                    }
+                    ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel => {
+                        RootCategory::InboxSignalAliasSeqTraceLabel
+                    }
+                    ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
+                    ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
+                    ProcessExecutionRootKind::PendingOwnerExitReason => {
+                        RootCategory::PendingOwnerExitReason
+                    }
+                    ProcessExecutionRootKind::ResidentIntrospectSource => {
+                        RootCategory::ResidentIntrospectSource
+                    }
+                    ProcessExecutionRootKind::ResidentProcessSendDetach => {
+                        RootCategory::ResidentProcessSendDetach
+                    }
+                    ProcessExecutionRootKind::ResidentNativeMailboxDetach => {
+                        RootCategory::ResidentNativeMailboxDetach
+                    }
+                    ProcessExecutionRootKind::ResidentMailboxAwaitMessage => {
+                        RootCategory::ResidentMailboxAwaitMessage
+                    }
+                    ProcessExecutionRootKind::ResidentSignalFold => {
+                        RootCategory::ResidentSignalFold
+                    }
+                    ProcessExecutionRootKind::SelectedSendTrace => RootCategory::SelectedSendTrace,
+                    ProcessExecutionRootKind::SelectedReceiveTrace => {
+                        RootCategory::SelectedReceiveTrace
+                    }
+                };
+                sink.root(category, slot);
+            },
+            |kind, generation, left, right, start, len, workspace| {
+                let slot = match kind {
+                    ProcessExecutionRootKind::SelectedSendTrace => &mut send_pair,
+                    ProcessExecutionRootKind::SelectedReceiveTrace => &mut receive_pair,
+                    _ => unreachable!("only original message banks retain message comparison work"),
+                };
+                assert!(
+                    slot.is_none(),
+                    "one original message bank retains one comparison"
+                );
+                *slot = Some(YieldingSemanticPairPostCollectionAuthority::new(
+                    generation, left, right, start, len, workspace,
+                ));
+            },
+        );
+    ProcessZeroRoots {
+        complete,
+        send_pair,
+        receive_pair,
+    }
 }
 
 #[cfg(test)]

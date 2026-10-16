@@ -150,6 +150,8 @@ mod process_limit;
 mod process_services;
 mod resident_ops;
 mod resident_owner;
+#[doc(hidden)]
+pub mod selected_message_trace_roots;
 mod selected_trace_change;
 pub mod signal_queue;
 mod signals;
