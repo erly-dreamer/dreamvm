@@ -107987,11 +107987,12 @@ mod tests {
     #[cfg(feature = "beam")]
     #[test]
     fn parked_rust_terminal_restore_refusal_keeps_original_owner_and_cause() {
-        for (uncaught, force_immediate, report_wait) in [
-            (true, false, false),
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
+        for (uncaught, force_immediate, report_wait, diagnostic_child) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, true, true),
         ] {
             let mut scheduler =
                 crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
@@ -108025,7 +108026,7 @@ mod tests {
                 InterpreterProcess::new_in_term_scope(pid.clone(), heap)
             });
             lease.finish_parked();
-            let mut task = crate::Task::new(pid.clone(), interp, module);
+            let mut task = crate::Task::new(pid.clone(), interp, module.clone());
             task.try_prepare_terminal_cleanup().unwrap();
             let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
             kernel.enter_rust_apply(&pid, task, 1, false, ack).unwrap();
@@ -108066,6 +108067,26 @@ mod tests {
                     .unwrap();
                 assert!(kernel.resident_has_pending_service(&pid));
             }
+            if diagnostic_child {
+                // This pins child ancestry custody, independently of the real
+                // visible-peer query control. Keep the original reply pending.
+                let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                let interp = lease.with_exact_resident(|_, heap| {
+                    InterpreterProcess::new_in_term_scope(pid.clone(), heap)
+                });
+                lease.finish_parked();
+                let mut child = crate::Task::new(pid.clone(), interp, module);
+                child.try_prepare_terminal_cleanup().unwrap();
+                assert!(
+                    kernel
+                        .enter_process_apply_child(
+                            &pid,
+                            child,
+                            crate::task::ProcessApplyResume::DiagnosticQuery
+                        )
+                        .is_ok()
+                );
+            }
             kernel.host_attachments.reject_next_apply_restore_for_test();
             if uncaught && !force_immediate && !report_wait {
                 assert!(!kernel.restore_process_apply_parent(&pid));
@@ -108093,7 +108114,7 @@ mod tests {
                 kernel
                     .residents
                     .with_beam_task(&pid, |task| {
-                        let parent = &task.process_apply_parent.as_ref().unwrap()[0];
+                        let parent = task.original_rust_apply_parent().unwrap();
                         assert!(matches!(
                             parent.home,
                             crate::task::ProcessApplyHome::Rust { generation: 1, .. }

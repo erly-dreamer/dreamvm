@@ -178,6 +178,59 @@ pub(super) enum Query {
     Dictionary,
 }
 
+/// proc_lib's fixed-shape RPC normalization, without decoding the payload.
+enum RpcCheck {
+    Ordinary,
+    NodeDown,
+    BadRpc,
+}
+
+impl Decode for RpcCheck {
+    type State = Option<Self>;
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        let pair = matches!(
+            document.kind(node),
+            Some(SelectedNodeKind::Tuple { arity: 2 })
+        );
+        let badrpc = pair && document
+            .child_at(node, 0)
+            .and_then(|child| document.kind(child))
+            .is_some_and(
+                |kind| matches!(kind, SelectedNodeKind::Atom(atom) if atom.as_str() == "badrpc"),
+            );
+        let value = if !badrpc {
+            Self::Ordinary
+        } else if document
+            .child_at(node, 1)
+            .and_then(|child| document.kind(child))
+            .is_some_and(
+                |kind| matches!(kind, SelectedNodeKind::Atom(atom) if atom.as_str() == "nodedown"),
+            )
+        {
+            Self::NodeDown
+        } else {
+            Self::BadRpc
+        };
+        Ok(Some(value))
+    }
+    fn resume_decode(
+        state: &mut Self::State,
+        _: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget < 3 {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        SelectedDecodeProgress::Ready {
+            value: state.take().expect("one fixed RPC check"),
+            work_charged: 3,
+        }
+    }
+}
+
 enum Awaiting {
     RpcReady {
         target: Pid,
@@ -191,6 +244,7 @@ enum Awaiting {
         target: Pid,
         purpose: Query,
         source: OwnedTerm,
+        check: OwnedDecodeSession<RpcCheck>,
     },
     Reply {
         target: Pid,
@@ -237,7 +291,10 @@ impl Drop for Neighbours {
         if let Some(awaiting) = self.awaiting.take() {
             match awaiting {
                 Awaiting::RpcReady { .. } | Awaiting::RpcActive { .. } => {}
-                Awaiting::RpcReturned { source, .. } => retire(source),
+                Awaiting::RpcReturned { source, check, .. } => {
+                    retire(source);
+                    retire(check);
+                }
                 Awaiting::Reply { wait, .. } => retire(wait),
                 Awaiting::Links(session) => retire(session),
                 Awaiting::TrapExit { session, .. } => retire(session),
@@ -454,7 +511,57 @@ impl Neighbours {
                 target,
                 purpose,
                 source,
-            } => self.accept_source(target, purpose, source)?,
+                check,
+            } => match decode(check) {
+                Read::Pending(check) => {
+                    self.awaiting = Some(Awaiting::RpcReturned {
+                        target,
+                        purpose,
+                        source,
+                        check,
+                    })
+                }
+                Read::Done(Some(RpcCheck::NodeDown)) => {
+                    retire(source);
+                    self.refuse_query(purpose);
+                }
+                Read::Done(Some(RpcCheck::BadRpc)) => {
+                    // proc_lib check unwraps other badrpc reasons before its
+                    // ordinary process-info shape checks.
+                    let paths = (|| {
+                        let mut paths = Vec::new();
+                        paths.try_reserve_exact(1).map_err(|_| ())?;
+                        paths.push(OwnedTermRolePath::root().tuple_field(1).map_err(|_| ())?);
+                        Ok::<_, ()>(paths.into_boxed_slice())
+                    })();
+                    let source = match paths {
+                        Ok(paths) => source
+                            .select_same_backing_roles(paths)
+                            .map(|roles| {
+                                roles
+                                    .into_roles()
+                                    .pop()
+                                    .expect("one checked RPC error role")
+                            })
+                            .map_err(retire),
+                        Err(()) => {
+                            retire(source);
+                            Err(())
+                        }
+                    };
+                    match source {
+                        Ok(source) => self.accept_source(target, purpose, source)?,
+                        Err(()) => self.refuse_query(purpose),
+                    }
+                }
+                Read::Done(Some(RpcCheck::Ordinary)) => {
+                    self.accept_source(target, purpose, source)?
+                }
+                Read::Done(None) => {
+                    retire(source);
+                    self.refuse_query(purpose);
+                }
+            },
             Awaiting::Reply {
                 target,
                 purpose,
@@ -833,6 +940,7 @@ impl crate::process_kernel::ProcessKernel {
                     report.neighbours.awaiting = Some(Awaiting::RpcReturned {
                         target,
                         purpose,
+                        check: OwnedDecodeSession::new(source.clone()),
                         source,
                     })
                 }

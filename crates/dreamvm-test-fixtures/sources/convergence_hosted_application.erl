@@ -100,7 +100,8 @@ run_foreign_neighbours(Peer) ->
     pong = net_adm:ping(Peer),
     true = lists:member(Peer, nodes()),
     {module, rpc} = code:ensure_loaded(rpc),
-    1 = erlang:trace_pattern({rpc, call, 4}, true, [local]),
+    %% The real call/4 wrapper calls call/5 under the same dying PID.
+    1 = erlang:trace_pattern({rpc, call, 5}, true, [local]),
     Original = whereis(hosted_report_policy),
     1 = erlang:trace(Original, true, [call, {tracer, self()}]),
     try
@@ -112,18 +113,18 @@ run_foreign_neighbours(Peer) ->
         true = foreign_report_calls(Original, Peer, 0) > 0,
         {true, true, true, true}
     after
-        erlang:trace_pattern({rpc, call, 4}, false, [local])
+        erlang:trace_pattern({rpc, call, 5}, false, [local])
     end.
 
 foreign_report_calls(Original, Peer, Count) ->
     receive
         %% Setup cannot satisfy the dying caller report-query witness.
         {trace, Original, call,
-         {rpc, call, [Peer, ?MODULE, await_neighbour_wait, [Target]]}}
+         {rpc, call, [Peer, ?MODULE, await_neighbour_wait, [Target], infinity]}}
           when node(Target) =:= Peer ->
             foreign_report_calls(Original, Peer, Count);
         {trace, Original, call,
-         {rpc, call, [Peer, erlang, process_info, [Target, _Item]]}}
+         {rpc, call, [Peer, erlang, process_info, [Target, _Item], infinity]}}
           when node(Target) =:= Peer ->
             foreign_report_calls(Original, Peer, Count + 1);
         {trace, Original, call, Other} -> error({unexpected_report_rpc, Other})

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T04:36:30Z"
-git_commit       = "28cce3e8ce345720fea44d80ea04e154ae7cc2b2"
+generated_at     = "2026-10-16T04:45:52Z"
+git_commit       = "43901d4cc7fd38838ab0977076d6d9eae823bdda"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -66,7 +66,7 @@ convergence_fun_gen_v1 = "696df30fcd5d1c1a48ced6c6802cc26813937b35aac4de0bca8fdc
 convergence_fun_gen_v2 = "b3472a22ea774248ccc05c50a079228a4d9b702d0164132f5029b7676329b35c"
 convergence_fun_identity = "552718fdb02e04426cd9c0ab1f697ba52adddeef62aaa5236148f18ba4ee66d6"
 convergence_fun_lifecycle = "7398946e5245e0e7c899a6e9905720e7512411a5145fa10912d1404e976645b4"
-convergence_hosted_application = "f75dba11a84bbab509390d42f98db31a7d2914319482f1b83a1cbcf556e837b7"
+convergence_hosted_application = "e14b7bc853fd74a7a23b24c22e644b8d1a1bb0e7d9a61a5c8df91db455639b19"
 convergence_mixed_target = "bb84b560568720d772cfd7a16ec9423f3e23c0743a6e68da128f29c6dfd528a9"
 convergence_mixed_target_v2 = "10b1a0e21a51a96a645bedb20cca632bfe69e01574a9f3cc92cb28d9282b2619"
 convergence_priority_messages = "9664e5c33f99c574045bd8ec3d4aac00048d1ebb12f733bfc0e185233fe22cfa"
