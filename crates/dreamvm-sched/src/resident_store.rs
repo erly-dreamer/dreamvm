@@ -8936,10 +8936,29 @@ impl<'store> RunLease<'store> {
         // Rust caller. Closing that child must not overwrite the caller's
         // completion or extract the inner result under this resident lease.
         // Any inner result remains in the retiring Task ancestry.
-        let original_terminal = task.original_rust_apply_parent().is_some_and(|parent| {
-            matches!(parent.result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())
-        });
-        let result = if original_terminal {
+        let mut current = Some(&task);
+        let mut diagnostic_terminal = false;
+        while let Some(caller) = current {
+            if caller.process_apply_parent.as_ref().is_some_and(|parent| {
+                matches!(
+                    &parent[0].home,
+                    crate::task::ProcessApplyHome::Callback {
+                        resume: Some(crate::task::ProcessApplyResume::DiagnosticQuery),
+                        ..
+                    }
+                )
+            }) {
+                diagnostic_terminal = true;
+                break;
+            }
+            current = caller.parked_apply_task();
+        }
+        if diagnostic_terminal {
+            assert!(task.original_rust_apply_parent().is_some_and(|parent| {
+                matches!(parent.result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())
+            }), "a diagnostic child retains its original selected report terminal");
+        }
+        let result = if diagnostic_terminal {
             None
         } else {
             task.process_apply_parent
@@ -8949,7 +8968,7 @@ impl<'store> RunLease<'store> {
                 .take()
         };
         let mut parent = task.take_original_rust_apply_parent();
-        if !original_terminal {
+        if !diagnostic_terminal {
             assert!(
                 parent.result.is_none(),
                 "only the innermost child selects a terminal"
