@@ -2138,8 +2138,10 @@ mod tests {
         ResidentEtsOrderedNode::new(small(key), Arc::from(vec![small(key * 10)]), left, right)
     }
 
-    fn small_shape(root: &Link) -> Vec<(i64, Option<i64>, Option<i64>, u16, usize)> {
-        fn visit(root: &Link, out: &mut Vec<(i64, Option<i64>, Option<i64>, u16, usize)>) {
+    type SmallNodeShape = (i64, Option<i64>, Option<i64>, u16, usize);
+
+    fn small_shape(root: &Link) -> Vec<SmallNodeShape> {
+        fn visit(root: &Link, out: &mut Vec<SmallNodeShape>) {
             if let Some(node) = root {
                 let key = |child: &Link| {
                     child
@@ -2535,8 +2537,7 @@ mod tests {
     fn undersized_seat_first_reserves_before_replacing_original_buffer() {
         let table = seat_first_fixture();
         let snapshot = table.snapshot();
-        let mut small = Vec::with_capacity(1);
-        small.push(Arc::clone(snapshot.version.root.as_ref().unwrap()));
+        let small = vec![Arc::clone(snapshot.version.root.as_ref().unwrap())];
         let pointer = small.as_ptr();
         assert!(small.capacity() < usize::from(height(&snapshot.version.root)));
         table.publication.write().unwrap().traversal =
