@@ -1693,6 +1693,11 @@ impl PackedDescriptorRecordLocator {
         Ok((kind, byte_offset))
     }
 
+    /// Byte offset of a locator that retirement prevalidation already decoded.
+    fn trusted_byte_offset(self) -> usize {
+        (self.0.get() & DESCRIPTOR_WORD_OFFSET_MASK) as usize * size_of::<u64>()
+    }
+
     fn trusted_kind(self) -> DescriptorRecordKind {
         let raw = self.0.get();
         let code = (raw >> DESCRIPTOR_KIND_SHIFT) as u8;
@@ -18379,7 +18384,6 @@ struct B5RetirementPlan {
     allocation: Layout,
     cold_len: usize,
     cold_slots_offset: usize,
-    first_record_offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18393,7 +18397,6 @@ struct B5RetirementGuard {
     handle: B5Handle,
     plan: B5RetirementPlan,
     next_record: usize,
-    next_record_offset: usize,
     header_pending: bool,
     allocation_pending: bool,
     first_incident: Option<B5RetirementIncident>,
@@ -18414,7 +18417,6 @@ impl B5RetirementPlan {
                 allocation,
                 cold_len: 0,
                 cold_slots_offset: 0,
-                first_record_offset: allocation.size(),
             });
         }
         let descriptor = read_canonical_descriptor(base, allocation)?;
@@ -18453,7 +18455,6 @@ impl B5RetirementPlan {
             allocation,
             cold_len: descriptor.cold_len,
             cold_slots_offset: direct.cold_slots_offset,
-            first_record_offset: direct.through_cold_slots.size(),
         })
     }
 }
@@ -19617,7 +19618,6 @@ impl<'owner> LiveB5Source<'owner> {
             allocation: self.allocation,
             cold_len: self.descriptor.cold_len,
             cold_slots_offset: self.direct.cold_slots_offset,
-            first_record_offset: self.direct.through_cold_slots.size(),
         }
     }
 
@@ -59254,7 +59254,6 @@ impl B5RetirementGuard {
             handle,
             plan,
             next_record: 0,
-            next_record_offset: plan.first_record_offset,
             header_pending: true,
             allocation_pending: true,
             first_incident: None,
@@ -59286,11 +59285,8 @@ impl B5RetirementGuard {
                     .read()
             };
             let kind = slot.locator.trusted_kind();
-            let layout = kind.layout();
-            let alignment_mask = layout.align() - 1;
-            let offset = (self.next_record_offset + alignment_mask) & !alignment_mask;
+            let offset = slot.locator.trusted_byte_offset();
             self.next_record += 1;
-            self.next_record_offset = offset + layout.size();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: the prevalidated sequential layout and immutable
                 // slot kind identify this initialized record exactly once.
