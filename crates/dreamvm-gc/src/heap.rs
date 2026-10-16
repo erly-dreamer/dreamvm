@@ -1395,9 +1395,9 @@ use dreamvm_term::{
     RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
     RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
-    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase, RegionSetListItem,
-    RegionSetListVisit, RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit,
-    RegionSetOwner, RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
+    RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
     RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
@@ -8765,7 +8765,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             _thread_bound: _,
         } = self;
         let base = heap.region_set_binary_vheap_base();
-        let RegionSetModuleLiteralTermBuildCommit {
+        let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
             report,
@@ -8816,7 +8816,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             _thread_bound: _,
         } = self;
         let base = heap.region_set_binary_vheap_base();
-        let RegionSetOwnedTermTermBuildCommit {
+        let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
             report,
@@ -8902,7 +8902,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             _thread_bound: _,
         } = self;
         let base = heap.region_set_binary_vheap_base();
-        let RegionSetOwnedTermTermBuildCommit {
+        let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
             report,
@@ -8973,7 +8973,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             _thread_bound: _,
         } = self;
         let base = heap.region_set_binary_vheap_base();
-        let RegionSetOwnedTermTermBuildCommit {
+        let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
             report,

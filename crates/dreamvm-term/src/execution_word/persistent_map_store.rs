@@ -5979,7 +5979,7 @@ enum OwnedSemanticValueLocus<Object> {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticRoleProgress {
     Pending { work_charged: usize },
@@ -6117,7 +6117,7 @@ enum OwnedSemanticRetainedMapValue {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 enum OwnedSemanticResultProjectionRejection {
     Detach(RegionSetFragmentDetachRejection),
@@ -12086,7 +12086,7 @@ pub(super) struct OwnedSemanticMapSortCompare {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticMapSortProgress {
     Pending {
@@ -13484,7 +13484,7 @@ impl OwnedSemanticForeignFragmentDiscovery {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticCrossBackingProgress {
     Pending {
@@ -13737,7 +13737,7 @@ impl OwnedSemanticCrossBackingDiscovery {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticFragmentCohortProgress {
     Pending {
@@ -14131,7 +14131,7 @@ pub(super) struct OwnedSemanticNestedStoreSortCompare {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticNestedStoreSortProgress {
     Pending {
@@ -15176,7 +15176,7 @@ impl OwnedSemanticCrossBackingStoreComparator {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
     Pending {
@@ -15228,7 +15228,7 @@ enum OwnedSemanticCrossBackingStoreState {
 
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum OwnedSemanticOverrideProgress {
     Pending {
@@ -17109,7 +17109,7 @@ pub(super) enum PersistentMapSnapshotImport {
 /// Scalar progress from one immutable Store snapshot selection.
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum PersistentMapSnapshotSelection {
     End {
@@ -17129,7 +17129,7 @@ pub(super) enum PersistentMapSnapshotSelection {
 /// version that qualifies the checkpoint.
 #[allow(
     dead_code,
-    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dreamvm-term dead evidence"
 )]
 pub(super) enum PersistentMapSnapshotBorrowedSelection<'store> {
     End {

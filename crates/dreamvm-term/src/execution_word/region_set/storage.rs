@@ -4062,30 +4062,11 @@ impl RegionSetTermBuildCommit {
     }
 }
 
-/// Successful fused activated-literal import and enclosing term build.
+/// Successful fused import of activated-literal or OwnedTerm roles and the
+/// enclosing term build.
 #[derive(Debug)]
 #[doc(hidden)]
-pub struct RegionSetModuleLiteralTermBuildCommit {
-    /// Rewritten complete preexisting roots after the sole owner replacement.
-    pub rewritten_existing_roots: Box<[ExecutionWord]>,
-    /// Exact destination-owned enclosing result root.
-    pub exported_root: ExecutionWord,
-    /// Imported literal graph and binary virtual-heap observation.
-    pub report: RegionSetFragmentInstallReport,
-    /// Number of direct objects constructed around the imported roles.
-    pub constructed_objects: usize,
-    /// Number of direct words constructed around the imported roles.
-    pub constructed_words: usize,
-    /// Newly constructed tuple/cons and identity semantic BEAM words.
-    pub allocation_words: usize,
-    /// A contained old or literal-source owner panicked after publication.
-    pub retirement_incident: bool,
-}
-
-/// Successful fused OwnedTerm import and enclosing term build.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RegionSetOwnedTermTermBuildCommit {
+pub struct RegionSetImportedTermBuildCommit {
     /// Rewritten complete preexisting roots after the sole owner replacement.
     pub rewritten_existing_roots: Box<[ExecutionWord]>,
     /// Exact destination-owned enclosing result root.
@@ -4100,16 +4081,6 @@ pub struct RegionSetOwnedTermTermBuildCommit {
     pub allocation_words: usize,
     /// A contained old or imported-source owner panicked after publication.
     pub retirement_incident: bool,
-}
-
-struct RegionSetImportedTermBuildCommit {
-    rewritten_existing_roots: Box<[ExecutionWord]>,
-    exported_root: ExecutionWord,
-    report: RegionSetFragmentInstallReport,
-    constructed_objects: usize,
-    constructed_words: usize,
-    allocation_words: usize,
-    retirement_incident: bool,
 }
 
 /// One purpose-bound immutable map snapshot step.
@@ -28296,23 +28267,14 @@ impl RegionSetOwner {
         existing_roots: Box<[ExecutionWord]>,
         prepared: PreparedModuleLiteralTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<RegionSetModuleLiteralTermBuildCommit, RegionSetFragmentInstallFailure> {
-        let commit = self.install_prepared_imported_term_build_inner(
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
             lease,
             existing_roots,
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
-        )?;
-        Ok(RegionSetModuleLiteralTermBuildCommit {
-            rewritten_existing_roots: commit.rewritten_existing_roots,
-            exported_root: commit.exported_root,
-            report: commit.report,
-            constructed_objects: commit.constructed_objects,
-            constructed_words: commit.constructed_words,
-            allocation_words: commit.allocation_words,
-            retirement_incident: commit.retirement_incident,
-        })
+        )
     }
 
     #[cfg(test)]
@@ -28323,23 +28285,14 @@ impl RegionSetOwner {
         prepared: PreparedModuleLiteralTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         fault: OwnedTermImportBatchFaultPoint,
-    ) -> Result<RegionSetModuleLiteralTermBuildCommit, RegionSetFragmentInstallFailure> {
-        let commit = self.install_prepared_imported_term_build_inner(
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
             lease,
             existing_roots,
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
-        )?;
-        Ok(RegionSetModuleLiteralTermBuildCommit {
-            rewritten_existing_roots: commit.rewritten_existing_roots,
-            exported_root: commit.exported_root,
-            report: commit.report,
-            constructed_objects: commit.constructed_objects,
-            constructed_words: commit.constructed_words,
-            allocation_words: commit.allocation_words,
-            retirement_incident: commit.retirement_incident,
-        })
+        )
     }
 
     /// Import OwnedTerm roles and construct their enclosing result in one
@@ -28354,23 +28307,14 @@ impl RegionSetOwner {
         existing_roots: Box<[ExecutionWord]>,
         prepared: PreparedOwnedTermTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<RegionSetOwnedTermTermBuildCommit, RegionSetFragmentInstallFailure> {
-        let commit = self.install_prepared_imported_term_build_inner(
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
             lease,
             existing_roots,
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
-        )?;
-        Ok(RegionSetOwnedTermTermBuildCommit {
-            rewritten_existing_roots: commit.rewritten_existing_roots,
-            exported_root: commit.exported_root,
-            report: commit.report,
-            constructed_objects: commit.constructed_objects,
-            constructed_words: commit.constructed_words,
-            allocation_words: commit.allocation_words,
-            retirement_incident: commit.retirement_incident,
-        })
+        )
     }
 
     #[cfg(test)]
@@ -28381,23 +28325,14 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         fault: OwnedTermImportBatchFaultPoint,
-    ) -> Result<RegionSetOwnedTermTermBuildCommit, RegionSetFragmentInstallFailure> {
-        let commit = self.install_prepared_imported_term_build_inner(
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
             lease,
             existing_roots,
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
-        )?;
-        Ok(RegionSetOwnedTermTermBuildCommit {
-            rewritten_existing_roots: commit.rewritten_existing_roots,
-            exported_root: commit.exported_root,
-            report: commit.report,
-            constructed_objects: commit.constructed_objects,
-            constructed_words: commit.constructed_words,
-            allocation_words: commit.allocation_words,
-            retirement_incident: commit.retirement_incident,
-        })
+        )
     }
 
     #[allow(
