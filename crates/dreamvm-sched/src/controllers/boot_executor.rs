@@ -2870,15 +2870,9 @@ mod tests {
     /// `erl -noshell -eval 'timer:sleep(35000)'` is a false wedge, where OTP
     /// simply sleeps.
     ///
-    /// The latched half is DELIBERATELY absent. `hosted_ingress_may_complete`
-    /// is tested ahead of this branch, so on a booted node the ingress latch
-    /// answers first and the sleep is still reported as a wedge. That
-    /// misattribution is real and is queued rather than fixed here: reordering
-    /// the arm so concrete waiters precede the capability latches measured a
-    /// 2.3x regression and new hangs in the `dreamvm-cli` socket differentials
-    /// (84-91 s and 25/25 green on this branch's base, 190-246 s with two 180 s
-    /// timeouts with the reorder, three isolated runs each), and the cause of
-    /// that regression is not yet understood.
+    /// Both the plain scheduler and the original hosted-ingress latch must
+    /// retain that scheduled wake. The latch still selects its notify-aware
+    /// short park; it must not turn the same timer into a stalled callback.
     #[test]
     fn a_pending_receive_after_deadline_is_not_charged_against_the_liveness_budget() {
         let Some(erlc) = erlc_path() else {
@@ -2899,9 +2893,102 @@ mod tests {
              go() -> receive never -> never after 300 -> slept end.\n",
         );
 
+        let stock = Command::new("timeout")
+            .arg("5s")
+            .arg(erlc.with_file_name("erl"))
+            .args(["+S", "1:1", "-noshell", "-pa"])
+            .arg(&dir)
+            .args(["-eval", "slept = boot_timer_budget:go(), halt()."])
+            .output()
+            .expect("run pinned receive timer control");
+        assert!(
+            stock.status.success(),
+            "pinned receive timer failed: {}",
+            String::from_utf8_lossy(&stock.stderr)
+        );
+
+        for latch_ingress in [false, true] {
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
+            if latch_ingress {
+                latch_hosted_ingress(&mut sched);
+            }
+            let module = load_beam(&mut sched, &dir, "boot_timer_budget");
+            let go_idx = sched.atom_table().intern("go").expect("intern go");
+            let target = sched.spawn_activated_module(
+                module,
+                EntryPoint {
+                    function: go_idx,
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            );
+
+            // A budget far below the 300 ms sleep. Reaching the timer must not
+            // depend on how generous this is.
+            const TIGHT_LIVENESS_BUDGET_MS: u64 = 50;
+            match drive_until_exit(
+                &mut sched,
+                &target,
+                DEFAULT_APPLY_SLOT_BUDGET,
+                TIGHT_LIVENESS_BUDGET_MS,
+                None,
+                None,
+            ) {
+                DriveOutcome::Returned(value) => assert_eq!(
+                    value.as_portable_atom().map(erly_symbols::Atom::as_str),
+                    Some("slept"),
+                    "the receive must time out normally"
+                ),
+                DriveOutcome::Wedged { waiter, snapshot } => {
+                    panic!(
+                        "a scheduled timer wake was reported as a wedge on {waiter:?}:\n{snapshot}"
+                    )
+                }
+                other => panic!("expected a normal timeout, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subscribed original caller may await an external node event without
+    /// a receive timer. Advance that event through the same distribution inbox
+    /// which feeds the normal boot progress hook, after the idle budget.
+    #[test]
+    fn a_subscribed_node_wait_outlasts_the_liveness_budget() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("node-wait-budget");
+        compile(
+            &erlc,
+            &dir,
+            "boot_node_wait_budget",
+            "-module(boot_node_wait_budget).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 ok = net_kernel:monitor_nodes(true),\n\
+                 receive {nodeup, _} ->\n\
+                     ok = net_kernel:monitor_nodes(false), observed\n\
+                 end.\n",
+        );
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
         let mut sched =
-            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-        let module = load_beam(&mut sched, &dir, "boot_timer_budget");
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        latch_hosted_ingress(&mut sched);
+        load_io_dependencies(&mut sched);
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let bytes = std::fs::read(otp.app_ebin("kernel").unwrap().join("net_kernel.beam"))
+            .expect("read pinned net_kernel wrapper");
+        let repr = dreamvm_loader::parse_beam(&bytes).expect("parse net_kernel");
+        let wrapper = lower(&repr, &BifTable::new()).expect("lower net_kernel");
+        sched
+            .activate_portable_module(Arc::new(wrapper))
+            .expect("activate original net_kernel monitor wrapper");
+        let module = load_beam(&mut sched, &dir, "boot_node_wait_budget");
         let go_idx = sched.atom_table().intern("go").expect("intern go");
         let target = sched.spawn_activated_module(
             module,
@@ -2911,29 +2998,50 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-
-        // A budget far below the 300 ms sleep. Reaching the timer must not
-        // depend on how generous this is.
-        const TIGHT_LIVENESS_BUDGET_MS: u64 = 50;
-        match drive_until_exit(
+        let mut waiting_since = None;
+        let mut published = false;
+        let mut progress = |scheduler: &mut Scheduler| {
+            let waiting = scheduler
+                .kernel
+                .with_resident(&target, |process| {
+                    process.status == dreamvm_process::ProcessStatus::Waiting
+                        && !process.flags.monitor_nodes.is_empty()
+                })
+                .unwrap_or(false);
+            if waiting
+                && !published
+                && waiting_since.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_millis(300)
+            {
+                scheduler.dist_inbox_sender().push(
+                    dreamvm_resources::dist_inbox::DistEvent::NodeUp {
+                        is_hidden: false,
+                        node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+                        connection_id: None,
+                    },
+                );
+                published = true;
+            }
+        };
+        let outcome = drive_until_exit(
             &mut sched,
             &target,
             DEFAULT_APPLY_SLOT_BUDGET,
-            TIGHT_LIVENESS_BUDGET_MS,
+            50,
             None,
-            None,
-        ) {
+            Some(&mut progress),
+        );
+        assert!(
+            published,
+            "the actual subscribed caller must await its node event"
+        );
+        match outcome {
             DriveOutcome::Returned(value) => assert_eq!(
                 value.as_portable_atom().map(erly_symbols::Atom::as_str),
-                Some("slept"),
-                "the receive must time out normally"
+                Some("observed")
             ),
-            DriveOutcome::Wedged { waiter, snapshot } => {
-                panic!("a scheduled timer wake was reported as a wedge on {waiter:?}:\n{snapshot}")
-            }
-            other => panic!("expected a normal timeout, got {other:?}"),
+            other => panic!("original node observer did not complete: {other:?}"),
         }
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
