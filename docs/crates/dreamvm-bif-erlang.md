@@ -1601,6 +1601,11 @@ OTP's file layout exactly:
   character data and preserves its distinct stdout and stderr error replies
   before invoking that sink. The sink copies one rooted binary in bounded
   slices and writes its bytes off the scheduler thread.
+  Invalid character data returns a protocol error without removing the output
+  service. Missing devices do not fall through to the default sink; dead or
+  mid-request device termination resolves the original caller. The real
+  `dream_io_device_error_info_matches_otp` differential compares the complete
+  upstream-derived verdict transcript and subsequent device usability.
   Under the selected heap, passthrough I/O replies and cross-scheduler sibling
   acknowledgements resume through owned terms. Geometry replies carry the
   source-resident positive-integer classification and build `{ok, N}` only at

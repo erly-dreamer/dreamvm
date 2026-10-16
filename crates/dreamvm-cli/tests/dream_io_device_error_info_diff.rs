@@ -42,8 +42,9 @@
 //!    success. A caller that receives an error knows it hit a limit; a caller
 //!    whose output silently went somewhere else does not.
 //!
-//! The remaining divergences this probe still records are listed in the
-//! `io_SUITE` corpus baseline rather than asserted here.
+//! The test compares the complete ordered verdict transcript with pinned OTP,
+//! including later device usability and in-flight device termination. This
+//! coverage does not qualify unrelated I/O or corpus cases.
 
 mod support;
 
