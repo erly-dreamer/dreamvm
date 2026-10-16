@@ -216,7 +216,7 @@ fn timer_delivers_to_sibling_scheduler_target() {
     );
     assert!(
         got_timeout,
-        "a timer armed on scheduler 0 targeting a sibling-owned process must \
+        "a timer requested on scheduler 0 targeting a sibling-owned process must \
          deliver {{timeout, Ref, 99}} across schedulers; the cross-scheduler \
          timer delivery dropped it"
     );
