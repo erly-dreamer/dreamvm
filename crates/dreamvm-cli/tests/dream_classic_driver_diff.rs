@@ -371,17 +371,32 @@ fn linked_prim_inet_datagram_connect_preserves_accepted_receive() {
 
 #[test]
 fn linked_prim_inet_unbound_datagram_connect_preserves_descriptor() {
-    let source = DATAGRAM_CONNECT_PROBE.replace(
-        "    {ok,SP} = prim_inet:bind(S,{127,0,0,1},0),",
-        "",
-    ).replace(
-        "    [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),\n    Ref = R1*256+R0,",
-        "",
-    ).replace(
-        "        ok ->",
-        "        ok ->\n            {ok,{_,SP}} = prim_inet:sockname(S),\n            [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),\n            Ref = R1*256+R0,",
-    );
-    let stock = verdict(&run_probe(&source, false));
+    const SOURCE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,Peer} = gen_udp:open(0,[binary,{active,false}]),
+    {ok,P} = inet:port(Peer),
+    {ok,S} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
+    Fd = prim_inet:getfd(S),
+    Result = prim_inet:connect(S,{127,0,0,1},P),
+    io:format("UDP_CONNECT=~0p~n",[Result]),
+    case Result of
+        ok ->
+            {ok,{_,SP}} = prim_inet:sockname(S),
+            [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),
+            Ref = R1*256+R0,
+            ok = gen_udp:send(Peer,{127,0,0,1},SP,<<"peer">>),
+            Received = receive
+                {inet_async,S,Ref,{ok,[_Family,_P1,_P0,_A,_B,_C,_D|<<"peer">>]}} -> exact
+                after 3000 -> missing
+            end,
+            io:format("UDP_CONNECTED=~0p~n",[{prim_inet:peername(S) =:= {ok,{{127,0,0,1},P}},
+                prim_inet:getfd(S) =:= Fd,Received}]);
+        _ -> ok
+    end,
+    prim_inet:close(S),gen_udp:close(Peer).
+"#;
+    let stock = verdict(&run_probe(SOURCE, false));
     assert_eq!(stock, "UDP_CONNECT=ok\nUDP_CONNECTED={true,true,exact}");
-    assert_eq!(verdict(&run_probe(&source, true)), stock);
+    assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
 }
