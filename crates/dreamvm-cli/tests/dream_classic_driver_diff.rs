@@ -43,6 +43,30 @@ main(_) ->
     prim_inet:close(S),gen_tcp:close(L).
 "#;
 
+const LISTEN_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,L} = prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
+    {ok,P} = prim_inet:bind(L,{127,0,0,1},0),
+    ok = prim_inet:listen(L,5),
+    Parent = self(),
+    Client = spawn(fun() ->
+        {ok,C} = gen_tcp:connect({127,0,0,1},P,[binary,{active,false}],3000),
+        ok = gen_tcp:send(C,<<"listener">>),
+        Parent ! {client,self()}, receive close -> gen_tcp:close(C) end
+    end),
+    Result = prim_inet:accept(L,3000),
+    case Result of
+        {ok,A} ->
+            io:format("LISTEN=~0p~n",[{is_port(A),prim_inet:recv(A,0,3000),
+                erlang:port_info(L,connected) =:= {connected,self()}}]),
+            prim_inet:close(A);
+        Error -> io:format("LISTEN=~0p~n",[Error])
+    end,
+    receive {client,Client} -> Client ! close after 3000 -> error(no_client) end,
+    prim_inet:close(L).
+"#;
+
 const DATAGRAM_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -252,4 +276,11 @@ fn linked_prim_inet_receive_preserves_caller_death_and_owner_close() {
         verdict(&run_probe(RAW_RECEIVE_LIFECYCLE_PROBE, true)),
         stock
     );
+}
+
+#[test]
+fn linked_prim_inet_listen_accept_retains_original_port() {
+    let stock = verdict(&run_probe(LISTEN_PROBE, false));
+    assert_eq!(stock, "LISTEN={true,{ok,<<\"listener\">>},true}");
+    assert_eq!(verdict(&run_probe(LISTEN_PROBE, true)), stock);
 }
