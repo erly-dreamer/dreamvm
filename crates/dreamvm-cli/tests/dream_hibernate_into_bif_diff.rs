@@ -66,7 +66,9 @@ probe(MFA, Tag) ->
     Mon = erlang:monitor(process, P),
     P ! wake,
     Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
-    io:format("~s_exit -> ~w~n", [Tag, Reason]).
+    %% io_lib_format's k modifier orders map keys on both engines. Compare
+    %% complete exceptions without depending on its undefined default order.
+    io:format("~s_exit -> ~kw~n", [Tag, Reason]).
 
 %% Park one process on `MFA`, then SIGNAL it instead of waking it. An exit
 %% signal must terminate a hibernating process with the signal's own reason:
@@ -86,7 +88,7 @@ spawn_probe(MFA, Tag) ->
     {P, Mon} = spawn_monitor(M, F, A),
     Reason = receive {'DOWN', Mon, process, P, R} -> R
              after 5000 -> no_down end,
-    io:format("~s -> ~w~n", [Tag, Reason]).
+    io:format("~s -> ~kw~n", [Tag, Reason]).
 
 %% These are real loaded BEAM folds, not native higher-order registrations.
 %% Their callbacks yield and collect with a live accumulator, then either
