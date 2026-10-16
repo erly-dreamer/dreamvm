@@ -78,7 +78,6 @@ fn reservation_is_safe_exact_and_borrow_free() {
     for declaration in [
         "struct InboxPublicationBrand",
         "struct InboxPublicationSnapshot",
-        "struct InboxPublicationFinalState",
         "struct InboxPublicationRollback",
     ] {
         assert!(inbox.contains(declaration), "missing {declaration}");

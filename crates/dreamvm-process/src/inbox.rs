@@ -5791,7 +5791,7 @@ pub enum InboxMessageInsertionReservationRejection {
 #[must_use = "a deferred-message reservation must publish or cancel"]
 pub struct DeferredMessagePublicationReservation {
     reservation: InboxPublicationReservation,
-    final_state: InboxPublicationFinalState,
+    final_state: InboxPublicationSnapshot,
     index: usize,
     id: u64,
     message_count: usize,
@@ -5802,7 +5802,7 @@ pub struct DeferredMessagePublicationReservation {
 #[must_use = "a signal-fold reservation must publish or cancel"]
 pub struct ResidentSignalFoldPublicationReservation {
     reservation: InboxPublicationReservation,
-    final_state: InboxPublicationFinalState,
+    final_state: InboxPublicationSnapshot,
     index: usize,
     generation: core::num::NonZeroU64,
     monitor_down: Option<ResidentMonitorDownMessageBox>,
@@ -5886,22 +5886,9 @@ impl InboxPublicationIdentity {
     }
 }
 
+/// The inbox cursors and counters before or after one admitted publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InboxPublicationSnapshot {
-    entries_len: usize,
-    entries_capacity: usize,
-    priority_messages_len: usize,
-    priority_messages_capacity: usize,
-    save_ptr: usize,
-    priority_save_ptr: usize,
-    message_counts: u64,
-    signal_count: usize,
-    signal_floor: usize,
-    removals: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InboxPublicationFinalState {
     entries_len: usize,
     entries_capacity: usize,
     priority_messages_len: usize,
@@ -5919,8 +5906,8 @@ impl InboxPublicationSnapshot {
         self,
         priority: bool,
         message_counts: u64,
-    ) -> Option<InboxPublicationFinalState> {
-        Some(InboxPublicationFinalState {
+    ) -> Option<InboxPublicationSnapshot> {
+        Some(InboxPublicationSnapshot {
             entries_len: if priority {
                 self.entries_len
             } else {
@@ -5942,8 +5929,8 @@ impl InboxPublicationSnapshot {
         })
     }
 
-    fn after_signal(self, signal_count: usize) -> Option<InboxPublicationFinalState> {
-        Some(InboxPublicationFinalState {
+    fn after_signal(self, signal_count: usize) -> Option<InboxPublicationSnapshot> {
+        Some(InboxPublicationSnapshot {
             entries_len: self.entries_len.checked_add(1)?,
             entries_capacity: self.entries_capacity,
             priority_messages_len: self.priority_messages_len,
@@ -5980,8 +5967,8 @@ impl InboxPublicationReservation {
     fn validate(
         &self,
         inbox: &Inbox,
-        final_state: InboxPublicationFinalState,
-        expected_final_state: Option<InboxPublicationFinalState>,
+        final_state: InboxPublicationSnapshot,
+        expected_final_state: Option<InboxPublicationSnapshot>,
     ) -> Result<(), ResidentInboxPublicationCreditRejection> {
         if !Arc::ptr_eq(&self.brand, &inbox.publication_identity.brand) {
             return Err(ResidentInboxPublicationCreditRejection::ForeignInbox);
@@ -6212,7 +6199,7 @@ impl std::fmt::Debug for PrevalidatedResidentSystemTaskReplyPublication {
 struct ResidentSignalPublicationCredit {
     reservation: InboxPublicationReservation,
     after_signal_count: usize,
-    final_state: InboxPublicationFinalState,
+    final_state: InboxPublicationSnapshot,
 }
 
 /// Failure before one signal owns destination capacity or resident slots.
@@ -6297,7 +6284,7 @@ pub struct PreparedResidentInboxPublication {
 struct ResidentInboxPublicationCredit {
     reservation: InboxPublicationReservation,
     after_counts: u64,
-    final_state: InboxPublicationFinalState,
+    final_state: InboxPublicationSnapshot,
 }
 
 /// Allocation-complete slot for one scheduler-built mailbox message.
@@ -12704,7 +12691,7 @@ impl Inbox {
             return Err(());
         }
         let snapshot = self.publication_snapshot();
-        let final_state = InboxPublicationFinalState {
+        let final_state = InboxPublicationSnapshot {
             entries_len: snapshot
                 .entries_len
                 .checked_add(message_count - 1)
@@ -12852,7 +12839,7 @@ impl Inbox {
             self.priority_messages.try_reserve(1).map_err(|_| ())?;
         }
         let snapshot = self.publication_snapshot();
-        let final_state = InboxPublicationFinalState {
+        let final_state = InboxPublicationSnapshot {
             entries_len: if priority {
                 snapshot.entries_len.checked_sub(1).ok_or(())?
             } else {
