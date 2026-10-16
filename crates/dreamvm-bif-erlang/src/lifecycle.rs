@@ -847,7 +847,7 @@ pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
         let milliseconds = match snapshot {
             NetTicktimeSnapshot::Stable(value) | NetTicktimeSnapshot::ChangingTo(value) => value,
         };
-        let value = builder.bigint(num_bigint::BigInt::from(milliseconds))?;
+        let value = builder.unsigned_integer(milliseconds)?;
         let result = match snapshot {
             NetTicktimeSnapshot::Stable(_) => value,
             NetTicktimeSnapshot::ChangingTo(_) => {

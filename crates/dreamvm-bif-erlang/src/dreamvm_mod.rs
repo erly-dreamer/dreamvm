@@ -437,7 +437,7 @@ pub fn bif_dreamvm_resource_info_0_selected<'call>(
             .try_reserve_exact(counts.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for (name, count) in counts {
-            let value = builder.bigint(num_bigint::BigInt::from(count))?;
+            let value = builder.unsigned_integer(count as u64)?;
             pairs.push((Atom::known(name), value));
         }
         let map = builder.ordered_atom_map(&pairs)?;
@@ -478,7 +478,7 @@ pub fn bif_dreamvm_resource_info_1_selected<'call>(
         };
     };
     match call.return_built(args, &[], move |builder| {
-        let count = builder.bigint(num_bigint::BigInt::from(count))?;
+        let count = builder.unsigned_integer(count as u64)?;
         builder.select(count)
     }) {
         Ok(outcome) => outcome,
