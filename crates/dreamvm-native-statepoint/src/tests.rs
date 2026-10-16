@@ -3,15 +3,23 @@ use dreamvm_ir::{
     BsMatchProofGap, DreamModule, FrameState, FrameTransfer, Instruction, InternalSiteProofGap,
     Operand, Register, lower,
 };
+use dreamvm_ir::{
+    CompilerExecutionIr, ExecutionStatepoint, InstructionReachability, InstructionSubsite,
+    MailboxEffect, SemanticEffect, SemanticEffectKind, StatepointRoots, UnresolvedOutcomeProof,
+};
 use dreamvm_loader::parse_beam;
 
 use super::*;
 
-// @generated-imports
 use crate::compiler_evidence::{
     CompilerActionReconstruction, CompilerAdditionalTermRootResult, CompilerDataflowRootResult,
     CompilerEffectResolution, CompilerExceptionResolution, CompilerExceptionResolutionKind,
     CompilerStatepointPolicy, CompilerStorageLayoutResolution, CompilerSynchronizationResolution,
+};
+use crate::verify::{
+    StatepointSchemaBlockerInventory, checked_observation_add, checked_requested_bytes,
+    is_exception_action, required_effect_protocol, reserved_hash_map, reserved_hash_set,
+    reserved_vec, resource_rejection, verify_descriptor,
 };
 
 fn fixture_module(name: &str) -> DreamModule {

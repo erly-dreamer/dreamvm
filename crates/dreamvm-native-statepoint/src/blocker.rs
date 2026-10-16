@@ -6,7 +6,6 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
-// @generated-imports
 use crate::certificate::{StatepointSchemaObservationField, StatepointVerifierInventory};
 use crate::value::{
     StatepointEffectProtocol, StatepointExecutionField, StatepointLocation,

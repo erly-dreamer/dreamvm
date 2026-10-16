@@ -8,7 +8,6 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
-// @generated-imports
 use crate::blocker::StatepointSchemaResourceError;
 use crate::value::{
     STATEPOINT_SCHEMA_VERSION, StatepointActionRequirement, StatepointEffectRequirement,
@@ -16,7 +15,7 @@ use crate::value::{
     StatepointSyncInput, StatepointSyncOutput, StatepointValue, StatepointValueLocation,
     StaticActionId, StaticStatepointDescriptor,
 };
-use crate::{
+use crate::verify::{
     action_direct_payload_bytes, borrowed_execution_ir_requested_bytes, checked_observation_add,
     checked_observation_bytes, checked_requested_bytes, reserved_vec,
 };

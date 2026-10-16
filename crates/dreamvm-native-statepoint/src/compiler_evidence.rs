@@ -5,7 +5,6 @@ use dreamvm_ir::{ExecutionStatepoint, InstructionSource, InstructionSubsite, Reg
 #[cfg(test)]
 use crate::value::StatepointResidentSlot;
 
-// @generated-imports
 use crate::value::{
     StatepointEffectProtocol, StatepointInterruptRule, StatepointReductionRule,
     StatepointStorageLayout, StatepointSyncInput, StatepointSyncOutput, StatepointValue,
