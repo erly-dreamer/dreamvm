@@ -3138,11 +3138,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let (mut roots, retained, source_ordinal, target_ordinal) =
             build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
         drop(admission);
@@ -3257,11 +3254,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let (mut roots, retained, source_ordinal, target_ordinal) =
             build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
         drop(admission);
@@ -3518,11 +3512,8 @@ impl ProcessTermScope<'_> {
                 promotion,
             });
         }
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let (mut roots, retained, current_map_ordinal, key_ordinal, value_ordinal) =
             match build(&mut admission) {
                 Ok(parts) => parts,
@@ -4598,25 +4589,14 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionFragmentInstaller {
             heap: self.heap,
             lease,
@@ -4650,27 +4630,16 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionWritableAppendPreparationFailure::Inventory)?;
         drop(admission);
         if source_root_ordinal >= roots.len() {
             return Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal);
         }
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure)?;
         let tail = tail
             .take()
             .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
@@ -4790,16 +4759,8 @@ impl ProcessTermScope<'_> {
         if source_root_ordinal >= roots.len() {
             return Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal);
         }
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure)?;
         let tail = tail
             .take()
             .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
@@ -4875,23 +4836,14 @@ impl ProcessTermScope<'_> {
         let prepared = plan
             .prepare_same_vm_process_term_build(resolve_atom, root_map)
             .map_err(ProcessRegionTermBuildPreparationFailure::Plan)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots =
             build(&mut admission).map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words
-            .try_reserve_exact(roots.len())
-            .map_err(|_| ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure)?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure);
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionTermBuilder {
             heap: self.heap,
             lease,
@@ -5062,11 +5014,10 @@ impl ProcessTermScope<'_> {
                 RegionSetTermBuildRejection::InvalidBuiltTerm,
             ));
         }
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity: identity.clone(),
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission = ProcessRegionRootAdmission::new(
+            self.heap.region_set.root_admission_view(),
+            identity.clone(),
+        );
         let roots = build(&mut admission).map_err(Failure::Inventory)?;
         drop(admission);
         let root_words = self
@@ -5319,11 +5270,8 @@ impl ProcessTermScope<'_> {
         if !identity.same_publication(&pending.identity) {
             return Err(Build(RegionSetTermBuildRejection::InvalidBuiltTerm));
         }
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let (mut roots, refresh) = build(&mut admission).map_err(Inventory)?;
         drop(admission);
         let complete_count = roots.len();
@@ -5536,11 +5484,10 @@ impl ProcessTermScope<'_> {
                     RegionSetTermBuildRejection::InvalidBuiltTerm,
                 ));
             }
-            let mut admission = ProcessRegionRootAdmission {
-                view: self.heap.region_set.root_admission_view(),
+            let mut admission = ProcessRegionRootAdmission::new(
+                self.heap.region_set.root_admission_view(),
                 identity,
-                _thread_bound: core::marker::PhantomData,
-            };
+            );
             let roots = build(&mut admission).map_err(Failure::Inventory)?;
             drop(admission);
             let count = roots
@@ -5600,11 +5547,10 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity: identity.clone(),
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission = ProcessRegionRootAdmission::new(
+            self.heap.region_set.root_admission_view(),
+            identity.clone(),
+        );
         let roots =
             build(&mut admission).map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -5672,11 +5618,10 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionRootlessTermBuildPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity: identity.clone(),
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission = ProcessRegionRootAdmission::new(
+            self.heap.region_set.root_admission_view(),
+            identity.clone(),
+        );
         let roots = match build(&mut admission) {
             Ok(roots) => roots,
             Err(rejection) => {
@@ -5753,25 +5698,15 @@ impl ProcessTermScope<'_> {
         let prepared = plan
             .prepare_same_vm_module_literal_term_build(imported, resolve_atom)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
+        )?;
         Ok(ProcessRegionModuleLiteralTermBuildInstaller {
             heap: self.heap,
             lease,
@@ -5917,11 +5852,10 @@ impl ProcessTermScope<'_> {
                     RegionSetTermBuildRejection::InvalidBuiltTerm,
                 ));
             }
-            let mut admission = ProcessRegionRootAdmission {
-                view: self.heap.region_set.root_admission_view(),
+            let mut admission = ProcessRegionRootAdmission::new(
+                self.heap.region_set.root_admission_view(),
                 identity,
-                _thread_bound: core::marker::PhantomData,
-            };
+            );
             let roots = build(&mut admission)
                 .map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
             drop(admission);
@@ -5978,25 +5912,15 @@ impl ProcessTermScope<'_> {
         let prepared = plan
             .prepare_same_vm_native_record_term_build(imported, resolve_atom, root_map)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
+        )?;
         Ok(ProcessRegionModuleLiteralTermBuildInstaller {
             heap: self.heap,
             lease,
@@ -6050,25 +5974,15 @@ impl ProcessTermScope<'_> {
         let prepared = plan
             .prepare_same_vm_owned_term_term_build(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+        )?;
         Ok(ProcessRegionOwnedTermTermBuildInstaller {
             heap: self.heap,
             lease,
@@ -6116,11 +6030,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -6131,16 +6042,9 @@ impl ProcessTermScope<'_> {
                 ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
             );
         }
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
+        )?;
 
         let source_plan = plan
             .take()
@@ -6215,22 +6119,13 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let mut roots =
             build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
         drop(admission);
-        let mut root_words = Vec::new();
-        root_words
-            .try_reserve_exact(roots.len())
-            .map_err(|_| ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure)?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure);
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure)?;
 
         let base = self.heap.region_set_binary_vheap_base();
         let step = self
@@ -6307,22 +6202,13 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let (mut roots, post_rewrite) =
             build(&mut admission).map_err(ProcessRegionResidentMapSnapshotFailure::Inventory)?;
         drop(admission);
-        let mut root_words = Vec::new();
-        root_words
-            .try_reserve_exact(roots.len())
-            .map_err(|_| ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure)?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure);
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure)?;
         let base = self.heap.region_set_binary_vheap_base();
         let Some(committed) = self
             .heap
@@ -6442,11 +6328,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let mut roots =
             build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
         drop(admission);
@@ -6507,25 +6390,14 @@ impl ProcessTermScope<'_> {
         let prepared = owned
             .prepare_same_vm_process_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::OwnedTerm)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionOwnedTermInstaller {
             inner: ProcessRegionFragmentInstaller {
                 heap: self.heap,
@@ -6673,25 +6545,15 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionModuleLiteralBatchInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionModuleLiteralBatchInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionModuleLiteralBatchInstallPreparationFailure::RootScratchAllocationFailure,
+        )?;
         Ok(ProcessRegionModuleLiteralBatchInstaller {
             inner: ProcessRegionFragmentInstaller {
                 heap: self.heap,
@@ -6750,25 +6612,15 @@ impl ProcessTermScope<'_> {
         let prepared = owned
             .prepare_same_vm_process_cohort_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+        )?;
         Ok(ProcessRegionOwnedTermCohortInstaller {
             inner: ProcessRegionFragmentInstaller {
                 heap: self.heap,
@@ -6824,11 +6676,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -6839,16 +6688,9 @@ impl ProcessTermScope<'_> {
                 ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
             );
         }
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+        )?;
 
         let prepared = owned
             .take()
@@ -6959,11 +6801,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -6974,16 +6813,7 @@ impl ProcessTermScope<'_> {
                 ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
             );
         }
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure)?;
 
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
             owned
@@ -7025,11 +6855,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         build(&mut admission).map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)
     }
 
@@ -7078,25 +6905,13 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.heap.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
 
-        let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
-        })?;
-        root_words.extend(roots.iter().copied());
-        if root_words.capacity() != roots.len() {
-            return Err(
-                ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
-            );
-        }
+        let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionOwnedTermImportBatchInstaller {
             inner: ProcessRegionFragmentInstaller {
                 heap: self.heap,
@@ -7174,6 +6989,32 @@ pub struct ProcessRegionRootAdmission<'scan> {
     view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
     identity: RegionRootScanIdentity,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'scan> ProcessRegionRootAdmission<'scan> {
+    fn new(
+        view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
+        identity: RegionRootScanIdentity,
+    ) -> Self {
+        Self {
+            view,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Copy a complete root inventory into scratch whose capacity is exactly its
+/// length, so a later grow cannot move the words a collection rewrites.
+/// `None` is a failed or over-allocated reservation.
+fn exact_root_scratch<'a>(
+    len: usize,
+    roots: impl Iterator<Item = &'a ExecutionWord>,
+) -> Option<Vec<ExecutionWord>> {
+    let mut root_words = Vec::new();
+    root_words.try_reserve_exact(len).ok()?;
+    root_words.extend(roots.copied());
+    (root_words.capacity() == len).then_some(root_words)
 }
 
 /// One collection-only post-rewrite operation over verified root geometry.
@@ -10394,11 +10235,10 @@ impl ProcessHeap {
             Err(error) => return Err((ProcessHeapOwnerTransferFailure::TermDomain(error), self)),
         };
         let result = {
-            let mut admission = ProcessRegionRootAdmission {
-                view: self.region_set.root_admission_view(),
-                identity: identity.clone(),
-                _thread_bound: core::marker::PhantomData,
-            };
+            let mut admission = ProcessRegionRootAdmission::new(
+                self.region_set.root_admission_view(),
+                identity.clone(),
+            );
             admit(&mut admission)
         };
         if let Err(error) = result {
@@ -10620,11 +10460,8 @@ impl ProcessHeap {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region_set.root_admission_view(), identity);
         let (mut roots, post_collection) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
@@ -10727,11 +10564,8 @@ impl ProcessHeap {
             .region_set
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission {
-            view: self.region_set.root_admission_view(),
-            identity,
-            _thread_bound: core::marker::PhantomData,
-        };
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region_set.root_admission_view(), identity);
         let (mut roots, post_collection, excluded_roots) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
