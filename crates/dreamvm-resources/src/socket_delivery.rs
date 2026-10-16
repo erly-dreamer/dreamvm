@@ -4295,7 +4295,7 @@ mod tests {
             vec![131, 104, 2, 97, 7, 106].into_boxed_slice(),
             dreamvm_etf::SelectedEtfDecodeOptions::new(false, false),
             reg.identity_domain().clone(),
-            dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+            dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
         );
         let caller_tag = loop {
             match decode.resume(64) {

@@ -114,7 +114,7 @@ impl ClassicDatagramPreparation {
                 raw.into_boxed_slice(),
                 dreamvm_etf::SelectedEtfDecodeOptions::new(false, false),
                 self.identity_domain.clone(),
-                dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+                dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
                 dreamvm_etf::DecodeLimits {
                     max_depth: dreamvm_etf::DecodeLimits::UNLIMITED_DEPTH,
                     max_size_bytes: usize::MAX,

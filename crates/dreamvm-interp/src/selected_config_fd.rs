@@ -413,7 +413,7 @@ impl ConfigFdCall {
                                 .1
                                 .as_ref(),
                             &self.domain,
-                            dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+                            dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
                         )
                         .map_err(|failure| match failure {
                             dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation => {

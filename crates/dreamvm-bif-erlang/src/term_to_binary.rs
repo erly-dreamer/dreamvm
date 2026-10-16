@@ -3072,7 +3072,7 @@ fn decode_selected_nif_etf_recipe(
         raw.into_boxed_slice(),
         dreamvm_etf::SelectedEtfDecodeOptions::new(safe, false),
         identity_domain.clone(),
-        dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+        dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
         dreamvm_etf::DecodeLimits::default(),
     );
     loop {

@@ -17,9 +17,6 @@ use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-const RESULT_TERM_LIMIT: usize = usize::MAX;
-const RESULT_SCALAR_LIMIT: usize = usize::MAX;
-
 struct SelectedPgEventState {
     receiver: PgHostEvents,
     source: VecDeque<HostEvent>,
@@ -355,7 +352,7 @@ fn selected_recipe(
     dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
         term,
         identity_domain,
-        dreamvm_etf::SelectedEtfTermBuildLimits::new(RESULT_TERM_LIMIT, RESULT_SCALAR_LIMIT),
+        dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
     )
 }
 

@@ -130,6 +130,12 @@ impl SelectedEtfTermBuildLimits {
             maximum_scalar_bytes,
         }
     }
+
+    /// An envelope with no caller-selected term-count or scalar-byte ceiling.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self::new(usize::MAX, usize::MAX)
+    }
 }
 
 /// Failure to compile one structurally validated ETF value.
@@ -727,30 +733,6 @@ impl DirectRecipeDecoder {
         Ok(())
     }
 
-    fn read_bigint_parts(
-        &mut self,
-        digit_count: usize,
-    ) -> Result<(Sign, Box<[u8]>), SelectedEtfDecodeFailure> {
-        if digit_count > 65535 * 8 {
-            return Err(Self::malformed(erly_etf::DecodeError::BigIntTooLarge {
-                declared: digit_count,
-                cap: 65535 * 8,
-            }));
-        }
-        let sign = if self.read_u8()? == 0 {
-            Sign::Positive
-        } else {
-            Sign::Negative
-        };
-        self.charge_scalar(digit_count)?;
-        let mut digits = Vec::new();
-        digits
-            .try_reserve_exact(digit_count)
-            .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
-        digits.extend_from_slice(self.read_bytes(digit_count)?);
-        Ok((sign, digits.into_boxed_slice()))
-    }
-
     fn read_integer_i64(&mut self) -> Result<i64, SelectedEtfDecodeFailure> {
         let tag = self.read_u8()?;
         match tag {
@@ -889,6 +871,8 @@ impl DirectRecipeDecoder {
             }));
         }
         self.charge_term(1)?;
+        // SMALL_BIG, LARGE_BIG, BINARY, BIT_BINARY and STRING never reach here:
+        // `begin_scalar` owns them.
         match tag {
             direct_tag::SMALL_INTEGER => {
                 let value = i64::from(self.read_u8()?);
@@ -897,16 +881,6 @@ impl DirectRecipeDecoder {
             direct_tag::INTEGER => {
                 let value = i64::from(self.read_u32()? as i32);
                 self.push_op(BuildOp::Small(value))?;
-            }
-            direct_tag::SMALL_BIG | direct_tag::LARGE_BIG => {
-                let count = if tag == direct_tag::SMALL_BIG {
-                    usize::from(self.read_u8()?)
-                } else {
-                    usize::try_from(self.read_u32()?)
-                        .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?
-                };
-                let (sign, digits) = self.read_bigint_parts(count)?;
-                self.push_op(BuildOp::BigInt(sign, digits))?;
             }
             direct_tag::NEW_FLOAT => {
                 let value = f64::from_bits(self.read_u64()?);
@@ -943,49 +917,6 @@ impl DirectRecipeDecoder {
                 return Err(Self::malformed(erly_etf::DecodeError::AtomCacheRef));
             }
             direct_tag::NIL => self.push_op(BuildOp::Nil)?,
-            direct_tag::STRING => {
-                let count = usize::from(self.read_u16()?);
-                let bytes = self.read_bytes(count)?.to_vec();
-                self.charge_term(count.saturating_add(1))?;
-                for byte in bytes {
-                    self.push_op(BuildOp::Small(i64::from(byte)))?;
-                }
-                self.push_op(BuildOp::Nil)?;
-                self.push_op(BuildOp::List(count))?;
-            }
-            direct_tag::BINARY => {
-                let count = usize::try_from(self.read_u32()?)
-                    .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
-                self.charge_scalar(count)?;
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(count)
-                    .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
-                bytes.extend_from_slice(self.read_bytes(count)?);
-                self.push_op(BuildOp::Binary(bytes.into_boxed_slice()))?;
-            }
-            direct_tag::BIT_BINARY => {
-                let count = usize::try_from(self.read_u32()?)
-                    .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
-                let tail_bits = self.read_u8()?;
-                if count == 0 || !(1..=8).contains(&tail_bits) {
-                    return Err(Self::malformed(erly_etf::DecodeError::InvalidBitCount(
-                        tail_bits,
-                    )));
-                }
-                self.charge_scalar(count)?;
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(count)
-                    .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
-                bytes.extend_from_slice(self.read_bytes(count)?);
-                let bit_len = u64::try_from(count - 1)
-                    .ok()
-                    .and_then(|whole| whole.checked_mul(8))
-                    .and_then(|whole| whole.checked_add(u64::from(tail_bits)))
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                self.push_op(BuildOp::BitBinary(bytes.into_boxed_slice(), bit_len))?;
-            }
             direct_tag::SMALL_TUPLE | direct_tag::LARGE_TUPLE => {
                 let arity = if tag == direct_tag::SMALL_TUPLE {
                     usize::from(self.read_u8()?)
@@ -3474,10 +3405,10 @@ mod tests {
         assert_eq!(label_source, label_before);
     }
 
-    fn drive_decode(
+    fn try_drive_decode(
         mut session: SelectedEtfDecodeSession,
         domain: &VmIdentityDomain,
-    ) -> SelectedEtfDecodedTerm {
+    ) -> Result<SelectedEtfDecodedTerm, SelectedEtfDecodeFailure> {
         loop {
             match session.resume(2) {
                 SelectedEtfDecodeProgress::Pending { session: next, .. } => session = next,
@@ -3495,12 +3426,18 @@ mod tests {
                     };
                     session = request.resolve(resolution).unwrap();
                 }
-                SelectedEtfDecodeProgress::Ready { decoded, .. } => return decoded,
-                SelectedEtfDecodeProgress::Failed { error, .. } => {
-                    panic!("selected decode failed: {error:?}")
-                }
+                SelectedEtfDecodeProgress::Ready { decoded, .. } => return Ok(decoded),
+                SelectedEtfDecodeProgress::Failed { error, .. } => return Err(error),
             }
         }
+    }
+
+    fn drive_decode(
+        session: SelectedEtfDecodeSession,
+        domain: &VmIdentityDomain,
+    ) -> SelectedEtfDecodedTerm {
+        try_drive_decode(session, domain)
+            .unwrap_or_else(|error| panic!("selected decode failed: {error:?}"))
     }
 
     fn drive_decode_with_budget(
@@ -3575,10 +3512,7 @@ mod tests {
     #[test]
     fn legacy_reference_ext_reads_id_before_creation() {
         let domain = VmIdentityDomain::new();
-        let legacy = decoded_reference(
-            &[131, 101, 100, 0, 2, b'n', b'n', 0, 0, 0, 5, 0],
-            &domain,
-        );
+        let legacy = decoded_reference(&[131, 101, 100, 0, 2, b'n', b'n', 0, 0, 0, 5, 0], &domain);
         let modern = decoded_reference(
             &[131, 114, 0, 1, 100, 0, 2, b'n', b'n', 0, 0, 0, 0, 5],
             &domain,
@@ -3599,6 +3533,66 @@ mod tests {
             &domain,
         );
         assert_eq!(legacy, modern);
+    }
+
+    /// `term_to_binary` of a tuple holding every common shape: atoms, integers, a
+    /// bignum, a bitstring, a map, a float, a string, a reference, a pid, an
+    /// export and the empty tuple.
+    const MIXED_TERM: &[u8] = &[
+        131, 104, 9, 119, 2, 111, 107, 108, 0, 0, 0, 4, 97, 1, 98, 255, 255, 255, 254, 98, 0, 0, 1,
+        44, 110, 13, 0, 210, 10, 63, 78, 238, 224, 115, 195, 246, 15, 233, 142, 1, 106, 77, 0, 0,
+        0, 4, 3, 97, 98, 99, 160, 116, 0, 0, 0, 2, 119, 1, 97, 70, 63, 248, 0, 0, 0, 0, 0, 0, 119,
+        1, 98, 107, 0, 3, 115, 116, 114, 90, 0, 3, 119, 13, 110, 111, 110, 111, 100, 101, 64, 110,
+        111, 104, 111, 115, 116, 0, 0, 0, 0, 0, 0, 76, 23, 203, 144, 0, 32, 53, 91, 124, 70, 88,
+        119, 13, 110, 111, 110, 111, 100, 101, 64, 110, 111, 104, 111, 115, 116, 0, 0, 0, 10, 0, 0,
+        0, 0, 0, 0, 0, 0, 113, 119, 5, 108, 105, 115, 116, 115, 119, 3, 109, 97, 112, 97, 2, 70,
+        66, 2, 160, 95, 32, 0, 0, 0, 104, 0,
+    ];
+
+    #[test]
+    fn mixed_term_fixture_decodes_whole() {
+        let domain = VmIdentityDomain::new();
+        let decoded = drive_decode(
+            SelectedEtfDecodeSession::new(
+                Box::from(MIXED_TERM),
+                SelectedEtfDecodeOptions::new(false, false),
+                domain.clone(),
+                limits(),
+            ),
+            &domain,
+        );
+        assert_eq!(decoded.consumed_width(), MIXED_TERM.len());
+    }
+
+    /// Malformed input is an error value, never a panic: every truncation and
+    /// every single-byte corruption of a real buffer, under tight bounds.
+    #[test]
+    fn malformed_buffers_fail_without_panicking() {
+        let domain = VmIdentityDomain::new();
+        let decode = |bytes: &[u8], safe: bool| {
+            let session = SelectedEtfDecodeSession::new_bounded(
+                Box::from(bytes),
+                SelectedEtfDecodeOptions::new(safe, false),
+                domain.clone(),
+                limits(),
+                DecodeLimits {
+                    max_depth: 4,
+                    max_size_bytes: 512,
+                },
+            );
+            let _ = try_drive_decode(session, &domain);
+        };
+        for len in 0..MIXED_TERM.len() {
+            decode(&MIXED_TERM[..len], false);
+        }
+        for at in 1..MIXED_TERM.len() {
+            for replacement in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut bytes = MIXED_TERM.to_vec();
+                bytes[at] = replacement;
+                decode(&bytes, false);
+                decode(&bytes, true);
+            }
+        }
     }
 
     #[test]

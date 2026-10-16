@@ -2770,13 +2770,10 @@ async fn stop_for_term_conversion<G: RawGenServer>(
     state: G::State,
     reply_router: raw::ReplyRouter,
 ) -> Served<FacadeState<G>> {
-    let callback_reason = match error {
-        dreamvm_etf::EtfError::AtomTableCapExceeded => EtfTerm::Atom(Atom::known("system_limit")),
-        error => EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known(reason_tag)),
-            EtfTerm::Binary(error.to_string().into_bytes()),
-        ]),
-    };
+    let callback_reason = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known(reason_tag)),
+        EtfTerm::Binary(error.to_string().into_bytes()),
+    ]);
     let _ = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
     let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut context = raw::Context::new_terminal(&reply_router);

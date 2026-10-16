@@ -121,7 +121,6 @@ members = [
 # from the respective fuzz/ subdirectory.
 exclude = [
     "crates/dreamvm-loader/fuzz",
-    "crates/dreamvm-etf/fuzz",
     "crates/dreamvm-distribution/fuzz",
 ]
 
