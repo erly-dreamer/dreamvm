@@ -11,6 +11,7 @@ use super::*;
 
 // @generated-imports
 use super::opcodes::{SelectedTracePatternOpcode, selected_trace_call_opcode};
+use super::program::SourceIndexBuilder;
 
 fn atom(name: &'static str) -> OwnedTermBoundedVisitEvent {
     OwnedTermBoundedVisitEvent::Atom(Atom::known(name))

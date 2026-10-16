@@ -3,7 +3,8 @@
 use dreamvm_bif_traits::TraceMatchSpecTarget;
 
 // @generated-imports
-use super::{SelectedTraceExpressionScope, SourceNodeId};
+use super::SelectedTraceExpressionScope;
+use super::program::SourceNodeId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedTracePatternOpcode {

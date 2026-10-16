@@ -6,10 +6,11 @@ use dreamvm_term::OwnedTermBoundedVisitEvent;
 
 // @generated-imports
 use super::opcodes::SelectedTracePatternOpcode;
-use super::{
+use super::program::{
     SelectedTraceMatchProgram, SelectedTraceProgramNode, SourceEdge, SourceNode, SourceNodeId,
     SourceNodeKind,
 };
+
 /// Host-only capacity needed by one bounded ETS object-pattern comparison.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
@@ -241,7 +242,7 @@ impl SelectedEtsPatternMatchWorkspace {
         Ok(())
     }
 
-    fn node(
+    pub(crate) fn node(
         program: &SelectedTraceMatchProgram,
         id: SourceNodeId,
     ) -> Result<&SourceNode, SelectedEtsPatternMatchRejection> {
@@ -251,7 +252,7 @@ impl SelectedEtsPatternMatchWorkspace {
             .ok_or(SelectedEtsPatternMatchRejection::Projection)
     }
 
-    fn edge(
+    pub(crate) fn edge(
         program: &SelectedTraceMatchProgram,
         id: u32,
     ) -> Result<SourceEdge, SelectedEtsPatternMatchRejection> {
