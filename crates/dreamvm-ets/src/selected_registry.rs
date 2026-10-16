@@ -5002,6 +5002,49 @@ mod tests {
         }
 
         #[test]
+        fn binary_info_does_not_drain_deleted_fixed_anchors_in_one_step() {
+            let (registry, table, fixers, _) = fixture(1);
+            let hash = table.hash().unwrap();
+            for key in 0..32 {
+                let mutation = hash
+                    .snapshot()
+                    .query(key as u64)
+                    .unwrap()
+                    .prepare_missing_insert(
+                        OwnedTerm::portable_small(key).unwrap(),
+                        vec![OwnedTerm::portable_small(key).unwrap()],
+                        0,
+                    )
+                    .unwrap_or_else(|_| panic!("original table insertion prepares"));
+                hash.commit(mutation)
+                    .unwrap_or_else(|_| panic!("original table insertion publishes"));
+            }
+            fix(&registry, &table, &fixers[0]);
+            for key in 0..32 {
+                let mutation = hash
+                    .snapshot()
+                    .query(key)
+                    .unwrap()
+                    .select(0)
+                    .unwrap()
+                    .prepare_remove()
+                    .unwrap_or_else(|_| panic!("fixed deletion prepares"));
+                hash.commit(mutation)
+                    .unwrap_or_else(|_| panic!("fixed deletion publishes"));
+            }
+            assert_eq!(hash.snapshot().object_count(), 0);
+            assert_eq!(hash.snapshot().statistics().kept_items, 32);
+            let mut cursor = table.begin_binary_info().unwrap();
+            assert!(
+                matches!(
+                    cursor.advance().unwrap(),
+                    ResidentEtsBinaryInfoProgress::Pending { .. }
+                ),
+                "an empty logical table still has physical anchors to visit in later slices"
+            );
+        }
+
+        #[test]
         fn final_nested_member_release_purges_real_deleted_hash_anchor() {
             let (registry, table, fixers, _) = fixture(1);
             let hash = table.hash().unwrap();
