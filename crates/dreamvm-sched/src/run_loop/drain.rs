@@ -11652,26 +11652,26 @@ impl Scheduler {
                 connection_id,
                 is_hidden,
             } => {
-                let node = node.clone();
-                let connection_id = *connection_id;
-                let is_hidden = *is_hidden;
-                self.apply_selected_nodeup_event(event, node, connection_id, is_hidden, true)
+                self.apply_selected_nodeup_event(node, *connection_id, *is_hidden, true)
+                    .map_err(|()| event)
             }
             DistEvent::NodeUpShard {
                 node,
                 connection_id,
                 is_hidden,
             } => {
-                let node = node.clone();
-                let connection_id = *connection_id;
-                let is_hidden = *is_hidden;
-                self.apply_selected_nodeup_event(event, node, connection_id, is_hidden, false)
+                self.apply_selected_nodeup_event(node, *connection_id, *is_hidden, false)
+                    .map_err(|()| event)
             }
-            DistEvent::NodeDown { .. } => self.apply_selected_nodedown_event(event, true),
-            DistEvent::NodeDownShard { .. } => self.apply_selected_nodedown_event(event, false),
+            DistEvent::NodeDown { .. } => self
+                .apply_selected_nodedown_event(&event, true)
+                .map_err(|()| event),
+            DistEvent::NodeDownShard { .. } => self
+                .apply_selected_nodedown_event(&event, false)
+                .map_err(|()| event),
             DistEvent::MonitorNodeConnectFailed { primary, .. } => {
-                let primary = *primary;
-                self.apply_selected_nodedown_event(event, primary)
+                self.apply_selected_nodedown_event(&event, *primary)
+                    .map_err(|()| event)
             }
             DistEvent::Send { to, message } => {
                 if match self.forward_dist_event_to_owner(&event, to) {
@@ -12485,31 +12485,29 @@ impl Scheduler {
                     .map_err(|_| event)
             }
             DistEvent::ResumeDistSenders { dist_port } => {
-                let dist_port = dist_port.clone();
-                self.apply_selected_dist_port_resume(event, dist_port, true)
+                self.apply_selected_dist_port_resume(dist_port, true)
+                    .map_err(|()| event)
             }
             DistEvent::ResumeDistSendersShard { dist_port } => {
-                let dist_port = dist_port.clone();
-                self.apply_selected_dist_port_resume(event, dist_port, false)
+                self.apply_selected_dist_port_resume(dist_port, false)
+                    .map_err(|()| event)
             }
         }
     }
 
     // Restore the original ingress owner on refusal without allocating.
-    #[allow(clippy::result_large_err)]
     fn apply_selected_dist_port_resume(
         &mut self,
-        event: DistEvent,
-        dist_port: dreamvm_term::Port,
+        dist_port: &dreamvm_term::Port,
         primary: bool,
-    ) -> Result<(), DistEvent> {
-        if !self.is_local_port(&dist_port) {
+    ) -> Result<(), ()> {
+        if !self.is_local_port(dist_port) {
             return Ok(());
         }
         let mut pending = match self.io.pending_selected_dist_port_resume.take() {
             Some(pending) => {
                 assert_eq!(
-                    pending.dist_port, dist_port,
+                    &pending.dist_port, dist_port,
                     "busy-dist resume retry changed its exact port"
                 );
                 pending
@@ -12517,10 +12515,10 @@ impl Scheduler {
             None => {
                 let senders = match self
                     .kernel
-                    .try_snapshot_selected_dist_port_parked(&dist_port)
+                    .try_snapshot_selected_dist_port_parked(dist_port)
                 {
                     Ok(senders) => senders,
-                    Err(()) => return Err(event),
+                    Err(()) => return Err(()),
                 };
                 let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
                     self.io
@@ -12531,7 +12529,7 @@ impl Scheduler {
                     0
                 };
                 crate::io::PendingSelectedDistPortResume {
-                    dist_port,
+                    dist_port: dist_port.clone(),
                     next_route: usize::from(route_end != 0),
                     route_end,
                     senders,
@@ -12556,7 +12554,7 @@ impl Scheduler {
             notify.notify_one();
             pending.next_route += 1;
             self.io.pending_selected_dist_port_resume = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(sender) = pending.senders.get(pending.next_sender) {
@@ -12566,12 +12564,12 @@ impl Scheduler {
                 .is_err()
             {
                 self.io.pending_selected_dist_port_resume = Some(pending);
-                return Err(event);
+                return Err(());
             }
             pending.next_sender += 1;
             if pending.next_sender < pending.senders.len() {
                 self.io.pending_selected_dist_port_resume = Some(pending);
-                return Err(event);
+                return Err(());
             }
         }
         Ok(())
@@ -12921,18 +12919,19 @@ impl Scheduler {
     }
 
     // Restore the original ingress owner on refusal without allocating.
-    #[allow(clippy::result_large_err)]
     fn apply_selected_nodeup_event(
         &mut self,
-        event: DistEvent,
-        node: NodeName,
+        node: &NodeName,
         connection_id: Option<u64>,
         is_hidden: bool,
         primary: bool,
-    ) -> Result<(), DistEvent> {
+    ) -> Result<(), ()> {
         let mut pending = match self.io.pending_selected_nodeup.take() {
             Some(pending) => {
-                assert_eq!(pending.node, node, "node-up retry changed its exact node");
+                assert_eq!(
+                    &pending.node, node,
+                    "node-up retry changed its exact node"
+                );
                 assert_eq!(
                     pending.connection_id, connection_id,
                     "node-up retry changed its connection id"
@@ -12944,9 +12943,14 @@ impl Scheduler {
                 pending
             }
             None => {
-                match self.prepare_selected_nodeup_fanout(node, connection_id, is_hidden, primary) {
+                match self.prepare_selected_nodeup_fanout(
+                    node.clone(),
+                    connection_id,
+                    is_hidden,
+                    primary,
+                ) {
                     Ok(pending) => pending,
-                    Err(()) => return Err(event),
+                    Err(()) => return Err(()),
                 }
             }
         };
@@ -12969,7 +12973,7 @@ impl Scheduler {
             notify.notify_one();
             pending.next_route += 1;
             self.io.pending_selected_nodeup = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber) {
@@ -12982,7 +12986,7 @@ impl Scheduler {
                 SelectedNodeUpPlanPreparation::Ready(plan) => plan,
                 SelectedNodeUpPlanPreparation::Retry => {
                     self.io.pending_selected_nodeup = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 SelectedNodeUpPlanPreparation::Fatal => {
                     tracing::error!(
@@ -13008,13 +13012,13 @@ impl Scheduler {
                         || pending.net_kernel.is_some()
                     {
                         self.io.pending_selected_nodeup = Some(pending);
-                        return Err(event);
+                        return Err(());
                     }
                     return Ok(());
                 }
                 Err(_) => {
                     self.io.pending_selected_nodeup = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             }
         }
@@ -13024,7 +13028,7 @@ impl Scheduler {
                 SelectedNodeUpPlanPreparation::Ready(plan) => plan,
                 SelectedNodeUpPlanPreparation::Retry => {
                     self.io.pending_selected_nodeup = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 SelectedNodeUpPlanPreparation::Fatal => {
                     tracing::error!(
@@ -13049,7 +13053,7 @@ impl Scheduler {
                 }
                 Err(_) => {
                     self.io.pending_selected_nodeup = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             }
         }
@@ -13057,15 +13061,14 @@ impl Scheduler {
     }
 
     // Restore the original ingress owner on refusal without allocating.
-    #[allow(clippy::result_large_err)]
     fn apply_selected_nodedown_event(
         &mut self,
-        event: DistEvent,
+        event: &DistEvent,
         primary: bool,
-    ) -> Result<(), DistEvent> {
-        let (node, cause, is_hidden, notify_node_observers) = match &event {
+    ) -> Result<(), ()> {
+        let (node, cause, is_hidden, notify_node_observers) = match event {
             DistEvent::MonitorNodeConnectFailed { node, .. } => (
-                node.clone(),
+                node,
                 dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 false,
                 false,
@@ -13083,10 +13086,10 @@ impl Scheduler {
                 is_hidden,
                 notify_node_observers,
                 ..
-            } => (node.clone(), *cause, *is_hidden, *notify_node_observers),
+            } => (node, *cause, *is_hidden, *notify_node_observers),
             _ => unreachable!("selected node-down service requires its retained FIFO head"),
         };
-        let connection_epoch = match &event {
+        let connection_epoch = match event {
             DistEvent::NodeDown {
                 connection_epoch, ..
             }
@@ -13096,10 +13099,13 @@ impl Scheduler {
             DistEvent::MonitorNodeConnectFailed { .. } => None,
             _ => unreachable!("node-down retains its exact connection source"),
         };
-        let monitor_only = matches!(&event, DistEvent::MonitorNodeConnectFailed { .. });
+        let monitor_only = matches!(event, DistEvent::MonitorNodeConnectFailed { .. });
         let mut pending = match self.io.pending_selected_nodedown.take() {
             Some(pending) => {
-                assert_eq!(pending.node, node, "node-down retry changed its exact node");
+                assert_eq!(
+                    &pending.node, node,
+                    "node-down retry changed its exact node"
+                );
                 assert_eq!(
                     pending.cause, cause,
                     "node-down retry changed its exact disconnect cause"
@@ -13123,13 +13129,13 @@ impl Scheduler {
                 pending
             }
             None if monitor_only => {
-                match self.prepare_selected_node_monitor_failure_fanout(node, primary) {
+                match self.prepare_selected_node_monitor_failure_fanout(node.clone(), primary) {
                     Ok(pending) => pending,
-                    Err(()) => return Err(event),
+                    Err(()) => return Err(()),
                 }
             }
             None => match self.prepare_selected_nodedown_fanout(
-                node,
+                node.clone(),
                 cause,
                 is_hidden,
                 notify_node_observers,
@@ -13137,7 +13143,7 @@ impl Scheduler {
                 connection_epoch,
             ) {
                 Ok(pending) => pending,
-                Err(()) => return Err(event),
+                Err(()) => return Err(()),
             },
         };
 
@@ -13165,7 +13171,7 @@ impl Scheduler {
             ) {
                 crate::process_kernel::SelectedDistSpawnReplyPublication::Retry => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 crate::process_kernel::SelectedDistSpawnReplyPublication::Settled {
                     incident,
@@ -13188,7 +13194,7 @@ impl Scheduler {
             }
             pending.next_pending_spawn_reply += 1;
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if pending.next_spawn_cleanup < pending.spawn_cleanups.len() {
@@ -13202,11 +13208,11 @@ impl Scheduler {
             }
             pending.next_spawn_cleanup += 1;
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if primary {
-            let connection_link = match &event {
+            let connection_link = match event {
                 DistEvent::NodeDown { link_pairs, .. } => {
                     link_pairs.get(pending.next_connection_link).cloned()
                 }
@@ -13224,14 +13230,14 @@ impl Scheduler {
                 };
                 if self.apply_selected_dist_event(relationship).is_err() {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 pending.next_connection_link += 1;
                 self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
+                return Err(());
             }
 
-            let connection_monitor = match &event {
+            let connection_monitor = match event {
                 DistEvent::NodeDown { local_monitors, .. } => {
                     local_monitors.get(pending.next_connection_monitor).cloned()
                 }
@@ -13257,11 +13263,11 @@ impl Scheduler {
                 };
                 if !outcome {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 pending.next_connection_monitor += 1;
                 self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
+                return Err(());
             }
         }
 
@@ -13272,7 +13278,7 @@ impl Scheduler {
                     let mut text = String::new();
                     if text.try_reserve_exact(name.as_str().len()).is_err() {
                         self.io.pending_selected_nodedown = Some(pending);
-                        return Err(event);
+                        return Err(());
                     }
                     text.push_str(name.as_str());
                     DistMonitorObject::Name(text)
@@ -13286,14 +13292,14 @@ impl Scheduler {
             };
             if self.apply_selected_dist_event(relationship).is_err() {
                 self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
+                return Err(());
             }
             self.kernel
                 .state_mut()
                 .commit_selected_nodedown_pending_monitor(original);
             pending.next_pending_monitor += 1;
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(stale) = pending
@@ -13308,7 +13314,7 @@ impl Scheduler {
             };
             if self.apply_selected_dist_event(relationship).is_err() {
                 self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
+                return Err(());
             }
             if !self
                 .kernel
@@ -13322,7 +13328,7 @@ impl Scheduler {
             }
             pending.next_pending_spawn_monitor += 1;
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if pending.next_route < pending.route_end {
@@ -13352,7 +13358,7 @@ impl Scheduler {
             notify.notify_one();
             pending.next_route += 1;
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber) {
@@ -13365,7 +13371,7 @@ impl Scheduler {
                 SelectedNodeUpPlanPreparation::Ready(plan) => plan,
                 SelectedNodeUpPlanPreparation::Retry => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 SelectedNodeUpPlanPreparation::Fatal => {
                     tracing::error!(
@@ -13374,7 +13380,7 @@ impl Scheduler {
                     );
                     pending.next_subscriber += 1;
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             };
             match self
@@ -13392,11 +13398,11 @@ impl Scheduler {
                 }
                 Err(_) => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             }
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(monitor) = pending.node_monitors.get(pending.next_node_monitor) {
@@ -13409,7 +13415,7 @@ impl Scheduler {
                 SelectedNodeUpPlanPreparation::Ready(plan) => plan,
                 SelectedNodeUpPlanPreparation::Retry => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 SelectedNodeUpPlanPreparation::Fatal => {
                     tracing::error!(
@@ -13418,7 +13424,7 @@ impl Scheduler {
                     );
                     pending.next_node_monitor += 1;
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             };
             match self
@@ -13438,11 +13444,11 @@ impl Scheduler {
                 }
                 Err(_) => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             }
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if let Some(net_kernel) = pending.net_kernel.as_ref() {
@@ -13450,7 +13456,7 @@ impl Scheduler {
                 SelectedNodeUpPlanPreparation::Ready(plan) => plan,
                 SelectedNodeUpPlanPreparation::Retry => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
                 SelectedNodeUpPlanPreparation::Fatal => {
                     tracing::error!(
@@ -13459,7 +13465,7 @@ impl Scheduler {
                     );
                     pending.net_kernel = None;
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             };
             match self
@@ -13477,11 +13483,11 @@ impl Scheduler {
                 }
                 Err(_) => {
                     self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
+                    return Err(());
                 }
             }
             self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
+            return Err(());
         }
 
         if pending.monitor_only {
