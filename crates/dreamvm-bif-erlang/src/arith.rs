@@ -31,17 +31,12 @@ use dreamvm_term::{
 };
 use num_bigint::BigInt as NumBigInt;
 
-#[cfg(not(feature = "small-integer-providers"))]
-type SelectedUnaryNumber = TermNumber;
-
-#[cfg(feature = "small-integer-providers")]
 enum SelectedUnaryNumber {
     Small(i64),
     Integer(NumBigInt),
     Float(f64),
 }
 
-#[cfg(feature = "small-integer-providers")]
 fn selected_unary_number(
     value: dreamvm_bif_traits::TermRef<'_>,
 ) -> Result<Option<SelectedUnaryNumber>, RegionSetTermProjectionRejection> {
@@ -171,10 +166,7 @@ pub fn bif_neg_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    #[cfg(feature = "small-integer-providers")]
     let projected = args.with_term_ref(0, selected_unary_number);
-    #[cfg(not(feature = "small-integer-providers"))]
-    let projected = args.with_term_ref(0, |value| value.as_number());
     let number = match projected {
         Ok(Ok(Some(number))) => number,
         Ok(Ok(None)) => {
@@ -195,7 +187,6 @@ pub fn bif_neg_selected<'call>(
     };
 
     let result = match number {
-        #[cfg(feature = "small-integer-providers")]
         SelectedUnaryNumber::Small(value) => {
             return match call.return_small(args, -value) {
                 Ok(outcome) => outcome,
@@ -889,7 +880,6 @@ pub fn bif_div_selected<'call>(
             return Ok(SelectedDivOperands::Badarith);
         }
 
-        #[cfg(feature = "small-integer-providers")]
         if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
             let result = left / right;
             if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
@@ -908,7 +898,6 @@ pub fn bif_div_selected<'call>(
         }
     });
     let (left, right) = match operands {
-        #[cfg(feature = "small-integer-providers")]
         Ok(Ok(SelectedDivOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
@@ -953,7 +942,6 @@ pub fn bif_div_selected<'call>(
 }
 
 enum SelectedDivOperands {
-    #[cfg(feature = "small-integer-providers")]
     Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -1008,7 +996,6 @@ pub fn bif_rem_selected<'call>(
             return Ok(SelectedRemOperands::Badarith);
         }
 
-        #[cfg(feature = "small-integer-providers")]
         if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
             let result = left % right;
             return Ok(SelectedRemOperands::Small(result));
@@ -1023,7 +1010,6 @@ pub fn bif_rem_selected<'call>(
         }
     });
     let (left, right) = match operands {
-        #[cfg(feature = "small-integer-providers")]
         Ok(Ok(SelectedRemOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
@@ -1068,7 +1054,6 @@ pub fn bif_rem_selected<'call>(
 }
 
 enum SelectedRemOperands {
-    #[cfg(feature = "small-integer-providers")]
     Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -1120,7 +1105,6 @@ pub fn bif_abs_selected<'call>(
                 Ok(number) => number,
                 Err(outcome) => return outcome,
             };
-            #[cfg(feature = "small-integer-providers")]
             if let SelectedUnaryNumber::Small(value) = number {
                 return match call.return_small(args, -value) {
                     Ok(outcome) => outcome,
@@ -1156,10 +1140,7 @@ fn selected_abs_number<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> Result<SelectedUnaryNumber, NativeOutcome<'call>> {
-    #[cfg(feature = "small-integer-providers")]
     let projected = args.with_term_ref(0, selected_unary_number);
-    #[cfg(not(feature = "small-integer-providers"))]
-    let projected = args.with_term_ref(0, |value| value.as_number());
     match projected {
         Ok(Ok(Some(number))) => Ok(number),
         Ok(Ok(None)) => Err(selected_abs_exception(call, ExceptionSpec::RustPanic)),

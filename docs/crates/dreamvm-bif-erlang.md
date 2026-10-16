@@ -396,16 +396,14 @@ Selected `erlang:+/1` returns the original numeric argument, and selected
 before building a finite float. A non-number, conversion overflow, zero
 divisor, or non-finite quotient raises `badarith`.
 
-The private, default-off `small-integer-providers` peer retains immediate
-integers through registered `div`, `rem`, unary negation, negative `abs`,
-`bor`, `bxor` and `bnot` projection. Original class/divisor validation precedes
-scalar selection, and fitting results use the existing small terminal and
-its build fallback. Negation and `abs` of the canonical fixnum minimum and
-the positive overflowing quotient retain arbitrary-precision promotion.
-Boxed, mixed, float and invalid operands keep their original paths; shift
-rules are unchanged. Additional scalar checks, DTO layout and terminal
-selection are measured costs, including controls discharged by fixed opcodes.
-The peer is not selected as ordinary policy.
+Registered `div`, `rem`, unary negation, negative `abs`, `bor`, `bxor`, and
+`bnot` project immediate integers directly and return fitting results through
+the existing small terminal. Original class and divisor validation remains
+ahead of scalar selection; immediate backend refusal retains the existing
+build fallback. Negation and `abs` of the canonical fixnum minimum and the
+positive overflowing quotient retain arbitrary-precision promotion. Boxed,
+mixed, float, and invalid operands retain their arbitrary-precision or error
+paths; shift rules are unchanged.
 
 The selected `dreamvm:build_info/0` leaf reads the immutable executable
 provenance registry and builds its nested maps and ordered application and
