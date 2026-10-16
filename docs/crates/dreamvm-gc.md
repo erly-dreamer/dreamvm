@@ -185,6 +185,11 @@ slots. Their common rewrite terminal first publishes every rewritten root and
 then refreshes retained map, query, lexical, and yielding workspaces under the
 same scheduler lease. A failed install consumes neither step. Collection uses
 its separate refresh receipt, so each committed rewrite refreshes once.
+Original send and receive TRACE primitive holders retain separate optional
+semantic-pair authorities beside the interpreter's yielding pair. Each binds
+its own sealed category geometry and uses the same post-rewrite refresh;
+these original owners may coexist without overwriting one another's receipt.
+The absent-message case allocates no reconciliation cohort.
 Upper scheduler publication and native-only integration remain part of the
 workspace cutover.
 

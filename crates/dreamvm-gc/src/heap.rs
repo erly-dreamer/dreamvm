@@ -7015,6 +7015,8 @@ pub struct ProcessRegionPostCollection<'roots> {
     lexical_semantic: Option<ProcessRegionSemanticRefresh<'roots>>,
     yielding_map_snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
     yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
 }
 
 /// One running semantic workspace and the verified category it refreshes: the
@@ -7106,6 +7108,24 @@ impl<'roots> ProcessRegionYieldingSemanticPairPostCollection<'roots> {
             workspace,
         }
     }
+    fn bind_category(&mut self, category_start: usize, category_len: usize) {
+        assert!(self.left_category_ordinal < category_len);
+        assert!(self.right_category_ordinal < category_len);
+        assert!(
+            self.semantic_category_start
+                .checked_add(self.semantic_roots_len)
+                .is_some_and(|end| end <= category_len)
+        );
+        self.left_category_ordinal = category_start
+            .checked_add(self.left_category_ordinal)
+            .expect("yielding semantic left ordinal fits usize");
+        self.right_category_ordinal = category_start
+            .checked_add(self.right_category_ordinal)
+            .expect("yielding semantic right ordinal fits usize");
+        self.semantic_category_start = category_start
+            .checked_add(self.semantic_category_start)
+            .expect("yielding semantic root start fits usize");
+    }
 }
 
 impl<'roots> ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
@@ -7138,6 +7158,8 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             lexical_semantic: None,
             yielding_map_snapshots: Vec::new(),
             yielding_semantic_pair: None,
+            message_send_semantic_pair: None,
+            message_receive_semantic_pair: None,
         }
     }
 
@@ -7185,6 +7207,8 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             lexical_semantic: None,
             yielding_map_snapshots: Vec::new(),
             yielding_semantic_pair: None,
+            message_send_semantic_pair: None,
+            message_receive_semantic_pair: None,
         }
     }
 
@@ -7320,25 +7344,43 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         mut pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     ) -> Self {
         if let Some(pair) = pair.as_mut() {
-            assert!(pair.left_category_ordinal < category_len);
-            assert!(pair.right_category_ordinal < category_len);
-            assert!(
-                pair.semantic_category_start
-                    .checked_add(pair.semantic_roots_len)
-                    .is_some_and(|end| end <= category_len)
-            );
-            pair.left_category_ordinal = category_start
-                .checked_add(pair.left_category_ordinal)
-                .expect("yielding semantic left ordinal fits usize");
-            pair.right_category_ordinal = category_start
-                .checked_add(pair.right_category_ordinal)
-                .expect("yielding semantic right ordinal fits usize");
-            pair.semantic_category_start = category_start
-                .checked_add(pair.semantic_category_start)
-                .expect("yielding semantic root start fits usize");
+            pair.bind_category(category_start, category_len);
         }
         assert!(self.yielding_semantic_pair.is_none());
         self.yielding_semantic_pair = pair;
+        self
+    }
+
+    /// Bind the independent original send and receive trace comparisons.
+    /// Each tuple carries its own sealed root-category start and length.
+    /// These holders can coexist with a parked interpreter primitive.
+    ///
+    /// # Panics
+    /// Panics on duplicate bank custody, invalid category geometry or overflow.
+    #[must_use]
+    pub fn with_message_trace_semantic_pairs(
+        mut self,
+        send: Option<(
+            usize,
+            usize,
+            ProcessRegionYieldingSemanticPairPostCollection<'roots>,
+        )>,
+        receive: Option<(
+            usize,
+            usize,
+            ProcessRegionYieldingSemanticPairPostCollection<'roots>,
+        )>,
+    ) -> Self {
+        assert!(self.message_send_semantic_pair.is_none());
+        assert!(self.message_receive_semantic_pair.is_none());
+        self.message_send_semantic_pair = send.map(|(start, len, mut pair)| {
+            pair.bind_category(start, len);
+            pair
+        });
+        self.message_receive_semantic_pair = receive.map(|(start, len, mut pair)| {
+            pair.bind_category(start, len);
+            pair
+        });
         self
     }
 
@@ -7392,7 +7434,12 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             };
             refreshed.expect("post-rewrite yielding snapshot refresh is allocation-free");
         }
-        if let Some(pair) = self.yielding_semantic_pair {
+        for pair in self
+            .yielding_semantic_pair
+            .into_iter()
+            .chain(self.message_send_semantic_pair)
+            .chain(self.message_receive_semantic_pair)
+        {
             let left = rewritten
                 .get(pair.left_category_ordinal)
                 .copied()
