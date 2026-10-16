@@ -286,7 +286,7 @@ main(_) ->
 test(Mode) ->
  P=open_port({spawn,"cat >/dev/null"},[binary,out,use_stdio,{packet,1}]),
  B=binary:copy(<<0>>,256),
- R=case Mode of bang -> M={self(),{command,B}},M=P!M,sent;command -> catch port_command(P,B) end,
+ R=case Mode of bang -> M={self(),{command,B}},M=P!M,sent;command -> try port_command(P,B) catch Class:Reason:Stack -> {caught,Class,Reason,Stack} end end,
  E=receive {'EXIT',P,Why}->Why after 3000->no_exit end,
  io:format("width -> ~w~n",[{Mode,R,E,erlang:port_info(P)}]).
 "#;
