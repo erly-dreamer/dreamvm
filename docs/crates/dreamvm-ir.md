@@ -496,6 +496,12 @@ return continuation. A root native entry therefore has no caller; an entry
 with a real incoming continuation preserves that continuation through values,
 traps, yields, exceptions, and call/return tracing. The interpreter owns those
 ordinary tail-call transitions and their source-preserving retries.
+The original constructor marks these catalog images as native process entry.
+Activation retains that exact image, so exception capture distinguishes its
+internal instruction coordinates from a BEAM caller without comparing names
+or instruction shapes. Catalogs regenerate per VM; relocatable encoding
+refuses them instead of losing this runtime origin. Ordinary loaded and
+constructed module encoding remains unchanged.
 
 Module-local caches are derived from immutable module data:
 

@@ -43,6 +43,13 @@ materialization instead of entering an unresolved label.
 No second fun resolver or dormant callable-generation lease is introduced.
 Initial and called-body targets share ordinary loading policy.
 
+Native process-entry images retain ordinary tail dispatch and return custody.
+Their constructor-owned origin makes the current internal instruction coordinate
+absent from exception caller frames. The original synthetic failing-BIF frame,
+including arguments and error info, remains in its exception roles. Explicit
+user raises therefore have no caller at a root native entry, while a genuine
+BIF failure retains its own frame. Real BEAM callback frames remain unchanged.
+
 Selected execution snapshots read the current canonical VM backtrace depth at
 both running and parked target owners. The existing call-stack walk captures
 that bounded frame prefix, including an empty current stacktrace at depth zero

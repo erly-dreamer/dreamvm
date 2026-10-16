@@ -49627,7 +49627,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     line: location.map_or(0, |location| location.line),
                 });
             };
-        if !omit_raise_site {
+        // The generated native-entry image is an executable coordinate, not
+        // a BEAM caller. Genuine failing-BIF frames are retained separately
+        // in the exception's original synthetic/prebuilt roles.
+        if !omit_raise_site && !current.is_native_process_entry() {
             append(current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;

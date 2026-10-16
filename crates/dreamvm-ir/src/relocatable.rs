@@ -286,11 +286,18 @@ pub enum RelocatableCodecError {
 /// symbolizes to an MFA the module's image never admitted,
 /// [`RelocatableCodecError::BifSymbolization`] when `bifs` cannot give a live
 /// BIF handle a canonical MFA, and [`RelocatableCodecError::Etf`] when a
-/// literal will not encode.
+/// literal will not encode. Runtime-generated native process-entry catalogs
+/// return [`RelocatableCodecError::InvalidModule`]; their origin is admitted
+/// by the original constructor when each VM regenerates its catalog.
 pub fn encode_relocatable_module(
     module: &DreamModule,
     bifs: &impl BifSymbolizer,
 ) -> Result<Vec<u8>, RelocatableCodecError> {
+    if module.is_native_process_entry() {
+        return Err(RelocatableCodecError::InvalidModule(
+            "runtime-generated native process entries must be regenerated".to_owned(),
+        ));
+    }
     validate_local_fun_module(module)?;
     validate_portable_term_image(module)?;
     let mut enc = Encoder::new(&module.atom_image, &module.literal_image, bifs)?;
@@ -3168,6 +3175,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             breakpoint_lines,
             operand_type_facts,
             lowering_provenance,
+            native_process_entry: false,
             function_index: std::sync::OnceLock::new(),
             select_val_index_slots,
             select_val_indices,
@@ -4124,6 +4132,7 @@ mod tests {
             breakpoint_lines: BreakpointLineTable::default(),
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
+            native_process_entry: false,
             function_index: std::sync::OnceLock::new(),
             select_val_index_slots,
             select_val_indices,
@@ -4140,6 +4149,22 @@ mod tests {
         let plan = AtomAdmissionPlan::for_image(&module.atom_image);
         let bytes = encode_relocatable_module(&module, &NoBifs).unwrap();
         (bytes, plan)
+    }
+
+    #[test]
+    fn native_process_entry_origin_cannot_be_lost_through_encoding() {
+        let module = atom("native_entry_origin");
+        let entry = DreamModule::native_entry_module(
+            &module,
+            vec![Mfa::new(module.clone(), atom("target"), 0)],
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_relocatable_module(&entry, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(message))
+                if message == "runtime-generated native process entries must be regenerated"
+        ));
+        assert!(encode_relocatable_module(&simple_module(), &NoBifs).is_ok());
     }
 
     fn one_local_fun_module() -> DreamModule {

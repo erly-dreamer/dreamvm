@@ -3938,6 +3938,9 @@ pub struct DreamModule {
     /// analysis and interpreter physical-slot retirement never have to guess
     /// whether adjacent instructions originated as one atomic opcode.
     lowering_provenance: LoweringProvenance,
+    // Runtime-generated process entry coordinates have no BEAM caller frame.
+    // Only native_entry_module sets this; catalog images regenerate per VM.
+    native_process_entry: bool,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
     /// Cross-module call dispatch (`call_ext`, `call_ext_only`, `apply`,
@@ -4286,6 +4289,7 @@ impl DreamModule {
             breakpoint_lines: BreakpointLineTable::default(),
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
+            native_process_entry: false,
             function_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),
             entry_ip_index: OnceLock::new(),
@@ -4378,13 +4382,26 @@ impl DreamModule {
             ]);
         }
 
-        Ok(Self::with_defaults(
+        let mut module = Self::with_defaults(
             atoms.finish(),
             module_locus,
             functions,
             instructions,
             label_offsets,
-        ))
+        );
+        module.native_process_entry = true;
+        Ok(module)
+    }
+
+    /// Whether this exact runtime-generated image only supplies process entry.
+    ///
+    /// Its instruction coordinates support native dispatch and continuation
+    /// replay, but do not represent a BEAM caller in an exception trace.
+    /// Such per-VM catalog images are regenerated rather than serialized.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_native_process_entry(&self) -> bool {
+        self.native_process_entry
     }
 
     /// Lookup a large `select_val` case table through the lazy per-module index.
@@ -5418,6 +5435,7 @@ mod tests {
         )
         .expect("one canonical module accepts its native MFA set");
 
+        assert!(grouped.is_native_process_entry());
         assert_eq!(grouped.module_name(), &module);
         assert!(grouped.metadata.exports.is_empty());
         assert_eq!(grouped.functions.len(), 3, "the exact duplicate collapses");

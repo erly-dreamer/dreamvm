@@ -718,6 +718,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         breakpoint_lines,
         operand_type_facts,
         lowering_provenance,
+        native_process_entry: false,
         function_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
         entry_ip_index: std::sync::OnceLock::new(),
