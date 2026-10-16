@@ -104142,6 +104142,18 @@ mod tests {
             },
             SpawnOpts::default(),
         );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
+            {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(
+            waiting,
+            "the real BEAM receiver activates and parks before arrival"
+        );
         let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
         {
             let vm = scheduler.vm_registries();
