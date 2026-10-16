@@ -292,11 +292,20 @@ fn trace_event_pattern_matches_otp() {
 
 // Event-time controls use the same real escript surface as the original
 // readback law, but compare complete identity-free event payloads.
-const FILTER_PROBE: &str = r#"
+const FILTER_PROBE: &str = r##"
 main(_) ->
+    io:format("SESSION_SHAPE=~0p~n", [session_shape()]),
     io:format("SEND_FILTER=~0p~n", [filtered(send)]),
     io:format("RECV_FILTER=~0p~n", [filtered('receive')]),
     halt(0).
+
+session_shape() ->
+    S = trace:session_create(shape, self(), []),
+    {Handle,{shape,_}} = S,
+    Shape = {is_reference(Handle), is_port(Handle),
+        lists:prefix("#Ref<",lists:flatten(io_lib:format("~p",[Handle])))},
+    trace:session_destroy(S),
+    Shape.
 
 filtered(Kind) ->
     Parent = self(),
@@ -338,7 +347,7 @@ drain(P, Parent) ->
         {trace,P,'receive',Message} -> [{'receive',Message}|drain(P,Parent)]
     after 0 -> []
     end.
-"#;
+"##;
 
 #[test]
 fn trace_message_event_narrowing_matches_pinned_otp() {
@@ -367,7 +376,7 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
     );
     assert_eq!(
         oracle,
-        "SEND_FILTER=[{send,hit,tagged}]\nRECV_FILTER=[{'receive',hit,tagged}]\n"
+        "SESSION_SHAPE={true,false,true}\nSEND_FILTER=[{send,hit,tagged}]\nRECV_FILTER=[{'receive',hit,tagged}]\n"
     );
     for schedulers in ["1", "2"] {
         let dream = run_checked(
