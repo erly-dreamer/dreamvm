@@ -3968,20 +3968,6 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         scheduler_work["useful_process_slots"].as_u64().unwrap(),
         scheduler_work["normal_process_slots"].as_u64().unwrap()
     );
-    let message_path = &report["message_path"];
-    assert_eq!(
-        message_path["local_delivery_attempts"].as_u64().unwrap(),
-        message_path["resident_admissions"].as_u64().unwrap()
-            + message_path["transfer_handoffs"].as_u64().unwrap()
-            + message_path["dead_target_drops"].as_u64().unwrap()
-    );
-    assert_eq!(
-        message_path["mailbox_target_states"]
-            .as_object()
-            .unwrap()
-            .len(),
-        dreamvm_process::message_observation::MailboxTargetState::ALL.len()
-    );
     let garbage_collection = &report["garbage_collection"];
     assert_eq!(
         garbage_collection["minor_requests"].as_u64().unwrap(),

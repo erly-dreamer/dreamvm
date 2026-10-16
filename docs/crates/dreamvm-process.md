@@ -2455,50 +2455,9 @@ authority because both process and host routes use it. The selected ingress
 mutex now owns the monotonic accepted-to-observed frontier, while a notice and
 Tokio permit remain prompts and the resident `Action` owns drain scheduling.
 
-The local-delivery attempt contract covers standalone `ProcessTable::send`, the
-production Store-backed semantic send, a terminal resident fast-user-send
-decision, and a resolved local target entering the shared routed-send seam.
-Every such attempt has exactly one outcome:
-
-- `resident_admissions` means the resident owner accepted the message or its
-  I/O reply slot;
-- `transfer_handoffs` means a channel or stable route producer accepted
-  the transfer; and
-- `dead_target_drops` means the concrete local target was absent.
-
-`transfer_handoffs` does not claim that another scheduler completed delivery.
-The process layer cannot truthfully expose an end-to-end completion counter:
-a producer handoff, scheduler-channel handoff, and queued distributed send all
-return before their distinct owners finish. Actual resident mailbox enqueues
-and I/O reply interceptions are separate counters. Mailbox enqueues carry the
-target's exact lifecycle-state bucket, with mailbox-eligible and ordinary I/O
-trap waits separated. Copy-operation counters record the actual resident
-mailbox admission and sequence-token label copy sites. They do not describe
-the retired owning-term conversion or detachment API. The selected coupled
-detachment path retains its own typed lifecycle evidence rather than being
-inferred from those copy counters. The counters do not inspect term contents
-or infer scheduler placement.
-
-Alias replies have a separate two-stage contract because sender resolution is
-not mailbox admission. After a live alias resolves, the sender classifies one
-staging attempt as resident admission, producer transfer, or dead-owner drop.
-The receiver later revalidates the alias in arrival order and classifies that
-attempt as conversion or inactive-alias drop. These invariants therefore hold
-for every stopped aggregate:
-
-- alias staging attempts equal resident stages plus transfer stages plus
-  dead-owner drops;
-- receiver revalidations equal conversions plus conversion drops; and
-- conversion copies equal conversions because each accepted signal performs
-  one receiver-home payload copy before mailbox admission.
-
-The legacy alias copy counters also record structural heap words.
-Signal-detach calls exist only with `unsafe-arena`, matching that physical
-boundary. Legacy receiver conversion calls `Term::copy_into`; the snapshot
-collector implements that ownership transfer as a clone. Monitor setup and
+The message counters expose the `gen:call` lifecycle: monitor setup and
 accepted demonitor operations, successful alias registration and removal, and
-receive-after timer arm and cancellation counts expose the surrounding
-`gen:call` lifecycle.
+receive-after timer arm and cancellation counts.
 
 Selective-receive scan, hit, and removal counters cover both typed bytecode and
 process-aware JIT helpers. Hidden macros inherit the process crate's feature

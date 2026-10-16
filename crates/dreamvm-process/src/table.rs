@@ -55,9 +55,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
-use crate::message_observation::{
-    AliasStageOutcome, LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
-};
+use crate::message_observation::{MessageCounters, MessageSnapshot};
 use dreamvm_atom_table::AtomTable;
 
 use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier};
@@ -11860,75 +11858,6 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn record_demonitor(&mut self) {
         self.message_observation.record_demonitor();
-    }
-
-    /// Record one resident mailbox enqueue and its exact copy work.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_resident_mailbox_admission(
-        &mut self,
-        state: MailboxTargetState,
-        copied_token_label: bool,
-    ) {
-        self.message_observation.record_mailbox_enqueue(state);
-        self.message_observation.record_payload_copy();
-        if copied_token_label {
-            self.message_observation.record_token_label_copy();
-        }
-    }
-
-    /// Record one successful local resident delivery independently of its
-    /// mailbox or I/O-reply storage shape.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_resident_delivery(&mut self) {
-        self.message_observation
-            .record_local_delivery(LocalDeliveryOutcome::ResidentAdmission);
-    }
-
-    /// Record one accepted handoff to the target scheduler's ingress.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_transfer_delivery(&mut self) {
-        self.message_observation
-            .record_local_delivery(LocalDeliveryOutcome::TransferHandoff);
-    }
-
-    /// Record one resident or dead process-alias signal admission.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_resident_alias_delivery(&mut self, admitted: bool) {
-        self.message_observation.record_alias_stage(if admitted {
-            AliasStageOutcome::Resident
-        } else {
-            AliasStageOutcome::DeadDrop
-        });
-    }
-
-    /// Record one message intercepted by a pending I/O reply slot.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_io_reply_intercept(&mut self) {
-        self.message_observation.record_off_heap_detach();
-        self.message_observation.record_io_reply_intercept();
-    }
-
-    /// Record the resident result of one local fast send.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_fast_resident_delivery(&mut self, state: MailboxTargetState) {
-        self.message_observation
-            .record_local_delivery(LocalDeliveryOutcome::ResidentAdmission);
-        self.message_observation.record_mailbox_enqueue(state);
-        self.message_observation.record_payload_copy();
-    }
-
-    /// Record a dead local fast-send target.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_fast_dead_delivery(&mut self) {
-        self.message_observation
-            .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
     }
 
     /// Install this scheduler's raw cross-scheduler control outbox.

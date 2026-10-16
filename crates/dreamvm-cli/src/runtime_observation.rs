@@ -12,7 +12,7 @@ use dreamvm_interp::map_update_observation::{
     MapUpdateBackend, MapUpdateObservationSnapshot, MapUpdateOperation, MapUpdateOutcome,
     MapUpdateSizeBucket, MapUpdateSource, take_map_update_observation,
 };
-use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
+use dreamvm_process::message_observation::MessageSnapshot;
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::runtime_observation::{
     GcObservationSnapshot, RunningProcessGcRootSnapshot, take_gc_observation,
@@ -82,28 +82,6 @@ struct SchedulerWorkReport {
 
 #[derive(Debug, Serialize)]
 struct MessagePathReport {
-    local_delivery_attempts: u64,
-    resident_admissions: u64,
-    transfer_handoffs: u64,
-    dead_target_drops: u64,
-    mailbox_enqueues: u64,
-    io_reply_intercepts: u64,
-    wake_eligible_mailbox_enqueues: u64,
-    mailbox_target_states: BTreeMap<&'static str, u64>,
-    payload_copy_operations: u64,
-    token_label_copy_operations: u64,
-    off_heap_detach_operations: u64,
-    alias_stage_attempts: u64,
-    alias_resident_stages: u64,
-    alias_transfer_stages: u64,
-    alias_dead_drops: u64,
-    alias_signal_detach_operations: u64,
-    alias_signal_detach_words: u64,
-    alias_receiver_revalidations: u64,
-    alias_conversions: u64,
-    alias_conversion_drops: u64,
-    alias_conversion_copy_operations: u64,
-    alias_conversion_copy_words: u64,
     monitor_setups: u64,
     demonitor_operations: u64,
     alias_registrations: u64,
@@ -203,21 +181,6 @@ struct CodeServiceOperationReport {
     max_code_server_lock_wait_ns: u64,
 }
 
-fn mailbox_state_name(state: MailboxTargetState) -> &'static str {
-    match state {
-        MailboxTargetState::Created => "created",
-        MailboxTargetState::Runnable => "runnable",
-        MailboxTargetState::Running => "running",
-        MailboxTargetState::Waiting => "waiting",
-        MailboxTargetState::TrapWaitingMailbox => "trap_waiting_mailbox",
-        MailboxTargetState::TrapWaitingOther => "trap_waiting_other",
-        MailboxTargetState::Hibernated => "hibernated",
-        MailboxTargetState::Suspended => "suspended",
-        MailboxTargetState::Exiting => "exiting",
-        MailboxTargetState::Exited => "exited",
-    }
-}
-
 fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport {
     SchedulerWorkReport {
         useful_process_slots: snapshot.useful_process_slots(),
@@ -228,43 +191,6 @@ fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport
 }
 
 fn message_path_report(snapshot: MessageSnapshot) -> MessagePathReport {
-    assert_eq!(
-        snapshot.local_delivery_attempts(),
-        snapshot.classified_local_delivery_outcomes(),
-        "local delivery attempts must have exactly one classified outcome"
-    );
-    let mailbox_target_states = MailboxTargetState::ALL
-        .into_iter()
-        .map(|state| {
-            (
-                mailbox_state_name(state),
-                snapshot.mailbox_target_state(state),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        snapshot.mailbox_enqueues(),
-        mailbox_target_states
-            .values()
-            .copied()
-            .fold(0, u64::saturating_add),
-        "mailbox enqueues must equal the target-state buckets"
-    );
-    assert_eq!(
-        snapshot.alias_stage_attempts(),
-        snapshot.classified_alias_stage_outcomes(),
-        "alias stage attempts must have exactly one classified outcome"
-    );
-    assert_eq!(
-        snapshot.alias_receiver_revalidations(),
-        snapshot.classified_alias_revalidation_outcomes(),
-        "alias revalidations must have exactly one classified outcome"
-    );
-    assert_eq!(
-        snapshot.alias_conversions(),
-        snapshot.alias_conversion_copy_operations(),
-        "every converted alias signal must perform one receiver-home copy"
-    );
     assert!(
         snapshot.selective_receive_scan_hits() <= snapshot.selective_receive_scans(),
         "selective-receive hits cannot exceed scans"
@@ -274,28 +200,6 @@ fn message_path_report(snapshot: MessageSnapshot) -> MessagePathReport {
         "selective-receive removals cannot exceed scan hits"
     );
     MessagePathReport {
-        local_delivery_attempts: snapshot.local_delivery_attempts(),
-        resident_admissions: snapshot.resident_admissions(),
-        transfer_handoffs: snapshot.transfer_handoffs(),
-        dead_target_drops: snapshot.dead_target_drops(),
-        mailbox_enqueues: snapshot.mailbox_enqueues(),
-        io_reply_intercepts: snapshot.io_reply_intercepts(),
-        wake_eligible_mailbox_enqueues: snapshot.wake_eligible_mailbox_enqueues(),
-        mailbox_target_states,
-        payload_copy_operations: snapshot.payload_copy_operations(),
-        token_label_copy_operations: snapshot.token_label_copy_operations(),
-        off_heap_detach_operations: snapshot.off_heap_detach_operations(),
-        alias_stage_attempts: snapshot.alias_stage_attempts(),
-        alias_resident_stages: snapshot.alias_resident_stages(),
-        alias_transfer_stages: snapshot.alias_transfer_stages(),
-        alias_dead_drops: snapshot.alias_dead_drops(),
-        alias_signal_detach_operations: snapshot.alias_signal_detach_operations(),
-        alias_signal_detach_words: snapshot.alias_signal_detach_words(),
-        alias_receiver_revalidations: snapshot.alias_receiver_revalidations(),
-        alias_conversions: snapshot.alias_conversions(),
-        alias_conversion_drops: snapshot.alias_conversion_drops(),
-        alias_conversion_copy_operations: snapshot.alias_conversion_copy_operations(),
-        alias_conversion_copy_words: snapshot.alias_conversion_copy_words(),
         monitor_setups: snapshot.monitor_setups(),
         demonitor_operations: snapshot.demonitor_operations(),
         alias_registrations: snapshot.alias_registrations(),
@@ -665,9 +569,7 @@ mod tests {
         assert_eq!(schedulers[0]["scheduler_index"], 0);
         assert_eq!(schedulers[1]["scheduler_index"], 1);
         assert_eq!(value["scheduler_work"]["useful_process_slots"], 0);
-        assert_eq!(value["message_path"]["local_delivery_attempts"], 0);
-        assert_eq!(value["message_path"]["alias_stage_attempts"], 0);
-        assert_eq!(value["message_path"]["alias_conversion_copy_words"], 0);
+        assert_eq!(value["message_path"]["monitor_setups"], 0);
         assert_eq!(value["message_path"]["selective_receive_scans"], 0);
         assert_eq!(value["garbage_collection"]["minor_requests"], 0);
 
@@ -710,14 +612,6 @@ mod tests {
         assert_eq!(code_operations[0]["whole_operation_ns"], 0);
         assert_eq!(code_operations[0]["code_server_lock_acquisitions"], 0);
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
-
-        assert_eq!(
-            value["message_path"]["mailbox_target_states"]
-                .as_object()
-                .unwrap()
-                .len(),
-            MailboxTargetState::ALL.len()
-        );
     }
 
     #[test]

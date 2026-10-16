@@ -364,8 +364,8 @@ assembled-host boundary. A `dreamvm build` executable
 inherits this feature only when the build-command executable itself was
 compiled with it. On the non-distributed daemon path, each scheduler thread
 returns one stopped snapshot carrying useful and normal process slots, park
-attempts, cross-home process signals, message admissions, mailbox target
-states, exact copy and detach work, collection requests and movement,
+attempts, cross-home process signals, monitor, alias, receive-timer and
+selective-receive counts, collection requests and movement,
 interpreter and native map-update work.
 Ordinary running-process collections additionally separate X-register,
 Y-stack, and other root slots, with their collection count and maximum extents.
