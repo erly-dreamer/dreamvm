@@ -1700,6 +1700,9 @@ pub(crate) struct SocketInner {
     /// `INET_LOPT_EXITONCLOSE` in `inet_set_opts` (line 7009); consulted in
     /// `tcp_recv_closed` (line 12713) and `tcp_recv_error` (line 12761).
     pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicI32>,
+    /// Serializes the decide-register-arm sequence of `{active, _}` setopts,
+    /// which any process holding the socket may run from any scheduler.
+    pub(crate) active_transition: Arc<std::sync::Mutex<()>>,
     /// Whether a connection reset is reported as `econnreset` or as a close.
     ///
     /// OTP's inet driver defaults this option to false and applies the gate to
@@ -2765,6 +2768,7 @@ impl SocketState {
                 show_econnreset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 io_terminal: Arc::new(std::sync::Mutex::new(IoTerminal::default())),
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
+                active_transition: Arc::default(),
                 // Start expecting a start-line (OTP statep == 0).
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 // Default raw, mirroring SoftOpts::default().packet.
@@ -2853,21 +2857,6 @@ impl SocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
-    }
-
-    /// Record the delivery registration id unless another caller already
-    /// did; the loser receives the winner's id. Concurrent first
-    /// `{active, _}` setopts calls race here, and exactly one may own the
-    /// socket's reader.
-    pub(crate) fn claim_delivery_id(&self, id: u64) -> Result<(), u64> {
-        let mut slot = self.delivery_id.lock().expect("delivery_id mutex poisoned");
-        match *slot {
-            Some(winner) => Err(winner),
-            None => {
-                *slot = Some(id);
-                Ok(())
-            }
-        }
     }
 
     /// Return the send timeout in milliseconds, if set.
@@ -7175,23 +7164,6 @@ mod tests {
 
         let error = outcome.expect("the receiver queue fills long before 100000 datagrams");
         assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
-    }
-
-    #[tokio::test]
-    async fn only_the_first_delivery_claim_wins() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
-        let (client, accepted) = tokio::join!(connect, listener.accept());
-        let _client = client.unwrap();
-        let state = SocketState::new(
-            AcceptedStream::Tcp(accepted.unwrap().0),
-            None,
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        )
-        .expect("socket state");
-        assert_eq!(state.claim_delivery_id(7), Ok(()));
-        assert_eq!(state.claim_delivery_id(8), Err(7));
-        assert_eq!(state.delivery_id(), Some(7));
     }
 
     #[tokio::test]

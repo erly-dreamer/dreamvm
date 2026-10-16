@@ -133,6 +133,9 @@ struct UdpReconnect {
 #[derive(Clone)]
 pub(crate) struct UdpInner {
     pub(crate) passive_receive: crate::passive_receive::PassiveReceiveSlot,
+    /// Serializes the decide-register-arm sequence of `{active, _}` setopts,
+    /// which any process holding the socket may run from any scheduler.
+    pub(crate) active_transition: Arc<std::sync::Mutex<()>>,
     /// Original socket-admission account for the active reader's whole life.
     allocation_context: Option<dreamvm_alloc::AccountingContext>,
     classic_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
@@ -683,6 +686,7 @@ impl UdpSocketState {
         Self {
             inner: UdpInner {
                 passive_receive: Default::default(),
+                active_transition: Arc::default(),
                 allocation_context,
                 classic_activity: None,
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
@@ -754,21 +758,6 @@ impl UdpSocketState {
 
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
-    }
-
-    /// Record the delivery registration id unless another caller already
-    /// did; the loser receives the winner's id. Concurrent first
-    /// `{active, _}` setopts calls race here, and exactly one may own the
-    /// socket's reader.
-    pub(crate) fn claim_delivery_id(&self, id: u64) -> Result<(), u64> {
-        let mut slot = self.delivery_id.lock().expect("delivery_id mutex poisoned");
-        match *slot {
-            Some(winner) => Err(winner),
-            None => {
-                *slot = Some(id);
-                Ok(())
-            }
-        }
     }
 
     pub(crate) fn binary_mode(&self) -> bool {
@@ -4505,6 +4494,11 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                     .map_err(|_| atom_einval())?;
             }
             crate::tcp::SetoptsEntry::Active(update) => {
+                // Decide, register and arm as one step; see the TCP path.
+                let serial = Arc::clone(&inner.active_transition);
+                let _serial = serial
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (owner, delivery) = socket
                     .with_value(|state| (state.owner(), state.delivery_id()))
                     .map_err(|_| atom_einval())?;
@@ -4535,21 +4529,13 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                             return Err(atom_einval());
                         }
                         inner.arm_budget(mode);
-                        let claimed = socket
-                            .with_value(|state| state.claim_delivery_id(delivery))
-                            .map_err(|_| atom_einval())?;
-                        match claimed {
-                            Ok(()) => spawn_udp_reader(inner, tx, deliveries.waker(), &handle),
-                            Err(winner) => {
-                                // Another process armed the first reader
-                                // concurrently; its registration stays the
-                                // socket's only one.
+                        socket
+                            .with_value(|state| state.set_delivery_id(delivery))
+                            .map_err(|_| {
                                 deliveries.deregister(delivery);
-                                if !deliveries.arm(winner, mode, owner.clone(), None) {
-                                    return Err(atom_einval());
-                                }
-                            }
-                        }
+                                atom_einval()
+                            })?;
+                        spawn_udp_reader(inner, tx, deliveries.waker(), &handle);
                     }
                     if notify_passive {
                         if let Some(slot) = passive.as_mut() {
@@ -5580,5 +5566,83 @@ mod classic_error_tests {
             let error = std::io::Error::from_raw_os_error(code);
             assert_eq!(setopt_error_atom(&error).as_str(), "einval");
         }
+    }
+}
+
+#[cfg(test)]
+mod concurrent_active_tests {
+    use super::*;
+    use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+    use dreamvm_term::VmIdentityDomain;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// Two processes set `{active, 2}` on a never-active socket at once. The
+    /// socket keeps one registration and one reader, and the counts add up.
+    #[test]
+    fn concurrent_first_active_setopts_share_one_registration_and_accumulate() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let identity = VmIdentityDomain::new();
+        let deliveries = Arc::new(SocketDeliveryRegistry::new(identity.clone()));
+        let udp_registry = Arc::new(UdpRegistry::new());
+        dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(&deliveries));
+        set_current_udp_registry(Arc::clone(&udp_registry));
+        let owner = identity.mint_pid(91, 0).expect("owner");
+        let option = crate::tcp::SelectedInetSetOpt::Action(crate::tcp::SetoptsEntry::Active(
+            crate::tcp::ParsedActiveOpt::Delta(2),
+        ));
+
+        for round in 0..200 {
+            let socket = runtime
+                .block_on(tokio::net::UdpSocket::bind(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    0,
+                )))
+                .expect("bind UDP fixture");
+            let state = Resource::new_unregistered(UdpSocketState::with_mode(
+                DatagramSocket::Inet(socket),
+                Some(owner.clone()),
+                false,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            ));
+            let (_, resource) = register_udp(state.clone());
+            let before = deliveries.registration_count();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let _runtime = runtime.enter();
+                        barrier.wait();
+                        apply_original_udp_setopt_with_passive(
+                            &state,
+                            &resource,
+                            &deliveries,
+                            &option,
+                            None,
+                        )
+                        .expect("active setopt");
+                    });
+                }
+            });
+            assert_eq!(
+                deliveries.registration_count(),
+                before + 1,
+                "round {round}: one registration per socket"
+            );
+            let id = state
+                .with_value(|state| state.delivery_id())
+                .unwrap()
+                .expect("armed socket has a delivery id");
+            assert_eq!(
+                deliveries.active_mode(id),
+                Some(dreamvm_resources::socket_delivery::ActiveMode::Multi(4)),
+                "round {round}: both deltas land on the one registration"
+            );
+        }
+        clear_current_udp_registry();
+        dreamvm_resources::socket_delivery::clear_current_registry();
     }
 }

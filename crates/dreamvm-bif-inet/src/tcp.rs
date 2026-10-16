@@ -4700,8 +4700,17 @@ fn tcp_setopt_active_from_original(
     mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
     if let Some(socket) = socket {
-        let (owner, delivery, inner) = socket
-            .with_value(|state| (state.owner(), state.delivery_id(), state.clone_inner()))
+        let inner = socket
+            .with_value(|state| state.clone_inner())
+            .map_err(|_| atom_einval())?;
+        // Decide, register and arm as one step: the mode this call extends
+        // and the registration it creates are the ones a concurrent call sees.
+        let serial = Arc::clone(&inner.active_transition);
+        let _serial = serial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (owner, delivery) = socket
+            .with_value(|state| (state.owner(), state.delivery_id()))
             .map_err(|_| atom_einval())?;
         let current = delivery
             .and_then(|id| deliveries.active_mode(id))
@@ -4730,20 +4739,13 @@ fn tcp_setopt_active_from_original(
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
-                let claimed = socket
-                    .with_value(|state| state.claim_delivery_id(delivery))
-                    .map_err(|_| atom_einval())?;
-                match claimed {
-                    Ok(()) => spawn_socket_reader(inner, tx, deliveries.waker(), &handle),
-                    Err(winner) => {
-                        // Another process armed the first reader concurrently;
-                        // its registration stays the socket's only one.
+                socket
+                    .with_value(|state| state.set_delivery_id(delivery))
+                    .map_err(|_| {
                         deliveries.deregister(delivery);
-                        if !deliveries.arm(winner, mode, owner.clone(), None) {
-                            return Err(atom_einval());
-                        }
-                    }
-                }
+                        atom_einval()
+                    })?;
+                spawn_socket_reader(inner, tx, deliveries.waker(), &handle);
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
