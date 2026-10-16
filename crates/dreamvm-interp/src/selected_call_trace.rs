@@ -792,6 +792,17 @@ mod tests {
         let program = loop {
             match compiler.resume(64).unwrap() {
                 Compile::Pending { .. } => {}
+                Compile::NeedSourceBuild { .. } => {
+                    let plan = compiler.take_source_build().unwrap();
+                    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        &lease,
+                        plan,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    )
+                    .unwrap();
+                    assert!(!incident);
+                    compiler.finish_source_build(source).unwrap();
+                }
                 Compile::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap()
                 }
