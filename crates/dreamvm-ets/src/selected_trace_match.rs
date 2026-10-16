@@ -6328,15 +6328,17 @@ mod tests {
         let root = builder.root.unwrap();
         let mut tasks = vec![ValidationTask::ClauseList(root)];
         let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
+        let labels = (0..MAX_SELECTED_TRACE_VARIABLES as u32).collect::<Vec<_>>();
         let mut generation = 0;
         let mut work = 0;
         while let Some(task) = tasks.pop() {
+            required_variable_capacity(builder, task)?;
             let expansion = validation_expansion(builder, target, false, None, &[], task)?;
             install_validation_opcode(
                 builder,
                 &mut bindings,
                 &mut generation,
-                &[],
+                &labels,
                 target,
                 false,
                 task,
@@ -6415,6 +6417,7 @@ mod tests {
         Arc::new(SelectedTraceMatchProgram {
             identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             source: OwnedTerm::portable_nil(),
+            original_source: None,
             target,
             backtrace_depth: 8,
             nodes: builder.nodes,
@@ -6565,6 +6568,16 @@ mod tests {
         loop {
             match compiler.resume(1).unwrap() {
                 SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedSourceBuild { .. } => {
+                    let plan = compiler
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    compiler
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap();
                 }
@@ -6653,6 +6666,16 @@ mod tests {
         loop {
             match workspace.resume(1)? {
                 SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedSourceBuild { .. } => {
+                    let plan = workspace
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    workspace
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
                     workspace.reserve_capacity(required).unwrap();
                 }
@@ -6669,6 +6692,16 @@ mod tests {
         let program = loop {
             match compiler.resume(1).unwrap() {
                 SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedSourceBuild { .. } => {
+                    let plan = compiler
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    compiler
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap();
                 }
@@ -6801,6 +6834,16 @@ mod tests {
         let failure = loop {
             match workspace.resume(1) {
                 Ok(SelectedTraceMatchCompileProgress::Pending { .. }) => {}
+                Ok(SelectedTraceMatchCompileProgress::NeedSourceBuild { .. }) => {
+                    let plan = workspace
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    workspace
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 Ok(SelectedTraceMatchCompileProgress::NeedCapacity { required, .. }) => {
                     workspace.reserve_capacity(required).unwrap();
                 }
@@ -6845,7 +6888,15 @@ mod tests {
         ));
 
         let over_bound = list(vec![clause(
-            vec![atom("$256")],
+            tuple(
+                (0..=MAX_SELECTED_TRACE_VARIABLES)
+                    .map(|label| {
+                        vec![OwnedTermBoundedVisitEvent::Atom(
+                            Atom::from_utf8(format!("${label}").as_bytes()).unwrap(),
+                        )]
+                    })
+                    .collect(),
+            ),
             Vec::new(),
             vec![vec![atom("true")]],
         )]);
@@ -6857,15 +6908,7 @@ mod tests {
     }
 
     fn owned_sparse_table_spec(second_clause_unbound: bool) -> OwnedTerm {
-        use dreamvm_term::{
-            PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
-            TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner,
-        };
-
-        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-        let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
-        let atoms = dreamvm_atom_table::AtomTable::new(128);
+        use dreamvm_term::PreparedTermBuildPlan;
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let label = builder.atom(Atom::known("$2147483647"))?;
             let guard_name = builder.atom(Atom::known("is_integer"))?;
@@ -6885,12 +6928,26 @@ mod tests {
             let source = builder.cons(first, tail)?;
             builder.select_result(source)
         })
-        .unwrap()
-        .prepare_same_vm_process_term_build(
-            |atom: Atom| atoms.intern(atom.as_str()),
-            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-        )
         .unwrap();
+        materialize_compiler_source(plan)
+    }
+
+    fn materialize_compiler_source(plan: dreamvm_term::PreparedTermBuildPlan) -> OwnedTerm {
+        use dreamvm_term::{
+            RegionSetFragmentInstallVHeapBase, RegionSetOwner, TermBuildRootMap, VmIdentityDomain,
+            VmIdentityRuntimeOwner,
+        };
+
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::new(128);
+        let plan = plan
+            .prepare_same_vm_process_term_build(
+                |atom: Atom| atoms.intern(atom.as_str()),
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
         let installed = heap
             .install_prepared_term_build(
                 &lease,
@@ -6906,13 +6963,72 @@ mod tests {
     }
 
     #[test]
+    fn normalized_map_key_collision_is_a_retained_typed_refusal() {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let head = builder.atom(Atom::known("$25"))?;
+            let first_key = builder.atom(Atom::known("$0"))?;
+            let alias_key = builder.atom(Atom::known("$4294967296"))?;
+            let first = builder.atom(Atom::known("zero"))?;
+            let alias = builder.atom(Atom::known("wrapped"))?;
+            let map = builder.canonical_map(
+                &[(first_key, first), (alias_key, alias)],
+                dreamvm_term::CanonicalMapBuildBudget::new(2, 16, usize::MAX, usize::MAX),
+            )?;
+            let constant = builder.atom(Atom::known("const"))?;
+            let expression = builder.tuple(&[constant, map])?;
+            let nil = builder.nil()?;
+            let body = builder.cons(expression, nil)?;
+            let clause = builder.tuple(&[head, nil, body])?;
+            let source = builder.cons(clause, nil)?;
+            builder.select_result(source)
+        })
+        .unwrap();
+        let mut compiler = SelectedTraceMatchCompileWorkspace::new_ets_match_spec(
+            materialize_compiler_source(plan),
+        );
+        let failure = loop {
+            match compiler.resume(1) {
+                Ok(SelectedTraceMatchCompileProgress::Pending { .. }) => {}
+                Ok(SelectedTraceMatchCompileProgress::NeedCapacity { required, .. }) => {
+                    compiler.reserve_capacity(required).unwrap();
+                }
+                Ok(
+                    SelectedTraceMatchCompileProgress::NeedSourceBuild { .. }
+                    | SelectedTraceMatchCompileProgress::Ready { .. },
+                ) => {
+                    panic!("colliding source must not publish a shortened canonical map")
+                }
+                Err(failure) => break failure,
+            }
+        };
+        assert_eq!(
+            failure.rejection,
+            SelectedTraceMatchCompileRejection::Invalid(
+                "match-variable rewriting collapses map keys",
+            )
+        );
+        assert!(failure.work_charged > 0);
+        assert!(compiler.recover_failed_source().is_some());
+    }
+
+    #[test]
     fn sparse_table_label_survives_full_compile_and_evaluate() {
-        const LABEL: u32 = 2_147_483_647;
+        const LABEL: u32 = 0;
         let mut compiler =
             SelectedTraceMatchCompileWorkspace::new_ets_match_spec(owned_sparse_table_spec(false));
         let program = loop {
             match compiler.resume(1).unwrap() {
                 SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedSourceBuild { .. } => {
+                    let plan = compiler
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    compiler
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap();
                 }
@@ -6927,7 +7043,7 @@ mod tests {
         let guard = next_semantic(&mut evaluation, &mut work);
         assert_eq!(evaluation.variable_slot_count(), 1);
         assert!(evaluation.variable_input_path(LABEL).is_some());
-        assert!(evaluation.variable_input_path(0).is_none());
+        assert!(evaluation.variable_input_path(2_147_483_647).is_none());
         assert_eq!(
             evaluation.variable_input_path_at_slot(0),
             evaluation.variable_input_path(LABEL)
@@ -6983,6 +7099,16 @@ mod tests {
         let rejection = loop {
             match compiler.resume(1) {
                 Ok(SelectedTraceMatchCompileProgress::Pending { .. }) => {}
+                Ok(SelectedTraceMatchCompileProgress::NeedSourceBuild { .. }) => {
+                    let plan = compiler
+                        .take_source_build()
+                        .expect("retained normalization plan");
+
+                    compiler
+                        .finish_source_build(materialize_compiler_source(plan))
+                        .unwrap();
+                }
+
                 Ok(SelectedTraceMatchCompileProgress::NeedCapacity { required, .. }) => {
                     compiler.reserve_capacity(required).unwrap();
                 }

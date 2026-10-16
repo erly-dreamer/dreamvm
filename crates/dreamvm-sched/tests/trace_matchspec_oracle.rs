@@ -1167,6 +1167,9 @@ fn compile_pattern(
     );
     loop {
         match compiler.resume(64).expect("compile actual match-spec") {
+            dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild { .. } => {
+                panic!("this original oracle specification has no sparse head trigger")
+            }
             dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. } => {}
             dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
                 compiler

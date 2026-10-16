@@ -1660,6 +1660,12 @@ mod tests {
         );
         let report = loop {
             match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::NeedSourceBuild { .. } => {
+                    panic!("this source does not trigger match-variable rewriting")
+                }
+                SelectedMatchSpecLintProgress::Rejected { failure } => {
+                    panic!("unexpected source rejection: {failure:?}")
+                }
                 SelectedMatchSpecLintProgress::Pending { .. } => {}
                 SelectedMatchSpecLintProgress::NeedCapacity { required, .. } => {
                     lint.reserve_capacity(required).unwrap();
@@ -1814,6 +1820,12 @@ mod tests {
         );
         loop {
             match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::NeedSourceBuild { .. } => {
+                    panic!("this source does not trigger match-variable rewriting")
+                }
+                SelectedMatchSpecLintProgress::Rejected { failure } => {
+                    panic!("unexpected source rejection: {failure:?}")
+                }
                 SelectedMatchSpecLintProgress::Pending { .. } => {}
                 SelectedMatchSpecLintProgress::Ready { report, .. } => {
                     assert!(report.precheck_failed);
@@ -1861,6 +1873,12 @@ mod tests {
         lint.phase = LintPhase::Prechecking;
         loop {
             match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::NeedSourceBuild { .. } => {
+                    panic!("this source does not trigger match-variable rewriting")
+                }
+                SelectedMatchSpecLintProgress::Rejected { failure } => {
+                    panic!("unexpected source rejection: {failure:?}")
+                }
                 SelectedMatchSpecLintProgress::Pending { .. } => {}
                 SelectedMatchSpecLintProgress::Ready { report, .. } => {
                     assert_eq!(report.diagnostics.len(), 1);
