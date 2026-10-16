@@ -13,3 +13,10 @@ members = [
     "rustler-feature-requester",
 ]
 exclude = ["rustler-allocator-declined"]
+
+# The consumers embed a whole VM and run Erlang/Elixir through it (boot,
+# compile:forms, nested child commands). At opt-level 0 that interpretation is
+# an order of magnitude slower and trips the consumers' deadlines on a busy
+# host. Match the root workspace's test profile: optimized, checks retained.
+[profile.dev]
+opt-level = 1
