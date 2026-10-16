@@ -1138,9 +1138,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .resident_ets
                 .as_ref()
                 .expect("validated ETS holder");
-            if !ets
-                .owner
-                .same_owner(self.cur_module.owner())
+            if !ets.owner.same_owner(self.cur_module.owner())
                 || !matches!(
                     ets.stage,
                     ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
@@ -1189,11 +1187,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         self.process
-            .finish_ets_match_candidate_in_dispatch(
-                &request,
-                issuing_owner,
-                matched,
-            )
+            .finish_ets_match_candidate_in_dispatch(&request, issuing_owner, matched)
             .map_err(InterpError::EtsSettlementFailed)?;
         self.process.clear_selected_call_trace();
         if selecting

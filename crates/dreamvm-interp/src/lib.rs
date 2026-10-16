@@ -9787,9 +9787,7 @@ fn build_module_info_mfa_list<'build>(
     Ok(list)
 }
 
-fn copy_module_info_md5_bytes(
-    digest: &[u8; 16],
-) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
+fn copy_module_info_md5_bytes(digest: &[u8; 16]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(digest.len())
@@ -9887,102 +9885,99 @@ fn prepare_module_info_term_build_plan(
     let descriptors = owner.activated_module().nif_descriptors();
     let local_root_count =
         usize::from(attributes_role.is_some()) + usize::from(compile_role.is_some());
-    let plan = PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
-        let answer = match key {
-            ModuleInfoKey::All => {
-                let md5 = copy_module_info_md5_bytes(&module.metadata.md5)?;
-                let module_value = builder.atom(module_atom.clone())?;
-                let exports_value = build_module_info_mfa_list(
-                    builder,
-                    module
-                        .metadata
-                        .exports
-                        .iter()
-                        .rev()
-                        .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
-                )?;
-                let attributes_value = match attributes_role {
-                    Some(role) => builder.existing(
-                        roots
-                            .get(role)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+    let plan =
+        PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
+            let answer =
+                match key {
+                    ModuleInfoKey::All => {
+                        let md5 = copy_module_info_md5_bytes(&module.metadata.md5)?;
+                        let module_value = builder.atom(module_atom.clone())?;
+                        let exports_value =
+                            build_module_info_mfa_list(
+                                builder,
+                                module.metadata.exports.iter().rev().map(|(name, arity)| {
+                                    (owner.atom(*name).atom().clone(), *arity)
+                                }),
+                            )?;
+                        let attributes_value = match attributes_role {
+                            Some(role) => builder.existing(
+                                roots
+                                    .get(role)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?,
+                            None => builder.nil()?,
+                        };
+                        let compile_value = match compile_role {
+                            Some(role) => builder.existing(
+                                roots
+                                    .get(role)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?,
+                            None => builder.nil()?,
+                        };
+                        let md5_value = builder.binary(OwnedBinaryBytes::from_vec(md5))?;
+                        let rows = [
+                            (module_info_atom("module"), module_value),
+                            (module_info_atom("exports"), exports_value),
+                            (module_info_atom("attributes"), attributes_value),
+                            (module_info_atom("compile"), compile_value),
+                            (module_info_atom("md5"), md5_value),
+                        ];
+                        let mut list = builder.nil()?;
+                        for (name, value) in rows.into_iter().rev() {
+                            let name = builder.atom(name)?;
+                            let pair = builder.tuple(&[name, value])?;
+                            list = builder.cons(pair, list)?;
+                        }
+                        list
+                    }
+                    ModuleInfoKey::Module => builder.atom(module_atom)?,
+                    ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(
+                        copy_module_info_md5_bytes(&module.metadata.md5)?,
+                    ))?,
+                    ModuleInfoKey::Exports => build_module_info_mfa_list(
+                        builder,
+                        module
+                            .metadata
+                            .exports
+                            .iter()
+                            .rev()
+                            .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
                     )?,
-                    None => builder.nil()?,
-                };
-                let compile_value = match compile_role {
-                    Some(role) => builder.existing(
-                        roots
-                            .get(role)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    ModuleInfoKey::Functions => build_module_info_mfa_list(
+                        builder,
+                        module.functions.iter().rev().map(|function| {
+                            (owner.atom(function.name).atom().clone(), function.arity)
+                        }),
                     )?,
-                    None => builder.nil()?,
+                    ModuleInfoKey::Nifs => build_module_info_mfa_list(
+                        builder,
+                        descriptors.iter().rev().map(|descriptor| {
+                            (descriptor.name().atom().clone(), descriptor.arity())
+                        }),
+                    )?,
+                    ModuleInfoKey::NativeAddresses => builder.nil()?,
+                    ModuleInfoKey::Attributes => match attributes_role {
+                        Some(role) => builder.existing(
+                            roots
+                                .get(role)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                        None => builder.nil()?,
+                    },
+                    ModuleInfoKey::Compile => match compile_role {
+                        Some(role) => builder.existing(
+                            roots
+                                .get(role)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                        None => builder.nil()?,
+                    },
+                    ModuleInfoKey::Native => builder.atom(module_info_atom("false"))?,
                 };
-                let md5_value = builder.binary(OwnedBinaryBytes::from_vec(md5))?;
-                let rows = [
-                    (module_info_atom("module"), module_value),
-                    (module_info_atom("exports"), exports_value),
-                    (module_info_atom("attributes"), attributes_value),
-                    (module_info_atom("compile"), compile_value),
-                    (module_info_atom("md5"), md5_value),
-                ];
-                let mut list = builder.nil()?;
-                for (name, value) in rows.into_iter().rev() {
-                    let name = builder.atom(name)?;
-                    let pair = builder.tuple(&[name, value])?;
-                    list = builder.cons(pair, list)?;
-                }
-                list
-            }
-            ModuleInfoKey::Module => builder.atom(module_atom)?,
-            ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(
-                copy_module_info_md5_bytes(&module.metadata.md5)?,
-            ))?,
-            ModuleInfoKey::Exports => build_module_info_mfa_list(
-                builder,
-                module
-                    .metadata
-                    .exports
-                    .iter()
-                    .rev()
-                    .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
-            )?,
-            ModuleInfoKey::Functions => build_module_info_mfa_list(
-                builder,
-                module
-                    .functions
-                    .iter()
-                    .rev()
-                    .map(|function| (owner.atom(function.name).atom().clone(), function.arity)),
-            )?,
-            ModuleInfoKey::Nifs => build_module_info_mfa_list(
-                builder,
-                descriptors
-                    .iter()
-                    .rev()
-                    .map(|descriptor| (descriptor.name().atom().clone(), descriptor.arity())),
-            )?,
-            ModuleInfoKey::NativeAddresses => builder.nil()?,
-            ModuleInfoKey::Attributes => match attributes_role {
-                Some(role) => builder.existing(
-                    roots
-                        .get(role)
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?,
-                None => builder.nil()?,
-            },
-            ModuleInfoKey::Compile => match compile_role {
-                Some(role) => builder.existing(
-                    roots
-                        .get(role)
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?,
-                None => builder.nil()?,
-            },
-            ModuleInfoKey::Native => builder.atom(module_info_atom("false"))?,
-        };
-        builder.select_result(answer)
-    })
-    .map_err(|_| ModuleInfoMaterializationFailure::BuildPlan)?;
+            builder.select_result(answer)
+        })
+        .map_err(|_| ModuleInfoMaterializationFailure::BuildPlan)?;
     Ok(plan)
 }
 
@@ -74593,11 +74588,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     {
                         self.process.select_ets_raw_lookup(&request, &owner)
                     } else if selected && candidate_live {
-                        self.process.finish_ets_result_in_dispatch(
-                            &request,
-                            &owner,
-                            candidate,
-                        )
+                        self.process
+                            .finish_ets_result_in_dispatch(&request, &owner, candidate)
                     } else {
                         self.process
                             .skip_ets_raw_candidate(&request, &owner, anchor_found)
@@ -74657,9 +74649,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
                         }
                     };
-                    if let Err(failure) =
-                        self.process
-                            .finish_ets_result_in_dispatch(&request, &owner, end)
+                    if let Err(failure) = self
+                        .process
+                        .finish_ets_result_in_dispatch(&request, &owner, end)
                     {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
