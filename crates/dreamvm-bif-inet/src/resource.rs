@@ -63,6 +63,30 @@ impl std::os::fd::AsRawFd for SocketDescriptor {
     }
 }
 
+/// Re-poll a read or write that failed with a transient errno.
+///
+/// `inet_drv.c` never reports `EAGAIN`/`EWOULDBLOCK` to the socket owner: the
+/// input callback answers 0 and stays armed, send and accept do the same, and
+/// send also loops on `EINTR` (`tcp_inet_input`, `tcp_sendv`, `tcp_inet_ctl`
+/// accept). A read or write here that surfaces either must therefore retry
+/// (`Interrupted`) or re-arm (`WouldBlock`) rather than become a
+/// `{tcp_error, S, Reason}` or `{error, Reason}`.
+fn poll_retrying_transient<T>(
+    cx: &mut Context<'_>,
+    mut attempt: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<T>>,
+) -> Poll<std::io::Result<T>> {
+    loop {
+        match attempt(cx) {
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A connected classic-socket read half. Delegates `AsyncRead` to the concrete
 /// TCP or Unix half so the framing and active-mode reader code is unaware of the
 /// address family.
@@ -78,9 +102,10 @@ impl AsyncRead for OwnedReadHalf {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            OwnedReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            OwnedReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this {
+            OwnedReadHalf::Tcp(s) => Pin::new(&mut *s).poll_read(cx, buf),
+            OwnedReadHalf::Unix(s) => Pin::new(&mut *s).poll_read(cx, buf),
             OwnedReadHalf::Registered(_) if buf.remaining() == 0 => Poll::Ready(Ok(())),
             OwnedReadHalf::Registered(socket) => loop {
                 let mut ready = std::task::ready!(socket.poll_read_ready(cx))?;
@@ -95,7 +120,7 @@ impl AsyncRead for OwnedReadHalf {
                     Err(_) => continue,
                 }
             },
-        }
+        })
     }
 }
 
@@ -182,9 +207,10 @@ impl AsyncWrite for OwnedWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut().0.as_mut() {
-            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_write(cx, buf),
-            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_write(cx, buf),
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this.0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(&mut *s).poll_write(cx, buf),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(&mut *s).poll_write(cx, buf),
             Some(WriteHalfKind::Registered(socket, _)) => loop {
                 let mut ready = std::task::ready!(socket.poll_write_ready(cx))?;
                 match ready.try_io(|socket| std::io::Write::write(&mut socket.get_ref(), buf)) {
@@ -193,7 +219,7 @@ impl AsyncWrite for OwnedWriteHalf {
                 }
             },
             None => Poll::Ready(Err(write_half_gone())),
-        }
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -7692,5 +7718,55 @@ mod tests {
             try_extract_frame_limited(&mut buf, &FrameMode::LenPrefix(2), b'\n', 0),
             Ok(Some(b"abcd".to_vec()))
         );
+    }
+}
+
+/// `inet_drv.c` never reports `EAGAIN`/`EWOULDBLOCK` to the socket owner
+/// (`tcp_inet_input` answers 0 and stays armed; `tcp_sendv` and accept do the
+/// same) and retries `EINTR` on send. These drive the retry seam with injected
+/// errors, so nothing reaches the classifier that names `{tcp_error, S, Reason}`.
+#[cfg(test)]
+mod transient_io_tests {
+    use super::poll_retrying_transient;
+    use std::io::{Error, ErrorKind};
+    use std::task::{Context, Poll};
+
+    fn poll_script(
+        script: &mut Vec<Poll<std::io::Result<usize>>>,
+    ) -> (Poll<std::io::Result<usize>>, usize) {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut calls = 0;
+        let result = poll_retrying_transient(&mut cx, |_| {
+            calls += 1;
+            script.remove(0)
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn interrupted_is_retried_in_place() {
+        let mut script = vec![
+            Poll::Ready(Err(Error::from(ErrorKind::Interrupted))),
+            Poll::Ready(Err(Error::from(ErrorKind::Interrupted))),
+            Poll::Ready(Ok(7)),
+        ];
+        let (result, calls) = poll_script(&mut script);
+        assert!(matches!(result, Poll::Ready(Ok(7))));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn would_block_rearms_instead_of_reporting() {
+        let mut script = vec![Poll::Ready(Err(Error::from(ErrorKind::WouldBlock)))];
+        let (result, calls) = poll_script(&mut script);
+        assert!(matches!(result, Poll::Pending));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn real_errors_pass_through() {
+        let mut script = vec![Poll::Ready(Err(Error::from(ErrorKind::ConnectionReset)))];
+        let (result, _) = poll_script(&mut script);
+        assert!(matches!(result, Poll::Ready(Err(e)) if e.kind() == ErrorKind::ConnectionReset));
     }
 }
