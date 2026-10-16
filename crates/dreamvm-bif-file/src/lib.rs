@@ -86,6 +86,7 @@ mod ipread_selected;
 #[path = "ops_selected.rs"]
 mod ops;
 mod path_collector;
+mod positioned_selected;
 mod pread_pwrite;
 mod reply;
 mod selected;
@@ -104,7 +105,7 @@ pub use reply::{VirtualFileInfo, VirtualFileType};
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         ops::bif_file_native_name_encoding_0_selected_shim as *const (),
-        selected::pread3_selected_shim as *const (),
+        positioned_selected::pread3_selected_shim as *const (),
         selected::prim_file_open_selected_shim as *const (),
         selected::prim_file_close_selected_shim as *const (),
         selected::prim_file_write_selected_shim as *const (),
