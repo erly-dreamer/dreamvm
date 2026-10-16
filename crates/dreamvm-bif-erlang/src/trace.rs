@@ -3497,6 +3497,9 @@ fn profile_pattern_state(
     patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
     key: &MfaKey,
 ) -> Option<ProfilePatternState> {
+    if let Some(state) = patterns.get(key).copied() {
+        return Some(state);
+    }
     covering_call_count_keys(key)
         .into_iter()
         .find_map(|candidate| patterns.get(&candidate).copied())
@@ -6269,15 +6272,15 @@ pub fn system_monitor_gc_on(vm: &crate::vm_registries::VmRegistries) -> bool {
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
-/// Registry keys that can cover a concrete `(module, function, arity)`.
+/// Fallback registry keys that can cover a concrete `(module, function, arity)`
+/// after its exact key has been checked.
 ///
-/// Most-specific state wins: the exact key, the arity wildcard, the function
-/// wildcard, then the global catch-all (`{'_','_','_'}`). The order lets a
-/// narrow disabled or paused entry override a broader active wildcard while
+/// Most-specific fallback wins: the arity wildcard, the function wildcard,
+/// then the global catch-all (`{'_','_','_'}`). A narrow disabled or paused
+/// entry therefore continues to override a broader active wildcard while
 /// retaining the broader pattern for sibling functions.
-fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
+fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 3] {
     [
-        concrete.clone(),
         MfaKey {
             module: concrete.module.clone(),
             function: concrete.function.clone(),
