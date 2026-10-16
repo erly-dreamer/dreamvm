@@ -90423,6 +90423,94 @@ mod tests {
         }
     }
 
+    /// Constructed original-entry custody law; the paired loaded prim_inet
+    /// consumer proves the actual provider refusal and BEAM fallback behavior.
+    #[test]
+    fn selected_local_replacement_fallback_preserves_entry_and_rejects_terminal() {
+        let bifs = BifTable::new();
+        let module = activated_empty_test_module(
+            "declined_local_replacement",
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let bif = dreamvm_term::BifResolver::resolve_bif(
+            &bifs,
+            &erly_symbols::Atom::known("erlang"),
+            &erly_symbols::Atom::known("abs"),
+            1,
+        )
+        .expect("the actual stateless provider is linked");
+        for completed in [false, true] {
+            let mut process = make_process();
+            process.seed_activated_dispatch_module(&module);
+            let word = dreamvm_term::execution_word_proof().small(47).unwrap();
+            process.x_regs[0] = word;
+            let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+            let request = match process.prepare_resident_stateless_bif_x_prefix(
+                bif,
+                ResidentStatelessBifSite::NifStartBifIntercept,
+                Register::X(0),
+                Label::NO_FAIL,
+                true,
+                owner,
+                1,
+            ) {
+                Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+                other => panic!("original local admission: {other:?}"),
+            };
+            let target = process.prepare_resident_stateless_bif(&request).unwrap();
+            let debit = process.fcalls;
+            let depth = process.call_stack.len();
+            process.ip = 1;
+            assert!(
+                process
+                    .finish_resident_stateless_local_fallback(&request)
+                    .is_err()
+            );
+            process.ip = 0;
+            let original_owner = process.dispatch_module.take();
+            assert!(
+                process
+                    .finish_resident_stateless_local_fallback(&request)
+                    .is_err()
+            );
+            process.dispatch_module = original_owner;
+            if completed {
+                process
+                    .finish_resident_stateless_bif_return_immediate(target, word)
+                    .unwrap();
+                assert!(
+                    process
+                        .finish_resident_stateless_local_fallback(&request)
+                        .is_err()
+                );
+                assert!(
+                    process
+                        .resident_stateless_bif
+                        .as_ref()
+                        .unwrap()
+                        .terminal
+                        .is_some()
+                );
+                assert_eq!(process.ip, 0);
+            } else {
+                process
+                    .finish_resident_stateless_local_fallback(&request)
+                    .unwrap();
+                assert_eq!(process.ip, 1);
+                assert!(process.resident_stateless_bif.is_none());
+                assert!(
+                    process
+                        .finish_resident_stateless_local_fallback(&request)
+                        .is_err()
+                );
+            }
+            assert_eq!(process.fcalls, debit);
+            assert_eq!(process.call_stack.len(), depth);
+            assert_eq!(process.x_regs[0], word);
+        }
+    }
+
     /// Constructed replay law for a real process-resolver alias. The scheduler
     /// has already installed the result; opcode replay must consume that exact
     /// terminal without preparing or invoking another process-BIF body.
