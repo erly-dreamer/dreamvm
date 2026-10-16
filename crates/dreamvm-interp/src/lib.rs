@@ -16059,6 +16059,7 @@ enum ResidentCompatibilityBuildAnswer {
     Charlist(String),
     ScriptId(Option<Arc<(String, String)>>),
     StringList(Arc<[String]>),
+    InitPlainArguments(Arc<[String]>),
     InitGetArguments(Vec<(erly_symbols::Atom, Vec<String>)>),
     FetchLoaded(Arc<selected_init_loaded::FetchLoaded>),
     Tuple2Atoms(erly_symbols::Atom, erly_symbols::Atom),
@@ -16396,6 +16397,15 @@ impl ResidentCompatibilityBuildAnswer {
                     }
                 },
                 Self::Charlist(value) => build_compatibility_charlist(builder, value)?,
+                Self::InitPlainArguments(values) => {
+                    let mut list = builder.nil()?;
+                    for value in values.iter().rev() {
+                        let bytes = builder
+                            .binary(OwnedBinaryBytes::from_vec(value.as_bytes().to_vec()))?;
+                        list = builder.cons(bytes, list)?;
+                    }
+                    list
+                }
                 Self::StringList(values) => {
                     let mut list = builder.nil()?;
                     for value in values.iter().rev() {
@@ -32644,6 +32654,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Vec::new(),
             Some(answer),
         )
+    }
+
+    fn selected_init_get_argument_request_retained(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &Arc<ExecutionModuleOwnerRecord>,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::InitGetArgument
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && Arc::ptr_eq(&holder.owner.0, owner)
+                && holder.arguments.is_empty()
+                && holder.init_get_argument.is_some()
+        })
     }
 
     fn selected_system_info_sequential_tracer_replay_ready(
@@ -68157,11 +68186,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         future
     }
 
-    /// Try the `init:*` intercept (iter 18). DREAM's VM-owned `InitArgs`
-    /// answers the argument queries before OTP's message-based request loop.
-    /// `None` falls through so an
-    /// unmodelled `init:*` autoloads `init.beam` and raises undef -- a louder
-    /// signal than a wrong answer.
+    /// Project canonical launch arguments in the registered init relay, or
+    /// directly for a host without that owner. Public queries otherwise use
+    /// the loaded OTP wrapper and its original request/reply mailbox protocol.
     fn try_intercept_init(
         &mut self,
         module_name: &str,
@@ -68170,8 +68197,68 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "init" {
+        let private_query = match (module_name, func_name, arity) {
+            ("dreamvm_user_io", "project_init_argument", 1) => Some("get_argument"),
+            ("dreamvm_user_io", "project_init_arguments", 0) => Some("get_arguments"),
+            ("dreamvm_user_io", "project_plain_init_arguments", 0) => Some("get_plain_arguments"),
+            _ => None,
+        };
+        if module_name != "init" && private_query.is_none() {
             return None;
+        }
+        let query_name = private_query.unwrap_or(func_name);
+        if matches!(
+            (query_name, arity),
+            ("get_argument", 1) | ("get_arguments", 0) | ("get_plain_arguments", 0)
+        ) {
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if query_name == "get_argument"
+                && self
+                    .process
+                    .selected_init_get_argument_request_retained(site, is_tail, &owner.0)
+            {
+                return Some(
+                    self.process
+                        .prepare_selected_init_get_argument(
+                            site,
+                            is_tail,
+                            owner,
+                            InitGetArgumentAnswer::Error,
+                        )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            // An already admitted direct answer retains its original receipt,
+            // even if init registration changes before result publication.
+            if !self
+                .process
+                .selected_compatibility_build_request_retained(site, is_tail, &owner.0)
+            {
+                let context = self.proc_ctx.as_deref()?;
+                let init = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
+                let registered = context.services.whereis_name(&init);
+                if private_query.is_some() {
+                    let qualified = matches!((registered, context.current_process.as_ref()),
+                        (Some(dreamvm_process::RegName::Pid(pid)), Some(current)) if pid == *current.pid);
+                    if !qualified {
+                        return Some(Err(self
+                            .process
+                            .request_bif_badarg_materialization(module_name, func_name, arity)
+                            .unwrap_or_else(
+                                InterpError::ResidentExceptionMaterializationFailed,
+                            )));
+                    }
+                } else if registered.is_some() {
+                    // The loaded OTP wrapper sends its real request to this
+                    // owner. Suspension and mailbox order remain observable.
+                    return None;
+                }
+            }
         }
 
         {
@@ -68406,10 +68493,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
-            if func_name == "get_plain_arguments" && arity == 0 {
-                // OTP init:get_plain_arguments/0 returns ordered charlists.
-                // The registered init sink does not own OTP's request loop;
-                // retain the VM's parsed arguments in the selected build.
+            if query_name == "get_plain_arguments" && arity == 0 {
+                // The private relay reply keeps the original binary-string
+                // protocol; the public bare fallback returns final charlists.
                 let arguments: Arc<[String]> =
                     self.proc_ctx.as_deref()?.init_args.as_deref().map_or_else(
                         || Arc::from([]),
@@ -68427,12 +68513,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             site,
                             is_tail,
                             self.cur_module.owner().dispatch_borrow(),
-                            ResidentCompatibilityBuildAnswer::StringList(arguments),
+                            if private_query.is_some() {
+                                ResidentCompatibilityBuildAnswer::InitPlainArguments(arguments)
+                            } else {
+                                ResidentCompatibilityBuildAnswer::StringList(arguments)
+                            },
                         )
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
-            if func_name == "get_arguments" && arity == 0 {
+            if query_name == "get_arguments" && arity == 0 {
                 let entries = {
                     let ctx = self.proc_ctx.as_deref()?;
                     let root = ctx
@@ -68469,7 +68559,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
-            if func_name != "get_argument" || arity != 1 {
+            if query_name != "get_argument" || arity != 1 {
                 return None;
             }
             let answer = {
@@ -68477,9 +68567,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let terms = ctx.term_context?;
                 let flag =
                     with_selected_resident_term(terms, *self.process.x_regs.first()?, |value| {
-                        value.as_atom().map_err(|_| ())?.ok_or(())
+                        value.as_atom().map_err(|_| ())
                     })
                     .ok()?;
+                if flag.is_none() && private_query.is_none() {
+                    return None;
+                }
                 let root = ctx
                     .code_path
                     .as_deref()
@@ -68489,11 +68582,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     })
                     .as_deref()
                     .and_then(derive_otp_root_from_code_path);
-                resolve_init_get_argument_answer(
-                    flag.as_str(),
-                    root.as_deref(),
-                    ctx.init_args.as_deref(),
-                )
+                flag.map_or(InitGetArgumentAnswer::Error, |flag| {
+                    resolve_init_get_argument_answer(
+                        flag.as_str(),
+                        root.as_deref(),
+                        ctx.init_args.as_deref(),
+                    )
+                })
             };
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             let site = if is_tail {

@@ -59,7 +59,8 @@
          ensure_init_relay/0,
          start_init_sink/0,
          loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2, request_reboot/0,
-         host_write/2]).
+         host_write/2, project_init_argument/1, project_init_arguments/0,
+         project_plain_init_arguments/0]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -297,41 +298,15 @@ start_user_drv() ->
 
 %% --- `init` (message sink) -------------------------------------------------
 %%
-%% OTP's `init` process (PID `<0.0.0>`) is the very first process. It is
-%% started by the runtime, registered under the `init` atom, and handles
-%% requests via `init ! {self(), Req}` / `receive {init, Rep}` (see
-%% `erts/preloaded/src/init.erl`). DREAM has no real `init` process: the
-%% Rust scheduler drives boot directly and all `init:*` function calls are
-%% intercepted at the dispatch level (`dispatch_init` in dreamvm-interp).
+%% OTP's registered init process owns argument queries, startup status and
+%% shutdown requests. DREAM's Rust boot driver uses this BEAM relay for that
+%% mailbox boundary. The loaded public init wrappers send their original
+%% requests here; private projections read the canonical launch arguments only
+%% from this registered process. Suspension therefore delays queries normally.
 %%
-%% The gap surfaces as `badarg` in `erlang:send/2` whenever Erlang code sends
-%% to the `init` atom directly -- the most common case being `rebar3 shell`'s
-%% boot hack at `rebar_prv_shell.erl:151`:
-%%
-%%   init ! {'EXIT', self(), normal}
-%%
-%% (A fire-and-forget signal intended to unblock `init:get_status/0` from
-%% returning `{starting, started}`; DREAM already returns `{started, started}`
-%% unconditionally from its `init:get_status/0` intercept, so the message is
-%% informationally redundant -- but the send must not crash.)
-%%
-%% This stub registers a minimal message-sink process under `init` so that
-%% `init ! Msg` succeeds (returns `Msg`) without crashing. Send-then-receive
-%% callers (e.g. a stray `init ! {self(), get_argument}` followed by `receive
-%% {init, _}`) will hang -- but those paths are intercepted at the dispatch
-%% level before they reach the process-message layer.
-%%
-%% The ONE message shape the sink must not discard is `{io_request, ...}`, and
-%% real `init` is emphatic about why. Every `application_master` runs with
-%% `init` as its group leader, and `application_master:relay_to_group_leader/2`
-%% forwards an io_request straight to it, so the group-leader chain of every
-%% started application terminates here. Real `init` answers by relaying to
-%% `whereis(user)` (`erts/preloaded/src/init.erl`, the `X ->` clause: "io_requests
-%% may end up here from various processes that have init as their group_leader.
-%% Most notably all application_master processes have init as their gl").
-%% Discarding it instead left the CALLER waiting for an `{io_reply, ...}` that
-%% nobody would ever send -- `io:format(GL, "...", [])` against an application's
-%% own group leader never returned.
+%% Application masters also relay io_requests through init as their group
+%% leader. Forward those requests to the current user device, as init.erl does,
+%% rather than leaving the original caller waiting for an io_reply.
 %%
 %% OTP authority: `erts/preloaded/src/init.erl` (PID assignment, registration,
 %% message shapes, and the io_request relay). OTP 29.0.5.
@@ -364,7 +339,8 @@ start_init_sink() ->
 
 %% Relay io_requests to `user` and deliver admitted startup notifications.
 %% Ordinary sends validate each startup target in this init owner, including
-%% normal terminal errors for invalid destinations. Discard other messages.
+%% normal terminal errors for invalid destinations. Serve argument queries
+%% from the canonical launch input and discard unrelated messages.
 %% A `{'EXIT', _, _}` from a linked process is discarded with the rest (no
 %% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
@@ -376,6 +352,18 @@ init_sink_loop(Heart) ->
 
 init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
     receive
+        {From, {get_argument, Flag}} ->
+            try From ! {init, ?MODULE:project_init_argument(Flag)}
+            catch _:_ -> ok end,
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {From, get_arguments} ->
+            try From ! {init, ?MODULE:project_init_arguments()}
+            catch _:_ -> ok end,
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {From, get_plain_arguments} ->
+            try From ! {init, ?MODULE:project_plain_init_arguments()}
+            catch _:_ -> ok end,
+            init_sink_loop(Heart, Status, Boot, Subscribed);
         {From, {notify_when_started, Target}} when is_pid(From) ->
             case Internal =:= started orelse Provided =:= started of
                 true ->
@@ -439,6 +427,12 @@ init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
             init_sink_loop(Heart, Status, Boot, Subscribed)
     end.
 
+%% Only the actual registered init PID may project its canonical VM inputs.
+%% Ordinary public queries reach this owner through the loaded init wrapper.
+project_init_argument(_Flag) -> erlang:nif_error(undef).
+project_init_arguments() -> erlang:nif_error(undef).
+project_plain_init_arguments() -> erlang:nif_error(undef).
+
 %% The selected receiver publishes one retained action. The runtime owns
 %% application cleanup, then heart notification and the final halt transition.
 request_stop(_Status, _Heart) ->
@@ -460,6 +454,18 @@ reboot_sink(Provided, Boot, Subscribed) ->
 %% last arbitrary provided progress remains rooted in this same init process.
 shutdown_sink_loop(Provided, Boot, Subscribed) ->
     receive
+        {From, {get_argument, Flag}} ->
+            try From ! {init, ?MODULE:project_init_argument(Flag)}
+            catch _:_ -> ok end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {From, get_arguments} ->
+            try From ! {init, ?MODULE:project_init_arguments()}
+            catch _:_ -> ok end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {From, get_plain_arguments} ->
+            try From ! {init, ?MODULE:project_plain_init_arguments()}
+            catch _:_ -> ok end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
         {From, {notify_when_started, Target}} when is_pid(From) ->
             case Provided =:= started of
                 true ->
