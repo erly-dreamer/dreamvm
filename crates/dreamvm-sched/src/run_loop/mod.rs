@@ -57,7 +57,7 @@ use helpers::max_heap_size_do_kill;
 
 use helpers::{
     SelectedSystemMonitorEvent, check_long_msgq_edges, queue_selected_system_monitor_event,
-    selected_profile_mfa_at_ip, selected_system_monitor_mfa_at_ip,
+    selected_profile_mfa_at_ip, selected_schedule_mfa, selected_system_monitor_mfa_at_ip,
 };
 
 use module_load::{AutoloadFailure, AutoloadRequest};
