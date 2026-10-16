@@ -3983,7 +3983,7 @@ enum PreparedSelectedProcessFlag {
     },
     SaveCalls {
         depth: usize,
-        calls: VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+        calls: VecDeque<dreamvm_process::SavedCallEvent>,
     },
 }
 
@@ -28787,11 +28787,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                         drop(return_message);
-                        self.finish_selected_beam_send_after_publication(
+                        // Busy is a refused send, despite its ordinary return.
+                        task.interp.complete_selected_send(request, nosuspend);
+                        self.finish_selected_beam_send_postpublication(
                             task,
                             heap_scope,
-                            request,
-                            nosuspend,
                             containment,
                         )
                     }
@@ -49500,11 +49500,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let bang = pending.bang.as_mut().expect("one original bang caller");
         let original = bang.request.as_ref().expect("one original bang request");
+        // Preserve the original admission decision, rather than interpreting
+        // the eventual return word as proof that a send was accepted.
+        let busy = matches!(&completion.result,
+            ResultSource::Call(Ok(source)) if matches!(source.plan(), Plan::Bool(false)));
         // Preparing the original message result leaves its caller roots intact.
         let result = {
             let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-            let busy = matches!(&completion.result,
-                ResultSource::Call(Ok(source)) if matches!(source.plan(), Plan::Bool(false)));
             let result = if busy {
                 task.interp.prepare_selected_send_atom_completion(
                     original,
@@ -49586,6 +49588,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.process_mut()
                 .push_saved_call(dreamvm_process::SavedCallEvent::Send);
             task.interp.complete_selected_send_trap(original);
+            self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
+        } else if busy {
+            task.interp.complete_selected_send(original, result);
             self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
         } else {
             self.finish_selected_beam_send_after_publication(
