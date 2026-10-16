@@ -1080,6 +1080,13 @@ impl SelectedMatchSpecLintWorkspace {
                             self.push_term_error("%T is neither a function call, nor a tuple (tuples are written {{ ... }}).", node, None)?;
                             return Ok(());
                         };
+                        // OTP dmc_expr admits a function atom only when it is
+                        // not a numbered match variable, including after the
+                        // conditional whole-source rewrite.
+                        if parse_ets_dollar_var(name.as_str())?.is_some() {
+                            self.push_term_error("%T is neither a function call, nor a tuple (tuples are written {{ ... }}).", node, None)?;
+                            return Ok(());
+                        }
                         let arity = *arity - 1;
                         if let Some((template, term)) =
                             self.special_error(name.as_str(), arity, scope)
