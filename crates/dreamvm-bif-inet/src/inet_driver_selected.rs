@@ -27,7 +27,7 @@ pub struct InetDriverPort {
     protocol: InetDriverProtocol,
     name: String,
     binary_mode: bool,
-    socket: Option<socket2::Socket>,
+    socket: Option<InetDriverSocket>,
     opened_family: Option<u8>,
     opened_type: Option<u8>,
     socket_generation: u64,
@@ -41,6 +41,54 @@ enum InetDriverState {
     Unopened,
     Open,
     Listening,
+    Connecting,
+    Connected,
+}
+
+// Registration retains the original descriptor; Arc clones never duplicate
+// its OS handle. The accepted CONNECT future borrows this same allocation.
+enum InetDriverSocket {
+    Plain(socket2::Socket),
+    Registered(std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
+}
+
+impl std::ops::Deref for InetDriverSocket {
+    type Target = socket2::Socket;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Registered(socket) => socket.get_ref(),
+        }
+    }
+}
+
+/// Parsed CONNECT address and deadline, without a socket effect.
+#[doc(hidden)]
+pub struct InetDriverConnectRequest {
+    address: socket2::SockAddr,
+    generation: u64,
+    timeout: Option<u32>,
+}
+
+/// The original nonblocking connect's terminal disposition.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum InetDriverConnectOutcome {
+    /// The same descriptor is connected and can become canonical backing.
+    Connected,
+    /// The original descriptor remains open after a host refusal.
+    Failed(std::io::Error),
+    /// inet_drv closes an unusable connecting descriptor on its deadline.
+    TimedOut,
+}
+
+/// An admitted CONNECT either completes synchronously or owns one readiness wait.
+#[doc(hidden)]
+pub enum InetDriverConnectStart {
+    /// The host syscall produced an immediate result for port_control.
+    Immediate(InetDriverConnectOutcome),
+    /// The original descriptor and caller token remain in the Port operation.
+    Pending(std::pin::Pin<Box<dyn std::future::Future<Output = InetDriverConnectOutcome> + Send>>),
 }
 
 /// Source-free address and socket identity for a later admitted bind effect.
@@ -264,7 +312,7 @@ impl PreparedInetDriverOpen<'_> {
     /// Publish the exact prepared socket under its sole PortTable owner.
     pub fn commit(self) {
         debug_assert!(self.driver.socket.is_none());
-        self.driver.socket = Some(self.socket);
+        self.driver.socket = Some(InetDriverSocket::Plain(self.socket));
         self.driver.opened_family = Some(self.family_tag);
         self.driver.opened_type = Some(self.type_tag);
         self.driver.socket_generation = self.generation;
@@ -481,6 +529,8 @@ impl InetDriverPort {
             InetDriverState::Unopened => 0u32,
             InetDriverState::Open => 1,
             InetDriverState::Listening => 9,
+            InetDriverState::Connecting => 5,
+            InetDriverState::Connected => 3,
         };
         let mut reply = [0; 5];
         reply[0] = 1;
@@ -655,6 +705,108 @@ impl InetDriverPort {
             type_tag: data[1],
             generation,
         })
+    }
+
+    /// Parse the original CONNECT request before destination admission.
+    ///
+    /// # Errors
+    /// Preserves inet_drv's opened-state and byte-shape rejection order.
+    pub fn prepare_connect_request(
+        &self,
+        data: &[u8],
+    ) -> Result<InetDriverConnectRequest, InetDriverBindError> {
+        if self.protocol != InetDriverProtocol::Tcp || self.state == InetDriverState::Unopened {
+            return Err(InetDriverBindError::BadPort);
+        }
+        if matches!(
+            self.state,
+            InetDriverState::Connecting | InetDriverState::Connected
+        ) || data.len() < 6
+        {
+            return Err(InetDriverBindError::Invalid);
+        }
+        let timeout = u32::from_be_bytes(data[..4].try_into().expect("checked timeout bytes"));
+        let address = self.prepare_bind_request(&data[4..])?.address;
+        Ok(InetDriverConnectRequest {
+            address,
+            generation: self.socket_generation,
+            timeout: (timeout != u32::MAX).then_some(timeout),
+        })
+    }
+
+    /// Start CONNECT only after its original token and reply storage exist.
+    ///
+    /// # Errors
+    /// Registration refusal returns the original descriptor unchanged; a stale
+    /// request performs no connect syscall.
+    pub fn connect_after_admission(
+        &mut self,
+        request: InetDriverConnectRequest,
+    ) -> Result<InetDriverConnectStart, InetDriverBindError> {
+        use std::sync::Arc;
+        if request.generation != self.socket_generation
+            || matches!(
+                self.state,
+                InetDriverState::Connecting | InetDriverState::Connected
+            )
+        {
+            return Err(InetDriverBindError::BadPort);
+        }
+        let socket = self.socket.take().ok_or(InetDriverBindError::BadPort)?;
+        let io = match socket {
+            InetDriverSocket::Registered(io) => io,
+            InetDriverSocket::Plain(socket) => match tokio::io::unix::AsyncFd::try_new(socket) {
+                Ok(io) => Arc::new(io),
+                Err(error) => {
+                    let (socket, error) = error.into_parts();
+                    self.socket = Some(InetDriverSocket::Plain(socket));
+                    return Err(InetDriverBindError::Host(error));
+                }
+            },
+        };
+        self.socket = Some(InetDriverSocket::Registered(Arc::clone(&io)));
+        // Allocate the sole wait before the connect syscall. Its captured
+        // allocation has no future, Port row, or process-term backpointer.
+        let waiting_io = Arc::clone(&io);
+        let deadline = request.timeout.map(|milliseconds| {
+            tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds))
+        });
+        let wait = Box::pin(async move {
+            let ready = async {
+                match waiting_io.writable().await {
+                    Ok(_ready) => match waiting_io.get_ref().take_error() {
+                        Ok(None) => InetDriverConnectOutcome::Connected,
+                        Ok(Some(error)) | Err(error) => InetDriverConnectOutcome::Failed(error),
+                    },
+                    Err(error) => InetDriverConnectOutcome::Failed(error),
+                }
+            };
+            match deadline {
+                None => ready.await,
+                Some(deadline) => match tokio::time::timeout_at(deadline, ready).await {
+                    Ok(result) => result,
+                    Err(_) => InetDriverConnectOutcome::TimedOut,
+                },
+            }
+        });
+        match io.get_ref().connect(&request.address) {
+            Ok(()) => {
+                self.state = InetDriverState::Connected;
+                Ok(InetDriverConnectStart::Immediate(
+                    InetDriverConnectOutcome::Connected,
+                ))
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::EINPROGRESS) =>
+            {
+                self.state = InetDriverState::Connecting;
+                Ok(InetDriverConnectStart::Pending(wait))
+            }
+            Err(error) => Ok(InetDriverConnectStart::Immediate(
+                InetDriverConnectOutcome::Failed(error),
+            )),
+        }
     }
 
     /// Parse `INET_REQ_BIND` into an owned address without calling `bind(2)`.
