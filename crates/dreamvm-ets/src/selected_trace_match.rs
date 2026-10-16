@@ -7007,7 +7007,7 @@ mod tests {
                 "match-variable rewriting collapses map keys",
             )
         );
-        assert!(failure.work_charged > 0);
+        assert_eq!(failure.work_charged, 1);
         assert!(compiler.recover_failed_source().is_some());
     }
 

@@ -549,7 +549,12 @@ impl LiteralBuild {
                     }
                 }
             };
-            result.map_err(|failure| (failure, charged))?;
+            result.map_err(|failure| {
+                // Collision detection follows a completed canonical map close.
+                // Retain that close debit even though no plan is published.
+                let work = charged + usize::from(matches!(&failure, Failure::MapKeyCollision));
+                (failure, work)
+            })?;
             charged += 1;
         }
         Ok(Progress::Pending {
