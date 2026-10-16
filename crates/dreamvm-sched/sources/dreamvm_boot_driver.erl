@@ -56,7 +56,18 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4]).
+
+%% The public OTP wrapper and net_sup own validation and supervision. Only
+%% their concrete transport child uses the existing compiled-native admission.
+%% Preserve make_init_opts/1 values rather than interpret startup options twice.
+start_net_kernel({local, net_kernel}, net_kernel,
+                 #{name := Name, name_domain := Domain,
+                   net_ticktime := Ticktime, net_tickintensity := Intensity,
+                   dist_listen := Listen, hidden := Hidden}, []) ->
+    dreamvm:spawn_native(dreamvm_net_kernel, net_kernel,
+                         {Name, Domain, Ticktime, Intensity, Listen, Hidden,
+                          net_kernel:epmd_module()}).
 
 run(Script) ->
     process_flag(trap_exit, true),

@@ -80,7 +80,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifTable};
+use dreamvm_bif_erlang::ProcessBifTable;
 
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 
@@ -16420,217 +16420,6 @@ fn dispatch_net_kernel(
     }
 }
 
-/// Round a net tick time up to a whole multiple of the tick intensity.
-///
-/// OTP: "Net tick time needs to be a multiple of net tick intensity; round net
-/// tick time upwards if not" (`net_kernel:make_init_opts/1`). The ticker's
-/// period is `NetTicktime div NetTickIntensity` (`net_kernel:init/1`), so a
-/// remainder would silently shorten every tick.
-/// Returns `None` when the rounded value would not fit, so an absurd tick time
-/// is declined and falls through to OTP rather than being silently clamped.
-fn round_ticktime_to_intensity(ticktime_ms: u64, intensity: u32) -> Option<u64> {
-    let intensity = u64::from(intensity);
-    if ticktime_ms.is_multiple_of(intensity) {
-        Some(ticktime_ms)
-    } else {
-        ((ticktime_ms / intensity) + 1).checked_mul(intensity)
-    }
-}
-
-/// Apply OTP's `dist_listen => false` implies `hidden => true` rule.
-///
-/// `make_init_opts/1` computes `DL` first and then derives `H` from it: when
-/// `DL` is `false`, `H` is forced to `true` regardless of what the caller asked
-/// for. Normalising here means every consumer of [`NetKernelStartOpts`] sees the
-/// implication already applied.
-fn apply_dist_listen_implies_hidden(
-    dist_listen: Option<bool>,
-    hidden: Option<bool>,
-) -> (Option<bool>, Option<bool>) {
-    if dist_listen == Some(false) {
-        (dist_listen, Some(true))
-    } else {
-        (dist_listen, hidden)
-    }
-}
-
-enum SelectedNetKernelListItem {
-    Atom(Atom),
-    Small(i64),
-    Other,
-}
-
-fn parse_selected_net_kernel_start_list(
-    context: &dreamvm_process::ProcessTermContext<'_>,
-    arg: ExecutionWord,
-) -> Option<(String, NetKernelStartOpts)> {
-    let items = with_selected_resident_term(context, arg, |list| {
-        let mut items = Vec::new();
-        items.try_reserve_exact(4).map_err(|_| ())?;
-        let visit = list
-            .visit_list(4, |item| match item {
-                RegionSetListItem::Element(value) => {
-                    let item = match value.as_atom() {
-                        Ok(Some(atom)) => SelectedNetKernelListItem::Atom(atom),
-                        Ok(None) => value.as_small().map_or(
-                            SelectedNetKernelListItem::Other,
-                            SelectedNetKernelListItem::Small,
-                        ),
-                        Err(_) => return false,
-                    };
-                    items.push(item);
-                    true
-                }
-                RegionSetListItem::ImproperTail(_) => false,
-            })
-            .map_err(|_| ())?;
-        if !matches!(visit, RegionSetListVisit::Proper { .. }) {
-            return Err(());
-        }
-        Ok(items)
-    })
-    .ok()?;
-
-    let (name, longnames, tick_time_ms) = match items.as_slice() {
-        [SelectedNetKernelListItem::Atom(name)] => (name, true, 15_000_u64),
-        [
-            SelectedNetKernelListItem::Atom(name),
-            SelectedNetKernelListItem::Atom(domain),
-        ] => {
-            let longnames = match domain.as_str() {
-                "shortnames" => false,
-                "longnames" => true,
-                _ => return None,
-            };
-            (name, longnames, 15_000_u64)
-        }
-        [
-            SelectedNetKernelListItem::Atom(name),
-            SelectedNetKernelListItem::Atom(domain),
-            SelectedNetKernelListItem::Small(tick_time),
-        ] if *tick_time > 0 => {
-            let longnames = match domain.as_str() {
-                "shortnames" => false,
-                "longnames" => true,
-                _ => return None,
-            };
-            (name, longnames, u64::try_from(*tick_time).ok()?)
-        }
-        _ => return None,
-    };
-    let net_ticktime_secs = (tick_time_ms.checked_mul(4)? - 1) / 1000 + 1;
-    let intensity = NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY;
-    Some((
-        name.as_str().to_owned(),
-        NetKernelStartOpts {
-            longnames,
-            net_ticktime_ms: round_ticktime_to_intensity(
-                net_ticktime_secs.checked_mul(1000)?,
-                intensity,
-            )?,
-            net_tickintensity: intensity,
-            dist_listen: None,
-            hidden: None,
-        },
-    ))
-}
-
-fn parse_selected_net_kernel_start_map(
-    context: &dreamvm_process::ProcessTermContext<'_>,
-    name_arg: ExecutionWord,
-    opts_arg: ExecutionWord,
-) -> Option<(String, NetKernelStartOpts)> {
-    let name = with_selected_resident_term(context, name_arg, |value| {
-        value.as_atom().map_err(|_| ())?.ok_or(())
-    })
-    .ok()?;
-    let opts = with_selected_resident_term(context, opts_arg, |map| {
-        let LexicalTermClass::Map { pairs } = map.class().map_err(|_| ())? else {
-            return Err(());
-        };
-        if pairs > 5 {
-            return Err(());
-        }
-
-        let mut recognized = 0usize;
-        let mut longnames = true;
-        let mut net_ticktime_secs = None;
-        let mut net_tickintensity = None;
-        let mut dist_listen = None;
-        let mut hidden = None;
-        for key in [
-            Atom::known("name_domain"),
-            Atom::known("net_ticktime"),
-            Atom::known("net_tickintensity"),
-            Atom::known("dist_listen"),
-            Atom::known("hidden"),
-        ] {
-            let Some((atom, small)) = map.atom_map_scalar(&key, 5).map_err(|_| ())? else {
-                continue;
-            };
-            recognized += 1;
-            match key.as_str() {
-                "name_domain" => {
-                    longnames = match atom.as_ref().map(Atom::as_str) {
-                        Some("shortnames") => false,
-                        Some("longnames") => true,
-                        _ => return Err(()),
-                    };
-                }
-                "net_ticktime" => {
-                    let value = small
-                        .and_then(|value| u64::try_from(value).ok())
-                        .ok_or(())?;
-                    if value == 0 {
-                        return Err(());
-                    }
-                    net_ticktime_secs = Some(value);
-                }
-                "net_tickintensity" => {
-                    let value = small
-                        .and_then(|value| u32::try_from(value).ok())
-                        .ok_or(())?;
-                    if !(4..=1000).contains(&value) {
-                        return Err(());
-                    }
-                    net_tickintensity = Some(value);
-                }
-                "dist_listen" | "hidden" => {
-                    let value = match atom.as_ref().map(Atom::as_str) {
-                        Some("true") => true,
-                        Some("false") => false,
-                        _ => return Err(()),
-                    };
-                    if key.as_str() == "dist_listen" {
-                        dist_listen = Some(value);
-                    } else {
-                        hidden = Some(value);
-                    }
-                }
-                _ => unreachable!("the lexical option key set is exhaustive"),
-            }
-        }
-        if recognized != pairs {
-            return Err(());
-        }
-        let intensity = net_tickintensity.unwrap_or(NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY);
-        let ticktime_ms = net_ticktime_secs
-            .map(|seconds| seconds.checked_mul(1000).ok_or(()))
-            .transpose()?
-            .unwrap_or(NetKernelStartOpts::DEFAULT_NET_TICKTIME_MS);
-        let (dist_listen, hidden) = apply_dist_listen_implies_hidden(dist_listen, hidden);
-        Ok(NetKernelStartOpts {
-            longnames,
-            net_ticktime_ms: round_ticktime_to_intensity(ticktime_ms, intensity).ok_or(())?,
-            net_tickintensity: intensity,
-            dist_listen,
-            hidden,
-        })
-    })
-    .ok()?;
-    Some((name.as_str().to_owned(), opts))
-}
-
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
 /// two levels from such an `ebin` entry yields the lib dir, and one more
 /// yields the root.
@@ -16696,9 +16485,6 @@ enum SystemInfoSequentialTracerAnswer {
 
 #[derive(Clone)]
 enum NetKernelResultAnswer {
-    Ok,
-    OkPid(Pid),
-    AlreadyStarted(Pid),
     Error(erly_symbols::Atom),
 }
 
@@ -17090,19 +16876,6 @@ impl NetKernelResultAnswer {
         builder: &mut TermBuilder<'build>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
-            Self::Ok => builder.atom(erly_symbols::Atom::known("ok")),
-            Self::OkPid(pid) => {
-                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-                let pid = builder.pid(pid.clone())?;
-                builder.tuple(&[ok, pid])
-            }
-            Self::AlreadyStarted(pid) => {
-                let error = builder.atom(erly_symbols::Atom::known("error"))?;
-                let already_started = builder.atom(erly_symbols::Atom::known("already_started"))?;
-                let pid = builder.pid(pid.clone())?;
-                let reason = builder.tuple(&[already_started, pid])?;
-                builder.tuple(&[error, reason])
-            }
             Self::Error(reason) => {
                 let error = builder.atom(erly_symbols::Atom::known("error"))?;
                 let reason = builder.atom(reason.clone())?;
@@ -61053,6 +60826,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
+        let (target_owner, entry_ip) =
+            self.resolve_runtime_user_mfa(module, function, arity, is_tail)?;
+        let target_borrow = target_owner.dispatch_borrow();
+        let return_trace = self.selected_call_trace_preflight(&target_borrow, entry_ip, is_tail)?;
+
+        if is_tail {
+            self.enter_tail_module(target_owner);
+            self.push_tail_trace_return_frame(return_trace);
+        } else {
+            let caller = self.cur_module.replace(target_owner);
+            self.process.push_return_frame(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace,
+
+                resident_ets_fold: None,
+                retained_y_ceiling: 0,
+                debugger_saved_x: None,
+                native_caller: None,
+            });
+        }
+        self.process.ip = entry_ip;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Resolve a runtime-selected bridge before consuming the original call's
+    /// admission. Autoload retries therefore retain its exact arguments and mark.
+    fn resolve_runtime_user_mfa(
+        &mut self,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+        is_tail: bool,
+    ) -> Result<(ExecutionModuleOwner, usize), InterpError> {
         let target = self
             .proc_ctx
             .as_ref()
@@ -61112,28 +60921,113 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
         };
 
-        let return_trace = self.selected_call_trace_preflight(&target_borrow, entry_ip, is_tail)?;
+        Ok((target_owner, entry_ip))
+    }
 
-        if is_tail {
-            self.enter_tail_module(target_owner);
-            self.push_tail_trace_return_frame(return_trace);
-        } else {
-            let caller = self.cur_module.replace(target_owner);
-            self.process.push_return_frame(ReturnFrame {
-                return_ip: self.process.ip + 1,
-                return_module: Some(caller),
-                caller_y_top: self.process.y_top,
-                caller_stack_words: self.process.stack_words,
-                return_trace,
-
-                resident_ets_fold: None,
-                retained_y_ceiling: 0,
-                debugger_saved_x: None,
-                native_caller: None,
-            });
+    /// Keep OTP's distribution supervisor path, replacing only its concrete
+    /// native transport child. Other gen_server starts remain ordinary bytecode.
+    fn try_intercept_net_kernel_child(
+        &mut self,
+        module: &str,
+        function: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module != "gen_server" || function != "start_link" || arity != 4 {
+            return None;
         }
-        self.process.ip = entry_ip;
-        Ok(DispatchStep::Continue)
+        let terms = self.proc_ctx.as_deref()?.term_context?;
+        let concrete = with_selected_resident_term(terms, self.process.x_regs[0], |name| {
+            if name.tuple_arity().map_err(|_| ())? != Some(2) {
+                return Ok(false);
+            }
+            for (index, expected) in [(0, "local"), (1, "net_kernel")] {
+                let atom = name
+                    .with_tuple_element(index, |field| field.as_atom().map_err(|_| ()))
+                    .map_err(|_| ())?
+                    .ok_or(())??;
+                if atom.as_ref().map(Atom::as_str) != Some(expected) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .ok()?;
+        if !concrete
+            || !with_selected_resident_term(terms, self.process.x_regs[1], |module| {
+                module
+                    .as_atom()
+                    .map(|atom| atom.as_ref().map(Atom::as_str) == Some("net_kernel"))
+            })
+            .ok()?
+            || !with_selected_resident_term(terms, self.process.x_regs[2], |options| {
+                Ok::<_, ()>(matches!(
+                    options.class().map_err(|_| ())?,
+                    LexicalTermClass::Map { .. }
+                ))
+            })
+            .ok()?
+            || !with_selected_resident_term(terms, self.process.x_regs[3], |options| {
+                Ok::<_, ()>(options.is_nil())
+            })
+            .ok()?
+        {
+            return None;
+        }
+        // Qualify the original exported surface before resolving the bridge.
+        // If gen_server is absent, its ordinary fallback owns autoload/errors.
+        let original = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|context| context.module_table.as_ref())
+            .or(self.process.module_table.as_ref())?
+            .get(&AtomIndex::pack(Atom::known("gen_server"), 0, 0))?
+            .clone();
+        let original = ExecutionModuleOwner::activated(original);
+        let original_ip = original
+            .dispatch_borrow()
+            .resolve_exported_function(&Atom::known("start_link"), 4)?;
+        Some((|| {
+            let (target, entry_ip) = self.resolve_runtime_user_mfa(
+                AtomIndex::pack(Atom::known("dreamvm_boot_driver"), 0, 0),
+                AtomIndex::pack(Atom::known("start_net_kernel"), 0, 0),
+                4,
+                is_tail,
+            )?;
+            // The funnel already admitted THIS gen_server call. Transfer that
+            // mark exactly as ordinary user fallback does, never preflight a
+            // different helper MFA at the same replay IP.
+            let return_trace = self.selected_call_trace_preflight(
+                &original.dispatch_borrow(),
+                original_ip,
+                is_tail,
+            )?;
+            let native_caller = self.process.commit_native_external_caller(
+                self.cur_module.owner(),
+                self.process.ip,
+                is_tail,
+            );
+            if is_tail {
+                drop(native_caller);
+                self.enter_tail_module(target);
+                self.push_tail_trace_return_frame(return_trace);
+            } else {
+                let caller = self.cur_module.replace(target);
+                self.process.push_return_frame(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace,
+                    resident_ets_fold: None,
+                    retained_y_ceiling: 0,
+                    debugger_saved_x: None,
+                    native_caller,
+                });
+            }
+            self.process.ip = entry_ip;
+            Ok(DispatchStep::Continue)
+        })())
     }
 
     /// Build one undefined-call argument list through the resident lexical
@@ -68733,23 +68627,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         if func_name == "stop" && arity == 0 {
+            if dreamvm_bif_erlang::vm_registries::current_vm().is_some_and(|vm| {
+                dreamvm_bif_erlang::lifecycle::dynamic_distribution_stop_allowed(&vm)
+            }) {
+                return None;
+            }
             return Some(self.try_net_kernel_stop(func_name, dest_arity, is_tail));
-        }
-        // On-demand `net_kernel:start/1,2`. A non-distributed node calling
-        // `net_kernel:start([Name, NameDomain])` (or the `start(Name, #{...})`
-        // map form) must bring DREAM's own distribution listener up on-demand and
-        // resolve `{ok, Pid}` matching OTP. The intercept parses the args, guards
-        // against a double-start, queues the bring-up for the drive loop (which
-        // owns the Scheduler + node), and TRAPS until the reply lands. In the
-        // daemon (already distributed) `net_kernel` is registered at boot, so the
-        // no-collide guard returns `{error, {already_started, Pid}}` and the arm
-        // is otherwise inert. Unparseable args return `None` and fall through to
-        // the value path unchanged.
-        if func_name == "start"
-            && (arity == 1 || arity == 2)
-            && let Some(step) = self.try_net_kernel_start(func_name, dest_arity, arity, is_tail)
-        {
-            return Some(step);
         }
         let init_args = self
             .proc_ctx
@@ -68790,141 +68673,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    fn try_net_kernel_start(
-        &mut self,
-        func_name: &str,
-        dest_arity: u32,
-        arity: u32,
-        is_tail: bool,
-    ) -> Option<Result<DispatchStep, InterpError>> {
-        let site = if is_tail {
-            ResidentStatelessBifSite::CallExtOnly
-        } else {
-            ResidentStatelessBifSite::CallExt
-        };
-        let owner = self.cur_module.owner().dispatch_borrow();
-        if self
-            .process
-            .selected_net_kernel_result_replay_ready(site, is_tail, &owner)
-        {
-            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-            return Some(
-                self.process
-                    .replay_selected_net_kernel_result(site, is_tail, owner)
-                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
-        }
-
-        let (name, opts) = {
-            let terms = self.proc_ctx.as_deref()?.term_context?;
-            if arity == 1 {
-                parse_selected_net_kernel_start_list(terms, self.process.x_regs[0])?
-            } else {
-                parse_selected_net_kernel_start_map(
-                    terms,
-                    self.process.x_regs[0],
-                    self.process.x_regs[1],
-                )?
-            }
-        };
-
-        let nk_atom = erly_symbols::Atom::known("net_kernel");
-        let nk_idx = dreamvm_term::AtomIndex::pack(nk_atom, 0, 0);
-        // The registered supervisor may belong to a sibling scheduler. Shared
-        // observable liveness admits its original PID without borrowing a body.
-        let already_pid =
-            self.proc_ctx
-                .as_deref_mut()
-                .and_then(|ctx| match ctx.services.whereis_name(&nk_idx) {
-                    Some(dreamvm_process::RegName::Pid(pid)) => ctx
-                        .services
-                        .canonical_local_pid(&pid)
-                        .filter(|pid| ctx.resident_ops.is_alive_observed(pid)),
-                    _ => None,
-                });
-        if let Some(pid) = already_pid {
-            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-            return Some(
-                self.process
-                    .prepare_selected_net_kernel_result(
-                        site,
-                        is_tail,
-                        owner,
-                        NetKernelResultAnswer::AlreadyStarted(pid),
-                    )
-                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
-        }
-
-        let queue = dreamvm_bif_erlang::vm_registries::current_vm()
-            .map(|vm| std::sync::Arc::clone(&vm.net_kernel_start_queue));
-        let Some(rx) = queue
-            .as_deref()
-            .and_then(|queue| dreamvm_bif_erlang::request_net_kernel_start(queue, &name, opts))
-        else {
-            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-            return Some(
-                self.process
-                    .prepare_selected_net_kernel_result(
-                        site,
-                        is_tail,
-                        owner,
-                        NetKernelResultAnswer::Error(erly_symbols::Atom::known("internal_error")),
-                    )
-                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
-        };
-        let identity_domain = self
-            .proc_ctx
-            .as_deref()
-            .expect("net_kernel start is process-context bound")
-            .resident_ops
-            .identity_domain()
-            .clone();
-        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
-            let mut rx = rx;
-            let answer = std::future::poll_fn(move |_cx| {
-                use tokio::sync::oneshot::error::TryRecvError;
-                match rx.try_recv() {
-                    Ok(Ok(pid)) if pid.local_parts(&identity_domain).is_some() => {
-                        std::task::Poll::Ready(NetKernelResultAnswer::OkPid(pid))
-                    }
-                    Ok(Ok(_)) => std::task::Poll::Ready(NetKernelResultAnswer::Error(
-                        erly_symbols::Atom::known("internal_error"),
-                    )),
-                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(pid)))
-                        if pid.local_parts(&identity_domain).is_some() =>
-                    {
-                        std::task::Poll::Ready(NetKernelResultAnswer::AlreadyStarted(pid))
-                    }
-                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(_))) => {
-                        std::task::Poll::Ready(NetKernelResultAnswer::Error(
-                            erly_symbols::Atom::known("internal_error"),
-                        ))
-                    }
-                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(reason))) => {
-                        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
-                            .unwrap_or_else(|_| erly_symbols::Atom::known("start_failed"));
-                        std::task::Poll::Ready(NetKernelResultAnswer::Error(reason))
-                    }
-                    Err(TryRecvError::Empty) => std::task::Poll::Pending,
-                    Err(TryRecvError::Closed) => std::task::Poll::Ready(
-                        NetKernelResultAnswer::Error(erly_symbols::Atom::known("nodistribution")),
-                    ),
-                }
-            })
-            .await;
-            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
-                move |builder| {
-                    let answer = answer.build(builder)?;
-                    builder.select_result(answer)
-                },
-            ))
-        });
-        trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-        Some(self.bif_trap_step(trap_future, is_tail))
-    }
-
     fn try_net_kernel_stop(
         &mut self,
         func_name: &str,
@@ -68961,46 +68709,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     },
                 )))
             }
-            Some(vm) => {
-                let Some(receiver) =
-                    dreamvm_bif_erlang::request_net_kernel_stop(&vm.net_kernel_stop_queue)
-                else {
-                    trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-                    return self
-                        .process
-                        .prepare_selected_net_kernel_result(
-                            site,
-                            is_tail,
-                            owner,
-                            NetKernelResultAnswer::Error(erly_symbols::Atom::known("not_found")),
-                        )
-                        .and_then(|()| self.finish_resident_stateless_bif_replay());
-                };
-                let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
-                    let mut receiver = receiver;
-                    let answer = std::future::poll_fn(move |_cx| match receiver.try_recv() {
-                        Ok(Ok(())) => std::task::Poll::Ready(NetKernelResultAnswer::Ok),
-                        Ok(Err(dreamvm_bif_erlang::NetKernelStopError::NotFound))
-                        | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                            std::task::Poll::Ready(NetKernelResultAnswer::Error(
-                                erly_symbols::Atom::known("not_found"),
-                            ))
-                        }
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                    dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
-                        move |builder| {
-                            let answer = answer.build(builder)?;
-                            builder.select_result(answer)
-                        },
-                    ))
-                });
-                trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
-                return self.bif_trap_step(trap_future, is_tail);
-            }
+            Some(_) => unreachable!("dynamic stop follows its loaded supervisor wrapper"),
         };
         trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
         self.process
@@ -77115,6 +76824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // boot, distribution, and loader entry points.
                 | "init"
                 | "net_kernel"
+                | "gen_server"
                 | "erl_prim_loader"
                 // file access, including the embedded-OTP virtual root.
                 | "file"
@@ -77216,6 +76926,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(res) =
             self.try_intercept_init(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_net_kernel_child(module_name, func_name, arity, is_tail)
         {
             return Some(Handled(res));
         }
@@ -91717,7 +91432,7 @@ mod tests {
         // stay excluded, so the funnel keeps skipping the chain for them. A
         // filter widened until it admits everything costs nothing to notice
         // here and about a tenth of an `ets:lookup` in production.
-        for module in ["lists", "ets", "maps", "io_lib", "gen_server", "binary"] {
+        for module in ["lists", "ets", "maps", "io_lib", "binary"] {
             assert!(
                 !Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
                 "{module} has no intercept arm but the pre-filter admits it"

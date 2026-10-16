@@ -619,8 +619,7 @@ pub use lifecycle::{
     NetKernelStartQueue, NetKernelStartReq, NetKernelStopError, NetKernelStopQueue,
     NetKernelStopReq, NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
     NodeFlagChange, connected_peers_snapshot, drain_net_kernel_start_requests,
-    drain_net_kernel_stop_requests, get_default_cookie, request_net_kernel_start,
-    request_net_kernel_stop,
+    drain_net_kernel_stop_requests, get_default_cookie, request_net_kernel_stop,
 };
 
 /// Arm the OS-signal watcher for the selected signal-wait BIF.

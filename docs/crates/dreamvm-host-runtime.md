@@ -1249,6 +1249,23 @@ supervised task watchers before the old distribution identity can be reset.
 Static hosts keep their existing process-owned lifetime and do not expose that
 owner seam.
 
+The on-demand distribution child uses that same compiled-child admission.
+The original `erl_distribution` and supervisor bytecode owns live kernel
+application environment validation, the `net_sup` process and startup errors.
+Only the concrete `gen_server:start_link({local, net_kernel}, net_kernel,
+InitOpts, [])` child binding enters the native transport host. Its original
+child receipt owns registration, parent linkage and initialization readiness;
+transport acquisition must not create another root process or supervisor.
+
+The compiled factory retains only the existing distribution queues, connection
+state, tick-time state and effect sender. It retains no whole-VM Arc and does
+not depend on thread-current VM lookup from its Tokio factory task. Transport startup and
+stop remain on the existing distribution request queues. A stopped child
+first quiesces its original host producers, then joins transport retirement
+before its generation-bound terminal completion releases the supervisor.
+Custom registrar callbacks require their own original-caller qualification;
+supervising `start_link/0` alone does not qualify `register_node/3` execution.
+
 BEAM-triggered compiled Rust child registration uses the VM-installed
 `SelectedNativeChildFactories` capability. `CompiledNativeChildRegistration`
 receives the complete canonical initialization graph outside owner loans and

@@ -1069,9 +1069,8 @@ impl ResumeRecipe for ConnectNodeResumeRecipe {
 /// `net_kernel:make_init_opts/1` would compute
 /// (`lib/kernel/src/net_kernel.erl`), so the drive loop applies these
 /// directly and never re-derives a default. Validation and normalisation both
-/// happen once, in the `dreamvm-interp` intercept that builds this; an option
-/// map that would not survive OTP's own `maps:foreach` guard never reaches
-/// here at all.
+/// happen in the loaded OTP wrapper before its supervised child is admitted.
+/// This transport request never reinterprets a frozen application environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetKernelStartOpts {
     /// `true` for the `longnames` name domain (FQDN host part), `false` for
@@ -1099,7 +1098,7 @@ pub struct NetKernelStartOpts {
     /// `None` when the option was absent and the node's own boot-derived flag
     /// stands (OTP: `hidden_argument()`).
     ///
-    /// The intercept has already applied OTP's implication that
+    /// The OTP wrapper has already applied the implication that
     /// `dist_listen => false` forces `hidden => true`.
     pub hidden: Option<bool>,
 }
@@ -1131,23 +1130,22 @@ impl Default for NetKernelStartOpts {
     }
 }
 
-/// A pending `net_kernel:start/1,2` request queued by the `net_kernel:start`
-/// trap intercept in `dreamvm-interp`.
+/// Transport acquisition requested by an already-admitted `net_kernel` child.
 ///
-/// The intercept (layer 6) cannot reach the `DreamNode` (layer 9) to bring up a
-/// distribution listener synchronously, and the bring-up must run on the drive
-/// thread that owns the `Scheduler`. The intercept therefore queues this request
-/// and traps; the drive loop drains it via [`drain_net_kernel_start_requests`],
-/// brings distribution up, and answers on `reply`. This mirrors the
-/// existing disconnect and node-flag queue pattern, with the addition of a
-/// per-request oneshot so the trapped caller resolves with the started
-/// `net_kernel` supervisor pid (or an error reason).
+/// The actual OTP wrappers and supervisors own validation and the public
+/// startup reply. This queue joins their native child's readiness to the CLI's
+/// original listener/worker owner without creating a second process.
 pub struct NetKernelStartReq {
     /// The requested node name (bare, e.g. `n1`, or already `name@host`). The
     /// drive loop qualifies a bare name with the local hostname.
     pub name: String,
     /// The caller's validated, OTP-normalised options.
     pub opts: NetKernelStartOpts,
+    /// The already-admitted original child. Transport startup never allocates
+    /// another native process or substitutes the public supervisor PID.
+    pub child: dreamvm_node_substrate::ResidentHostEffects,
+    /// The original child producer fence, shared with the transport owner.
+    pub lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
     /// The reply channel: the drive loop sends the started `net_kernel`
     /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
     /// refusal on failure. A duplicate resolves to `{error, {already_started, Pid}}`;
@@ -1237,29 +1235,27 @@ impl Default for NetKernelStartQueue {
     }
 }
 
-/// Queue an on-demand `net_kernel:start` request and return the receiver the
-/// trap future awaits.
-///
-/// Called by the `net_kernel:start/1,2` intercept. Returns `None` only when the
-/// queue lock is poisoned (the intercept then resolves with an error rather than
-/// hanging).
-pub fn request_net_kernel_start(
+/// Submit transport initialization for the original supervised native child.
+/// The lifecycle and generation remain attached through readiness or refusal.
+pub fn request_net_kernel_child_start(
     queue: &NetKernelStartQueue,
     name: &str,
     opts: NetKernelStartOpts,
+    child: dreamvm_node_substrate::ResidentHostEffects,
+    lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, NetKernelStartError>>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let req = NetKernelStartReq {
+    let (reply, receiver) = tokio::sync::oneshot::channel();
+    let request = NetKernelStartReq {
         name: name.to_owned(),
         opts,
-        reply: tx,
+        child,
+        lifecycle,
+        reply,
     };
-    if let Ok(mut q) = queue.requests.lock() {
-        q.push(req);
-        Some(rx)
-    } else {
-        None
-    }
+    let mut pending = queue.requests.lock().ok()?;
+    pending.try_reserve(1).ok()?;
+    pending.push(request);
+    Some(receiver)
 }
 
 /// Drain all pending `net_kernel:start` requests from the queue.
@@ -1294,7 +1290,7 @@ pub enum NetKernelStopError {
 
 /// Pending on-demand distribution stops owned by one VM.
 pub struct NetKernelStopQueue {
-    requests: Mutex<Vec<NetKernelStopReq>>,
+    requests: Mutex<Option<Vec<NetKernelStopReq>>>,
 }
 
 impl NetKernelStopQueue {
@@ -1302,14 +1298,30 @@ impl NetKernelStopQueue {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            requests: Mutex::new(Vec::new()),
+            requests: Mutex::new(Some(Vec::new())),
         }
     }
 
     /// Number of requests awaiting this VM's runtime owner.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.requests.lock().map(|q| q.len()).unwrap_or_default()
+        self.requests
+            .lock()
+            .map(|q| q.as_ref().map_or(0, Vec::len))
+            .unwrap_or_default()
+    }
+
+    /// Close admission after final transport teardown and retire pending waits.
+    /// Ordinary supervisor stop leaves this queue open for a new incarnation.
+    pub fn close(&self) {
+        let pending = self
+            .requests
+            .lock()
+            .ok()
+            .and_then(|mut requests| requests.take());
+        for request in pending.into_iter().flatten() {
+            let _ = request.reply.send(Err(NetKernelStopError::NotFound));
+        }
     }
 
     /// Whether this VM currently has no pending stops.
@@ -1331,7 +1343,9 @@ pub fn request_net_kernel_stop(
 ) -> Option<tokio::sync::oneshot::Receiver<Result<(), NetKernelStopError>>> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
     if let Ok(mut requests) = queue.requests.lock() {
-        requests.push(NetKernelStopReq { reply });
+        let pending = requests.as_mut()?;
+        pending.try_reserve(1).ok()?;
+        pending.push(NetKernelStopReq { reply });
         Some(receiver)
     } else {
         None
@@ -1341,7 +1355,7 @@ pub fn request_net_kernel_stop(
 /// Drain every stop request currently owned by this VM.
 pub fn drain_net_kernel_stop_requests(queue: &NetKernelStopQueue) -> Vec<NetKernelStopReq> {
     if let Ok(mut requests) = queue.requests.lock() {
-        std::mem::take(&mut *requests)
+        requests.as_mut().map(std::mem::take).unwrap_or_default()
     } else {
         Vec::new()
     }

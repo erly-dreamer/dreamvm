@@ -12237,9 +12237,13 @@ fn finish_on_demand_dist(
 ) {
     use dreamvm_sched::RunResult;
 
+    // Stop the original producer segment and auxiliary reply tasks. The child
+    // relinquishes its producer credit before awaiting our stop reply.
+    handle.block_on(distribution.net_kernel_lifecycle.stop());
     handle.block_on(distribution.begin_shutdown());
     let Some(workers) = distribution.workers.clone() else {
         handle.block_on(distribution.runtime.finish_shutdown());
+        scheduler.vm_registries().net_kernel_stop_queue.close();
         return;
     };
 
@@ -12340,6 +12344,7 @@ fn finish_on_demand_dist(
     }
     workers.finish_quiescence_terminal();
     handle.block_on(distribution.runtime.finish_shutdown());
+    scheduler.vm_registries().net_kernel_stop_queue.close();
 }
 
 /// Stop one restartable on-demand distribution incarnation.
@@ -12460,13 +12465,9 @@ fn stop_on_demand_dist(
         }
     }
     scheduler.reset_distribution_incarnation();
-    // The lifecycle fence above guarantees that every cancellation reply is
-    // now queued. Keep its native sender resident until the scheduler applies
-    // those final effects, then retire the old net_kernel incarnation.
-    scheduler.terminate_process(
-        &distribution.net_kernel_pid,
-        dreamvm_process::ExitReason::Normal,
-    );
+    // The original supervised child is awaiting this transport stop. Its
+    // watcher completes that exact deferred close after our reply; never
+    // terminate or await it recursively from this owner.
 
     if let Some(workers) = distribution.workers.clone() {
         let transition = match workers.begin_incarnation_reset() {
@@ -12538,7 +12539,6 @@ async fn bring_up_on_demand_dist(
     dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
 ) -> Result<(OnDemandDist, dreamvm_term::Pid), String> {
-    use dreamvm_host_runtime::install_net_kernel_host_with_lifecycle;
     use erly_symbols::Atom;
 
     // `erl -no_epmd` deliberately omits OTP's EPMD client. The launcher
@@ -12547,6 +12547,10 @@ async fn bring_up_on_demand_dist(
     // transport. An alternative carrier can replace this refusal when DREAM
     // has one; until then `nodistribution` is the public failure atom.
     if scheduler.init_args().get("no_epmd").is_some() {
+        return Err("nodistribution".to_owned());
+    }
+
+    if !req.child.is_current_generation() || req.lifecycle.is_stopping() {
         return Err("nodistribution".to_owned());
     }
 
@@ -12649,22 +12653,20 @@ async fn bring_up_on_demand_dist(
         runtime.finish_shutdown().await;
         fail_closed_dynamic_distribution(error);
     }
-    let (supervisor_pid, net_kernel_lifecycle) = match install_net_kernel_host_with_lifecycle(
-        scheduler,
-        name_atom.clone(),
-        req.opts.net_ticktime_ms,
-        req.opts.longnames,
-        handle,
-    ) {
-        Ok(installed) => installed,
-        Err(error) => {
-            if let Some(workers) = dynamic_dist {
-                workers.restore_dormant();
-            }
-            runtime.finish_shutdown().await;
-            return Err(format!("net_kernel host install failed: {error}"));
+    // The actual OTP supervisor has already admitted this exact child. The
+    // transport must not allocate a second root host or replace its identity.
+    if !req.child.is_current_generation() || req.lifecycle.is_stopping() {
+        if let Some(workers) = dynamic_dist {
+            workers.restore_dormant();
         }
-    };
+        runtime.finish_shutdown().await;
+        return Err("nodistribution".to_owned());
+    }
+    let supervisor_pid = req.child.pid().clone();
+    let net_kernel_lifecycle = req.lifecycle.clone();
+    scheduler
+        .net_ticktime_state()
+        .publish_stable(req.opts.net_ticktime_ms);
 
     // Host installation succeeded. The listener already committed the exact
     // shared identity before it became accept-capable; publish the remaining
@@ -16220,6 +16222,19 @@ mod tests {
         )]));
         let before_activation = scheduler.eval_handle();
         let prior = before_activation.vm_identity_domain().wire_identity();
+        let child_pid = dreamvm_host_runtime::install_net_kernel_host(
+            &mut scheduler,
+            erly_symbols::Atom::known("nonode@nohost"),
+            60,
+            false,
+            &tokio::runtime::Handle::current(),
+        )
+        .expect("admit the original native child");
+        let child = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+            scheduler.host_op_sender(),
+            child_pid,
+        )
+        .expect("retain the exact admitted generation");
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         let request = dreamvm_bif_erlang::NetKernelStartReq {
             name: "rejected".to_owned(),
@@ -16227,6 +16242,8 @@ mod tests {
                 longnames: false,
                 ..Default::default()
             },
+            child,
+            lifecycle: Default::default(),
             reply,
         };
 

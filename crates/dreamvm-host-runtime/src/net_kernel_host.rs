@@ -38,7 +38,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{
@@ -55,7 +54,6 @@ use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
@@ -90,99 +88,7 @@ pub struct NetKernelHostInbound {
     lifecycle: NetKernelHostLifecycle,
 }
 
-/// A completion fence for one restartable native `net_kernel` incarnation.
-///
-/// Stopping rejects new connection-reply tasks, wakes the drive loop, and
-/// waits through each supervised task's panic/cancellation translation. Once
-/// [`Self::stop`] returns, this incarnation cannot enqueue another host op.
-/// The composition owner must drain those final effects while the
-/// `net_kernel` supervisor pid is still resident, then terminate that sender.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct NetKernelHostLifecycle {
-    state: Arc<NetKernelHostLifecycleState>,
-}
-
-struct NetKernelHostLifecycleState {
-    stopping: AtomicBool,
-    active_tasks: AtomicUsize,
-    changed: Notify,
-}
-
-struct NetKernelHostTaskGuard {
-    lifecycle: NetKernelHostLifecycle,
-}
-
-impl NetKernelHostLifecycle {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(NetKernelHostLifecycleState {
-                stopping: AtomicBool::new(false),
-                active_tasks: AtomicUsize::new(0),
-                changed: Notify::new(),
-            }),
-        }
-    }
-
-    fn begin_task(&self) -> Option<NetKernelHostTaskGuard> {
-        if self.state.stopping.load(Ordering::Acquire) {
-            return None;
-        }
-        self.state.active_tasks.fetch_add(1, Ordering::AcqRel);
-        if self.state.stopping.load(Ordering::Acquire) {
-            self.finish_task();
-            return None;
-        }
-        Some(NetKernelHostTaskGuard {
-            lifecycle: self.clone(),
-        })
-    }
-
-    fn finish_task(&self) {
-        let previous = self.state.active_tasks.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0, "net_kernel task count underflow");
-        self.state.changed.notify_waiters();
-    }
-
-    async fn cancelled(&self) {
-        loop {
-            if self.state.stopping.load(Ordering::Acquire) {
-                return;
-            }
-            let changed = self.state.changed.notified();
-            if self.state.stopping.load(Ordering::Acquire) {
-                return;
-            }
-            changed.await;
-        }
-    }
-
-    /// Stop task admission and wait until every task and watcher has settled.
-    ///
-    /// This fences production but does not apply already-enqueued host effects.
-    /// The scheduler-owning caller must drain them before terminating the
-    /// supervisor pid used as their sender.
-    pub async fn stop(&self) {
-        self.state.stopping.store(true, Ordering::Release);
-        self.state.changed.notify_waiters();
-        loop {
-            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            let changed = self.state.changed.notified();
-            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            changed.await;
-        }
-    }
-}
-
-impl Drop for NetKernelHostTaskGuard {
-    fn drop(&mut self) {
-        self.lifecycle.finish_task();
-    }
-}
+pub use dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle;
 
 impl SupervisedNetKernelHost {
     /// Build the inbound bridge and return the supervisor `RustProcess` plus the
@@ -288,7 +194,7 @@ impl SupervisedNetKernelHost {
             "net_kernel",
             exit_route,
             drive(
-                inbound.rx,
+                NetKernelHostInput::Static(inbound.rx),
                 host_op_tx,
                 pid_gen,
                 drive_pid,
@@ -325,6 +231,201 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
+    }
+}
+
+/// Original capabilities needed by the built-in distribution child factory.
+/// No whole-VM Arc is retained by VM-owned factory storage.
+#[derive(Clone)]
+pub(crate) struct NetKernelChildFactory {
+    start: Arc<dreamvm_bif_erlang::NetKernelStartQueue>,
+    stop: Arc<dreamvm_bif_erlang::NetKernelStopQueue>,
+    connect: Arc<ConnectState>,
+    ticktime: Arc<NetTicktimeState>,
+    sender: HostOpSender,
+}
+
+impl NetKernelChildFactory {
+    pub(crate) fn new(scheduler: &Scheduler) -> Self {
+        let vm = scheduler.vm_registries();
+        Self {
+            start: Arc::clone(&vm.net_kernel_start_queue),
+            stop: Arc::clone(&vm.net_kernel_stop_queue),
+            connect: Arc::clone(&vm.connect_state),
+            ticktime: Arc::clone(&vm.net_ticktime_state),
+            sender: scheduler.host_op_sender(),
+        }
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original argument graph"
+    )]
+    pub(crate) fn prepare(
+        &self,
+        arguments: OwnedTerm,
+        name: Atom,
+        runtime: &Handle,
+    ) -> Result<
+        crate::gen_supervisor_host::PlannedChild,
+        dreamvm_sched::SelectedNativeChildFactoryRefusal,
+    > {
+        type Input = (Atom, Atom, u64, u32, bool, bool, Atom);
+        let (source, (node, domain, ticks, intensity, listen, hidden, registrar)) =
+            crate::compiled_native_child::decode_registered_arguments::<Input>(arguments)?;
+        if name.as_str() != "net_kernel" || !matches!(domain.as_str(), "shortnames" | "longnames") {
+            return Err(dreamvm_sched::SelectedNativeChildFactoryRefusal {
+                arguments: source,
+                kind: dreamvm_sched::SelectedNativeChildFactoryRefusalKind::Badarg,
+            });
+        }
+        drop(source);
+        let options = dreamvm_bif_erlang::NetKernelStartOpts {
+            longnames: domain.as_str() == "longnames",
+            net_ticktime_ms: ticks,
+            net_tickintensity: intensity,
+            dist_listen: Some(listen),
+            hidden: Some(hidden),
+        };
+        let factory = self.clone();
+        let runtime = runtime.clone();
+        Ok(crate::gen_supervisor_host::PlannedChild::build(
+            SpawnOpts::default(),
+            move |admission, receiver| {
+                let (bridge, inbound) = crate::gen_server_host::SupervisedGenServer::new();
+                let lifecycle = NetKernelHostLifecycle::new();
+                let seat = admission.seat_rust_process(
+                    bridge,
+                    dreamvm_sched::ChildConfig::new("net_kernel")
+                        .proc_lib_startup()
+                        .registered(name)
+                        .trap_exit(true),
+                )?;
+                let pid = seat.pid().clone();
+                let (ready, ack) = tokio::sync::oneshot::channel();
+                let started =
+                    crate::gen_supervisor_host::StartedChild::initializing(pid.clone(), ack, None);
+                let executor = runtime.clone();
+                runtime.spawn(async move {
+                    let Ok(authority) = receiver.wait_active().await else {
+                        return;
+                    };
+                    let exit = crate::supervise::HostExitRoute::terminal_producer_for_resident(
+                        authority.resident_effects(),
+                    );
+                    crate::supervise::spawn_supervised(
+                        &executor,
+                        "net_kernel",
+                        Some(exit),
+                        async move {
+                            factory
+                                .drive_child(
+                                    authority, inbound, lifecycle, node, registrar, options, ready,
+                                )
+                                .await;
+                        },
+                    );
+                });
+                Ok((seat, started))
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_child(
+        self,
+        authority: Arc<dreamvm_sched::ResidentRuntime>,
+        inbound: crate::gen_server_host::GenServerInbound,
+        lifecycle: NetKernelHostLifecycle,
+        name: Atom,
+        registrar: Atom,
+        options: dreamvm_bif_erlang::NetKernelStartOpts,
+        ready: tokio::sync::oneshot::Sender<crate::process_tier::InitAck>,
+    ) {
+        let mut cancellation = inbound.cancellation();
+        if cancellation.has_changed().unwrap_or(true) {
+            lifecycle.begin_stop();
+        }
+        let effects = authority.resident_effects();
+        // Count only the producer segment. It relinquishes this credit before
+        // joining auxiliary tasks or awaiting transport-stop completion.
+        let producer = lifecycle.begin_task();
+        // net_sup already owns registrar start_link. Custom register/listen
+        // callbacks still need an original-child apply consumer; never replace
+        // the selected module with the default EPMD carrier.
+        let request = if registrar.as_str() == "erl_epmd" && !lifecycle.is_stopping() {
+            dreamvm_bif_erlang::lifecycle::request_net_kernel_child_start(
+                &self.start,
+                name.as_str(),
+                options,
+                effects.clone(),
+                lifecycle.clone(),
+            )
+        } else {
+            None
+        };
+        let started = match request {
+            Some(mut reply) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancellation.changed() => {
+                        lifecycle.begin_stop();
+                        // Do not orphan an accepted transport acquisition. Its
+                        // exact result determines whether we must stop it.
+                        reply.await
+                    }
+                    result = &mut reply => result,
+                };
+                matches!(result, Ok(Ok(ref pid)) if pid == effects.pid())
+            }
+            None => false,
+        };
+        if !started {
+            let cleanup = authority.selected_initialization_close_claim().or_else(|| {
+                authority
+                    .fail_initialization_claim(
+                        dreamvm_node_substrate::SelectedNativeExitSource::from_typed(Atom::known(
+                            "nodistribution",
+                        )),
+                    )
+                    .map_err(crate::retire_selected_native_exit_source)
+                    .ok()
+            });
+            let _ = ready.send(crate::process_tier::InitAck::Failed { cleanup });
+            return;
+        }
+        if !lifecycle.is_stopping() {
+            let config = NetKernelConfig {
+                node_name: effects.live_node().as_atom().clone(),
+                net_ticktime: self.ticktime,
+                longnames: options.longnames,
+            };
+            if ready.send(crate::process_tier::InitAck::Ready).is_ok()
+                && authority.wait_startup_ready().await
+                && !lifecycle.is_stopping()
+            {
+                drive(
+                    NetKernelHostInput::Child {
+                        inbound,
+                        effects: crate::RuntimeHostEffects::resident(effects.clone()),
+                    },
+                    self.sender,
+                    authority.pid_generator(),
+                    effects.pid().clone(),
+                    config,
+                    self.connect,
+                    lifecycle.clone(),
+                )
+                .await;
+            }
+        }
+        drop(producer);
+        // The main child is deliberately outside this auxiliary-producer
+        // fence. CLI can join the same completed fence while handling stop.
+        lifecycle.stop().await;
+        if let Some(stopped) = dreamvm_bif_erlang::request_net_kernel_stop(&self.stop) {
+            let _ = stopped.await;
+        }
     }
 }
 
@@ -460,6 +561,39 @@ impl NetKernelState {
     }
 }
 
+enum NetKernelHostInput {
+    Static(UnboundedReceiver<PendingMessage<OwnedTerm>>),
+    Child {
+        inbound: crate::gen_server_host::GenServerInbound,
+        effects: crate::RuntimeHostEffects,
+    },
+}
+
+impl NetKernelHostInput {
+    async fn receive(&mut self, tx: &mut DreamSubstrateTx, pid: &DreamPid) -> Option<OwnedTerm> {
+        match self {
+            Self::Static(receiver) => receiver.recv().await.map(PendingMessage::into_inner),
+            Self::Child { inbound, effects } => {
+                use crate::gen_server_host::GenServerInboundEvent;
+                match inbound.receive(effects, None, false).await.ok()? {
+                    GenServerInboundEvent::Message(message) => Some(message),
+                    GenServerInboundEvent::Exit(reason) => {
+                        crate::process_tier::retire_native_home_value(reason);
+                        None
+                    }
+                    GenServerInboundEvent::ParentExit(reason) => {
+                        // Preserve the ordinary gen_server parent terminal.
+                        // Its watcher completes only after transport retirement.
+                        let retained = tx.prepare_hosted_exit_owned(pid.to_erly(), reason).await;
+                        crate::process_tier::retire_native_home_value(retained);
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The tokio drive loop: owns the net_kernel state + the `DreamSubstrateTx`,
 /// routes each inbound term, and replies / fans subscriber sends via the
 /// substrate.
@@ -470,7 +604,7 @@ impl NetKernelState {
 /// anything else (dropped without reply, like any non-protocol info message).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
+    mut inbound: NetKernelHostInput,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     supervisor_pid: DreamPid,
@@ -489,14 +623,13 @@ async fn drive(
         let dream_term = tokio::select! {
             biased;
             () = lifecycle.cancelled() => break,
-            message = inbound_rx.recv() => {
+            message = inbound.receive(&mut tx, &supervisor_pid) => {
                 let Some(message) = message else {
                     break;
                 };
                 message
             }
         };
-        let dream_term = dream_term.into_inner();
 
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message

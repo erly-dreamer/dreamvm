@@ -1175,34 +1175,27 @@ cloned handle to the VM atom table when the trap resumes. Embedded consults
 remain immediate. Treating a trap as a missing BIF would incorrectly turn an
 existing configuration file into `{error, enoent}` during release boot.
 
-The unnamed CLI distribution path uses that rule for `net_kernel:start/1,2`
-and `net_kernel:stop/0`. Start and stop park the caller on VM-owned request
-queues while the CLI owner acquires or tears down transport resources. Stop is
-classified synchronously before trapping: an alive static owner returns
-`{error, not_allowed}` and a dormant owner returns `{error, not_found}`.
-The same init snapshot retains the CLI-resolved long/short naming mode outside
+On-demand distribution startup follows the loaded OTP `net_kernel` and
+`erl_distribution` wrappers. Their actual supervisors own live configuration
+validation and error construction. The interpreter binds only the concrete
+native `gen_server:start_link/4` child. Dynamic stop follows the same real
+supervisor terminate/delete path. Static and dormant stop classifications
+remain synchronous: `{error, not_allowed}` and `{error, not_found}`.
+The init snapshot retains the CLI-resolved long/short naming mode outside
 the public flag table, allowing `net_kernel:longnames/0` to remain correct when
 native distribution deliberately withholds `-name` or `-sname` from OTP boot.
 Scalar net-kernel results admit their atom through the calling VM table before
 register publication. Atom capacity refusal requests the existing catchable
 `system_limit` materialization; a bare VM needs no result-atom preseed.
 
-The start intercept validates the whole option set before it queues anything,
-against the same guards `net_kernel:start/2` applies, and declines the call
-when any key or value fails one. Declining is what produces the error: the call
-falls through to `net_kernel.beam`, whose own validation raises the authentic
-`{invalid_option, Opt, Val}`, `invalid_name`, or `invalid_options`. Building
-the error term here instead would let it drift from OTP's, and OTP validates
-the entire map before starting distribution, so a declined map cannot reach
-distribution bring-up on the fall-through path either. The deprecated list form
-is declined the same way when it matches none of OTP's three clauses.
-
-Accepted options are normalised to what `make_init_opts/1` would compute before
-they leave the interpreter: the net tick time in milliseconds rounded up to a
-whole multiple of the tick intensity, and `dist_listen => false` forced to
-imply `hidden => true`. Options the caller did not state stay unstated rather
-than being defaulted to a literal, so the node's own boot-derived flags remain
-in force where OTP would fall back to `-dist_listen` and `-hidden`.
+The supervised on-demand distribution cut replaces the public start
+intercept with the actual OTP wrapper and supervisor path. Its concrete
+native child binding must reuse the original `gen_server:start_link/4` call
+admission. Resolve the internal BEAM bridge before consuming that admission,
+then transfer its exact return mark and native caller into the ordinary
+caller or tail continuation. Running a second preflight for the bridge MFA
+would overwrite a yielded original admission; the bridge is not a second
+observable call boundary. Other `gen_server` starts retain their normal route.
 
 Every dispatch site that can invoke the same MFA must preserve the same
 precedence. This includes direct external calls, tail calls, dynamic apply,

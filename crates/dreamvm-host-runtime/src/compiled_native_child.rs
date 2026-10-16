@@ -44,11 +44,39 @@ pub fn prepare_registered_service<T: dreamvm_nif::Decode>(
     runtime: &Handle,
     constructor: impl FnOnce(&T) -> crate::ServiceSpec,
 ) -> Result<PlannedChild, SelectedNativeChildFactoryRefusal> {
+    let (source, value) = decode_registered_arguments::<T>(arguments)?;
+    // Borrowed constructor inputs stay outside its unwind frame. Retire each
+    // independent owner before propagating the first incident to the existing
+    // compiled-child FactoryPanicked settlement.
+    let (spec, mut incident) =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| constructor(&value))) {
+            Ok(spec) => (Some(spec), None),
+            Err(incident) => (None, Some(incident)),
+        };
+    retain_registration_retirement(value, &mut incident);
+    retain_registration_retirement(source, &mut incident);
+    if let Some(incident) = incident {
+        crate::process_tier::retire_native_home_value(spec);
+        std::panic::resume_unwind(incident);
+    }
+    Ok(spec
+        .expect("a successful constructor retains its specification")
+        .registered(name)
+        .start(runtime))
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal retains the original graph"
+)]
+pub(crate) fn decode_registered_arguments<T: dreamvm_nif::Decode>(
+    arguments: OwnedTerm,
+) -> Result<(OwnedTerm, T), SelectedNativeChildFactoryRefusal> {
     use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
     let mut session = OwnedDecodeSession::<T>::new(arguments);
-    let (source, value) = loop {
+    loop {
         session = match session.resume(128) {
-            OwnedDecodeProgress::Ready { source, value, .. } => break (source, value),
+            OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
             OwnedDecodeProgress::Pending { session, .. } => session,
             OwnedDecodeProgress::NeedCapacity {
                 session,
@@ -82,25 +110,7 @@ pub fn prepare_registered_service<T: dreamvm_nif::Decode>(
                 });
             }
         };
-    };
-    // Borrowed constructor inputs stay outside its unwind frame. Retire each
-    // independent owner before propagating the first incident to the existing
-    // compiled-child FactoryPanicked settlement.
-    let (spec, mut incident) =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| constructor(&value))) {
-            Ok(spec) => (Some(spec), None),
-            Err(incident) => (None, Some(incident)),
-        };
-    retain_registration_retirement(value, &mut incident);
-    retain_registration_retirement(source, &mut incident);
-    if let Some(incident) = incident {
-        crate::process_tier::retire_native_home_value(spec);
-        std::panic::resume_unwind(incident);
     }
-    Ok(spec
-        .expect("a successful constructor retains its specification")
-        .registered(name)
-        .start(runtime))
 }
 
 fn retain_registration_retirement<T>(value: T, first: &mut Option<Box<dyn std::any::Any + Send>>) {
@@ -115,6 +125,7 @@ fn retain_registration_retirement<T>(value: T, first: &mut Option<Box<dyn std::a
 
 struct CompiledFactories {
     runtime: Handle,
+    net_kernel: crate::net_kernel_host::NetKernelChildFactory,
 }
 
 impl SelectedNativeChildFactories for CompiledFactories {
@@ -141,6 +152,12 @@ impl SelectedNativeChildFactories for CompiledFactories {
         name: Atom,
         arguments: OwnedTerm,
     ) -> Result<SelectedNativeChildPlan, SelectedNativeChildFactoryRefusal> {
+        if type_name.as_str() == "dreamvm_net_kernel" {
+            return self
+                .net_kernel
+                .prepare(arguments, name, &self.runtime)
+                .map(selected_native_child_plan);
+        }
         let Some(factory) = inventory::iter::<CompiledNativeChildRegistration>
             .into_iter()
             .find(|factory| factory.name == type_name.as_str())
@@ -175,6 +192,7 @@ pub fn install_compiled_native_child_factories(
 ) {
     let factories: Arc<dyn SelectedNativeChildFactories> = Arc::new(CompiledFactories {
         runtime: runtime.clone(),
+        net_kernel: crate::net_kernel_host::NetKernelChildFactory::new(scheduler),
     });
     assert!(
         scheduler

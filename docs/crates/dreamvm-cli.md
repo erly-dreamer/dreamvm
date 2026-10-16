@@ -484,30 +484,37 @@ before scheduler-owned node-down cleanup finishes.
 ### On-demand distribution
 
 A VM started without `-name` or `-sname` can become distributed when BEAM code
-calls `net_kernel:start/1,2`. The interpreter traps the caller and queues a
-request in that VM's registries. The CLI drive loop owns the asynchronous part:
-it qualifies the node name, resolves the configured or default cookie, starts
-or reuses EPMD, binds the distribution listener, installs the native
-`net_kernel` host, publishes the identity, activates the scheduler workers, and
-resumes the caller with `{ok, Pid}`.
+calls `net_kernel:start/1,2`. Loaded OTP wrappers and the actual `kernel_sup`
+and `net_sup` own live application environment validation, supervisor startup
+errors and the public supervisor PID. The concrete native net-kernel child
+uses the existing compiled-child plan. Its initialization queues transport
+acquisition on the original VM distribution queue, retaining the admitted
+child generation and shared producer lifecycle.
 
-The boot executor drains the same queue through an idle hook. This lets a
-`net_kernel:start/1,2` call made directly by `-eval`, `-s`, `-run`, or an
-escript finish before the long-running drive loop begins. If the node remains
-alive afterward, the resulting distribution state is handed to that loop and
-served for the rest of the VM lifetime.
+The boot executor drains that queue through the existing idle hook. The CLI
+qualifies the name, resolves the cookie, acquires EPMD and listener resources,
+then publishes identity and activates scheduler workers. It returns readiness
+to the original child, not directly to the public caller. No second root host
+or replacement supervisor is created. The actual supervisor releases its
+public startup result only after the child completes original ready admission.
 
-The drive loop acquires EPMD and the listener before publishing a distributed
-identity. Its last recoverable step installs the native host; only then does it
-publish the cookie, live node name, alive state, creation, and registered
-`net_kernel` process. The node name and creation enter the shared VM identity
-domain as one atomic snapshot, so primary and sibling handles constructed
-before activation cannot observe a mixed incarnation. Statically configured
-and dynamically named CLI nodes use the same complete publication rule after
-their transport adopts its live creation. If publication has begun, worker
-activation failure is fatal rather than allowing the VM to continue with a
-partially visible identity. The caller receives `{ok, Pid}` only after every
-configured scheduler has acknowledged activation.
+Ordinary `net_kernel:stop/0` follows the loaded supervisor terminate/delete
+path. The child first stops its original drive and reply producers, then asks
+the existing transport owner to retire the incarnation. The CLI joins the same
+producer fence but never terminates or awaits that already-closing child.
+Its reply releases the child watcher and original deferred close. Final halt
+also fences producers and closes the existing stop queue after transport
+teardown, settling admitted and late stop waits without a circular join.
+Initial named distribution retains its separate root host assembly and static
+stop classification.
+
+The node name and creation enter the shared VM identity domain as one atomic
+snapshot. Publication and worker activation keep the same existing fatal
+failure boundary once a live identity has become visible. The child checks its
+original cancellation and generation before transport acquisition and never
+publishes ready after cancellation. Custom registrar transport callbacks
+remain an explicit capability refusal rather than default-carrier fallback;
+supervised registrar `start_link/0` alone does not establish callback identity.
 
 An unnamed multi-scheduler VM creates dormant distribution endpoints during
 assembly. They own no peer, listener, or EPMD resources until

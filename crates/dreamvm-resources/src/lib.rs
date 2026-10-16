@@ -134,6 +134,8 @@ pub mod native_registration;
 pub mod native_resource;
 #[doc(hidden)]
 pub mod native_trap;
+#[doc(hidden)]
+pub mod net_kernel_lifecycle;
 pub mod net_ticktime;
 mod nif_resource;
 pub mod os_monitor;

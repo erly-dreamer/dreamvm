@@ -1142,3 +1142,10 @@ existing boundary. The separate wake flag is only notification debt and cannot
 stand in for an active request. Notification still follows restoration of owner
 loans. This removes the cold query lock without changing trace admission,
 interruption, cancellation, or shutdown semantics.
+
+The original native net-kernel lifecycle holds source-neutral cancellation,
+auxiliary-task admission and completion notification. The existing host and
+transport owners share its Arc. It contains no socket, scheduler, process
+word or heap reference. The supervised child itself is outside the auxiliary
+count: it first joins those producers, then awaits transport stop, and only
+then releases its existing generation-bound terminal completion.

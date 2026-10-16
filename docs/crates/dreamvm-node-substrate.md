@@ -546,3 +546,9 @@ resolves that receipt only after actual driver disposition and contained source
 retirement. Recoverable storage refusal retains the same frame and receipt;
 queue acceptance grants no delivery acknowledgement. Frames without a waiting
 source retain the original receipt-free transport.
+
+Original resident effect capabilities expose a scalar current-generation
+check for distribution transport admission. It compares the captured PID and
+generation against the existing directory without retaining a guard. The
+transport request also retains its existing cancellation lifecycle and must
+not interpret generation presence alone as startup readiness.

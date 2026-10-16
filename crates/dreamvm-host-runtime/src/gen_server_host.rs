@@ -69,7 +69,7 @@ pub struct SupervisedGenServer {
     cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
-struct GenServerInbound {
+pub(crate) struct GenServerInbound {
     mailbox: Arc<NativeMailbox>,
     exit: Arc<Mutex<ServiceTerminal>>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
@@ -81,13 +81,17 @@ enum ServiceTerminal {
     Closed,
 }
 
-enum GenServerInboundEvent {
+pub(crate) enum GenServerInboundEvent {
     Message(dreamvm_term::OwnedTerm),
     Exit(dreamvm_term::OwnedTerm),
     ParentExit(dreamvm_term::OwnedTerm),
 }
 
 impl GenServerInbound {
+    pub(crate) fn cancellation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
     fn take_exit(&self) -> Option<dreamvm_term::OwnedTerm> {
         let mut terminal = self.exit.lock().expect("service terminal slot poisoned");
         if matches!(*terminal, ServiceTerminal::Exit(_)) {
@@ -123,7 +127,7 @@ impl GenServerInbound {
         }
     }
 
-    async fn receive(
+    pub(crate) async fn receive(
         &self,
         effects: &crate::RuntimeHostEffects,
         timeout: Option<Duration>,
@@ -192,7 +196,7 @@ impl Drop for GenServerInbound {
 }
 
 impl SupervisedGenServer {
-    fn new() -> (Self, GenServerInbound) {
+    pub(crate) fn new() -> (Self, GenServerInbound) {
         let mailbox = Arc::new(NativeMailbox::default());
         let exit = Arc::new(Mutex::new(ServiceTerminal::Open));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);

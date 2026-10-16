@@ -127,6 +127,14 @@ restoring the previous installed cursor on return or caught unwind without
 incrementing it again. Paused installed classes retain allocation accounting
 for existing frames; disabled or restarted cursors reject stale return marks.
 
+On-demand distribution request queues join an already-admitted native child
+to the CLI transport owner. Loaded OTP wrappers and supervisors own option and
+live application environment validation. Start retains the original resident
+effect generation and shared producer lifecycle; no public supervisor reply
+is fabricated by the queue. The stop queue closes only for final VM teardown,
+settling existing replies and rejecting late admission. Ordinary supervisor
+stop leaves it open for the next distribution incarnation.
+
 ## Purpose
 
 `dreamvm-bif-erlang` implements BEAM built-in functions for `erlang` and the
