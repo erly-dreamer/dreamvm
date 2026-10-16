@@ -95,6 +95,10 @@ pub(super) enum Failure {
 }
 
 pub(super) enum Progress {
+    Rejected {
+        failure: Failure,
+        work_charged: usize,
+    },
     Pending {
         work_charged: usize,
         allocation_retry: bool,
@@ -441,279 +445,406 @@ impl SourceRequest {
         if budget == 0 {
             return Err(Failure::Semantic);
         }
-        if let Some(expression) = self.expression.as_mut() {
-            return match expression.resume(
-                workspace,
-                self.source.as_ref().ok_or(Failure::Semantic)?,
-                cache,
-                context,
-                budget,
-                workspace.is_ets_match_spec(),
-            )? {
-                expression::Progress::Pending {
-                    work_charged,
-                    allocation_retry,
-                } => Ok(Progress::Pending {
-                    work_charged,
-                    allocation_retry,
-                }),
-                expression::Progress::Guard {
-                    work_charged,
-                    matched,
-                } => Ok(Progress::Ready {
-                    work_charged,
-                    reply: self
-                        .request
-                        .take()
-                        .ok_or(Failure::Semantic)?
-                        .reply_boolean(matched),
-                }),
-                expression::Progress::Body {
-                    work_charged,
-                    outcome,
-                    result,
-                } => {
-                    self.body_result = result;
-                    Ok(Progress::Ready {
+        let mut charged = 0;
+        let progress = (|| {
+            if let Some(expression) = self.expression.as_mut() {
+                return match expression.resume(
+                    workspace,
+                    self.source.as_ref().ok_or(Failure::Semantic)?,
+                    cache,
+                    context,
+                    budget,
+                    workspace.is_ets_match_spec(),
+                )? {
+                    expression::Progress::Rejected {
+                        failure,
                         work_charged,
-                        reply: self
-                            .request
-                            .take()
-                            .ok_or(Failure::Semantic)?
-                            .reply_body(outcome),
-                    })
-                }
-            };
-        }
-        if let Some(LiteralSource::Building(build)) = self.literal_source.as_mut() {
-            if build.is_none() {
-                *build = Some(literal::LiteralBuild::new(
-                    workspace
-                        .literal_cursor(self.literal_node.ok_or(Failure::Semantic)?)
-                        .map_err(|_| Failure::Semantic)?,
-                ));
+                    } => Ok(Progress::Rejected {
+                        failure,
+                        work_charged,
+                    }),
+                    expression::Progress::Pending {
+                        work_charged,
+                        allocation_retry,
+                    } => Ok(Progress::Pending {
+                        work_charged,
+                        allocation_retry,
+                    }),
+                    expression::Progress::Guard {
+                        work_charged,
+                        matched,
+                    } => {
+                        charged = work_charged;
+                        Ok(Progress::Ready {
+                            work_charged,
+                            reply: self
+                                .request
+                                .take()
+                                .ok_or(Failure::Semantic)?
+                                .reply_boolean(matched),
+                        })
+                    }
+                    expression::Progress::Body {
+                        work_charged,
+                        outcome,
+                        result,
+                    } => {
+                        charged = work_charged;
+                        self.body_result = result;
+                        Ok(Progress::Ready {
+                            work_charged,
+                            reply: self
+                                .request
+                                .take()
+                                .ok_or(Failure::Semantic)?
+                                .reply_body(outcome),
+                        })
+                    }
+                };
             }
-            match build.as_mut().ok_or(Failure::Semantic)?.resume(budget) {
-                Ok(literal::Progress::Pending { work_charged }) => {
-                    return Ok(Progress::Pending {
-                        work_charged,
-                        allocation_retry: false,
-                    });
+            if let Some(LiteralSource::Building(build)) = self.literal_source.as_mut() {
+                if build.is_none() {
+                    *build = Some(literal::LiteralBuild::new(
+                        workspace
+                            .literal_cursor(self.literal_node.ok_or(Failure::Semantic)?)
+                            .map_err(|_| Failure::Semantic)?,
+                    ));
                 }
-                Ok(literal::Progress::Ready { work_charged, plan }) => {
-                    self.literal_source = Some(LiteralSource::Prepared(Some(plan)));
-                    return Ok(Progress::Pending {
-                        work_charged,
-                        allocation_retry: false,
-                    });
+                match build.as_mut().ok_or(Failure::Semantic)?.resume(budget) {
+                    Ok(literal::Progress::Pending { work_charged }) => {
+                        return Ok(Progress::Pending {
+                            work_charged,
+                            allocation_retry: false,
+                        });
+                    }
+                    Ok(literal::Progress::Ready { work_charged, plan }) => {
+                        self.literal_source = Some(LiteralSource::Prepared(Some(plan)));
+                        return Ok(Progress::Pending {
+                            work_charged,
+                            allocation_retry: false,
+                        });
+                    }
+                    Err((literal::Failure::RetainedStorage, work_charged)) => {
+                        return Ok(Progress::Pending {
+                            work_charged,
+                            allocation_retry: true,
+                        });
+                    }
+                    Err((literal::Failure::Storage, work_charged)) => {
+                        *build = None;
+                        return Ok(Progress::Pending {
+                            work_charged,
+                            allocation_retry: true,
+                        });
+                    }
+                    Err((failure, work_charged)) => {
+                        charged = work_charged;
+                        return Err(match failure {
+                            literal::Failure::Resource => Failure::Resource,
+                            _ => Failure::Semantic,
+                        });
+                    }
                 }
-                Err((literal::Failure::RetainedStorage, work_charged)) => {
-                    return Ok(Progress::Pending {
-                        work_charged,
-                        allocation_retry: true,
-                    });
-                }
-                Err((literal::Failure::Storage, work_charged)) => {
-                    *build = None;
-                    return Ok(Progress::Pending {
-                        work_charged,
-                        allocation_retry: true,
-                    });
-                }
-                Err((literal::Failure::Resource, _)) => return Err(Failure::Resource),
-                Err(_) => return Err(Failure::Semantic),
             }
-        }
-        if matches!(self.literal_source, Some(LiteralSource::Prepared(_))) {
-            return Ok(Progress::Pending {
-                work_charged: 0,
-                allocation_retry: false,
-            });
-        }
-        if self.lookup_done {
-            let Some(value) = self.lookup_value.as_mut() else {
+            if matches!(self.literal_source, Some(LiteralSource::Prepared(_))) {
                 return Ok(Progress::Pending {
                     work_charged: 0,
                     allocation_retry: false,
                 });
-            };
-            if value.is_some() && cache.entries.try_reserve(1).is_err() {
-                return Ok(Progress::Pending {
-                    work_charged: 0,
-                    allocation_retry: true,
-                });
             }
-            let request = self.request.take().ok_or(Failure::Semantic)?;
-            let SelectedTraceSemanticOperation::MapLookup { map, key } = request.operation() else {
-                return Err(Failure::Semantic);
-            };
-            let found = value.is_some();
-            if let Some(value) = value.take() {
-                cache.entries.push(CacheEntry { map, key, value });
-            }
-            return Ok(Progress::Ready {
-                work_charged: 1,
-                reply: request.reply_boolean(found),
-            });
-        }
-        let mut charged = 0;
-        while charged < budget && self.pair.is_none() {
-            let left = self.left.as_mut().ok_or(Failure::Semantic)?;
-            let right = self.right.as_mut().ok_or(Failure::Semantic)?;
-            let step = if !left.complete {
-                left.step(workspace, cache)
-            } else if !right.complete {
-                right.step(workspace, cache)
-            } else {
-                if !left.matched || !right.matched {
-                    return Ok(Progress::Rootless {
-                        work_charged: charged,
-                        request: self.request.take().ok_or(Failure::Semantic)?,
-                    });
-                }
-                let base = self.source.take().ok_or(Failure::Semantic)?;
-                let source = left.resolved.take().unwrap_or_else(|| base.clone());
-                self.pair = Some(
-                    if matches!(
-                        self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-                        SelectedTraceSemanticOperation::Describe { .. }
-                    ) {
-                        OwnedTermExactCompareWorkspace::for_container_shape(
-                            source,
-                            std::mem::take(&mut left.steps),
-                        )
-                    } else {
-                        let right_source = match self.literal_source.as_ref() {
-                            Some(LiteralSource::Ready(literal)) => literal.clone(),
-                            None => right.resolved.take().unwrap_or(base),
-                            _ => return Err(Failure::Semantic),
-                        };
-                        if matches!(
-                            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-                            SelectedTraceSemanticOperation::MapLookup { .. }
-                        ) {
-                            OwnedTermExactCompareWorkspace::for_map_lookup(
-                                source,
-                                right_source,
-                                std::mem::take(&mut left.steps),
-                            )
-                        } else {
-                            OwnedTermExactCompareWorkspace::new(
-                                source,
-                                right_source,
-                                std::mem::take(&mut left.steps),
-                                std::mem::take(&mut right.steps),
-                            )
-                        }
-                    },
-                );
-                Ok(())
-            };
-            match step {
-                Ok(()) => charged += 1,
-                Err(Failure::Storage) => {
+            if self.lookup_done {
+                let Some(value) = self.lookup_value.as_mut() else {
                     return Ok(Progress::Pending {
-                        work_charged: charged,
+                        work_charged: 0,
+                        allocation_retry: false,
+                    });
+                };
+                if value.is_some() && cache.entries.try_reserve(1).is_err() {
+                    return Ok(Progress::Pending {
+                        work_charged: 0,
                         allocation_retry: true,
-                    });
-                }
-                Err(failure) => return Err(failure),
-            }
-        }
-        if charged == budget {
-            return Ok(Progress::Pending {
-                work_charged: charged,
-                allocation_retry: false,
-            });
-        }
-        if matches!(
-            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-            SelectedTraceSemanticOperation::Describe { .. }
-        ) {
-            return match self
-                .pair
-                .as_mut()
-                .ok_or(Failure::Semantic)?
-                .resume_container_shape(budget - charged)
-            {
-                Ok(OwnedTermContainerShapeProgress::Pending { work_charged }) => {
-                    Ok(Progress::Pending {
-                        work_charged: charged + work_charged,
-                        allocation_retry: false,
-                    })
-                }
-                Ok(OwnedTermContainerShapeProgress::Ready {
-                    work_charged,
-                    shape,
-                }) => {
-                    let shape = match shape {
-                        OwnedTermContainerShape::Tuple { arity } => {
-                            SelectedTraceValueShape::Tuple { arity }
-                        }
-                        OwnedTermContainerShape::Cons => SelectedTraceValueShape::Cons,
-                        OwnedTermContainerShape::Map { pair_count } => {
-                            SelectedTraceValueShape::Map { pair_count }
-                        }
-                        OwnedTermContainerShape::Other => SelectedTraceValueShape::NonContainer,
-                    };
-                    Ok(Progress::Ready {
-                        work_charged: charged + work_charged,
-                        reply: self
-                            .request
-                            .take()
-                            .ok_or(Failure::Semantic)?
-                            .reply_shape(shape),
-                    })
-                }
-                Err(failure) if failure.is_storage_refusal() => Ok(Progress::Pending {
-                    work_charged: charged + failure.work_charged,
-                    allocation_retry: true,
-                }),
-                Err(_) => Err(Failure::Semantic),
-            };
-        }
-        let lookup = matches!(
-            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-            SelectedTraceSemanticOperation::MapLookup { .. }
-        );
-        let pair = self.pair.as_mut().ok_or(Failure::Semantic)?;
-        let result = if lookup {
-            pair.resume_map_lookup(budget - charged)
-        } else {
-            pair.resume(budget - charged)
-        };
-        match result {
-            Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => Ok(Progress::Pending {
-                work_charged: charged + work_charged,
-                allocation_retry: false,
-            }),
-            Ok(OwnedTermExactCompareProgress::Ready {
-                work_charged,
-                ordering,
-            }) => {
-                if lookup {
-                    self.lookup_done = true;
-                    return Ok(Progress::Pending {
-                        work_charged: charged + work_charged,
-                        allocation_retry: false,
                     });
                 }
                 let request = self.request.take().ok_or(Failure::Semantic)?;
-                Ok(Progress::Ready {
-                    work_charged: charged + work_charged,
-                    reply: request.reply_boolean(ordering.is_eq()),
-                })
+                let SelectedTraceSemanticOperation::MapLookup { map, key } = request.operation()
+                else {
+                    return Err(Failure::Semantic);
+                };
+                let found = value.is_some();
+                if let Some(value) = value.take() {
+                    cache.entries.push(CacheEntry { map, key, value });
+                }
+                return Ok(Progress::Ready {
+                    work_charged: 1,
+                    reply: request.reply_boolean(found),
+                });
             }
-            Err(failure) => {
-                if failure.is_storage_refusal() {
-                    Ok(Progress::Pending {
-                        work_charged: charged + failure.work_charged,
-                        allocation_retry: true,
-                    })
+            while charged < budget && self.pair.is_none() {
+                let left = self.left.as_mut().ok_or(Failure::Semantic)?;
+                let right = self.right.as_mut().ok_or(Failure::Semantic)?;
+                let step = if !left.complete {
+                    left.step(workspace, cache)
+                } else if !right.complete {
+                    right.step(workspace, cache)
                 } else {
-                    Err(Failure::Semantic)
+                    if !left.matched || !right.matched {
+                        return Ok(Progress::Rootless {
+                            work_charged: charged,
+                            request: self.request.take().ok_or(Failure::Semantic)?,
+                        });
+                    }
+                    let base = self.source.take().ok_or(Failure::Semantic)?;
+                    let source = left.resolved.take().unwrap_or_else(|| base.clone());
+                    self.pair = Some(
+                        if matches!(
+                            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+                            SelectedTraceSemanticOperation::Describe { .. }
+                        ) {
+                            OwnedTermExactCompareWorkspace::for_container_shape(
+                                source,
+                                std::mem::take(&mut left.steps),
+                            )
+                        } else {
+                            let right_source = match self.literal_source.as_ref() {
+                                Some(LiteralSource::Ready(literal)) => literal.clone(),
+                                None => right.resolved.take().unwrap_or(base),
+                                _ => return Err(Failure::Semantic),
+                            };
+                            if matches!(
+                                self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+                                SelectedTraceSemanticOperation::MapLookup { .. }
+                            ) {
+                                OwnedTermExactCompareWorkspace::for_map_lookup(
+                                    source,
+                                    right_source,
+                                    std::mem::take(&mut left.steps),
+                                )
+                            } else {
+                                OwnedTermExactCompareWorkspace::new(
+                                    source,
+                                    right_source,
+                                    std::mem::take(&mut left.steps),
+                                    std::mem::take(&mut right.steps),
+                                )
+                            }
+                        },
+                    );
+                    Ok(())
+                };
+                match step {
+                    Ok(()) => charged += 1,
+                    Err(Failure::Storage) => {
+                        return Ok(Progress::Pending {
+                            work_charged: charged,
+                            allocation_retry: true,
+                        });
+                    }
+                    Err(failure) => return Err(failure),
                 }
             }
+            if charged == budget {
+                return Ok(Progress::Pending {
+                    work_charged: charged,
+                    allocation_retry: false,
+                });
+            }
+            if matches!(
+                self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+                SelectedTraceSemanticOperation::Describe { .. }
+            ) {
+                return match self
+                    .pair
+                    .as_mut()
+                    .ok_or(Failure::Semantic)?
+                    .resume_container_shape(budget - charged)
+                {
+                    Ok(OwnedTermContainerShapeProgress::Pending { work_charged }) => {
+                        Ok(Progress::Pending {
+                            work_charged: charged + work_charged,
+                            allocation_retry: false,
+                        })
+                    }
+                    Ok(OwnedTermContainerShapeProgress::Ready {
+                        work_charged,
+                        shape,
+                    }) => {
+                        charged += work_charged;
+                        let shape = match shape {
+                            OwnedTermContainerShape::Tuple { arity } => {
+                                SelectedTraceValueShape::Tuple { arity }
+                            }
+                            OwnedTermContainerShape::Cons => SelectedTraceValueShape::Cons,
+                            OwnedTermContainerShape::Map { pair_count } => {
+                                SelectedTraceValueShape::Map { pair_count }
+                            }
+                            OwnedTermContainerShape::Other => SelectedTraceValueShape::NonContainer,
+                        };
+                        Ok(Progress::Ready {
+                            work_charged: charged,
+                            reply: self
+                                .request
+                                .take()
+                                .ok_or(Failure::Semantic)?
+                                .reply_shape(shape),
+                        })
+                    }
+                    Err(failure) if failure.is_storage_refusal() => Ok(Progress::Pending {
+                        work_charged: charged + failure.work_charged,
+                        allocation_retry: true,
+                    }),
+                    Err(failure) => {
+                        charged += failure.work_charged;
+                        Err(Failure::Semantic)
+                    }
+                };
+            }
+            let lookup = matches!(
+                self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+                SelectedTraceSemanticOperation::MapLookup { .. }
+            );
+            let pair = self.pair.as_mut().ok_or(Failure::Semantic)?;
+            let result = if lookup {
+                pair.resume_map_lookup(budget - charged)
+            } else {
+                pair.resume(budget - charged)
+            };
+            match result {
+                Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => {
+                    Ok(Progress::Pending {
+                        work_charged: charged + work_charged,
+                        allocation_retry: false,
+                    })
+                }
+                Ok(OwnedTermExactCompareProgress::Ready {
+                    work_charged,
+                    ordering,
+                }) => {
+                    if lookup {
+                        self.lookup_done = true;
+                        return Ok(Progress::Pending {
+                            work_charged: charged + work_charged,
+                            allocation_retry: false,
+                        });
+                    }
+                    charged += work_charged;
+                    let request = self.request.take().ok_or(Failure::Semantic)?;
+                    Ok(Progress::Ready {
+                        work_charged: charged,
+                        reply: request.reply_boolean(ordering.is_eq()),
+                    })
+                }
+                Err(failure) => {
+                    if failure.is_storage_refusal() {
+                        Ok(Progress::Pending {
+                            work_charged: charged + failure.work_charged,
+                            allocation_retry: true,
+                        })
+                    } else {
+                        charged += failure.work_charged;
+                        Err(Failure::Semantic)
+                    }
+                }
+            }
+        })();
+        match progress {
+            Ok(progress) => Ok(progress),
+            Err(failure) => Ok(Progress::Rejected {
+                failure,
+                work_charged: charged,
+            }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_rejection_keeps_completed_path_work() {
+        use dreamvm_ets::{
+            SelectedTraceMatchCompileProgress as Compile,
+            SelectedTraceMatchEvaluationProgress as Evaluate,
+        };
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let wildcard = builder.atom(erly_symbols::Atom::known("_"))?;
+            let head = builder.tuple(&[wildcard])?;
+            let nil = builder.nil()?;
+            let clause = builder.tuple(&[head, nil, nil])?;
+            let source = builder.cons(clause, nil)?;
+            builder.select_result(source)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &lease,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let mut compiler = dreamvm_ets::SelectedTraceMatchCompileWorkspace::new(
+            source,
+            dreamvm_bif_traits::TraceMatchSpecTarget::Call,
+        );
+        let program = loop {
+            match compiler.resume(64).unwrap() {
+                Compile::Pending { .. } => {}
+                Compile::NeedCapacity { required, .. } => {
+                    compiler.reserve_capacity(required).unwrap()
+                }
+                Compile::Ready { program, .. } => break program,
+            }
+        };
+        let mut workspace = SelectedTraceMatchEvaluationWorkspace::new(program);
+        let request = loop {
+            match workspace.resume(64).unwrap() {
+                Evaluate::Pending { .. } => {}
+                Evaluate::NeedCapacity { required, .. } => {
+                    workspace.reserve_capacity(required).unwrap()
+                }
+                Evaluate::NeedSemantic { request, .. } => break request,
+                Evaluate::Ready { .. } => {
+                    panic!("the tuple head requires its original shape query")
+                }
+            }
+        };
+        assert!(matches!(
+            request.operation(),
+            SelectedTraceSemanticOperation::Describe { .. }
+        ));
+        let mut source = SourceRequest::new(request, OwnedTerm::portable_nil())
+            .unwrap_or_else(|_| panic!("the exact request admits"));
+        // Exercise a terminal owner rejection after its real path has advanced.
+        // No callback, opcode or BEAM execution is simulated by this unit law.
+        source.request = None;
+        let tracee = domain.mint_pid(1, 0).unwrap();
+        let progress = source.resume(
+            &workspace,
+            &mut SourceCache::default(),
+            ExpressionContext::for_message(&tracee, &[]),
+            64,
+        );
+        assert!(
+            source.left.as_ref().unwrap().complete,
+            "the original path step actually completes before rejection"
+        );
+        assert!(
+            progress.is_ok(),
+            "a terminal source rejection must retain its completed work in progress"
+        );
+        assert!(
+            matches!(
+                progress,
+                Ok(Progress::Rejected {
+                    failure: Failure::Semantic,
+                    work_charged: 1,
+                })
+            ),
+            "the rejected owner retains exactly its completed path step"
+        );
     }
 }

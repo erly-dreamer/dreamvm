@@ -334,6 +334,12 @@ destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
 fallback; no literal intermediate becomes an execution root.
 
+Completed call-trace source and expression work remains on the same progress
+result when a later operation rejects. Lower literal, projection and comparison
+failure work joins that debit. Call and match-spec test consumers charge it
+before their original terminal retirement; storage refusal retains its
+separate Pending result and exact retry state.
+
 Call routes retain their admitted immutable programs through scheduler retry;
 a later provider publication cannot replay a preceding event. Not-yet-probed
 meta routes qualify their exact canonical session and row revision before the

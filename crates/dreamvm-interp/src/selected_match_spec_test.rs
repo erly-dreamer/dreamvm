@@ -1605,6 +1605,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             budget,
         );
         match progress {
+            Ok(selected_call_trace::Progress::Rejected { work_charged, .. }) => {
+                self.process.fcalls = self
+                    .process
+                    .fcalls
+                    .saturating_sub(i32::try_from(work_charged).unwrap_or(i32::MAX));
+                Err(InterpError::SelectedMatchSpecSourceFailed(
+                    SelectedMatchSpecSourceFailure::SourceProjection,
+                ))
+            }
             Ok(selected_call_trace::Progress::Pending {
                 work_charged,
                 allocation_retry,

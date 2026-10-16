@@ -65343,6 +65343,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     budget,
                 );
             match progress {
+                Ok(selected_call_trace::Progress::Rejected {
+                    failure,
+                    work_charged,
+                }) => {
+                    self.process
+                        .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                    self.process.clear_selected_call_trace();
+                    return Err(match failure {
+                        selected_call_trace::Failure::Resource => {
+                            SelectedCallTraceEmissionFailure::SourceResource
+                        }
+                        _ => SelectedCallTraceEmissionFailure::ProgramGeneration,
+                    }
+                    .into());
+                }
                 Ok(selected_call_trace::Progress::Pending {
                     work_charged,
                     allocation_retry,

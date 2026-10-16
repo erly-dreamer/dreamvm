@@ -182,6 +182,10 @@ pub(crate) struct Primitive {
 }
 
 pub(super) enum Progress {
+    Rejected {
+        failure: Failure,
+        work_charged: usize,
+    },
     Pending {
         work_charged: usize,
         allocation_retry: bool,
@@ -456,7 +460,8 @@ impl Expression {
                     allocation_retry: false,
                 });
             }
-            match self.step(workspace, source, cache, &context) {
+            let mut failed_step_work = 0;
+            match self.step(workspace, source, cache, &context, &mut failed_step_work) {
                 Ok(Some(value)) => {
                     if self.body {
                         if table_predicate {
@@ -512,11 +517,16 @@ impl Expression {
                 Ok(None) => {}
                 Err(Failure::Storage) => {
                     return Ok(Progress::Pending {
-                        work_charged: charged,
+                        work_charged: charged + failed_step_work,
                         allocation_retry: true,
                     });
                 }
-                Err(failure) => return Err(failure),
+                Err(failure) => {
+                    return Ok(Progress::Rejected {
+                        failure,
+                        work_charged: charged + failed_step_work,
+                    });
+                }
             }
         }
         Ok(Progress::Pending {
@@ -531,6 +541,7 @@ impl Expression {
         source: &OwnedTerm,
         cache: &SourceCache,
         context: &Context<'_>,
+        failed_work: &mut usize,
     ) -> Result<Option<OwnedTerm>, Failure> {
         if let Some(leaf) = self.leaf.as_mut() {
             match leaf {
@@ -543,8 +554,12 @@ impl Expression {
                         });
                         self.leaf = None;
                     }
-                    Err((literal::Failure::RetainedStorage, _)) => return Err(Failure::Storage),
-                    Err((literal::Failure::Storage, _)) => {
+                    Err((literal::Failure::RetainedStorage, work)) => {
+                        *failed_work = work;
+                        return Err(Failure::Storage);
+                    }
+                    Err((literal::Failure::Storage, work)) => {
+                        *failed_work = work;
                         *build = literal::LiteralBuild::new(
                             workspace
                                 .literal_cursor(*node)
@@ -552,8 +567,13 @@ impl Expression {
                         );
                         return Err(Failure::Storage);
                     }
-                    Err((literal::Failure::Resource, _)) => return Err(Failure::Resource),
-                    Err(_) => return Err(Failure::Semantic),
+                    Err((failure, work)) => {
+                        *failed_work = work;
+                        return Err(match failure {
+                            literal::Failure::Resource => Failure::Resource,
+                            _ => Failure::Semantic,
+                        });
+                    }
                 },
                 Leaf::Projection(projection) => {
                     if !projection.path.complete {
@@ -598,10 +618,14 @@ impl Expression {
                             Ok(OwnedTermValueProjectionProgress::Ready { .. }) => {
                                 projection.ready = true
                             }
-                            Err(failure) if failure.is_storage_refusal() => {
-                                return Err(Failure::Storage);
+                            Err(failure) => {
+                                *failed_work = failure.work_charged;
+                                return Err(if failure.is_storage_refusal() {
+                                    Failure::Storage
+                                } else {
+                                    Failure::Semantic
+                                });
                             }
-                            Err(_) => return Err(Failure::Semantic),
                         }
                     }
                 }
@@ -637,8 +661,12 @@ impl Expression {
                                 *key_ready = true;
                             }
                             Ok(None) => {}
-                            Err(literal::Failure::RetainedStorage) => return Err(Failure::Storage),
-                            Err(literal::Failure::Storage) => {
+                            Err((literal::Failure::RetainedStorage, work)) => {
+                                *failed_work = work;
+                                return Err(Failure::Storage);
+                            }
+                            Err((literal::Failure::Storage, work)) => {
+                                *failed_work = work;
                                 *key_build = None;
                                 *session =
                                     SelectedTermBuildSession::with_source_root_count(sources.len());
@@ -646,8 +674,13 @@ impl Expression {
                                 *key_ready = false;
                                 return Err(Failure::Storage);
                             }
-                            Err(literal::Failure::Resource) => return Err(Failure::Resource),
-                            Err(_) => return Err(Failure::Semantic),
+                            Err((failure, work)) => {
+                                *failed_work = work;
+                                return Err(match failure {
+                                    literal::Failure::Resource => Failure::Resource,
+                                    _ => Failure::Semantic,
+                                });
+                            }
                         }
                     } else if *next < sources.len() {
                         session

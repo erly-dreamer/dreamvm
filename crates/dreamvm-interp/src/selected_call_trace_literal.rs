@@ -173,7 +173,9 @@ impl LiteralBuild {
     }
 
     /// Append one qualified literal without sealing the enclosing expression.
-    pub(super) fn resume_child(&mut self) -> Result<Option<SelectedTermBuildSession>, Failure> {
+    pub(super) fn resume_child(
+        &mut self,
+    ) -> Result<Option<SelectedTermBuildSession>, (Failure, usize)> {
         if self.source_ready
             && self.frames.is_empty()
             && self.close.is_none()
@@ -186,8 +188,8 @@ impl LiteralBuild {
         }
         match self.resume(1) {
             Ok(Progress::Pending { .. }) => Ok(None),
-            Ok(Progress::Ready { .. }) => Err(Failure::Semantic),
-            Err((failure, _)) => Err(failure),
+            Ok(Progress::Ready { .. }) => Err((Failure::Semantic, 0)),
+            Err(failure) => Err(failure),
         }
     }
 
