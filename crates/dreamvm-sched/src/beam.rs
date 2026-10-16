@@ -5582,7 +5582,10 @@ impl Scheduler {
     ///
     /// Runtime adapters use this hidden seam instead of naming resident
     /// storage, which would skip ports, ETS, resources, application policy,
-    /// exit tracing, and the composite close tail.
+    /// exit tracing, and the composite close tail. The initial terminal
+    /// selection runs with this scheduler's VM context installed so any
+    /// deferred-close deadline uses the clock later scheduler turns observe.
+    /// An ordinary close can still require later scheduler turns to finish.
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
         if pid
@@ -5591,7 +5594,10 @@ impl Scheduler {
         {
             return;
         }
-        self.terminate_process_immediately(pid, reason);
+        let mut drive = self.drive_context();
+        drive
+            .scheduler_mut()
+            .terminate_process_immediately(pid, reason);
     }
 
     /// Reap a hosted-service reservation whose drive task never started.

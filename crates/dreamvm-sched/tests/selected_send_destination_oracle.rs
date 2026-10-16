@@ -172,6 +172,47 @@ impl Scenario {
         self.scheduler.test_admit_resident(SpawnOpts::default())
     }
 
+    fn terminate_and_retire(&mut self, pid: &dreamvm_term::Pid, reason: ExitReason) {
+        self.scheduler.terminate_process(pid, reason);
+        self.drive_until_retired(pid);
+    }
+
+    fn drive_until_retired(&mut self, pid: &dreamvm_term::Pid) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for _ in 0..DRIVE_BUDGET {
+            if !self.scheduler.test_contains_resident(pid) {
+                assert!(!self.scheduler.is_alive(pid));
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminated resident {pid:?} did not retire within the bounded drive"
+            );
+            match self.scheduler.run_one() {
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while retiring send-fixture resident {pid:?}")
+                }
+                RunResult::Drained => {
+                    if let Some(until_timer) = self.scheduler.time_until_next_timer() {
+                        let wait = until_timer
+                            .min(std::time::Duration::from_millis(10))
+                            .min(deadline.saturating_duration_since(std::time::Instant::now()));
+                        if !wait.is_zero() {
+                            let wait_ms = u64::try_from(wait.as_millis())
+                                .unwrap_or(u64::MAX)
+                                .max(1);
+                            self.scheduler.park_for_io_public(wait_ms);
+                        }
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("send-fixture resident {pid:?} exceeded the bounded drive budget");
+    }
+
     fn drive_until_status(&mut self, target: &dreamvm_term::Pid, wanted: ProcessStatus) {
         for _ in 0..DRIVE_BUDGET {
             if self
@@ -599,6 +640,50 @@ fn pinned_otp_invalid_target_trace_order_is_exact() {
 }
 
 #[test]
+fn terminate_process_uses_its_vm_clock_under_another_vm_context() {
+    let mut target = Scenario::new();
+    let target_clock = target.scheduler.enable_virtual_clock();
+    target_clock.freeze();
+    let dead = target.resident();
+
+    let mut foreign = Scenario::new();
+    let foreign_clock = foreign.scheduler.enable_virtual_clock();
+    foreign_clock.freeze();
+    foreign_clock.advance(std::time::Duration::from_secs(3_600));
+    let foreign_drive = foreign.scheduler.drive_context();
+    let foreign_vm_clock = dreamvm_timer::current_vm_clock()
+        .expect("foreign scheduler drive installs its paired VM clock");
+    let foreign_virtual_clock = dreamvm_timer::snapshot_virtual_clock()
+        .expect("foreign scheduler drive installs its virtual clock");
+
+    target.scheduler.terminate_process(&dead, ExitReason::Normal);
+
+    assert_eq!(
+        target.scheduler.time_until_next_timer(),
+        Some(std::time::Duration::ZERO),
+        "ordinary owner-exit retry is due on the target's frozen VM clock",
+    );
+    assert!(
+        Arc::ptr_eq(
+            &foreign_vm_clock,
+            &dreamvm_timer::current_vm_clock().expect("foreign VM clock is restored"),
+        ),
+        "the target termination scope restores the foreign VM clock",
+    );
+    assert!(
+        Arc::ptr_eq(
+            &foreign_virtual_clock,
+            &dreamvm_timer::snapshot_virtual_clock()
+                .expect("foreign virtual clock is restored"),
+        ),
+        "the target termination scope restores the foreign virtual clock",
+    );
+
+    drop(foreign_drive);
+    target.drive_until_retired(&dead);
+}
+
+#[test]
 fn send_opcode_routes_live_pid_and_silently_drops_dead_pid() {
     let message = tuple([atom("compound"), tuple([atom("nested"), atom("value")])]);
     let mut scenario = Scenario::new();
@@ -612,9 +697,7 @@ fn send_opcode_routes_live_pid_and_silently_drops_dead_pid() {
 
     let mut scenario = Scenario::new();
     let dead = scenario.resident();
-    scenario
-        .scheduler
-        .terminate_process(&dead, ExitReason::Normal);
+    scenario.terminate_and_retire(&dead, ExitReason::Normal);
     let sender = scenario.spawn(
         "bang",
         &[EtfTerm::Pid(dead.to_erly()), atom("dead_message")],
@@ -641,9 +724,7 @@ fn erlang_send_call_ext_and_call_ext_only_route_live_and_dead_pids() {
     );
 
     let dead = scenario.resident();
-    scenario
-        .scheduler
-        .terminate_process(&dead, ExitReason::Normal);
+    scenario.terminate_and_retire(&dead, ExitReason::Normal);
     let sender = scenario.spawn(
         "call_send",
         &[EtfTerm::Pid(dead.to_erly()), atom("dead_message")],
@@ -708,9 +789,7 @@ fn erlang_send3_call_shapes_route_local_and_noconnect_destinations() {
     );
 
     let dead = scenario.resident();
-    scenario
-        .scheduler
-        .terminate_process(&dead, ExitReason::Normal);
+    scenario.terminate_and_retire(&dead, ExitReason::Normal);
     let sender = scenario.spawn(
         "call_send3",
         &[
@@ -1129,9 +1208,7 @@ fn ordinary_trace_keeps_authored_target_and_only_dead_pid_uses_nonexisting_opera
 
     let mut scenario = Scenario::new();
     let dead = scenario.resident();
-    scenario
-        .scheduler
-        .terminate_process(&dead, ExitReason::Normal);
+    scenario.terminate_and_retire(&dead, ExitReason::Normal);
     let tracer = scenario.waiting_receiver();
     let sender = scenario.spawn("bang", &[EtfTerm::Pid(dead.to_erly()), message.clone()]);
     scenario.install_send_trace(&sender, &tracer);
@@ -1448,9 +1525,7 @@ fn sequential_trace_preserves_alias_and_exact_drop_advance_rules() {
 
     let mut scenario = Scenario::new();
     let dead = scenario.resident();
-    scenario
-        .scheduler
-        .terminate_process(&dead, ExitReason::Normal);
+    scenario.terminate_and_retire(&dead, ExitReason::Normal);
     let receiver = scenario.waiting_receiver();
     let seq_tracer = scenario.waiting_receiver();
     *scenario
