@@ -21,7 +21,8 @@ run() ->
     [run_algorithm(exsplus, 15),
      run_algorithm(exs64, 92),
      run_algorithm(exs1024, 169),
-     run_plugin()].
+     run_plugin(),
+     run_seed_state()].
 
 run_algorithm(Algorithm, RefillSeed) ->
     State0 = rand:seed_s(Algorithm, RefillSeed),
@@ -129,3 +130,40 @@ run_plugin() ->
     Owner = erase(plugin_owner),
     {plugin, float_bits(Float), Integer, Bytes, project_state(F3),
      rand:export_seed()}.
+
+%% OTP rand.erl owns list seeds, wide rejection sampling, dictionary state,
+%% and the ring algorithms' jump callbacks. Compare values and exported states
+%% directly, without handler fun identities or statistical tolerances.
+run_seed_state() ->
+    Seed = rand:seed_s(exsss, [12345678, 12345678]),
+    {exsss, [12345678 | 12345678]} = rand:export_seed_s(Seed),
+    Wide = lists:map(fun wide/1,
+                     [exsss, exsp, exrop, exs1024s, exs1024, exro928ss,
+                      exs64, exsplus]),
+    rand:seed(exsss, {1, 2, 3}),
+    BeforeErase = rand:export_seed(),
+    erase(rand_seed),
+    undefined = AfterErase = rand:export_seed(),
+    Jumps = lists:map(fun jump/1, [exs1024s, exs1024, exro928ss]),
+    {rand:export_seed_s(Seed), Wide, BeforeErase, AfterErase, Jumps}.
+
+wide(Algorithm) ->
+    {Values, State} = draw_wide(32, rand:seed_s(Algorithm, {1, 2, 3}), []),
+    %% The former truncated stream never reaches the upper half of this range.
+    true = lists:max(Values) > (1 bsl 127),
+    {Algorithm, Values, State}.
+
+draw_wide(0, State, Acc) ->
+    {lists:reverse(Acc), rand:export_seed_s(State)};
+draw_wide(Count, State, Acc) ->
+    {Value, Next} = rand:uniform_s(1 bsl 128, State),
+    draw_wide(Count - 1, Next, [Value | Acc]).
+
+jump(Algorithm) ->
+    Initial = rand:seed_s(Algorithm, {1, 2, 3}),
+    Explicit = rand:export_seed_s(rand:jump(Initial)),
+    false = Explicit =:= rand:export_seed_s(Initial),
+    rand:seed(Algorithm, {1, 2, 3}),
+    rand:jump(),
+    Explicit = rand:export_seed(),
+    {Algorithm, Explicit}.

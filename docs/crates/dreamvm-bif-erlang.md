@@ -1270,7 +1270,9 @@ OTP's file layout exactly:
   `jump`, and `bytes` callbacks receive the complete handler/state tuple.
   The committed rand differential qualifies overrides, next-based fallbacks,
   original caller identity, dictionary and unread mail through callback GC,
-  and seed preservation after a caught callback error.
+  and seed preservation after a caught callback error. It also compares list
+  seeds, wide integer draws and exported state, erased implicit state, and
+  explicit and implicit ring-algorithm jumps against pinned OTP.
   `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
   boxed case then meets is the argument's own bound: a `rand:bytes/1` count no

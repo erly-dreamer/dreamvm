@@ -6,7 +6,9 @@
 //! runs on pinned C BEAM and DREAM; exact float bits and projected raw states
 //! compare both values and generator advancement. A deterministic plug-in
 //! also checks handler overrides, next-based fallbacks, and caller roots
-//! through GC and a caught handler error.
+//! through GC and a caught handler error. List seeds, exact 128-bit draw
+//! streams, dictionary erasure, and ring-algorithm jumps retain their exported
+//! state across the same public APIs.
 
 use std::{path::Path, process::Command};
 
