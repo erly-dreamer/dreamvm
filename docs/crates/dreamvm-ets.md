@@ -153,6 +153,13 @@ The commit revalidates the exact table and current owner, and observes heir
 liveness through the scheduler's canonical process view. Old gifts and an
 unused gift for a dead heir remain in the existing postlease retirement cohort.
 
+The selected literal cursor and its pure event-to-plan builder share this
+crate's immutable source authority. The interpreter delegates its existing
+call-trace literal construction to that same builder. Runtime leases, atom
+admission, destination effects and result settlement remain with the caller;
+the builder retains only its qualified cursor, plan session and bounded
+construction scratch.
+
 `match_spec_compile/1` detaches its qualified source through the complete-root
 ETS transaction and uses the table-dialect compiler without resolving a table.
 The table compiler keeps sparse numeric variable labels in one sorted compact

@@ -35,6 +35,9 @@ mod selected_registry;
 mod selected_store;
 
 mod selected_trace_match;
+
+#[doc(hidden)]
+pub mod selected_literal_build;
 mod types;
 
 pub use selected_ordered_store::{

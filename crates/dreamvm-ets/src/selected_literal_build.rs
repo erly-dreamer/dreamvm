@@ -2,7 +2,7 @@
 
 use erly_symbols::Atom;
 
-use dreamvm_ets::{
+use crate::{
     SelectedTraceProgramLiteralCapacity, SelectedTraceProgramLiteralCursor,
     SelectedTraceProgramLiteralProgress, SelectedTraceProgramLiteralRejection,
 };
@@ -13,7 +13,7 @@ use dreamvm_term::{
     SelectedTermBuildStep as Step,
 };
 
-pub(super) enum Failure {
+pub enum Failure {
     Storage,
     RetainedStorage,
     Semantic,
@@ -68,7 +68,7 @@ enum Frame {
     clippy::large_enum_variant,
     reason = "literal completion transfers its retained plan without another allocation"
 )]
-pub(super) enum Progress {
+pub enum Progress {
     Pending {
         work_charged: usize,
     },
@@ -81,7 +81,7 @@ pub(super) enum Progress {
 /// A storage refusal invalidates the partial builder. The ETS holder retains
 /// the canonical program, so the caller recreates this pure projection from
 /// the same qualified literal before retrying. No destination effect occurs.
-pub(super) struct LiteralBuild {
+pub struct LiteralBuild {
     cursor: SelectedTraceProgramLiteralCursor,
     event: EventSlot,
     source_ready: bool,
@@ -92,7 +92,7 @@ pub(super) struct LiteralBuild {
 }
 
 /// Inert exact custody of the current immutable literal build.
-pub(super) struct LiteralBuildTransfer {
+pub struct LiteralBuildTransfer {
     cursor: SelectedTraceProgramLiteralCursor,
     event: EventSlot,
     source_ready: bool,
@@ -103,7 +103,7 @@ pub(super) struct LiteralBuildTransfer {
 }
 
 impl LiteralBuild {
-    pub(super) fn into_transfer(self) -> LiteralBuildTransfer {
+    pub fn into_transfer(self) -> LiteralBuildTransfer {
         let Self {
             cursor,
             event,
@@ -127,7 +127,7 @@ impl LiteralBuild {
 }
 
 impl LiteralBuildTransfer {
-    pub(super) fn restore(self) -> LiteralBuild {
+    pub fn restore(self) -> LiteralBuild {
         let Self {
             cursor,
             event,
@@ -151,7 +151,7 @@ impl LiteralBuildTransfer {
 }
 
 impl LiteralBuild {
-    pub(super) fn new(cursor: SelectedTraceProgramLiteralCursor) -> Self {
+    pub fn new(cursor: SelectedTraceProgramLiteralCursor) -> Self {
         Self {
             cursor,
             event: EventSlot(None),
@@ -163,7 +163,7 @@ impl LiteralBuild {
         }
     }
 
-    pub(super) fn with_session(
+    pub fn with_session(
         cursor: SelectedTraceProgramLiteralCursor,
         session: SelectedTermBuildSession,
     ) -> Self {
@@ -173,9 +173,7 @@ impl LiteralBuild {
     }
 
     /// Append one qualified literal without sealing the enclosing expression.
-    pub(super) fn resume_child(
-        &mut self,
-    ) -> Result<Option<SelectedTermBuildSession>, (Failure, usize)> {
+    pub fn resume_child(&mut self) -> Result<Option<SelectedTermBuildSession>, (Failure, usize)> {
         if self.source_ready
             && self.frames.is_empty()
             && self.close.is_none()
@@ -439,7 +437,7 @@ impl LiteralBuild {
         }
     }
 
-    pub(super) fn resume(&mut self, budget: usize) -> Result<Progress, (Failure, usize)> {
+    pub fn resume(&mut self, budget: usize) -> Result<Progress, (Failure, usize)> {
         let mut charged = 0;
         while charged < budget {
             let result = if let Some(required) = self.capacity {

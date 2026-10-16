@@ -2,8 +2,7 @@
 
 use std::collections::VecDeque;
 
-#[path = "selected_call_trace_literal.rs"]
-mod literal;
+use dreamvm_ets::selected_literal_build as literal;
 
 #[path = "selected_call_trace_expression.rs"]
 mod expression;
