@@ -17282,7 +17282,19 @@ fn admit_native_selected_process_roots<'roots, 'owner>(
     ),
     NativeSelectedRootAdmissionFailure,
 > {
-    let expected = process.execution_root_counts().total();
+    let counts = process.execution_root_counts();
+    // TRACE expression producers require the BEAM composition's original
+    // evaluator and primitive service. A native-only collection cannot carry
+    // their workspaces through this words-only admission boundary.
+    assert_eq!(
+        counts.get(dreamvm_process::ProcessExecutionRootKind::SelectedSendTrace),
+        0
+    );
+    assert_eq!(
+        counts.get(dreamvm_process::ProcessExecutionRootKind::SelectedReceiveTrace),
+        0
+    );
+    let expected = counts.total();
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(expected)
@@ -110169,6 +110181,275 @@ mod tests {
             .unwrap();
         lease.finish_parked();
         assert_eq!(stats.total_dropped(), 0);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn message_trace_banks_resume_independent_comparisons_after_collection() {
+        use dreamvm_error::{YieldingRootId, YieldingSemanticPurpose};
+        use dreamvm_process::selected_message_trace_roots::{
+            SelectedMessageTraceKind, SelectedMessageTraceRoots,
+        };
+        use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+
+        fn advance(
+            bank: &mut SelectedMessageTraceRoots,
+            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+            lease: &SchedulerTermLease,
+        ) -> bool {
+            let left =
+                YieldingRootId::from_resident_parts(bank.generation, 0, core::num::NonZeroU64::MIN);
+            let right =
+                YieldingRootId::from_resident_parts(bank.generation, 1, core::num::NonZeroU64::MIN);
+            let terms = dreamvm_process::ProcessTermContext::new(scope);
+            let step = terms
+                .with_yielding_semantic_pair_loan(|loan| {
+                    bank.semantic_pair.advance_resident_comparison(
+                        bank.yielding.as_mut().unwrap(),
+                        loan,
+                        lease,
+                        left,
+                        right,
+                        YieldingSemanticPurpose::ExactEquality,
+                        1,
+                        |_| true,
+                    )
+                })
+                .unwrap();
+            match step.progress {
+                Progress::Pending { .. } => false,
+                Progress::NeedPairCapacity { .. } => {
+                    bank.semantic_pair
+                        .semantics
+                        .try_reserve_pending_pair_capacity()
+                        .unwrap();
+                    false
+                }
+                Progress::NeedBindingCapacity { .. } => {
+                    bank.semantic_pair
+                        .semantics
+                        .try_reserve_pending_binding_capacity()
+                        .unwrap();
+                    false
+                }
+                Progress::NeedResidentIdentityCapacity { .. } => {
+                    bank.semantic_pair
+                        .semantics
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap();
+                    false
+                }
+                Progress::NeedHybridScheduleCapacity { .. } => {
+                    bank.semantic_pair
+                        .semantics
+                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .unwrap();
+                    false
+                }
+                Progress::Ready { equal, .. } => {
+                    assert!(equal);
+                    true
+                }
+                other => panic!("the tuple comparison retains its original pair: {other:?}"),
+            }
+        }
+
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let table = dreamvm_bif_erlang::BifTable::new();
+        let (state, residents, absence) = kernel.split_resident_gc_owner(&pid).unwrap();
+        let mut resident = residents.lease_pid(&pid).unwrap().unwrap();
+        let (send, receive, continuations) = resident
+            .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                let nil = heap_scope.nil();
+                let send = process
+                    .prepare_selected_message_trace_roots(SelectedMessageTraceKind::Send, 2, nil)
+                    .unwrap();
+                let receive = process
+                    .prepare_selected_message_trace_roots(SelectedMessageTraceKind::Receive, 2, nil)
+                    .unwrap();
+                let graph = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let mut values = Vec::new();
+                    for _ in 0..4 {
+                        let one = builder.small(1)?;
+                        let two = builder.small(2)?;
+                        let leaf = builder.tuple(&[one, two])?;
+                        let eight = builder.small(8)?;
+                        let child = builder.tuple(&[leaf, eight])?;
+                        let seven = builder.small(7)?;
+                        values.push(builder.tuple(&[child, seven])?);
+                    }
+                    let all = builder.tuple(&values)?;
+                    builder.select_result(all)
+                })
+                .unwrap();
+                let plan = RootCountPlan::taskless(process);
+                let scope = RootScope::split_taskless(
+                    process,
+                    TasklessResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store,
+                    },
+                    TasklessNativeOwnerAuthority {
+                        absence: absence.reborrow(),
+                    },
+                );
+                let inventory = RunningRootInventory::new(scope, plan);
+                let mut retained = None;
+                let commit = heap_scope
+                    .prepare_term_build(
+                        state.term_domain_lease(),
+                        graph,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                            unreachable!()
+                        },
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero) = inventory.into_process_region_install_parts();
+                            retained = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                drop(retained);
+                let (built, _, _, incident) = commit.into_parts();
+                assert!(!incident);
+                built.publish_into(
+                    &mut process
+                        .selected_message_trace_roots_mut(&send)
+                        .unwrap()
+                        .result,
+                );
+                let container = process
+                    .selected_message_trace_roots_mut(&send)
+                    .unwrap()
+                    .result;
+                for (offset, request) in [(0, &send), (2, &receive)] {
+                    let bank = process.selected_message_trace_roots_mut(request).unwrap();
+                    for index in 0..2 {
+                        assert!(
+                            heap_scope
+                                .project_tuple_element_into(
+                                    container,
+                                    offset + index,
+                                    &mut bank.arguments[index]
+                                )
+                                .unwrap()
+                        );
+                    }
+                }
+                process
+                    .selected_message_trace_roots_mut(&send)
+                    .unwrap()
+                    .result = nil;
+                let mut continuations = Vec::new();
+                for request in [&send, &receive] {
+                    let bank = process.selected_message_trace_roots_mut(request).unwrap();
+                    let mut invoked = false;
+                    let mut calls = 100;
+                    let invocation =
+                        dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+                            dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
+                            &bank.arguments,
+                            &mut invoked,
+                            &mut calls,
+                            &mut heap_scope,
+                            &table,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let dreamvm_interp::ResidentStatelessBifInvocation::Yielding(start) =
+                        invocation
+                    else {
+                        panic!("canonical equality selects its yielding continuation");
+                    };
+                    assert!(invoked);
+                    continuations.push(bank.prepare_yielding(&mut Some(start), nil).unwrap());
+                    let mut live = false;
+                    for _ in 0..128 {
+                        assert!(!advance(bank, &mut heap_scope, state.term_domain_lease()));
+                        if bank.semantic_pair.semantic_roots.len() >= 2 {
+                            live = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        live,
+                        "each original bank parks with actual descendant roots"
+                    );
+                }
+                (send, receive, continuations)
+            })
+            .unwrap();
+
+        resident
+            .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                let min_heap_size = process.flags.min_heap_size;
+                let plan = RootCountPlan::taskless(process);
+                let scope = RootScope::split_taskless(
+                    process,
+                    TasklessResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store,
+                    },
+                    TasklessNativeOwnerAuthority {
+                        absence: absence.reborrow(),
+                    },
+                );
+                let inventory = RunningRootInventory::new(scope, plan);
+                let mut retained = None;
+                let commit = heap_scope
+                    .collect_with_region_root_inventory_and_max_heap_semantics(
+                        state.term_domain_lease(),
+                        dreamvm_term::RegionSetCollectionKind::Full,
+                        min_heap_size,
+                        0,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero, refresh) =
+                                inventory.into_process_region_collection_parts();
+                            retained = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots, refresh, None,
+                            ))
+                        },
+                    )
+                    .unwrap();
+                drop(retained);
+                assert!(!commit.retirement_incident);
+                for request in [&send, &receive] {
+                    let bank = process.selected_message_trace_roots_mut(request).unwrap();
+                    let mut finished = false;
+                    for _ in 0..128 {
+                        if advance(bank, &mut heap_scope, state.term_domain_lease()) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        finished,
+                        "the same bank comparison resumes after full collection"
+                    );
+                }
+                drop(process.finish_selected_message_trace_roots(&send).unwrap());
+                assert!(process.selected_message_trace_roots_mut(&send).is_err());
+                assert!(process.selected_message_trace_roots_mut(&receive).is_ok());
+                drop(
+                    process
+                        .finish_selected_message_trace_roots(&receive)
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+        drop(continuations);
+        resident.finish_parked();
     }
 
     #[cfg(feature = "beam")]

@@ -1274,7 +1274,9 @@ message banks never reuse the interpreter's pair authority. Whole-owner
 transfer moves the same seats and workspace through its prepared forward and
 rollback storage. Rootless recipes and program progress remain in the original
 scheduler send or visible-receive transaction. Storage admission alone does
-not complete event-time pattern filtering.
+not complete event-time pattern filtering. The native-only scheduler has no
+message expression producer and requires both banks to be absent at its
+words-only collection boundary.
 
 Selected arrival has one owner-side consumer. In a multi-scheduler VM, one
 lazy `ArrivalIngress` keeps the accepted batch, accepted and observed
