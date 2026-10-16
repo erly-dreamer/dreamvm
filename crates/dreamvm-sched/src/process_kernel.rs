@@ -76299,7 +76299,7 @@ impl ProcessKernel {
                     panic!("a non-pending holder returned a pending-spawn drain outcome")
                 }
                 (_, ResidentStagedDrainOutcome::SignalBoundary { .. }) => {
-                    unreachable!("an exiting resident drains introspection without opening service")
+                    unreachable!("an exiting resident drains signals without opening service")
                 }
                 (None, ResidentStagedDrainOutcome::Drained { .. }) => {
                     panic!("a selected owner-exit prefix drained without an execution holder")
@@ -77341,7 +77341,7 @@ impl ProcessKernel {
             ) {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
                 ResidentStagedDrainOutcome::SignalBoundary { .. } => {
-                    unreachable!("a due owner exit drains introspection without opening service")
+                    unreachable!("a due owner exit drains signals without opening service")
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
                     let mut claim = claim_selected_pending_owner_exit_from_store(

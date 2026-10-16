@@ -159,6 +159,9 @@ priority_trace_control(Target) ->
     receive {handoff_ready, Target, Alias} ->
         First = spawn(fun() -> handoff_trace_sink([]) end),
         Second = spawn(fun() -> handoff_trace_sink([]) end),
+        %% This alias precedes the enabling signal from the same controller.
+        %% It remains unread, but must not acquire the later trace route.
+        ok = erlang:send(Alias, handoff_untraced, [priority]),
         1 = erlang:trace(Target, true, ['receive', {tracer, First}]),
         Target ! handoff_before,
         handoff_trace_barrier(Target),
@@ -204,8 +207,9 @@ run_priority_trace_handoff() ->
             {Self, retained, true} = priority_trace_wait(Controller),
             true = Self =:= self(),
             {Self, retained, true} = priority_trace_readback(),
-            [handoff_priority, handoff_unread, handoff_before, handoff_after] =
-                [receive Message -> Message end || _ <- lists:seq(1, 4)],
+            [handoff_untraced, handoff_priority, handoff_unread,
+             handoff_before, handoff_after] =
+                [receive Message -> Message end || _ <- lists:seq(1, 5)],
             ok = priority_trace_control_result(),
             Parent ! handoff_complete
         end
