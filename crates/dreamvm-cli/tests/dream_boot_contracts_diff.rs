@@ -115,24 +115,33 @@ fn boot_script_starts_selected_custom_user_once() {
         .arg(&*scratch)
         .arg(&source));
     let name = format!("dream_boot_user_{}", std::process::id());
-    for dream in [false, true] {
-        let log = scratch.join(if dream { "dream.log" } else { "stock.log" });
-        let output = run(launcher(&otp, dream)
-            .args(["-sname", &name, "-boot", "no_dot_erlang", "-pa"])
-            .arg(&*scratch)
-            .args([
-                "-noshell",
-                "-user",
-                "dream_boot_user_probe",
-                "-eval",
-                "timer:sleep(100),erlang:display(boot_evaluated),halt().",
-            ])
-            .env("DREAM_OTP_ROOT", &otp)
-            .env("DREAM_BOOT_USER_LOG", &log));
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "boot_evaluated"
-        );
-        assert_eq!(std::fs::read_to_string(log).unwrap(), "start\n");
+    for (selectors, expected_log) in [
+        (["-noshell", "-user", "dream_boot_user_probe"], "start\n"),
+        (["-user", "dream_boot_user_probe", "-noshell"], ""),
+    ] {
+        for dream in [false, true] {
+            let log = scratch.join(if dream { "dream.log" } else { "stock.log" });
+            let _ = std::fs::remove_file(&log);
+            let output = run(launcher(&otp, dream)
+                .args(["-sname", &name, "-boot", "no_dot_erlang", "-pa"])
+                .arg(&*scratch)
+                .args(selectors)
+                .args([
+                    "-eval",
+                    "timer:sleep(100),erlang:display(boot_evaluated),halt().",
+                ])
+                .env("DREAM_OTP_ROOT", &otp)
+                .env("DREAM_BOOT_USER_LOG", &log));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "boot_evaluated"
+            );
+            let actual_log = match std::fs::read_to_string(&log) {
+                Ok(log) => log,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => panic!("read custom-user start log: {error}"),
+            };
+            assert_eq!(actual_log, expected_log);
+        }
     }
 }

@@ -4662,6 +4662,12 @@ async fn run_node(
         early_distribution.as_mut(),
     )?;
 
+    // A completed kernel startup has already evaluated user_sup's selector.
+    // A custom boot script or an application without kernel dependencies need
+    // not start it, so inspect the actual supervisor rather than launch knobs.
+    // Only the explicitly suppressed peer startup remains ours afterward.
+    let boot_owns_user = !native_host_name_is_free(&scheduler, "kernel_sup");
+
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
     // used to keep `-remsh` from trying to connect before DREAM's native
     // distribution loop exists. Remove the implementation-only flag after
@@ -4853,11 +4859,6 @@ async fn run_node(
     // The explicitly deferred peer also needs its original apply here (or
     // concurrently below) so the serve loop can drive its startup exchange.
     // A booted kernel owns every other custom-user startup itself.
-    // A completed kernel startup has already evaluated user_sup's selector.
-    // A custom boot script or an application without kernel dependencies need
-    // not start it, so inspect the actual supervisor rather than launch knobs.
-    // Only the explicitly suppressed peer startup remains ours afterward.
-    let boot_owns_user = !native_host_name_is_free(&scheduler, "kernel_sup");
     if !native_dist_owns
         && (!boot_owns_user || deferred_custom_user)
         && let Some(user_mod) = custom_user_mod(&scheduler)
