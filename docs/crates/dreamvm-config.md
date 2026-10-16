@@ -230,8 +230,8 @@ startup.
 
 ## Tests
 
-Tests use real `dream.toml`, `vm.args`, `sys.config`, `.app`, `RELEASES`, and
-`.hosts.erlang` text. Cgroup tests create actual file trees; configuration
+Tests use real `dream.toml`, `vm.args`, `sys.config`, `.app`, and `RELEASES`
+text. Cgroup tests create actual file trees; configuration
 include tests belong to the CLI that owns loading. OTP-observable
 flag ranges and shapes are checked against the `mise.toml`-pinned OTP source;
 application-environment behavior is covered with the real OTP controller in
