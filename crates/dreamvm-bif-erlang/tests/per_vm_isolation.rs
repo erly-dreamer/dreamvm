@@ -66,12 +66,24 @@ fn cookie_store_isolates_per_vm() {
 
     // Direct read via the Arc also isolates.
     assert_eq!(
-        vm_a.cookies.read().unwrap().default_cookie.as_deref(),
+        vm_a.cookies
+            .read()
+            .unwrap()
+            .default_cookie
+            .as_ref()
+            .and_then(dreamvm_term::OwnedTerm::as_portable_atom)
+            .map(erly_symbols::Atom::as_str),
         Some("alpha_cookie"),
         "VM A's cookie store retains its own value after switching"
     );
     assert_eq!(
-        vm_b.cookies.read().unwrap().default_cookie.as_deref(),
+        vm_b.cookies
+            .read()
+            .unwrap()
+            .default_cookie
+            .as_ref()
+            .and_then(dreamvm_term::OwnedTerm::as_portable_atom)
+            .map(erly_symbols::Atom::as_str),
         Some("beta_cookie"),
         "VM B's cookie store retains its own value after switching"
     );
