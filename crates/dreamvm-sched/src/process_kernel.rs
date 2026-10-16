@@ -83753,10 +83753,14 @@ impl ProcessKernel {
         self.pending_work_limited_pids()
             .into_iter()
             .filter_map(|pid| {
-                self.host_attachments
-                    .contains(&pid)
-                    .then(|| self.resident_pid(&pid))
-                    .flatten()
+                (self.host_attachments.contains(&pid)
+                    && self
+                        .residents
+                        .resident_pid_if_alive(&pid, false)
+                        .ok()
+                        .flatten()
+                        .is_some())
+                .then_some(pid)
             })
             .collect()
     }
