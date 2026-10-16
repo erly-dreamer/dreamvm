@@ -2750,13 +2750,12 @@ bounded partial-list continuation, including the final sub-byte tail. Its raw
 owning-Term callback is deleted. Selected `list_to_bitstring/1` reuses the
 rooted iolist walk with a bit-granular output and no owning-Term callback.
 
-The private direct default-off `bitstring-list-borrowed-window` peer tries the
-existing qualified byte-window builder for each unchanged 4096-byte slice.
-Unavailable windows retain the scalar bitstring path; accepted unaligned or
-match-context windows retain the lender's normalization. Partial-tail setup,
-source and accumulator roots, cursor commit and reduction receipts are
-unchanged. The added qualification and small/fallback costs require matched
-measurements; the peer is unselected and adds no public behavior or API.
+Selected `erlang:bitstring_to_list/1` attempts the safe bounded byte-window
+builder for each whole-byte slice, up to 4096 bytes. If the source class or
+window cannot provide bytes, the continuation projects them through the
+retained source's existing bitstring-chunk API. Tail-first construction, source
+and accumulator roots, continuation cursor commit after successful root
+replacement, and byte-based reduction receipts are unchanged.
 
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,

@@ -229,7 +229,7 @@ fn argument(scheduler: &crate::Scheduler, plan: PreparedTermBuildPlan) -> OwnedT
 }
 
 #[test]
-#[ignore = "requires direct dreamvm-bif-erlang/bitstring-list-borrowed-window and test-observability"]
+#[ignore = "run `cargo test -p dreamvm-sched --features test-observability --lib process_kernel::bitstring_window_tests::actual_bitstring_window_retries_normalization_and_destination_refusals -- --ignored --exact`"]
 fn actual_bitstring_window_retries_normalization_and_destination_refusals() {
     let _reset = Reset;
     yielding_plan_refusal::reset();

@@ -7613,7 +7613,6 @@ impl BitstringToListContinuation {
         )
         .expect("one bitstring-to-list slice is bounded");
         let start = self.remaining_bytes - take as u64;
-        #[cfg(feature = "bitstring-list-borrowed-window")]
         if let Ok(window_start) = usize::try_from(start) {
             let acc = self.acc;
             if context.replace_root_from_binary_window(
