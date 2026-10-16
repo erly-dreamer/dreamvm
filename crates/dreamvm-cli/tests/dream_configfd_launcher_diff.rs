@@ -891,8 +891,8 @@ fn bare_sync_readiness_with_peer(
         .env("RUST_LOG", "off")
         .env("DREAM_LOG", "off")
         .current_dir(&directory)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(std::fs::File::create(directory.join("daemon.stdout")).unwrap())
+        .stderr(std::fs::File::create(directory.join("daemon.stderr")).unwrap())
         .process_group(0)
         .spawn()
         .expect("start bare daemon");
@@ -901,6 +901,7 @@ fn bare_sync_readiness_with_peer(
     let mut ready = false;
     let mut peer = None;
     let mut saw_waiting = false;
+    let mut peer_connected = false;
     while Instant::now() < deadline {
         if child.try_wait().expect("daemon status").is_some() {
             break;
@@ -920,7 +921,10 @@ fn bare_sync_readiness_with_peer(
                 if stream.read_to_string(&mut response).is_ok() {
                     observed.get_or_insert_with(Instant::now);
                     ready = response.starts_with("HTTP/1.1 200");
-                    if release_peer && response.starts_with("HTTP/1.1 503") {
+                    if release_peer
+                        && response.starts_with("HTTP/1.1 503")
+                        && observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                    {
                         saw_waiting = true;
                         if peer.is_none() {
                             // Start the real peer only after original startup
@@ -939,19 +943,27 @@ fn bare_sync_readiness_with_peer(
                                         "-eval",
                                     ])
                                     .arg(format!(
-                                        "pong=net_adm:ping('{name}'),receive stop -> halt() end."
+                                        "pong=net_adm:ping('{name}'),io:format(\"SYNC_PEER_CONNECTED~n\"),receive stop -> halt() end."
                                     ))
                                     .env("ERL_EPMD_PORT", epmd_port.to_string())
                                     .current_dir(&directory)
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
+                                    .stdout(
+                                        std::fs::File::create(directory.join("peer.stdout"))
+                                            .unwrap(),
+                                    )
+                                    .stderr(
+                                        std::fs::File::create(directory.join("peer.stderr"))
+                                            .unwrap(),
+                                    )
                                     .process_group(0)
                                     .spawn()
                                     .expect("start delayed real sync peer"),
                             );
                         }
                     }
-                    if ready {
+                    peer_connected = std::fs::read_to_string(directory.join("peer.stdout"))
+                        .is_ok_and(|text| text.lines().any(|line| line == "SYNC_PEER_CONNECTED"));
+                    if ready && (!release_peer || peer.is_none() || peer_connected) {
                         break;
                     }
                 }
@@ -974,11 +986,19 @@ fn bare_sync_readiness_with_peer(
     let exited = child.try_wait().expect("final daemon status").is_some();
     let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    let output = child.wait_with_output().expect("retire bare daemon");
+    // Boot errors may exceed a pipe buffer. Keep actual diagnostics in the
+    // existing scratch directory while the readiness observer drives no I/O.
+    let output = Output {
+        status: child.wait().expect("retire bare daemon"),
+        stdout: std::fs::read(directory.join("daemon.stdout")).unwrap(),
+        stderr: std::fs::read(directory.join("daemon.stderr")).unwrap(),
+    };
     if release_peer {
         assert!(
-            saw_waiting,
-            "bare daemon published readiness before its real peer existed"
+            saw_waiting && peer_connected,
+            "bare startup must wait for its connected original peer: stdout={} stderr={}",
+            std::fs::read_to_string(directory.join("peer.stdout")).unwrap_or_default(),
+            std::fs::read_to_string(directory.join("peer.stderr")).unwrap_or_default()
         );
     }
     if let Some(expected) = expect_ready {
@@ -1076,7 +1096,7 @@ fn original_kernel_child_preserves_structured_sync_failures() {
             .arg(&binary)
             .args(prefix)
             .args(["+S", "2:2", "-noshell", "-eval", expression])
-            .current_dir(directory)
+            .current_dir(&directory)
             .env("RUST_LOG", "off")
             .env("DREAM_LOG", "off")
             .output()

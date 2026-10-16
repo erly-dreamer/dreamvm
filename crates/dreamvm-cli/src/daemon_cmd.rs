@@ -4322,7 +4322,14 @@ async fn run_node(
     // module resolves its `.beam` on disk (the auto-load hook). Without this
     // the daemon could not load a second module on demand -- Phoenix loads
     // hundreds of modules lazily on first call.
-    configure_code_path(&mut scheduler, &args, &config, effective_vm_args, &bundle)?;
+    configure_code_path(
+        &mut scheduler,
+        &args,
+        &config,
+        effective_vm_args,
+        &bundle,
+        &env_tuples,
+    )?;
 
     // GAP-13: seed the `erl_prim_loader` loader config unconditionally, before
     // any boot/start path runs. In C BEAM the emulator starts `erl_prim_loader`
@@ -5779,6 +5786,7 @@ fn configure_code_path(
     config: &VmConfig,
     effective_vm_args: Option<&Path>,
     bundle: &dreamvm_code_server::RuntimeBundle,
+    env_tuples: &[EnvTuple],
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
 
@@ -5864,10 +5872,13 @@ fn configure_code_path(
     // daemon has no shell, explicit boot script, or forwarded Erlang flags.
     // Its application metadata can name kernel/stdlib dependencies, and the
     // synthetic application-controller boot reads `kernel.app` from this path.
+    // Explicit kernel synchronization also admits that application, even when
+    // no shell, boot script or application bundle requested OTP library paths.
     // A minimal application bundle still carries no OTP paths.
     let needs_otp_libs = args.shell
         || args.boot.is_some()
         || !args.erl_flags.is_empty()
+        || dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some()
         || (bundle.has_otp() && !bundle.applications().is_empty());
     let configured_otp_source =
         args.otp_root.is_some() || std::env::var_os("DREAM_OTP_ROOT").is_some() || bundle.has_otp();
@@ -16365,6 +16376,7 @@ mod tests {
             &VmConfig::default(),
             None,
             &bundle,
+            &[],
         )
         .expect("a headless OTP bundle eagerly activates its ERTS cohort");
 
@@ -16429,8 +16441,15 @@ mod tests {
         );
         let mut scheduler = test_scheduler();
 
-        configure_code_path(&mut scheduler, &bare_daemon_args(), &config, None, &bundle)
-            .expect("the preseeded kernel path identifies its sibling ERTS preload source");
+        configure_code_path(
+            &mut scheduler,
+            &bare_daemon_args(),
+            &config,
+            None,
+            &bundle,
+            &[],
+        )
+        .expect("the preseeded kernel path identifies its sibling ERTS preload source");
 
         let path = scheduler.code_path();
         assert!(path.get_path().contains(&kernel));
@@ -16464,6 +16483,7 @@ mod tests {
             &VmConfig::default(),
             None,
             &bundle,
+            &[],
         )
         .expect("a native-only headless runtime needs no OTP source");
 
