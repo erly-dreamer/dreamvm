@@ -79874,9 +79874,7 @@ impl ProcessKernel {
                 .send_recovering(operation),
             // A standalone kernel has only its own original table. The caller
             // binds its home through that table before preparing this source.
-            None => self
-                .captured_host_op_sender()
-                .send_recovering(operation),
+            None => self.captured_host_op_sender().send_recovering(operation),
         };
         match result {
             Ok(()) => Ok(()),
