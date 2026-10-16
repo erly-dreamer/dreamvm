@@ -14,7 +14,10 @@ use dreamvm_nif::{
     SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
 };
 use dreamvm_resources::{ResidentIntrospectReplyWait, ResidentIntrospectResult};
-use dreamvm_term::{OwnedTerm, OwnedTermRolePath, Pid};
+use dreamvm_term::{
+    OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath,
+    OwnedTermVisitCursor, OwnedTermVisitCursorProgress, Pid,
+};
 use erly_symbols::Atom;
 
 const WORK: usize = 128;
@@ -60,7 +63,41 @@ pub(super) struct NeighbourInfo {
     pub pid: Pid,
     pub values: Vec<OwnedTerm>,
     pub dictionary: Vec<OwnedTerm>,
-    pub initial_call: Option<(Atom, Atom, usize)>,
+    pub initial_call: Option<InitialCall>,
+}
+
+pub(super) struct InitialCall {
+    pub module: OwnedTerm,
+    pub function: OwnedTerm,
+    pub arity: usize,
+}
+
+impl Drop for InitialCall {
+    fn drop(&mut self) {
+        retire(std::mem::replace(
+            &mut self.module,
+            OwnedTerm::portable_nil(),
+        ));
+        retire(std::mem::replace(
+            &mut self.function,
+            OwnedTerm::portable_nil(),
+        ));
+    }
+}
+
+#[derive(Default)]
+struct InitialHeader(Option<bool>);
+
+impl OwnedTermBoundedVisitor for InitialHeader {
+    type Error = ();
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+        // Match the tuple without decoding arbitrary module/function terms.
+        self.0 = Some(matches!(
+            event,
+            OwnedTermBoundedVisitEvent::BeginTuple { arity: 3 }
+        ));
+        Err(())
+    }
 }
 
 impl Drop for NeighbourInfo {
@@ -127,7 +164,10 @@ enum Walk {
         pids: Vec<Pid>,
         next: usize,
     },
-    Adjacents(Pid),
+    AfterAdjacents {
+        siblings: Vec<Pid>,
+        next: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -149,9 +189,15 @@ enum Awaiting {
         target: Pid,
         session: OwnedDecodeSession<(Atom, bool)>,
     },
-    InitialCall {
+    InitialHeader {
         info: NeighbourInfo,
-        session: OwnedDecodeSession<(Atom, Atom, usize)>,
+        cursor: OwnedTermVisitCursor,
+    },
+    InitialArity {
+        info: NeighbourInfo,
+        module: OwnedTerm,
+        function: OwnedTerm,
+        session: OwnedDecodeSession<usize>,
     },
 }
 
@@ -175,7 +221,28 @@ pub(super) struct Neighbours {
 
 impl Drop for Neighbours {
     fn drop(&mut self) {
-        retire(self.awaiting.take());
+        if let Some(awaiting) = self.awaiting.take() {
+            match awaiting {
+                Awaiting::Reply { wait, .. } => retire(wait),
+                Awaiting::Links(session) => retire(session),
+                Awaiting::TrapExit { session, .. } => retire(session),
+                Awaiting::InitialHeader { info, cursor } => {
+                    retire(cursor);
+                    retire(info);
+                }
+                Awaiting::InitialArity {
+                    info,
+                    module,
+                    function,
+                    session,
+                } => {
+                    retire(session);
+                    retire(module);
+                    retire(function);
+                    retire(info);
+                }
+            }
+        }
         retire(self.current.take());
         for report in self.reports.drain(..) {
             retire(report);
@@ -239,10 +306,24 @@ impl Neighbours {
                     mut eligible,
                 } => {
                     if next == links.len() {
+                        // Erlang evaluates adjacents(P) before visit(Ps,...),
+                        // but visits that saved adjacency after the siblings.
+                        let siblings =
+                            if matches!(self.walk.last(), Some(Walk::AfterAdjacents { .. })) {
+                                self.walk.pop()
+                            } else {
+                                None
+                            };
                         self.walk.push(Walk::Visit {
                             pids: eligible,
                             next: 0,
                         });
+                        if let Some(Walk::AfterAdjacents { siblings, next }) = siblings {
+                            self.walk.push(Walk::Visit {
+                                pids: siblings,
+                                next,
+                            });
+                        }
                     } else {
                         let target = match &links[next] {
                             Link::Process(pid) => Some(pid.clone()),
@@ -269,19 +350,26 @@ impl Neighbours {
                     if self.visited.len() <= MAX_NEIGHBOURS && next < pids.len() {
                         let pid = pids[next].clone();
                         next += 1;
-                        // proc_lib visits the remaining siblings before the
-                        // selected process's adjacency list, not breadth first.
                         if !self.visited.contains(&pid) {
                             self.visited.push(pid.clone());
-                            self.walk.push(Walk::Adjacents(pid));
+                            self.walk.push(Walk::AfterAdjacents {
+                                siblings: pids,
+                                next,
+                            });
+                            return Ok(Progress::Query {
+                                target: pid,
+                                purpose: Query::Links,
+                            });
                         }
                         self.walk.push(Walk::Visit { pids, next });
                     }
                 }
-                Walk::Adjacents(target) => {
-                    return Ok(Progress::Query {
-                        target,
-                        purpose: Query::Links,
+                Walk::AfterAdjacents { siblings, next } => {
+                    // A refused adjacency query contributes no children; the
+                    // original sibling continuation still progresses.
+                    self.walk.push(Walk::Visit {
+                        pids: siblings,
+                        next,
                     });
                 }
             }
@@ -358,9 +446,9 @@ impl Neighbours {
                         };
                         let initial = dictionary[1].clone();
                         info.dictionary = dictionary;
-                        self.awaiting = Some(Awaiting::InitialCall {
+                        self.awaiting = Some(Awaiting::InitialHeader {
                             info,
-                            session: OwnedDecodeSession::new(initial),
+                            cursor: OwnedTermVisitCursor::new_for_diagnostic_observation(initial),
                         });
                     }
                 }
@@ -386,16 +474,84 @@ impl Neighbours {
                 }
                 Read::Done(_) => {}
             },
-            Awaiting::InitialCall { mut info, session } => match decode(session) {
-                Read::Pending(session) => {
-                    self.awaiting = Some(Awaiting::InitialCall { info, session })
+            Awaiting::InitialHeader { info, mut cursor } => {
+                let mut header = InitialHeader::default();
+                match cursor.resume(&mut header, WORK) {
+                    Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                        if cursor.reserve_work_capacity(required).is_err() {
+                            retire(cursor);
+                            return Err(());
+                        }
+                        self.awaiting = Some(Awaiting::InitialHeader { info, cursor });
+                    }
+                    Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {
+                        self.awaiting = Some(Awaiting::InitialHeader { info, cursor })
+                    }
+                    _ if header.0 == Some(true) => {
+                        let source = cursor.into_source();
+                        let paths = (|| {
+                            let mut paths = Vec::new();
+                            paths.try_reserve_exact(3).map_err(|_| ())?;
+                            for index in 0..3 {
+                                paths.push(
+                                    OwnedTermRolePath::root()
+                                        .tuple_field(index)
+                                        .map_err(|_| ())?,
+                                );
+                            }
+                            Ok::<_, ()>(paths.into_boxed_slice())
+                        })();
+                        let Ok(paths) = paths else {
+                            retire(source);
+                            return Err(());
+                        };
+                        let mut roles = source
+                            .select_same_backing_roles(paths)
+                            .map_err(|failure| retire(failure))?
+                            .into_roles();
+                        let arity = roles.pop().expect("tuple arity role");
+                        let function = roles.pop().expect("tuple function role");
+                        let module = roles.pop().expect("tuple module role");
+                        self.awaiting = Some(Awaiting::InitialArity {
+                            info,
+                            module,
+                            function,
+                            session: OwnedDecodeSession::new(arity),
+                        });
+                    }
+                    _ => {
+                        retire(cursor);
+                        self.reports.push(info);
+                        self.next_report += 1;
+                    }
                 }
-                Read::Done(initial) => {
-                    // Only dictionary metadata is rewritten to dummy arguments.
-                    // With no matching tuple proc_lib retains process_info's
-                    // original initial_call value, including integer arity.
-                    info.initial_call = initial;
+            }
+            Awaiting::InitialArity {
+                mut info,
+                module,
+                function,
+                session,
+            } => match decode(session) {
+                Read::Pending(session) => {
+                    self.awaiting = Some(Awaiting::InitialArity {
+                        info,
+                        module,
+                        function,
+                        session,
+                    })
+                }
+                Read::Done(Some(arity)) => {
+                    info.initial_call = Some(InitialCall {
+                        module,
+                        function,
+                        arity,
+                    });
                     self.reports.push(info);
+                    self.next_report += 1;
+                }
+                Read::Done(None) => {
+                    retire(module);
+                    retire(function);
                     self.next_report += 1;
                 }
             },
@@ -439,20 +595,27 @@ fn decode<T: Decode>(session: OwnedDecodeSession<T>) -> Read<T> {
 }
 
 fn select_values(source: OwnedTerm, count: usize) -> Result<Vec<OwnedTerm>, ()> {
-    let mut paths = Vec::new();
-    paths.try_reserve_exact(count).map_err(|_| ())?;
-    let mut list = OwnedTermRolePath::root();
-    for _ in 0..count {
-        paths.push(
-            list.cons_head()
-                .map_err(|_| ())?
-                .tuple_field(1)
-                .map_err(|_| ())?,
-        );
-        list = list.cons_tail().map_err(|_| ())?;
-    }
+    let paths = (|| {
+        let mut paths = Vec::new();
+        paths.try_reserve_exact(count).map_err(|_| ())?;
+        let mut list = OwnedTermRolePath::root();
+        for _ in 0..count {
+            paths.push(
+                list.cons_head()
+                    .map_err(|_| ())?
+                    .tuple_field(1)
+                    .map_err(|_| ())?,
+            );
+            list = list.cons_tail().map_err(|_| ())?;
+        }
+        Ok::<_, ()>(paths.into_boxed_slice())
+    })();
+    let Ok(paths) = paths else {
+        retire(source);
+        return Err(());
+    };
     source
-        .select_same_backing_roles(paths.into_boxed_slice())
+        .select_same_backing_roles(paths)
         .map(|roles| roles.into_roles())
         .map_err(|failure| {
             retire(failure);

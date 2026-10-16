@@ -6625,8 +6625,9 @@ Native crash diagnostics retain their owned source with the original uncaught
 apply settlement before restoring its Rust attachment. The same resident's
 General Service advances target-owned introspection requests while its task and
 reply ingress remain live. The proc_lib traversal visits at most fifteen
-nontrapping linked processes, preserving its sibling-before-adjacency walk and
-visited-list report order. Each reported neighbour retains its canonical
+nontrapping linked processes. It observes each adjacency before processing
+remaining siblings, then visits that saved adjacency afterward, preserving the
+original visited-list report order. Each reported neighbour retains its canonical
 process-info values and selected diagnostic dictionary entries. Gone targets
 and refused snapshots are omitted under the existing best-effort policy.
 Completed encoding joins the original staged report and closing completion;

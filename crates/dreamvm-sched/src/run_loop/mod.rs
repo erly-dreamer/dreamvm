@@ -1496,7 +1496,7 @@ impl Encode for SelectedNativeCrashReportEncode {
     fn selected_owned_role_count(&self) -> usize {
         3 + self.neighbours.iter().map(|info| {
             info.values.len() + 1 + usize::from(info.dictionary[2].as_portable_atom().is_none_or(|atom| atom.as_str() != "undefined"))
-                - usize::from(info.initial_call.is_some())
+                + usize::from(info.initial_call.is_some())
         }).sum::<usize>()
     }
 
@@ -1553,11 +1553,11 @@ impl Encode for SelectedNativeCrashReportEncode {
                         else { context.owned_role(value.clone())? }
                     }
                     "initial_call" if neighbour.initial_call.is_some() => {
-                        let (module, function, arity) = neighbour.initial_call.as_ref().expect("selected initial call");
-                        let module = context.atom(module.clone())?;
-                        let function = context.atom(function.clone())?;
+                        let initial = neighbour.initial_call.as_ref().expect("selected initial call");
+                        let module = context.owned_role(initial.module.clone())?;
+                        let function = context.owned_role(initial.function.clone())?;
                         let mut arguments = nil;
-                        for index in (1..=*arity).rev() {
+                        for index in (1..=initial.arity).rev() {
                             let argument = context.atom(erly_symbols::Atom::known(&format!("Argument__{index}")))?;
                             arguments = context.cons(argument, arguments)?;
                         }
