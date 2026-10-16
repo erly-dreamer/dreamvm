@@ -42678,7 +42678,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (previous, current) = metadata.selected_serial_pair();
                 use dreamvm_process::SeqTraceFlag as Flag;
                 dreamvm_process::InboxMessageTokenPurpose::Install(
-                    dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                    dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
                         previous,
                         current,
                         metadata.selected_flag(Flag::Send),
@@ -56041,9 +56041,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                         dreamvm_resources::IntrospectItems::KeyList(owned)
                     }
-                    dreamvm_process::SelectedIntrospectRequest::OwnerRead {
-                        request_argument,
-                    } => {
+                    dreamvm_process::SelectedIntrospectRequest::OwnerRead { request_argument } => {
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let root_plan = RootCountPlan::running(
                             self.process(),
@@ -66673,7 +66671,7 @@ impl ProcessKernel {
                 let plan = payload
                     .prepare_mailbox_payload_and_label_plan(label.as_ref())
                     .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
-                let metadata = dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                let metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
                     serial_prev,
                     serial_curr,
                     send,
@@ -66724,7 +66722,7 @@ impl ProcessKernel {
                     .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
                 owned.push(message);
                 owned.push(label);
-                let metadata = dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                let metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
                     serial_prev,
                     serial_curr,
                     send,
@@ -67463,7 +67461,7 @@ impl ProcessKernel {
                     };
                 }
             }
-            Some(dreamvm_process::InboxSeqTraceTokenMetadata::new(
+            Some(dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
                 serial_prev,
                 serial_curr,
                 send,

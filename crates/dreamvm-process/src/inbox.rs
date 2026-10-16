@@ -135,78 +135,13 @@ pub struct ResidentSeqTraceMetadata {
     sender: Option<dreamvm_term::Pid>,
 }
 
-/// Scalar portion of a sequence-trace token awaiting mailbox publication.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct InboxSeqTraceTokenMetadata {
-    serial_prev: i64,
-    serial_curr: i64,
-    send: bool,
-    recv: bool,
-    print: bool,
-    timestamp: bool,
-    monotonic_timestamp: bool,
-    strict_monotonic_timestamp: bool,
-    sender: Option<dreamvm_term::Pid>,
-}
-
-impl InboxSeqTraceTokenMetadata {
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn new(
-        serial_prev: i64,
-        serial_curr: i64,
-        send: bool,
-        recv: bool,
-        print: bool,
-        timestamp: bool,
-        monotonic_timestamp: bool,
-        strict_monotonic_timestamp: bool,
-        sender: Option<dreamvm_term::Pid>,
-    ) -> Self {
-        Self {
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        }
-    }
-
-    fn into_resident(self, label: ExecutionWord) -> ResidentSeqTraceToken {
-        ResidentSeqTraceToken {
-            label,
-            metadata: self.into_metadata(),
-        }
-    }
-
-    fn into_metadata(self) -> ResidentSeqTraceMetadata {
-        ResidentSeqTraceMetadata {
-            generation: None,
-            serial_prev: self.serial_prev,
-            serial_curr: self.serial_curr,
-            send: self.send,
-            recv: self.recv,
-            print: self.print,
-            timestamp: self.timestamp,
-            monotonic_timestamp: self.monotonic_timestamp,
-            strict_monotonic_timestamp: self.strict_monotonic_timestamp,
-            sender: self.sender,
-        }
-    }
-}
-
 /// Exact sequence-token purpose for a scheduler-owned mailbox insertion.
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum InboxMessageTokenPurpose {
     Preserve,
     Reset,
-    Install(InboxSeqTraceTokenMetadata),
+    Install(ResidentSeqTraceMetadata),
 }
 
 // OTP's unsigned_val strips the four immediate tag bits. The process
@@ -222,6 +157,34 @@ pub(crate) const fn seq_trace_serial_from_counter(counter: u64) -> i64 {
 }
 
 impl ResidentSeqTraceMetadata {
+    /// Scalar token state not yet admitted to a counter generation.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new_unadmitted(
+        serial_prev: i64,
+        serial_curr: i64,
+        send: bool,
+        recv: bool,
+        print: bool,
+        timestamp: bool,
+        monotonic_timestamp: bool,
+        strict_monotonic_timestamp: bool,
+        sender: Option<dreamvm_term::Pid>,
+    ) -> Self {
+        Self {
+            generation: None,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        }
+    }
+
     pub(crate) fn selected_default(
         generation: crate::SeqTraceGenerationStamp,
         sender: dreamvm_term::Pid,
@@ -4931,7 +4894,7 @@ impl ResidentSignalPublicationRecipe {
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
-        trace: Option<InboxSeqTraceTokenMetadata>,
+        trace: Option<ResidentSeqTraceMetadata>,
         link_exit: bool,
         origin: ResidentSignalExitOrigin,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
@@ -4949,7 +4912,7 @@ impl ResidentSignalPublicationRecipe {
             reason,
             link_exit,
             normal_kills: false,
-            trace: trace.map(InboxSeqTraceTokenMetadata::into_metadata),
+            trace,
             // Plain pid-targeted EXIT/EXIT2 has no EEP-76 priority bit. A
             // linked receiver derives priority from its exact relationship.
             priority: false,
@@ -4971,7 +4934,7 @@ impl ResidentSignalPublicationRecipe {
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
-        trace: Option<InboxSeqTraceTokenMetadata>,
+        trace: Option<ResidentSeqTraceMetadata>,
         link_exit: bool,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         Self::selected_exact_exit(
@@ -5023,7 +4986,7 @@ impl ResidentSignalPublicationRecipe {
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
-        trace: Option<InboxSeqTraceTokenMetadata>,
+        trace: Option<ResidentSeqTraceMetadata>,
         link_exit: bool,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         Self::selected_exact_exit(
@@ -5051,7 +5014,7 @@ impl ResidentSignalPublicationRecipe {
         alias: Ref,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
-        trace: Option<InboxSeqTraceTokenMetadata>,
+        trace: Option<ResidentSeqTraceMetadata>,
         priority: bool,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         let mut recipe = Self::selected_inbound_dist_exit(from, reason, roots, trace, false)?;
@@ -5081,7 +5044,7 @@ impl ResidentSignalPublicationRecipe {
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
-        trace: Option<InboxSeqTraceTokenMetadata>,
+        trace: Option<ResidentSeqTraceMetadata>,
         priority: bool,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         let mut recipe = Self::selected_local_exit(from, reason, roots, trace, false)?;
@@ -13302,7 +13265,10 @@ impl Inbox {
             InboxMessageTokenPurpose::Preserve => ResidentInboxMsgToken::Undefined,
             InboxMessageTokenPurpose::Reset => ResidentInboxMsgToken::Nil,
             InboxMessageTokenPurpose::Install(metadata) => {
-                ResidentInboxMsgToken::Token(metadata.into_resident(roots[1]))
+                ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+                    label: roots[1],
+                    metadata,
+                })
             }
         };
         let token = match monitor_down {
@@ -17705,7 +17671,7 @@ mod migration_tests {
         traced: bool,
     ) {
         let token = if traced {
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 1, 2, false, false, false, false, false, false, None,
             ))
         } else {

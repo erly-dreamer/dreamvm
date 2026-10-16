@@ -10530,9 +10530,7 @@ mod native_mailbox_tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::inbox::{
-        InboxMessageTokenPurpose, InboxSeqTraceTokenMetadata, ResidentSeqTraceToken,
-    };
+    use crate::inbox::{InboxMessageTokenPurpose, ResidentSeqTraceToken};
     use crate::process::ProcessRareStateBox;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_gc::{ProcessHeap, Rootset};
@@ -10686,7 +10684,7 @@ mod native_mailbox_tests {
             &mut process,
             reply,
             Some(label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 17, 19, true, true, false, false, false, false, None,
             )),
             false,
@@ -10858,7 +10856,7 @@ mod native_mailbox_tests {
             monitor.clone(),
             down,
             Some(label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 27, 29, true, true, false, false, false, false, None,
             )),
             false,
@@ -11715,7 +11713,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 7, 11, true, true, false, false, false, false, None,
             )),
             false,
@@ -11992,7 +11990,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 29, 31, true, true, false, false, false, false, None,
             )),
             false,
@@ -12108,7 +12106,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 19, 23, true, true, false, false, false, false, None,
             )),
             true,
@@ -12228,7 +12226,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(live_label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 5, 9, true, true, false, false, false, false, None,
             )),
             false,
@@ -12712,7 +12710,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(live_label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 7, 11, true, true, false, false, false, false, None,
             )),
             true,
@@ -12773,7 +12771,7 @@ mod native_mailbox_tests {
             &mut process,
             payload,
             Some(live_label),
-            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+            InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                 3, 7, true, true, false, false, false, false, None,
             )),
             false,
@@ -12821,7 +12819,7 @@ mod native_mailbox_tests {
                 &mut process,
                 payload,
                 Some(live_label),
-                InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                InboxMessageTokenPurpose::Install(ResidentSeqTraceMetadata::new_unadmitted(
                     4, 8, true, true, false, false, false, false, None,
                 )),
                 priority,

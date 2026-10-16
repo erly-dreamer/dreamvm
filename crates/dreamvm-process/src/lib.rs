@@ -193,8 +193,8 @@ pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
 #[doc(hidden)]
 pub use inbox::{
     InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection,
-    InboxMessageTokenPurpose, InboxSeqTraceTokenMetadata, PreparedOwnerLocalAliasSignal,
-    PreparedOwnerLocalDirectMessage,
+    InboxMessageTokenPurpose, PreparedOwnerLocalAliasSignal, PreparedOwnerLocalDirectMessage,
+    ResidentSeqTraceMetadata,
 };
 
 #[doc(hidden)]
