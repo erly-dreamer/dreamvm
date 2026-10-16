@@ -724,7 +724,12 @@ mod tests {
     fn stage_integer_retains_bounded_magnitude_prefixes() {
         let cases: [(&str, BigInt, bool, &[u64]); 5] = [
             ("zero", BigInt::from(0u8), false, &[]),
-            ("positive one limb", BigInt::from(u64::MAX), false, &[u64::MAX]),
+            (
+                "positive one limb",
+                BigInt::from(u64::MAX),
+                false,
+                &[u64::MAX],
+            ),
             (
                 "negative one limb",
                 -BigInt::from(u64::MAX),
@@ -732,14 +737,19 @@ mod tests {
                 &[u64::MAX],
             ),
             ("two limbs", BigInt::from(1u8) << 64usize, false, &[0, 1]),
-            ("three limbs", BigInt::from(1u8) << 130usize, false, &[0, 0, 4]),
+            (
+                "three limbs",
+                BigInt::from(1u8) << 130usize,
+                false,
+                &[0, 0, 4],
+            ),
         ];
 
         for (label, value, negative, expected_limbs) in cases {
             assert_eq!(value.sign() == Sign::Minus, negative, "{label} sign");
             for budget in [1, 2] {
                 let mut session = SelectedTermBuildSession::new();
-                let mut pending = None;
+                let mut pending: Option<CounterMagnitude> = None;
                 let mut charged = 0;
                 let mut attempts = 0;
                 let mut complete = false;
