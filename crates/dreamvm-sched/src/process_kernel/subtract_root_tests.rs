@@ -339,7 +339,7 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
         let mut gc_while_live = false;
         let mut gc_reply = false;
         let mut result = None;
-        let mut exited = HashSet::new();
+        let mut exited = Vec::new();
         let mut caller_yields = 0;
         while result.is_none() || !gc_reply || scheduler.kernel.has_beam_tasks() {
             assert!(Instant::now() < deadline, "actual subtract root law absolute deadline");
@@ -357,7 +357,8 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
                     }
                 },
                 crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
-                    assert!(exited.insert(pid.clone()));
+                    assert!(!exited.contains(&pid));
+                    exited.push(pid.clone());
                     let value = dreamvm_etf::owned_to_etf(value).unwrap();
                     if pid == caller {
                         assert!(result.replace(value).is_none());
@@ -412,8 +413,9 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
                 usize::from(retirement), RHS, probe.duplicate_releases, probe.representative_releases, probe.reused, occupied, extent, probe.initial_occupied, caller_yields, probe.slices, probe.retries);
         });
         assert_eq!(yielding_plan_refusal::snapshot(), (false, 1));
-        let originals = [caller, observer].into_iter().collect::<HashSet<_>>();
-        assert_eq!(exited, originals);
+        let originals = [caller, observer];
+        assert_eq!(exited.len(), originals.len());
+        assert!(originals.iter().all(|pid| exited.contains(pid)));
         let live = scheduler.kernel.state().live_set_handle();
         assert!(originals.iter().all(|pid| !live.contains(pid) && !scheduler.kernel.contains_resident(pid)));
         scheduler.kernel.residents.visit_residents(|process| assert!(!originals.contains(&process.pid)));

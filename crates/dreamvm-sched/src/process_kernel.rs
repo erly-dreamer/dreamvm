@@ -2926,9 +2926,9 @@ impl PendingSelectedScheduleCapture {
     ) -> Result<Option<PendingSelectedScheduleTrace>, ()> {
         let mut event = PendingSelectedScheduleTrace::capture(
             vm,
-            self.tracee.clone(),
+            &self.tracee,
             self.operation,
-            self.mfa.clone(),
+            &self.mfa,
             self.scheduler_id,
         )?;
         if let Some(event) = &mut event {
@@ -2969,16 +2969,16 @@ impl PendingSelectedScheduleTrace {
 
     pub(crate) fn capture(
         vm: &dreamvm_bif_erlang::VmRegistries,
-        tracee: DreamPid,
+        tracee: &DreamPid,
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
-        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        mfa: &Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
         scheduler_id: u32,
     ) -> Result<Option<Self>, ()> {
         let routes = vm
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .selected_schedule_routes(&tracee, operation)
+            .selected_schedule_routes(tracee, operation)
             .map_err(|_| ())?;
         if routes.is_empty() {
             return Ok(None);
@@ -2990,10 +2990,10 @@ impl PendingSelectedScheduleTrace {
         }));
         Ok(Some(Self {
             prepared: None,
-            tracee,
+            tracee: tracee.clone(),
             resume_generation: None,
             operation,
-            mfa,
+            mfa: mfa.clone(),
             scheduler_id,
             routes,
             timestamps,
@@ -36592,28 +36592,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::AdvanceInsertBatch => RunningResidentMaterialization::Installed,
-            Action::AdvanceLookup => match {
+            Action::AdvanceLookup => {
                 #[cfg(all(test, feature = "beam"))]
-                {
-                    let before = task.interp.fcalls;
-                    let result = task.interp.advance_ets_lookup(&request);
-                    ets_slot_rank_tests::observe(
-                        &task.interp.pid,
-                        before,
-                        task.interp.fcalls,
-                        &result,
-                    );
-                    result
+                let before = task.interp.fcalls;
+                let result = task.interp.advance_ets_lookup(&request);
+                #[cfg(all(test, feature = "beam"))]
+                ets_slot_rank_tests::observe(&task.interp.pid, before, task.interp.fcalls, &result);
+                match result {
+                    Ok(_) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
                 }
-                #[cfg(not(all(test, feature = "beam")))]
-                task.interp.advance_ets_lookup(&request)
-            } {
-                Ok(_) => RunningResidentMaterialization::Installed,
-                Err(Failure::Allocation | Failure::RootInventory) => {
-                    RunningResidentMaterialization::Retry(request)
-                }
-                Err(failure) => abort(task, request, failure),
-            },
+            }
             Action::LookupMissing => {
                 let result = heap_scope.nil();
                 match task.interp.finish_ets_result(&request, result) {
@@ -97381,7 +97373,6 @@ impl ProcessKernel {
                             if let Some(payload) = payload {
                                 retire_contained(payload);
                             }
-                            self.forget_selected_native_timer_owner(&timer_ref);
                             return 1;
                         };
                         if !self.settle_selected_receive_timeout(&target, &timer_ref) {
@@ -97397,7 +97388,6 @@ impl ProcessKernel {
                         if let Some(payload) = payload {
                             retire_contained(payload);
                         }
-                        self.forget_selected_native_timer_owner(&timer_ref);
                         return 1;
                     }
                     dreamvm_timer::DeliveryKind::FiberWake => {
@@ -97406,7 +97396,6 @@ impl ProcessKernel {
                             if let Some(payload) = payload {
                                 retire_contained(payload);
                             }
-                            self.forget_selected_native_timer_owner(&timer_ref);
                             return 1;
                         };
                         if !self.settle_selected_fiber_wake(&target, &timer_ref) {
@@ -97422,7 +97411,6 @@ impl ProcessKernel {
                         if let Some(payload) = payload {
                             retire_contained(payload);
                         }
-                        self.forget_selected_native_timer_owner(&timer_ref);
                         return 1;
                     }
                     dreamvm_timer::DeliveryKind::AwaitTimeout => {
@@ -97431,7 +97419,6 @@ impl ProcessKernel {
                             if let Some(payload) = payload {
                                 retire_contained(payload);
                             }
-                            self.forget_selected_native_timer_owner(&timer_ref);
                             return 1;
                         };
                         if !self.settle_selected_mailbox_await_timeout(&target, &timer_ref) {
@@ -97447,7 +97434,6 @@ impl ProcessKernel {
                         if let Some(payload) = payload {
                             retire_contained(payload);
                         }
-                        self.forget_selected_native_timer_owner(&timer_ref);
                         return 1;
                     }
                     dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
@@ -111680,6 +111666,400 @@ mod tests {
             kernel.pending_selected_off_vm_send.is_none(),
             "the scalar fixture reaches its timer terminal within three bounded transitions"
         );
+    }
+
+    /// Real deadlines must not retire unrelated, already published native
+    /// message timers. This is a custody/result law, not a scan-count test.
+    #[cfg(feature = "beam")]
+    #[test]
+    fn resident_deadline_expiry_preserves_populated_native_timer_owners() {
+        std::thread::Builder::new()
+            .name("mixed-resident-native-timers".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                use erly_etf::Term;
+                use std::time::{Duration, Instant};
+
+                fn activate(
+                    scheduler: &mut crate::Scheduler,
+                    name: &str,
+                ) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+                    let repr =
+                        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                            .unwrap();
+                    let lowered = dreamvm_ir::lower(
+                        &repr,
+                        scheduler.arc_environment().bifs.bif_table.as_ref(),
+                    )
+                    .unwrap();
+                    scheduler
+                        .activate_portable_module(Arc::new(lowered))
+                        .unwrap()
+                }
+                fn spawn(
+                    scheduler: &mut crate::Scheduler,
+                    module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+                    name: &str,
+                    arguments: &[Term],
+                ) -> DreamPid {
+                    let name = scheduler.atom_table().intern(name).unwrap();
+                    let entry = scheduler
+                        .prepare_selected_direct_entry(name, arguments)
+                        .unwrap();
+                    scheduler.spawn_activated_module(
+                        Arc::clone(module),
+                        entry,
+                        SpawnOpts::default(),
+                    )
+                }
+                fn step(scheduler: &mut crate::Scheduler) {
+                    assert!(
+                        matches!(
+                            scheduler.run_one(),
+                            crate::RunResult::Waiting(_)
+                                | crate::RunResult::Yielded(_)
+                                | crate::RunResult::Drained
+                                | crate::RunResult::ResidentActionWait(_)
+                        ),
+                        "setup cannot complete or lose a deadline owner"
+                    );
+                }
+                fn owners(
+                    kernel: &ProcessKernel,
+                ) -> Vec<(DreamPid, DirectoryGeneration, DreamRef)> {
+                    kernel
+                        .selected_native_timer_owners
+                        .iter()
+                        .map(|entry| {
+                            (
+                                entry.owner.clone(),
+                                entry.generation,
+                                entry.timer_ref.clone(),
+                            )
+                        })
+                        .collect()
+                }
+
+                let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+                let clock = scheduler.enable_virtual_clock();
+                clock.freeze();
+                let mut scheduler = scheduler.drive_context();
+                let waiting = activate(&mut scheduler, "waiting_suspend");
+                let awaiting = activate(&mut scheduler, "dreamvm_native_get_state_mailbox");
+                let receive = activate(&mut scheduler, "wait_timeout_test");
+                let sink = spawn(&mut scheduler, &waiting, "watched", &[]);
+                let target = spawn(&mut scheduler, &waiting, "watched", &[]);
+                let generation = scheduler
+                    .kernel
+                    .state()
+                    .pid_directory_handle()
+                    .directory_generation(&sink)
+                    .unwrap();
+                let observed_at = dreamvm_timer::now_ms();
+                let mut native = Vec::new();
+                for index in 0_i64..16 {
+                    let timer_ref = scheduler.kernel.state().reserve_selected_timer_ref();
+                    scheduler.kernel.accept_selected_native_timer_source(
+                        sink.clone(),
+                        generation,
+                        timer_ref.clone(),
+                        SelectedNativeTimerDestination::Pid(sink.clone()),
+                        3_600_000,
+                        SelectedHostSendSource::from_typed(index),
+                        index % 2 != 0,
+                        false,
+                        None,
+                    );
+                    for _ in 0..32 {
+                        if scheduler.kernel.pending_selected_off_vm_send.is_none() {
+                            break;
+                        }
+                        assert!(scheduler.kernel.drive_selected_off_vm_send());
+                    }
+                    assert!(scheduler.kernel.pending_selected_off_vm_send.is_none());
+                    native.push(timer_ref);
+                }
+                let retained = owners(&scheduler.kernel);
+                assert_eq!(retained.len(), native.len());
+                let deadlines: Vec<_> = native
+                    .iter()
+                    .map(|timer_ref| {
+                        scheduler
+                            .kernel
+                            .state()
+                            .timers()
+                            .read(timer_ref, observed_at)
+                            .unwrap()
+                    })
+                    .collect();
+                let caller = spawn(
+                    &mut scheduler,
+                    &awaiting,
+                    "tail2",
+                    &[Term::Pid(target.to_erly()), Term::Integer(60_000)],
+                );
+                let fiber = crate::fiber::spawn_fiber(
+                    &mut scheduler,
+                    dreamvm_fiber::FiberFuture::from_body(
+                        FiberBuild {
+                            label: "mixed-timer-sleeper".into(),
+                            stack_bytes: DEFAULT_STACK_BYTES,
+                            on_init_ack: None,
+                            on_pre_ack_fault: None,
+                        },
+                        |fiber| {
+                            fiber.sleep(Duration::from_secs(60));
+                            selected_normal_completion()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let setup_end = Instant::now() + Duration::from_secs(10);
+                let (await_generation, cleanup, fiber_ref) = loop {
+                    let admission = scheduler
+                        .kernel
+                        .with_resident(&caller, |process| {
+                            let (generation, phase) = process.selected_mailbox_await_status()?;
+                            assert_eq!(phase, dreamvm_process::SelectedMailboxAwaitPhase::Scanning);
+                            Some((
+                                generation,
+                                process
+                                    .selected_mailbox_await_cleanup_snapshot(generation)
+                                    .unwrap(),
+                            ))
+                        })
+                        .flatten();
+                    let wake = scheduler
+                        .kernel
+                        .with_resident(&fiber, |process| process.fiber_wake_timer().cloned())
+                        .flatten();
+                    if let (Some((generation, cleanup)), Some(wake)) = (admission, wake) {
+                        break (generation, cleanup, wake);
+                    }
+                    assert!(Instant::now() < setup_end, "genuine await/fiber admission");
+                    step(&mut scheduler);
+                };
+                let await_ref = cleanup.timeout_ref.as_ref().unwrap();
+                let receiver = spawn(&mut scheduler, &receive, "block", &[]);
+                let receive_ref = loop {
+                    if let Some(timer_ref) = scheduler
+                        .kernel
+                        .with_resident(&receiver, |process| process.receive_timer.clone())
+                        .flatten()
+                    {
+                        break timer_ref;
+                    }
+                    assert!(
+                        Instant::now() < setup_end,
+                        "genuine receive deadline admission"
+                    );
+                    step(&mut scheduler);
+                };
+                assert_ne!(receive_ref, fiber_ref);
+                assert_ne!(&receive_ref, await_ref);
+                assert_ne!(&fiber_ref, await_ref);
+                for timer_ref in [&receive_ref, &fiber_ref, await_ref] {
+                    assert!(!native.contains(timer_ref));
+                }
+                // Use the existing VM clock and drive scope: the real fiber
+                // resume also checks its original sleep deadline against now.
+                clock.advance(Duration::from_millis(60_001));
+                let fire_at = dreamvm_timer::now_ms();
+                for _ in 0..64 {
+                    if scheduler.kernel.expire_timers(fire_at) == 0 {
+                        break;
+                    }
+                }
+                assert!(!scheduler.kernel.has_pending_selected_timer_delivery());
+                assert_eq!(scheduler.kernel.expire_timers(fire_at), 0);
+                for timer_ref in [&receive_ref, &fiber_ref, await_ref] {
+                    assert!(
+                        scheduler
+                            .kernel
+                            .state()
+                            .timers()
+                            .read(timer_ref, fire_at)
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    scheduler.kernel.with_resident(&receiver, |process| {
+                        process.receive_timer.is_none() && process.receive_timed_out.is_some()
+                    }),
+                    Some(true)
+                );
+                assert_eq!(
+                    scheduler
+                        .kernel
+                        .with_resident(&fiber, |process| { process.fiber_wake_timer().is_none() }),
+                    Some(true)
+                );
+                assert_eq!(
+                    scheduler.kernel.with_resident(&caller, |process| {
+                        process
+                            .selected_mailbox_await_scan_snapshot(await_generation)
+                            .map(|(_, _, timed_out)| timed_out)
+                    }),
+                    Some(Some(true))
+                );
+                assert_eq!(owners(&scheduler.kernel), retained);
+                for (timer_ref, deadline) in native.iter().zip(&deadlines) {
+                    assert_eq!(
+                        scheduler
+                            .kernel
+                            .state()
+                            .timers()
+                            .read(timer_ref, observed_at),
+                        Some(*deadline)
+                    );
+                }
+                let mut completed: Vec<(DreamPid, Term)> = Vec::new();
+                let finish_end = Instant::now() + Duration::from_secs(10);
+                while completed.len() != 3 {
+                    assert!(
+                        Instant::now() < finish_end,
+                        "ordinary deadline result settlement"
+                    );
+                    match scheduler.run_one() {
+                        crate::RunResult::Exited(
+                            pid,
+                            crate::SchedulerExitReason::Normal,
+                            value,
+                        ) => {
+                            assert!([&caller, &receiver, &fiber].contains(&&pid));
+                            assert!(completed.iter().all(|(done, _)| done != &pid));
+                            completed.push((pid, dreamvm_etf::owned_to_etf(value).unwrap()));
+                        }
+                        crate::RunResult::Exception(pid, error) => panic!("{pid:?}: {error:?}"),
+                        crate::RunResult::Exited(pid, reason, _) => panic!("{pid:?}: {reason:?}"),
+                        crate::RunResult::HaltRequested(_)
+                        | crate::RunResult::NodeTerminated(_) => panic!("unexpected VM terminal"),
+                        _ => {}
+                    }
+                }
+                for (pid, expected) in [
+                    (&caller, "$busy"),
+                    (&receiver, "timed_out"),
+                    (&fiber, "normal"),
+                ] {
+                    assert_eq!(
+                        completed
+                            .iter()
+                            .find(|(done, _)| done == pid)
+                            .map(|(_, value)| value),
+                        Some(&Term::Atom(erly_symbols::Atom::known(expected)))
+                    );
+                    assert!(!scheduler.kernel.contains_resident(pid));
+                    let mut retained_body = false;
+                    scheduler.kernel.residents.visit_residents(|process| {
+                        retained_body |= &process.pid == pid;
+                    });
+                    assert!(
+                        !retained_body,
+                        "the completed owner has no retained Store body"
+                    );
+                    assert!(!scheduler.kernel.state().live_set_handle().contains(pid));
+                }
+                assert!(
+                    scheduler
+                        .kernel
+                        .state()
+                        .resolve_alias(&cleanup.reply_alias)
+                        .is_none()
+                );
+                assert_eq!(
+                    scheduler.kernel.with_resident(&target, |process| {
+                        process
+                            .rare_opt()
+                            .is_none_or(|rare| !rare.monitors_in.contains_key(&cleanup.monitor))
+                    }),
+                    Some(true)
+                );
+                assert_eq!(owners(&scheduler.kernel), retained);
+                scheduler.kernel.access_selected_native_timer(
+                    sink.clone(),
+                    generation,
+                    native[0].clone(),
+                    true,
+                    None,
+                );
+                assert!(
+                    scheduler
+                        .kernel
+                        .state()
+                        .timers()
+                        .read(&native[0], observed_at)
+                        .is_none()
+                );
+                clock.advance(Duration::from_secs(3_600));
+                let message_time = dreamvm_timer::now_ms();
+                for _ in 0..256 {
+                    if scheduler.kernel.expire_timers(message_time) == 0 {
+                        break;
+                    }
+                }
+                assert!(!scheduler.kernel.has_pending_selected_timer_delivery());
+                assert!(scheduler.kernel.selected_native_timer_owners.is_empty());
+                assert_eq!(scheduler.kernel.expire_timers(message_time), 0);
+                let delivery_end = Instant::now() + Duration::from_secs(10);
+                while scheduler
+                    .kernel
+                    .with_resident(&sink, |process| process.inbox.message_len())
+                    != Some(native.len() - 1)
+                {
+                    assert!(
+                        Instant::now() < delivery_end,
+                        "original timer arrivals become visible"
+                    );
+                    step(&mut scheduler);
+                }
+                for (index, timer_ref) in native.iter().enumerate().skip(1) {
+                    let message = scheduler
+                        .kernel
+                        .test_take_mailbox_message(&sink)
+                        .unwrap()
+                        .unwrap();
+                    let expected = if index % 2 == 0 {
+                        Term::SmallInteger(u8::try_from(index).unwrap())
+                    } else {
+                        Term::Tuple(vec![
+                            Term::Atom(erly_symbols::Atom::known("timeout")),
+                            Term::Reference(timer_ref.to_erly()),
+                            Term::SmallInteger(u8::try_from(index).unwrap()),
+                        ])
+                    };
+                    assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), expected);
+                    assert!(
+                        scheduler
+                            .kernel
+                            .state()
+                            .timers()
+                            .read(timer_ref, message_time)
+                            .is_none()
+                    );
+                }
+                assert!(
+                    scheduler
+                        .kernel
+                        .test_take_mailbox_message(&sink)
+                        .unwrap()
+                        .is_none()
+                );
+                scheduler
+                    .kernel
+                    .test_shutdown_residents_contained()
+                    .unwrap();
+                assert!(!scheduler.kernel.has_beam_tasks());
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert_eq!(scheduler.kernel.pending_resident_service_len(), 0);
+                assert_eq!(scheduler.kernel.pending_resident_action_len(), 0);
+            })
+            .unwrap()
+            .join()
+            .expect("mixed deadline owner law thread");
     }
 
     #[cfg(feature = "beam")]

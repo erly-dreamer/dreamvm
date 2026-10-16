@@ -7201,12 +7201,8 @@ impl Scheduler {
     /// instruction after `wait_timeout`) into `c_p->i` on expiry
     /// (`emu/msg_instrs.tab` `wait.src`/`wait.int`).
     pub(crate) fn resume_after_timeout(&mut self, pid: &DreamPid) {
-        if let Some(timeout_ip) = self.kernel.take_receive_timeout_resume_ip(pid)
-            && let Some(resident_pid) = self
-                .kernel
-                .with_resident(pid, |process| process.pid.clone())
-        {
-            self.kernel.with_beam_task_mut(&resident_pid, |task| {
+        if let Some(timeout_ip) = self.kernel.take_receive_timeout_resume_ip(pid) {
+            self.kernel.with_beam_task_mut(pid, |task| {
                 task.interp.ip = timeout_ip;
             });
         }

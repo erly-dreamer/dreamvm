@@ -877,7 +877,7 @@ impl PendingResidentMailboxAwaitSeed {
                 .expect("one mailbox await retains its recipe"),
             self.reply_alias.clone(),
             self.monitor_ref.clone(),
-            self.timeout_ref.clone(),
+            self.timeout_ref.take(),
             self.timeout_deadline,
         )
     }

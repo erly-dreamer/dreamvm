@@ -2,7 +2,6 @@
 use super::*;
 use erly_etf::Term;
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 struct Observation {
     caller: DreamPid,
@@ -191,14 +190,15 @@ fn actual_final_slot_retains_charged_incomplete_steps_until_full_result() {
     // claims charged incomplete producer slices, not the exact lower variant.
     send(&mut scheduler, &caller, "finish");
     send(&mut scheduler, &owner, "stop");
-    let mut exits = HashSet::new();
+    let mut exits = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     while exits.len() != 2 || scheduler.kernel.has_beam_tasks() {
         assert!(Instant::now() < deadline, "original normal retirement");
         match scheduler.run_one() {
             crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
                 assert!(pid == caller || pid == owner);
-                assert!(exits.insert(pid));
+                assert!(!exits.contains(&pid));
+                exits.push(pid);
                 assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), atom("ok"));
             }
             crate::RunResult::Exception(pid, failure) => {
@@ -212,9 +212,7 @@ fn actual_final_slot_retains_charged_incomplete_steps_until_full_result() {
             _ => {}
         }
     }
-    let originals = [ready, result, caller, owner]
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let originals = [ready, result, caller, owner];
     let live = scheduler.kernel.state().live_set_handle();
     assert!(
         originals
