@@ -5449,13 +5449,14 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(payload);
             }
         }
-        if matches!(operation, 0x03f1_a303 | 0x03f1_a307 | 0x03f1_a32a | 0x03f1_a33c | 0x03f1_a306 | 0x03f1_a31b) {
+        if matches!(operation, 0x03f1_a303 | 0x03f1_a307 | 0x03f1_a32a | 0x03f1_a33c | 0x03f1_a306 | 0x03f1_a31b | 0x03f1_a30d) {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
             let directory = self.kernel.state().pid_directory_handle();
             let prepared = match operation {
                 0x03f1_a307 => self.io.port_table.prepare_linked_setopts(port, &data),
+                0x03f1_a30d => self.io.port_table.prepare_linked_fdopen(port, caller, &data, directory, handle),
                 0x03f1_a303 => match self.io.port_table.prepare_linked_tcp_connect(port, caller, &data, Arc::clone(&directory), handle.clone()) {
                     Ok(None) => self.io.port_table.prepare_linked_udp_setup(port, caller, &data, true, directory, handle),
                     result => result,

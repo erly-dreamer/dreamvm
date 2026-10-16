@@ -174,18 +174,19 @@ pub(crate) struct ClassicExternalSocket {
 }
 
 impl ClassicExternalSocket {
-    pub(crate) fn new(fd: RawFd) -> io::Result<Self> {
+    pub(crate) fn new(fd: RawFd) -> io::Result<std::sync::Arc<Self>> {
         let descriptor = Nonowning(fd);
         let read = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, false)?)?;
         let write = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, true)?)?;
-        descriptor.nonblocking()?;
-        #[cfg(target_vendor = "apple")]
-        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        Ok(Self {
+        let socket = std::sync::Arc::new(Self {
             descriptor,
             read,
             write,
-        })
+        });
+        descriptor.nonblocking()?;
+        #[cfg(target_vendor = "apple")]
+        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+        Ok(socket)
     }
 
     pub(crate) fn descriptor(&self) -> Nonowning {

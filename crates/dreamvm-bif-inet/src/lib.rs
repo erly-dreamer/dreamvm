@@ -174,10 +174,11 @@ pub(crate) mod udp;
 pub use inet_driver_selected::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest,
     InetDriverConnectOutcome, InetDriverConnectRequest, InetDriverConnectStart,
-    InetDriverGetoptsError, InetDriverListenEffectResult, InetDriverListenError,
-    InetDriverListenRequest, InetDriverNameError, InetDriverOpenError, InetDriverPort,
-    InetDriverProtocol, InetDriverSetoptsRequest, PreparedInetDriverOpen,
-    PreparedInetDriverSetopts, UnsupportedInetDriverOption,
+    InetDriverFdopenRequest, InetDriverFdopenResult, InetDriverGetoptsError,
+    InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
+    InetDriverNameError, InetDriverOpenError, InetDriverPort, InetDriverProtocol,
+    InetDriverSetoptsRequest, PreparedInetDriverOpen, PreparedInetDriverSetopts,
+    UnsupportedInetDriverOption,
 };
 
 #[doc(hidden)]

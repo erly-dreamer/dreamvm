@@ -51,17 +51,89 @@ enum InetDriverState {
 // its OS handle. The accepted CONNECT future borrows this same allocation.
 enum InetDriverSocket {
     Plain(socket2::Socket),
+    External(std::sync::Arc<crate::socket_descriptor::ClassicExternalSocket>),
     Registered(std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
-impl std::ops::Deref for InetDriverSocket {
-    type Target = socket2::Socket;
-    fn deref(&self) -> &Self::Target {
+impl InetDriverSocket {
+    fn local_addr(&self) -> std::io::Result<socket2::SockAddr> {
         match self {
-            Self::Plain(socket) => socket,
-            Self::Registered(socket) => socket.get_ref(),
+            Self::Plain(s) => s.local_addr(),
+            Self::Registered(s) => s.get_ref().local_addr(),
+            Self::External(s) => s.descriptor().address(false),
         }
     }
+    fn bind(&self, address: &socket2::SockAddr) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.bind(address),
+            Self::Registered(s) => s.get_ref().bind(address),
+            Self::External(s) => s.descriptor().bind(address),
+        }
+    }
+    fn listen(&self, backlog: i32) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.listen(backlog),
+            Self::Registered(s) => s.get_ref().listen(backlog),
+            Self::External(s) => s.descriptor().listen(backlog),
+        }
+    }
+    fn connect(&self, address: &socket2::SockAddr) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.connect(address),
+            Self::Registered(s) => s.get_ref().connect(address),
+            Self::External(s) => s.descriptor().connect(address),
+        }
+    }
+    fn apply_option(&self, option: &crate::tcp::ConnectKernelOpt) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => option.apply(s),
+            Self::Registered(s) => option.apply(s.get_ref()),
+            Self::External(s) => option.apply_external(s.descriptor()),
+        }
+    }
+    fn kernel_opts(&self, request: &[u8]) -> crate::resource::KernelOptSnapshot {
+        match self {
+            Self::Plain(s) => crate::inet_getopts::read_linked_kernel_opts(s, request),
+            Self::Registered(s) => {
+                crate::inet_getopts::read_linked_kernel_opts(s.get_ref(), request)
+            }
+            Self::External(s) => {
+                crate::inet_getopts::read_linked_external_kernel_opts(s.descriptor(), request)
+            }
+        }
+    }
+}
+impl std::os::fd::AsRawFd for InetDriverSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::Plain(s) => s.as_raw_fd(),
+            Self::Registered(s) => s.get_ref().as_raw_fd(),
+            Self::External(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+/// One parsed FDOPEN callback before host admission.
+#[doc(hidden)]
+pub struct InetDriverFdopenRequest {
+    fd: i32,
+    bound: bool,
+    family: u8,
+    kind: u8,
+    generation: u64,
+    next_generation: u64,
+    state: InetDriverState,
+}
+
+/// Backing required by the admitted original external descriptor.
+#[doc(hidden)]
+pub enum InetDriverFdopenResult {
+    /// Unconnected stream remains at the original OPEN control owner.
+    Open,
+    /// Connected stream uses the canonical TCP owner.
+    Connected,
+    /// Datagram uses the canonical UDP owner.
+    Datagram,
 }
 
 /// Parsed CONNECT address and deadline, without a socket effect.
@@ -466,11 +538,7 @@ impl InetDriverPort {
         let kernel = ids
             .iter()
             .any(|id| matches!(*id, 0..=4 | 6..=10 | 16..=18 | 41 | 43 | 44 | 46 | 47 | 51..=53))
-            .then(|| {
-                self.socket
-                    .as_ref()
-                    .map(|socket| crate::inet_getopts::read_linked_kernel_opts(&**socket, ids))
-            })
+            .then(|| self.socket.as_ref().map(|socket| socket.kernel_opts(ids)))
             .flatten();
         for &id in ids {
             if matches!(id, 0..=4 | 6..=10 | 16..=18 | 41 | 43 | 44 | 46 | 47 | 51..=53) {
@@ -623,7 +691,7 @@ impl InetDriverPort {
         use std::os::fd::AsRawFd;
         let socket = self.socket.as_ref()?;
         let mut reply = [1, 0, 0, 0, 0];
-        reply[1..].copy_from_slice(&(**socket).as_raw_fd().to_be_bytes());
+        reply[1..].copy_from_slice(&socket.as_raw_fd().to_be_bytes());
         Some(reply)
     }
 
@@ -799,6 +867,89 @@ impl InetDriverPort {
         })
     }
 
+    /// Parse external descriptor attachment before original callback admission.
+    ///
+    /// # Errors
+    /// Returns the pinned byte/family/type or original descriptor-state refusal.
+    pub fn prepare_fdopen_request(
+        &self,
+        data: &[u8],
+    ) -> Result<InetDriverFdopenRequest, InetDriverOpenError> {
+        use InetDriverOpenError as Error;
+        if !matches!(data.len(), 6 | 10) {
+            return Err(Error::Invalid);
+        }
+        if !matches!(data[0], 1 | 2 | 5) {
+            return Err(Error::UnsupportedFamily);
+        }
+        if (self.protocol == InetDriverProtocol::Tcp && data[1] != 1) || !matches!(data[1], 1 | 2) {
+            return Err(Error::Invalid);
+        }
+        if self.socket.is_some() {
+            return Err(Error::BadSequence);
+        }
+        Ok(InetDriverFdopenRequest {
+            fd: i32::from_be_bytes(data[2..6].try_into().expect("checked fdopen length")),
+            bound: data.len() == 6 || data[6..10] != [0, 0, 0, 0],
+            family: data[0],
+            kind: data[1],
+            generation: self.socket_generation,
+            next_generation: self
+                .socket_generation
+                .checked_add(1)
+                .ok_or(Error::ResourceLimit)?,
+            state: self.state,
+        })
+    }
+
+    /// Attach the original external descriptor after activity and reply admission.
+    ///
+    /// # Errors
+    /// Stale coordinates perform no host call; host errors retain no wrapper.
+    pub fn fdopen_after_admission(
+        &mut self,
+        request: InetDriverFdopenRequest,
+    ) -> Result<InetDriverFdopenResult, InetDriverOpenError> {
+        use InetDriverOpenError as Error;
+        if self.socket_generation != request.generation
+            || self.state != request.state
+            || self.socket.is_some()
+        {
+            return Err(Error::BadSequence);
+        }
+        let descriptor = crate::socket_descriptor::Nonowning(request.fd);
+        if request.bound {
+            let address = descriptor.address(false).map_err(Error::Host)?;
+            if !match request.family {
+                1 => address.is_ipv4(),
+                2 => address.is_ipv6(),
+                5 => address.is_unix(),
+                _ => false,
+            } {
+                return Err(Error::Invalid);
+            }
+        }
+        let connected = request.kind == 1 && descriptor.address(true).is_ok();
+        let io = crate::socket_descriptor::ClassicExternalSocket::new(request.fd)
+            .map_err(Error::Host)?;
+        self.socket = Some(InetDriverSocket::External(io));
+        self.opened_family = Some(request.family);
+        self.opened_type = Some(request.kind);
+        self.socket_generation = request.next_generation;
+        self.state = if connected {
+            InetDriverState::Connected
+        } else {
+            InetDriverState::Open
+        };
+        Ok(if self.protocol == InetDriverProtocol::Udp {
+            InetDriverFdopenResult::Datagram
+        } else if connected {
+            InetDriverFdopenResult::Connected
+        } else {
+            InetDriverFdopenResult::Open
+        })
+    }
+
     /// Prepare canonical connected backing from the same registered descriptor.
     /// Refusal retains the original descriptor allocation in this row.
     ///
@@ -811,6 +962,16 @@ impl InetDriverPort {
         registry: std::sync::Arc<crate::TcpRegistry>,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
         use std::sync::Arc;
+        if let Some(InetDriverSocket::External(io)) = &self.socket {
+            return crate::PreparedClassicBirth::linked_connected(
+                crate::resource::AcceptedStream::External(Arc::clone(io)),
+                context,
+                registry,
+                self.backing_soft_options(),
+                self.backing_active_mode(),
+            );
+        }
+
         let socket = match self.socket.take() {
             Some(InetDriverSocket::Registered(io)) => match Arc::try_unwrap(io) {
                 Ok(io) => io.into_inner(),
@@ -821,6 +982,9 @@ impl InetDriverPort {
                     ));
                 }
             },
+            Some(InetDriverSocket::External(_)) => {
+                unreachable!("external source handled before withdrawal")
+            }
             Some(InetDriverSocket::Plain(socket)) => socket,
             None => {
                 return Err(crate::ClassicBirthFailure::Error(
@@ -878,6 +1042,10 @@ impl InetDriverPort {
         use std::sync::Arc;
         let socket = self.socket.take().ok_or(InetDriverBindError::BadPort)?;
         let io = match socket {
+            source @ InetDriverSocket::External(_) => {
+                self.socket = Some(source);
+                return Err(InetDriverBindError::BadPort);
+            }
             InetDriverSocket::Registered(io) => io,
             InetDriverSocket::Plain(socket) => match tokio::io::unix::AsyncFd::try_new(socket) {
                 Ok(io) => Arc::new(io),
@@ -899,6 +1067,14 @@ impl InetDriverPort {
         &mut self,
         context: crate::ClassicBirthContext,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
+        if let Some(InetDriverSocket::External(io)) = &self.socket {
+            return crate::PreparedClassicBirth::linked_datagram(
+                crate::resource::DatagramSocket::External(std::sync::Arc::clone(io)),
+                context,
+                self.backing_soft_options(),
+                self.backing_active_mode(),
+            );
+        }
         let io = self
             .register_original_descriptor()
             .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("einval")))?;
@@ -917,6 +1093,14 @@ impl InetDriverPort {
         &mut self,
         context: crate::ClassicBirthContext,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
+        if let Some(InetDriverSocket::External(io)) = &self.socket {
+            return crate::PreparedClassicBirth::linked_listener(
+                crate::resource::ListenerKind::External(std::sync::Arc::clone(io)),
+                context,
+                self.backing_soft_options(),
+                self.backing_active_mode(),
+            );
+        }
         let io = self.register_original_descriptor().map_err(|_| {
             crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
         })?;
@@ -1002,6 +1186,65 @@ impl InetDriverPort {
             )
         {
             return Err(InetDriverBindError::BadPort);
+        }
+        if let Some(InetDriverSocket::External(io)) = &self.socket {
+            let io = Arc::clone(io);
+            let waiting = Arc::clone(&io);
+            let deadline = request.timeout.map(|milliseconds| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(u64::from(milliseconds))
+            });
+            let wait = Box::pin(async move {
+                let ready = waiting.async_io(tokio::io::Interest::WRITABLE, || {
+                    let error = waiting
+                        .descriptor()
+                        .read_integer_option(libc::SOL_SOCKET, libc::SO_ERROR)?;
+                    if error != 0 {
+                        return Err(std::io::Error::from_raw_os_error(error));
+                    }
+                    match waiting.descriptor().address(true) {
+                        Ok(_) => Ok(()),
+                        Err(error)
+                            if matches!(
+                                error.raw_os_error(),
+                                Some(libc::ENOTCONN) | Some(libc::EINVAL)
+                            ) =>
+                        {
+                            Err(std::io::ErrorKind::WouldBlock.into())
+                        }
+                        Err(error) => Err(error),
+                    }
+                });
+                let result = match deadline {
+                    None => ready.await,
+                    Some(deadline) => match tokio::time::timeout_at(deadline, ready).await {
+                        Ok(result) => result,
+                        Err(_) => return InetDriverConnectOutcome::TimedOut,
+                    },
+                };
+                match result {
+                    Ok(()) => InetDriverConnectOutcome::Connected,
+                    Err(error) => InetDriverConnectOutcome::Failed(error),
+                }
+            });
+            return match io.descriptor().connect(&request.address) {
+                Ok(()) => {
+                    self.state = InetDriverState::Connected;
+                    Ok(InetDriverConnectStart::Immediate(
+                        InetDriverConnectOutcome::Connected,
+                    ))
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EINPROGRESS) =>
+                {
+                    self.state = InetDriverState::Connecting;
+                    Ok(InetDriverConnectStart::Pending(wait))
+                }
+                Err(error) => Ok(InetDriverConnectStart::Immediate(
+                    InetDriverConnectOutcome::Failed(error),
+                )),
+            };
         }
         let io = self.register_original_descriptor()?;
         // Allocate the sole wait before the connect syscall. Its captured
@@ -1347,7 +1590,7 @@ impl InetDriverPort {
                 }
                 InetDriverSetoptsStep::Kernel(option) => {
                     if let Some(socket) = self.socket.as_ref()
-                        && option.apply(&**socket).is_err()
+                        && socket.apply_option(&option).is_err()
                         && option.propagates_setopt_error()
                     {
                         // inet_set_opts propagates callback failure as

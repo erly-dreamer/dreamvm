@@ -230,6 +230,7 @@ enum LinkedInetControlAction {
     Bind(InetDriverBindRequest),
     DatagramConnect(InetDriverBindRequest),
     Listen(InetDriverListenRequest),
+    Fdopen(dreamvm_bif_inet::InetDriverFdopenRequest),
 }
 
 impl PreparedLinkedInetControl {
@@ -424,6 +425,52 @@ impl PreparedLinkedInetControl {
                 if succeeded {
                     let mut operation = self.operation.take().expect("same prepared setup");
                     operation.outcome = Some(ClassicIoOutcome::DatagramBound);
+                    table.advance_linked_tcp_connect_operation(self.key, false, operation);
+                    table.data_notify.notify_one();
+                }
+                Ok(())
+            }
+            LinkedInetControlAction::Fdopen(request) => {
+                let operation = self.operation.as_ref().ok_or(Error::Badarg)?;
+                let (driver, actual, _, pending) =
+                    table.inet_drivers.get_mut(&self.key).ok_or(Error::Badarg)?;
+                if actual != &operation.port || pending.is_some() {
+                    return Err(Error::Badarg);
+                }
+                let _runtime = operation.runtime.enter();
+                let result = driver.fdopen_after_admission(request);
+                drop(_runtime);
+                let outcome = match result {
+                    Ok(dreamvm_bif_inet::InetDriverFdopenResult::Open) => None,
+                    Ok(dreamvm_bif_inet::InetDriverFdopenResult::Connected) => Some(
+                        ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected),
+                    ),
+                    Ok(dreamvm_bif_inet::InetDriverFdopenResult::Datagram) => {
+                        Some(ClassicIoOutcome::DatagramBound)
+                    }
+                    Err(InetDriverOpenError::BadSequence) => return Err(Error::Badarg),
+                    Err(InetDriverOpenError::ResourceLimit) => return Err(Error::SystemLimit),
+                    Err(error) => {
+                        let error = match error {
+                            InetDriverOpenError::Host(error) => InetDriverBindError::Host(error),
+                            InetDriverOpenError::UnsupportedFamily => {
+                                InetDriverBindError::UnsupportedFamily
+                            }
+                            _ => InetDriverBindError::Invalid,
+                        };
+                        self.reply.extend_from_slice(
+                            SelectedInetBindReply::from_result(Err(error)).as_bytes(),
+                        );
+                        return Ok(());
+                    }
+                };
+                self.reply.push(1);
+                if let Some(outcome) = outcome {
+                    let mut operation = self
+                        .operation
+                        .take()
+                        .expect("same admitted external descriptor");
+                    operation.outcome = Some(outcome);
                     table.advance_linked_tcp_connect_operation(self.key, false, operation);
                     table.data_notify.notify_one();
                 }
@@ -1041,6 +1088,120 @@ impl PortTable {
         }))
     }
 
+    /// Admit an external descriptor on its original Port and reply owner.
+    #[doc(hidden)]
+    pub fn prepare_linked_fdopen(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Option<PreparedLinkedInetControl>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(&self.identity_domain)
+            || caller.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(Error::Badarg);
+        }
+        let Some((driver, actual, _, pending)) = self.inet_drivers.get(&key) else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        let activity = driver
+            .activity_source()
+            .ok_or(Error::Badarg)?
+            .reserve()
+            .map_err(|()| Error::SystemLimit)?;
+        if pending.is_some() {
+            return Err(Error::SystemLimit);
+        }
+        let request = match driver.prepare_fdopen_request(data) {
+            Ok(request) => request,
+            Err(error) => {
+                return selected_inet_control_reply(Some(error))
+                    .map(|reply| Some(PreparedLinkedInetControl::reply(reply, activity)));
+            }
+        };
+        let registry = match driver.protocol() {
+            dreamvm_bif_inet::InetDriverProtocol::Tcp => {
+                dreamvm_bif_inet::ClassicBirthRegistry::Tcp(
+                    dreamvm_bif_inet::snapshot_current_tcp_registry().ok_or(Error::Badarg)?,
+                )
+            }
+            dreamvm_bif_inet::InetDriverProtocol::Udp => {
+                dreamvm_bif_inet::ClassicBirthRegistry::Udp(
+                    dreamvm_bif_inet::snapshot_current_udp_registry().ok_or(Error::Badarg)?,
+                )
+            }
+        };
+        let monitors =
+            dreamvm_bif_inet::snapshot_current_monitor_registry().ok_or(Error::Badarg)?;
+        let context =
+            dreamvm_bif_inet::ClassicBirthContext::capture().map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(context.deliveries().identity_domain())
+            || !directory.belongs_to_vm(monitors.identity_domain())
+        {
+            return Err(Error::Badarg);
+        }
+        let deliveries = Arc::clone(context.deliveries());
+        let generation = directory
+            .directory_generation(caller)
+            .ok_or(Error::Badarg)?;
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        self.reserve_pending_port_delivery_capacity(1)
+            .map_err(|_| Error::SystemLimit)?;
+        self.pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        let operation = PendingClassicAsyncIo {
+            port: port.clone(),
+            caller: caller.clone(),
+            reference: None,
+            directory,
+            generation,
+            lifecycle,
+            registry,
+            monitors,
+            deliveries,
+            future: None,
+            outcome: None,
+            status: None,
+            delivery: None,
+            prepared: None,
+            completion_credit: Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            }),
+            runtime,
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }),
+        };
+        Ok(Some(PreparedLinkedInetControl {
+            key,
+            reply,
+            operation: Some(operation),
+            action: LinkedInetControlAction::Fdopen(request),
+            activity,
+            resource: None,
+        }))
+    }
+
     /// Observe a completed setup still waiting in its original descriptor seat.
     #[doc(hidden)]
     pub fn linked_setup_is_pending(&self, port: &DreamPort, operation: u32) -> bool {
@@ -1050,8 +1211,8 @@ impl PortTable {
         matches!(self.inet_drivers.get(&key), Some((_, actual, _, Some(pending)))
             if actual == port && &pending.port == port && pending.reference.is_none()
                 && matches!((operation, &pending.outcome),
-                    (0x03f1_a303, Some(ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)))
-                    | (0x03f1_a306 | 0x03f1_a303, Some(ClassicIoOutcome::DatagramBound))
+                    (0x03f1_a303 | 0x03f1_a30d, Some(ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)))
+                    | (0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d, Some(ClassicIoOutcome::DatagramBound))
                     | (0x03f1_a31b, Some(ClassicIoOutcome::ListenerBound))))
     }
 
