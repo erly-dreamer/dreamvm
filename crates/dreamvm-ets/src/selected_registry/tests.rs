@@ -1,3 +1,5 @@
+#[cfg(feature = "fixation-exit-presence")]
+use super::fixation::ResidentEtsFixationPreparationPhase;
 use std::sync::Arc;
 
 use dreamvm_term::{OwnedTerm, OwnedTermRolePath, Pid, VmIdentityDomain};
