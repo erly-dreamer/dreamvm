@@ -227,50 +227,55 @@ remaining(D) -> max(0,D-erlang:monotonic_time(millisecond)).
 shell_quote(Text) -> "'" ++ lists:flatmap(fun(39) -> "'\\''"; (C) -> [C] end,Text) ++ "'".
 "#;
 
-// OTP io.c checks busy before iodata and packet framing. Fill with valid data,
-// then observe the second sender before releasing the original child's gate.
+// Linux /proc lets the existing child fill its own stdin pipe to EAGAIN.
+// It publishes readiness only after filling, then waits for the original gate.
+// This leaves exactly the watermark's framed bytes queued without relying on
+// the relative speed of the driver writer and the command producer.
+#[cfg(target_os = "linux")]
 const BUSY_VALIDATION_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
-main([Mode]) -> run(list_to_atom(Mode)),halt(0).
-run(Mode) ->
-    Parent=self(), Gate=escript:script_name()++atom_to_list(Mode)++".release",
-    file:delete(Gate),
+main([Mode,Python]) -> run(list_to_atom(Mode),Python),halt(0).
+run(Mode,Python) ->
+    process_flag(scheduler,1),Parent=self(), Gate=escript:script_name()++atom_to_list(Mode)++".release",
+    Capacity=Gate++".capacity",file:delete(Gate),file:delete(Capacity),
     try
         D=erlang:monotonic_time(millisecond)+60000,
         erlang:system_monitor(Parent,[busy_port]),
         T=spawn(fun discard/0),
-        W=spawn(fun() ->
-            receive go -> ok end, process_flag(trap_exit,true),
-            Cmd="sh -c 'while [ ! -f \"$1\" ]; do sleep 0.01; done; exec cat > /dev/null' sh "++quote(Gate),
-            Opts=[use_stdio,binary,out,{busy_limits_port,{1024,4096}}]++case Mode of wide_packet -> [{packet,1}]; _ -> [] end,
-            P=open_port({spawn,Cmd},Opts), Parent!{opened,self(),P},
-            Size=case Mode of wide_packet -> 255; _ -> 8192 end,
-            Count=case Mode of wide_packet -> 4096; _ -> 64 end,
-            flood(P,Count,binary:copy(<<0>>,Size)),
-            receive {'EXIT',P,R}-> Parent!{port_exit,R} after remaining(D)->error(no_port_exit) end
-        end),
-        erlang:trace(W,true,[send,{tracer,T}]), W!go,
-        P=receive {opened,W,P0}->P0 after remaining(D)->error(no_open) end,
-        receive {monitor,W,busy_port,P}->ok after remaining(D)->error(no_first_busy) end,
-        V=spawn(fun()-> receive go->ok end,
-            Data=case Mode of bad_iolist -> [bad]; wide_packet -> binary:copy(<<1>>,256) end,
-            M={W,{command,Data}}, M=P!M, Parent!{sent,self()}
-        end),
-        erlang:trace(V,true,[send,{tracer,T}]), V!go,
+        {W,Watch}=spawn_opt(fun() ->
+            receive go -> ok end,process_flag(trap_exit,true),
+            Code="import fcntl,os,sys,time\ng=sys.argv[1]\nc=fcntl.fcntl(0,fcntl.F_GETPIPE_SZ)\nw=os.open('/proc/self/fd/0',os.O_WRONLY|os.O_NONBLOCK)\ntry:\n while True: os.write(w,bytes(4096))\nexcept BlockingIOError: pass\nos.close(w)\nwith open(g+'.capacity.tmp','w') as f: f.write(str(c))\nos.replace(g+'.capacity.tmp',g+'.capacity')\nwhile not os.path.exists(g): time.sleep(.01)\nwhile os.read(0,65536): pass\n",
+            Opts=[{args,["-c",Code,Gate]},use_stdio,binary,out,{busy_limits_port,{1024,4096}}]++case Mode of wide_packet -> [{packet,1}]; _ -> [] end,
+            P=open_port({spawn_executable,Python},Opts),
+            C=capacity(Capacity,D),true=(C>0),
+            case Mode of
+                bad_iolist -> send_exact(P,binary:copy(<<0>>,4096));
+                wide_packet -> 0=C rem 256,flood(P,4096 div 256,binary:copy(<<0>>,255))
+            end,
+            Parent!{ready,self(),P},receive go_bad->ok after remaining(D)->error(no_go_bad) end,
+            Data=case Mode of bad_iolist->[bad];wide_packet->binary:copy(<<1>>,256) end,
+            send_exact(P,Data),Parent!{sent,self()},
+            receive {'EXIT',P,R}->Parent!{port_exit,self(),R} after remaining(D)->error(no_port_exit) end
+        end,[monitor,{scheduler,erlang:system_info(schedulers)}]),
+        erlang:trace(W,true,[send,{tracer,T}]),W!go,
+        P=receive {ready,W,P0}->P0;{'DOWN',Watch,process,W,R0}->error({before_ready,R0}) after remaining(D)->error(no_ready) end,
+        drain_busy(),W!go_bad,
         {State,Early}=receive
-            {monitor,V,busy_port,P}->{process_info(V,status),none};
-            {sent,V}->{not_suspended,sent}
-        after remaining(D)->error(no_second_busy) end,
+            {monitor,W,busy_port,P}->{process_info(W,status),none};
+            {sent,W}->{not_suspended,sent};
+            {'DOWN',Watch,process,W,R1}->error({before_busy,R1})
+        after remaining(D)->error(no_busy) end,
         ok=file:write_file(Gate,<<>>),
-        case Early of none -> receive {sent,V}->ok after remaining(D)->error(no_send) end; sent->ok end,
-        Reason=receive {port_exit,R0}->R0 after remaining(D)->error(no_exit) end,
+        case Early of none->receive {sent,W}->ok;{'DOWN',Watch,process,W,R2}->error({before_send,R2}) after remaining(D)->error(no_send) end;sent->ok end,
+        Reason=receive {port_exit,W,R3}->R3;{'DOWN',Watch,process,W,R4}->error({before_exit,R4}) after remaining(D)->error(no_exit) end,
         io:format("ordering -> ~w~n",[{Mode,State,Early,Reason}])
     after file:write_file(Gate,<<>>) end.
-flood(_,0,_)->ok;
-flood(P,N,B)-> M={self(),{command,B}},M=P!M,flood(P,N-1,B).
+capacity(F,D)->case file:read_file(F) of {ok,B}->binary_to_integer(B);{error,enoent}->case remaining(D) of 0->error(no_capacity);_->timer:sleep(1),capacity(F,D) end end.
+send_exact(P,B)->M={self(),{command,B}},M=P!M,ok.
+flood(_,0,_)->ok;flood(P,N,B)->send_exact(P,B),flood(P,N-1,B).
+drain_busy()->receive {monitor,_,busy_port,_}->drain_busy() after 0->ok end.
 discard()->receive _->discard() end.
 remaining(D)->max(0,D-erlang:monotonic_time(millisecond)).
-quote(S)->"'"++lists:flatmap(fun(39)->"'\\''";(C)->[C] end,S)++"'".
 "#;
 
 fn run_both(otp_root: &Path, label: &str, body: &str, args: &[&str]) -> (String, String) {
@@ -385,20 +390,44 @@ fn a_busy_port_send_preserves_a_trappable_exit() {
     assert_eq!(verdicts(&dream), expected, "{dream}");
 }
 
-#[test]
-fn a_busy_port_defers_invalid_iodata_until_reattempt() {
+#[cfg(target_os = "linux")]
+fn busy_validation(mode: &str, schedulers: u8) {
     let Some(otp) = otp_root() else { return };
-    let (stock, dream) = run_both(&otp, "busy-iodata", BUSY_VALIDATION_PROBE, &["bad_iolist"]);
-    let expected = "ordering -> {bad_iolist,{status,suspended},none,badsig}";
+    let python = support::python3().expect("the gated-pipe control requires Python 3");
+    let python = python.to_str().expect("Python executable path is UTF-8");
+    let body =
+        BUSY_VALIDATION_PROBE.replace("%%! -noshell", &format!("%%! -noshell +S {schedulers}"));
+    let (stock, dream) = run_both(&otp, "busy-validation", &body, &[mode, python]);
+    let reason = match mode {
+        "bad_iolist" => "badsig",
+        "wide_packet" => "einval",
+        _ => unreachable!("the fixture has only raw and packet modes"),
+    };
+    let expected = format!("ordering -> {{{mode},{{status,suspended}},none,{reason}}}");
     assert_eq!(verdicts(&stock), expected, "{stock}");
     assert_eq!(verdicts(&dream), expected, "{dream}");
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_busy_port_defers_invalid_iodata_until_reattempt() {
+    busy_validation("bad_iolist", 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_busy_port_defers_invalid_iodata_across_scheduler_homes() {
+    busy_validation("bad_iolist", 2);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_busy_port_defers_packet_validation_until_reattempt() {
-    let Some(otp) = otp_root() else { return };
-    let (stock, dream) = run_both(&otp, "busy-packet", BUSY_VALIDATION_PROBE, &["wide_packet"]);
-    let expected = "ordering -> {wide_packet,{status,suspended},none,einval}";
-    assert_eq!(verdicts(&stock), expected, "{stock}");
-    assert_eq!(verdicts(&dream), expected, "{dream}");
+    busy_validation("wide_packet", 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_busy_port_defers_packet_validation_across_scheduler_homes() {
+    busy_validation("wide_packet", 2);
 }
