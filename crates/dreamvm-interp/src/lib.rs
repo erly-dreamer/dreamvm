@@ -32841,10 +32841,82 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 argument_count,
             );
         }
+        #[cfg(feature = "stateless-x-prefix-argument-reuse-diagnostic")]
+        let vacant_argument_snapshot = self.stateless_vacant.as_ref().map(|storage| {
+            (
+                storage.capacities()[2],
+                storage.allocation_identity()[2],
+            )
+        });
+        #[cfg(feature = "stateless-x-prefix-argument-reuse-experiment")]
+        let mut arguments = self
+            .stateless_vacant
+            .as_mut()
+            .and_then(|storage| storage.take_arguments(argument_count))
+            .unwrap_or_default();
+        #[cfg(not(feature = "stateless-x-prefix-argument-reuse-experiment"))]
         let mut arguments = Vec::new();
+        #[cfg(not(feature = "stateless-x-prefix-argument-reuse-diagnostic"))]
         arguments
             .try_reserve_exact(argument_count)
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        #[cfg(feature = "stateless-x-prefix-argument-reuse-diagnostic")]
+        {
+            let capacity_before_reserve = arguments.capacity();
+            let reserve_result = arguments.try_reserve_exact(argument_count);
+            let capacity_after_reserve = arguments.capacity();
+            let vacancy_words = vacant_argument_snapshot.map(|(capacity, _)| capacity);
+            let vacancy_pointer_matches = vacant_argument_snapshot
+                .is_some_and(|(_, pointer)| pointer == arguments.as_ptr() as usize);
+            let has_vacancy = vacancy_words.is_some();
+            let exact_vacancy = vacancy_words == Some(argument_count);
+            let arity_miss = vacancy_words.is_some_and(|capacity| capacity != argument_count);
+            let zero_arity = argument_count == 0;
+            let grew = capacity_before_reserve < argument_count;
+            let requested_layout_bytes = if grew {
+                argument_count.saturating_mul(core::mem::size_of::<ProcessWord>())
+            } else {
+                0
+            };
+            let retained_argument_capacity_bytes = vacancy_words.map(|capacity| {
+                capacity.saturating_mul(core::mem::size_of::<ProcessWord>())
+            });
+            let reuse_hit = cfg!(feature = "stateless-x-prefix-argument-reuse-experiment")
+                && !zero_arity
+                && exact_vacancy
+                && vacancy_pointer_matches;
+            eprintln!(
+                concat!(
+                    "dreamvm_f15_argbuf caller_module={:?} target={:?} site={:?} ",
+                    "arity={} zero_arity={} has_vacancy={} arity_miss={} ",
+                    "vacant_capacity_words={:?} retained_argument_capacity_bytes={:?} ",
+                    "exact_arity_vacancy={} reuse_enabled={} reuse_hit={} ",
+                    "same_buffer_pointer={} reserve_calls=1 capacity_before={} ",
+                    "capacity_after={} reserve_ok={} capacity_exact={} ",
+                    "growth_requested={} requested_layout_bytes={}"
+                ),
+                owner.module().module_name(),
+                target,
+                site,
+                argument_count,
+                zero_arity,
+                has_vacancy,
+                arity_miss,
+                vacancy_words,
+                retained_argument_capacity_bytes,
+                exact_vacancy,
+                cfg!(feature = "stateless-x-prefix-argument-reuse-experiment"),
+                reuse_hit,
+                vacancy_pointer_matches,
+                capacity_before_reserve,
+                capacity_after_reserve,
+                reserve_result.is_ok(),
+                capacity_after_reserve == argument_count,
+                grew,
+                requested_layout_bytes,
+            );
+            reserve_result.map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        }
         if arguments.capacity() != argument_count {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }

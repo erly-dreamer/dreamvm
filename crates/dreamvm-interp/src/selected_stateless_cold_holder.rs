@@ -985,7 +985,7 @@ impl crate::resident_owner_transfer::Custody for StatelessVacantStorage {
     }
 }
 impl StatelessVacantStorage {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "stateless-x-prefix-argument-reuse-diagnostic"))]
     pub(super) fn allocation_identity(&self) -> [usize; 3] {
         [
             self.live.as_ptr() as usize,

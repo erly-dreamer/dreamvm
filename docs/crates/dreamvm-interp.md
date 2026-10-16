@@ -2255,6 +2255,20 @@ dictionary update and generic terminal. Only a genuinely absent `put/2` key
 reserves growth. Fresh holder requests restore the lexical opcode charge so
 same-IP replay bears it once.
 
+The private default-off `stateless-x-prefix-argument-reuse-experiment`
+candidate applies only to the shared stateless X-prefix producer. With it
+disabled, preparation keeps its fresh `Vec` path. When enabled, it may take
+vacant argument backing only at exact arity, then uses the same exact reserve,
+X-prefix copy, holder admission, root inventory, and fallible refusal path.
+It adds no roots or owners, has no facade forwarding or production consumer,
+and carries no performance claim before matched measurement.
+The separate private default-off `stateless-x-prefix-argument-reuse-diagnostic`
+gate writes per-call caller, target, vacancy-capacity, pointer-identity, and
+Vec-reserve observations to stderr for external aggregation. It reports
+logical Vec growth requests and requested element-layout bytes, not global
+allocator events or physical allocation bytes; instrumented runs are not
+timing evidence.
+
 Nested values retained by a selected stateless body stay as private
 transaction-local pins in that holder. The resident backend reports private
 pin or build-plan storage exhaustion separately from protocol invariants, and
