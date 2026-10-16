@@ -30,12 +30,16 @@ use erly_etf::Term;
 const FIXTURE: &str = "try_after_reraise_class";
 
 fn run(function: &str) -> Term {
+    run_with_args(function, &[])
+}
+
+fn run_with_args(function: &str, args: &[Term]) -> Term {
     let mut harness = Harness::new();
     harness
         .load_fixture(FIXTURE)
         .expect("try_after_reraise_class fixture must load");
     harness
-        .run_scheduled_etf(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, args)
         .result
         .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
@@ -90,5 +94,27 @@ fn error_keeps_error_class_through_after_block() {
         run("error_reason"),
         class_reason("error", atom("my_error")),
         "error:my_error must re-raise as class error"
+    );
+}
+
+/// The real compiled try around each recursive child retains every outer catch
+/// while the child runs, then returns normally through the nested continuations.
+/// The one-frame call is the small control; the repeat wrapper is tail recursive.
+#[test]
+fn nested_try_normal_returns_cover_deep_and_shallow_controls() {
+    assert_eq!(
+        run_with_args("nested_try", &[integer(256)]),
+        integer(256),
+        "deep nested try calls return through all retained catch continuations"
+    );
+    assert_eq!(
+        run("nested_try_shallow_control"),
+        integer(1),
+        "one nested catch is the shallow control"
+    );
+    assert_eq!(
+        run_with_args("repeat_nested_try", &[integer(2), integer(128)]),
+        Term::Tuple(vec![atom("done"), integer(128)]),
+        "the tail-recursive consumer repeats real nested-try calls"
     );
 }

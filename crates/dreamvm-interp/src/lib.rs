@@ -3263,6 +3263,35 @@ impl ExecutionModuleCatchOwner {
     }
 }
 
+/// Catch-stack entry selected by the private catch-ceiling cursor experiment.
+///
+/// The default build keeps the original owner entry and vector layout exactly.
+/// The enabled build retains one prefix maximum beside each exact owner so a
+/// return can read the current ceiling without rescanning CatchFrames.
+#[cfg(not(feature = "catch-y-ceiling-cursor"))]
+type ExecutionModuleCatchContinuation = ExecutionModuleCatchOwner;
+
+#[cfg(feature = "catch-y-ceiling-cursor")]
+struct ExecutionModuleCatchContinuation {
+    owner: ExecutionModuleCatchOwner,
+    retained_y_ceiling: usize,
+}
+
+#[cfg(feature = "catch-y-ceiling-cursor")]
+impl ExecutionModuleCatchContinuation {
+    fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
+        self.owner.same_owner(owner)
+    }
+
+    fn execution_owner(&self) -> ExecutionModuleOwner {
+        self.owner.execution_owner()
+    }
+
+    fn references_scan_identity(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
+        self.owner.references_scan_identity(old)
+    }
+}
+
 struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
 
 impl ExecutionModuleDispatchBorrow {
@@ -15443,10 +15472,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// produces spurious `function_clause` errors when Label N maps to a different
     /// function in the foreign module.
     ///
+    /// The private `catch-y-ceiling-cursor` feature adds one prefix-maximum Y
+    /// ceiling to each entry; the same vector remains the whole-owner carrier.
+    ///
     /// OTP: the C BEAM carries the handler IP as an absolute pointer so
     /// module-switching is transparent. DREAM uses module-relative label offsets,
     /// so the exact generation owner must be recoverable at unwind time.
-    module_catch_stack: Vec<ExecutionModuleCatchOwner>,
+    module_catch_stack: Vec<ExecutionModuleCatchContinuation>,
     /// Shared reference to the current module, set by `dispatch_loop` at entry.
     ///
     /// Needed by the legacy synchronous callback path and selected
@@ -16067,8 +16099,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process.y_stack.clear();
     process.y_top = 0;
     process.restore_stack_words(0);
-    process.catch_stack.clear();
-    process.module_catch_stack.clear();
+    process.clear_catch_frames();
 
     // A higher-order BIF continuation is part of the caller that
     // `hibernate/3` promises never to return to. The caller-module stack is
@@ -20189,6 +20220,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Push one catch frame and its exact paired module owner together.
+    ///
+    /// With the private cursor enabled, the continuation stores the prefix
+    /// maximum of every catch Y depth through this entry. Keeping both stack
+    /// mutations here prevents the derived ceiling from drifting from the
+    /// CatchFrame stack. The default representation remains the original owner
+    /// vector.
+    fn push_catch_frame(
+        &mut self,
+        frame: dreamvm_error::CatchFrame,
+        owner: ExecutionModuleCatchOwner,
+    ) {
+        #[cfg(feature = "catch-y-ceiling-cursor")]
+        let continuation = {
+            let y_depth = frame.y_stack_depth as usize;
+            let retained_y_ceiling = self
+                .module_catch_stack
+                .last()
+                .map_or(y_depth, |previous| previous.retained_y_ceiling.max(y_depth));
+            ExecutionModuleCatchContinuation {
+                owner,
+                retained_y_ceiling,
+            }
+        };
+
+        self.catch_stack.push(frame);
+        #[cfg(feature = "catch-y-ceiling-cursor")]
+        self.module_catch_stack.push(continuation);
+        #[cfg(not(feature = "catch-y-ceiling-cursor"))]
+        self.module_catch_stack.push(owner);
+    }
+
+    /// Pop both sides of one catch continuation.
+    fn pop_catch_frame(&mut self) {
+        self.catch_stack.pop();
+        self.module_catch_stack.pop();
+    }
+
+    /// Clear the complete catch continuation state as one lifecycle step.
+    fn clear_catch_frames(&mut self) {
+        self.catch_stack.clear();
+        self.module_catch_stack.clear();
+    }
+
     /// Retire only the physical Y tail that no surviving return or catch edge
     /// can restore.
     fn scrub_unrestorable_y_tail(&mut self) {
@@ -20204,11 +20279,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }))
             })
         );
+        #[cfg(not(feature = "catch-y-ceiling-cursor"))]
         let retained_y_ceiling = self
             .catch_stack
             .iter()
             .map(|frame| frame.y_stack_depth as usize)
             .fold(self.y_top.max(call_ceiling), usize::max);
+        #[cfg(feature = "catch-y-ceiling-cursor")]
+        let retained_y_ceiling = self.y_top.max(call_ceiling).max(
+            self.module_catch_stack
+                .last()
+                .map_or(0, |frame| frame.retained_y_ceiling),
+        );
         debug_assert!(retained_y_ceiling <= self.y_stack.len());
         // Keep the allocation for later frames, but retire the initialized dead
         // tail once instead of filling it with nil again at every return.
@@ -49753,7 +49835,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .module_catch_stack
                     .last()
                     .filter(|handler| !handler.same_owner(current_owner))
-                    .map(ExecutionModuleCatchOwner::execution_owner);
+                    .map(ExecutionModuleCatchContinuation::execution_owner);
                 let handler_module = handler_owner
                     .as_ref()
                     .map(ExecutionModuleOwner::module)
@@ -82715,18 +82797,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Record y_top (the watermark), not y_stack.len(), so raise_exception
         // restores the logical depth rather than the physical buffer length.
         let y_stack_depth = self.process.y_top as u32;
-        self.process.catch_stack.push(dreamvm_error::CatchFrame {
-            label: fail.0,
-            stack_depth,
-            y_stack_depth,
-            stack_words: self.process.stack_words as u32,
-            heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
-        });
-        // Record the current module so cross-module unwinding resolves
-        // the handler label in the correct module (G1b).
-        self.process
-            .module_catch_stack
-            .push(self.cur_module.owner().catch_owner());
+        self.process.push_catch_frame(
+            dreamvm_error::CatchFrame {
+                label: fail.0,
+                stack_depth,
+                y_stack_depth,
+                stack_words: self.process.stack_words as u32,
+                heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
+            },
+            self.cur_module.owner().catch_owner(),
+        );
         // Store the label number in Y[y] as a sentinel (matches OTP's
         // "Y = Fail" which stores the handler address in the stack slot).
         let y_top = self.process.y_top;
@@ -82769,8 +82849,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ));
         }
         // Pop both the catch frame and its module snapshot.
-        self.process.catch_stack.pop();
-        self.process.module_catch_stack.pop();
+        self.process.pop_catch_frame();
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
@@ -82813,17 +82892,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let stack_depth = self.process.call_stack.len() as u32;
         // Record y_top (the watermark), not y_stack.len().
         let y_stack_depth = self.process.y_top as u32;
-        self.process.catch_stack.push(dreamvm_error::CatchFrame {
-            label: fail.0,
-            stack_depth,
-            y_stack_depth,
-            stack_words: self.process.stack_words as u32,
-            heap_top: 0,
-        });
-        // Record the current module for cross-module unwind (G1b).
-        self.process
-            .module_catch_stack
-            .push(self.cur_module.owner().catch_owner());
+        self.process.push_catch_frame(
+            dreamvm_error::CatchFrame {
+                label: fail.0,
+                stack_depth,
+                y_stack_depth,
+                stack_words: self.process.stack_words as u32,
+                heap_top: 0,
+            },
+            self.cur_module.owner().catch_owner(),
+        );
         let y_top = self.process.y_top;
         if y_idx < y_top {
             {
@@ -82846,8 +82924,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_try_case(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // Pop both the try frame and its module snapshot.
-        self.process.catch_stack.pop();
-        self.process.module_catch_stack.pop();
+        self.process.pop_catch_frame();
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
@@ -82894,8 +82971,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::TryEnd`].
     fn op_try_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        self.process.catch_stack.pop();
-        self.process.module_catch_stack.pop();
+        self.process.pop_catch_frame();
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
@@ -88303,6 +88379,88 @@ mod tests {
 
     fn make_process() -> Process {
         test_process(test_pid())
+    }
+
+    #[cfg(feature = "catch-y-ceiling-cursor")]
+    #[test]
+    fn catch_y_ceiling_cursor_tracks_nonmonotonic_push_pop_and_clear() {
+        let mut process = make_process();
+        let module = activated_empty_test_module(
+            "catch_y_ceiling_cursor_test",
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let owner = ExecutionModuleOwner::activated(module);
+        let frame = |y_stack_depth| dreamvm_error::CatchFrame {
+            label: 0,
+            stack_depth: 0,
+            y_stack_depth,
+            stack_words: 0,
+            heap_top: 0,
+        };
+
+        for depth in [7, 2, 9, 4] {
+            process.push_catch_frame(frame(depth), owner.catch_owner());
+        }
+        assert_eq!(
+            process
+                .module_catch_stack
+                .iter()
+                .map(|entry| entry.retained_y_ceiling)
+                .collect::<Vec<_>>(),
+            [7_usize, 7, 9, 9],
+            "the stored cursor is a prefix maximum, not the last raw depth"
+        );
+
+        process.pop_catch_frame();
+        assert_eq!(
+            process
+                .module_catch_stack
+                .last()
+                .unwrap()
+                .retained_y_ceiling,
+            9
+        );
+        process.pop_catch_frame();
+        assert_eq!(
+            process
+                .module_catch_stack
+                .last()
+                .unwrap()
+                .retained_y_ceiling,
+            7
+        );
+        process.pop_catch_frame();
+        assert_eq!(
+            process
+                .module_catch_stack
+                .last()
+                .unwrap()
+                .retained_y_ceiling,
+            7
+        );
+        process.pop_catch_frame();
+        assert_eq!(
+            process
+                .module_catch_stack
+                .last()
+                .map_or(0, |entry| entry.retained_y_ceiling),
+            0
+        );
+
+        for depth in [3, 1, 5] {
+            process.push_catch_frame(frame(depth), owner.catch_owner());
+        }
+        process.clear_catch_frames();
+        assert!(process.catch_stack.is_empty());
+        assert!(process.module_catch_stack.is_empty());
+        assert_eq!(
+            process
+                .module_catch_stack
+                .last()
+                .map_or(0, |entry| entry.retained_y_ceiling),
+            0
+        );
     }
 
     // Admission-only constructed law: the helper captures original words and
@@ -95341,7 +95499,7 @@ pub(crate) struct ProcessImplOwnerFlight<P: SchedulingPolicy> {
     pid: Pid,
     exception: Option<ResidentException>,
     catch_stack: Vec<dreamvm_error::CatchFrame>,
-    module_catch_stack: Vec<ExecutionModuleCatchOwner>,
+    module_catch_stack: Vec<ExecutionModuleCatchContinuation>,
     module: Option<Arc<ActivatedExecutionModule>>,
     bif_table: Option<Arc<dreamvm_bif_erlang::BifTable>>,
     module_table: Option<Arc<ModuleDispatchTable>>,

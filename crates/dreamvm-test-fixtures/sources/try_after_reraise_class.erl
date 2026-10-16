@@ -19,7 +19,15 @@
 %%   throw_reason/0   -> {throw, my_thrown}
 %%   error_reason/0   -> {error, my_error}
 -module(try_after_reraise_class).
--export([exit_normal/0, exit_reason/0, throw_reason/0, error_reason/0]).
+-export([
+    exit_normal/0,
+    exit_reason/0,
+    throw_reason/0,
+    error_reason/0,
+    nested_try/1,
+    nested_try_shallow_control/0,
+    repeat_nested_try/2
+]).
 
 %% Each variant runs `raise_X/0` inside a `try ... after Side end` whose
 %% `after` body has a real side effect (a self-send), forcing the compiler
@@ -37,6 +45,33 @@ throw_reason() ->
 
 error_reason() ->
     catch_class(fun raise_error/0).
+
+%% Each recursive call retains its try continuation while the child runs.
+%% Normal return then removes one continuation before the parent returns,
+%% producing the deep catch-stack return path used by the interpreter fixture.
+nested_try(Depth) ->
+    nested_try(Depth, 0).
+
+nested_try(0, Count) ->
+    Count;
+nested_try(Depth, Count) when Depth > 0 ->
+    try nested_try(Depth - 1, Count + 1) of
+        Result -> Result
+    catch
+        Class:Reason -> {caught, Class, Reason}
+    end.
+
+%% Small same-bytecode control for the nested-try normal-return path.
+nested_try_shallow_control() ->
+    nested_try(1).
+
+%% Keep a tail-recursive consumer for repeated real-BEAM execution without
+%% turning the fixture into a synthetic interpreter-algorithm benchmark.
+repeat_nested_try(0, Depth) ->
+    {done, Depth};
+repeat_nested_try(Count, Depth) when Count > 0 ->
+    Depth = nested_try(Depth),
+    repeat_nested_try(Count - 1, Depth).
 
 catch_class(Fun) ->
     try guard(Fun)
