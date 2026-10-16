@@ -210,17 +210,17 @@ proportionally.
 These resource and scaling qualifications remain open shipping obligations;
 functional interop completion does not establish them.
 
-Required online-scheduler behavior and consuming resident movement are closed
-when needed for supported runtime semantics; speculative balancing is not a
+Explicit `{scheduler, N}` spawn placement, current-process binding through
+`process_flag(scheduler, N)`, and normal online-set changes use the final
+resident owner and its control-driven movement and completion protocols.
+The scheduler scope describes [binding and transfer custody](../crates/dreamvm-sched.md#explicit-current-process-scheduler-binding)
+and [online completion custody](../crates/dreamvm-sched.md#normal-scheduler-online-completion-custody).
+The [authority contract](../design/runtime-authority-protocols.md#movement-and-supported-scheduler-changes)
+retains the required bound/unbound semantics; remaining reproduced failures
+belong in the scheduler [backlog](../process/backlog.md#correctness-and-parity-work).
+These implemented contracts do not establish final resource or scaling
+qualification. Optional load balancing follows measured need and is not a
 substitute for fixing owner-local cost.
-
-Close explicit scheduler spawn and binding behavior on the final owner,
-including `{scheduler, N}`, `process_flag(scheduler, N)`, and online-set
-changes. Preserve bound and movable process behavior against pinned OTP.
-The scheduler [backlog](../process/backlog.md#correctness-and-parity-work)
-and [authority contract](../design/runtime-authority-protocols.md#movement-and-supported-scheduler-changes)
-own these details. Do not confuse correct required placement with optional
-load-balancing policy.
 
 The [performance plan](otp-performance-gap-closure.md) defines comparisons.
 The [continuation portfolio](runtime-architecture-continuation.md) contains
