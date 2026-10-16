@@ -2593,6 +2593,24 @@ impl IntoIterator for PreparedResidentSendTraces {
 #[cfg(not(feature = "prepared-send-trace-cursor"))]
 pub(crate) type PreparedResidentSendTraces = Vec<PendingResidentOrdinarySendTrace>;
 
+/// Wrap a newly prepared trace list at the boundary where it first becomes a
+/// prepared send owner. The feature-off owner remains the original Vec.
+pub(crate) fn prepared_resident_send_traces_from_fresh(
+    events: Vec<PendingResidentOrdinarySendTrace>,
+) -> PreparedResidentSendTraces {
+    #[cfg(feature = "prepared-send-trace-cursor")]
+    {
+        PreparedResidentSendTraces {
+            events,
+            next_to_advance: 0,
+        }
+    }
+    #[cfg(not(feature = "prepared-send-trace-cursor"))]
+    {
+        events
+    }
+}
+
 impl PendingResidentOrdinarySendTrace {
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         match self {

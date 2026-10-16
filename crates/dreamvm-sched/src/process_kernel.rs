@@ -26226,7 +26226,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PendingResidentSend::Prepared {
                         admission: None,
                         completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                        ordinary: ordinary.into(),
+                        ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                         seq_trace,
                         payload,
                     },
@@ -26382,7 +26382,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                ordinary: ordinary.into(),
+                ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                 seq_trace,
                 payload,
             }
@@ -26724,7 +26724,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion,
-                ordinary: ordinary.into(),
+                ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                 seq_trace,
                 payload: destination.bind_payload(sender, payload_message),
             }
@@ -26861,7 +26861,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(request),
-                ordinary: ordinary.into(),
+                ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                 seq_trace: None,
                 payload: destination.bind_payload(sender, payload_message),
             }
@@ -27111,7 +27111,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion,
-                ordinary: ordinary.into(),
+                ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                 seq_trace,
                 payload,
             }
@@ -27873,7 +27873,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSend::Prepared {
                     admission: None,
                     completion,
-                    ordinary: ordinary.into(),
+                    ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                     seq_trace,
                     payload: destination.bind_payload(sender.clone(), payload_source),
                 }
