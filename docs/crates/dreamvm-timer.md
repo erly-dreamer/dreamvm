@@ -40,6 +40,16 @@ from cancellation or replacement cannot fire. Equal deadlines preserve
 insertion order. Relative deadline computation saturates at `u64::MAX`; the
 BIF layer rejects values outside OTP's narrower monotonic-time range.
 
+The wheel exposes an exact-entry pause move for recipient suspension. Only a
+live timer addressed directly to the qualified PID can leave the wheel;
+name-addressed, cancelled and already fired timers cannot enter that cohort.
+The move-only paused value retains the original reference, remaining duration,
+delivery kind and sole detached payload. Complete rearm capacity admits before
+publication. Rearming mints a fresh internal reference on the selected wheel,
+preserving the payload verbatim, including an old public timeout reference
+inside a wrapped message. Refusal retains the exact paused value. These wheel
+primitives do not themselves activate suspension or change process ownership.
+
 ## Delivery and routing
 
 `DeliveryKind` records the action at expiry:

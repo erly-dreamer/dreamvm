@@ -213,6 +213,105 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_pause_moves_exact_payload_and_rearms_remaining_time() {
+        let mut wheel = timer_wheel();
+        let recipient = wheel.identity_domain.mint_pid(17, 0).unwrap();
+        let reference = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected(
+                reference.clone(),
+                100,
+                SelectedTimerDestination::Pid(recipient.clone()),
+                OwnedTerm::portable_small(41).unwrap(),
+                DeliveryKind::Wrapped,
+            )
+            .unwrap();
+        let other = wheel.identity_domain.mint_pid(19, 0).unwrap();
+        assert!(
+            wheel
+                .take_selected_for_pause(&reference, &other, 30)
+                .is_none()
+        );
+        assert_eq!(wheel.read(&reference, 30), Some(70));
+        let paused = wheel
+            .take_selected_for_pause(&reference, &recipient, 30)
+            .unwrap();
+        assert_eq!(paused.original_ref(), &reference);
+        assert_eq!(paused.remaining_ms(), 70);
+        paused.assert_detached_root_contract();
+        assert_eq!(wheel.read(&reference, 30), None);
+        assert_eq!(wheel.cancel(&reference, 30), None);
+        assert!(wheel.take_next_expired(100).is_none());
+
+        let mut foreign = timer_wheel();
+        foreign.reserve_selected_insertion().unwrap();
+        let paused = foreign.commit_selected_rearm(paused, 1_000).unwrap_err();
+        assert_eq!(paused.remaining_ms(), 70);
+        assert_eq!(paused.original_ref(), &reference);
+        let sequence = wheel.seq;
+        wheel.seq = u64::MAX;
+        let paused = wheel.commit_selected_rearm(paused, 1_000).unwrap_err();
+        assert_eq!(paused.remaining_ms(), 70);
+        assert_eq!(paused.original_ref(), &reference);
+        wheel.seq = sequence;
+        wheel.reserve_selected_insertion().unwrap();
+        let replacement = wheel.commit_selected_rearm(paused, 1_000).unwrap();
+        assert_ne!(replacement, reference);
+        assert_eq!(wheel.read(&reference, 1_000), None);
+        assert_eq!(wheel.read(&replacement, 1_000), Some(70));
+        assert!(wheel.take_next_expired(1_069).is_none());
+        let (destination, payload, fired_ref, kind) =
+            wheel.take_next_expired(1_070).unwrap().into_parts();
+        assert_eq!(destination, SelectedTimerDestination::Pid(recipient));
+        assert!(payload.is_some());
+        assert_eq!(kind, DeliveryKind::Wrapped);
+        assert_eq!(fired_ref, replacement);
+        assert!(wheel.take_next_expired(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn selected_pause_cannot_revive_fired_or_cancelled_deadlines() {
+        let mut wheel = timer_wheel();
+        let recipient = wheel.identity_domain.mint_pid(17, 0).unwrap();
+        let cancelled = wheel.start_selected_resident_deadline(
+            10,
+            recipient.clone(),
+            DeliveryKind::ReceiveTimeout,
+        );
+        assert_eq!(wheel.cancel(&cancelled, 5), Some(5));
+        assert!(
+            wheel
+                .take_selected_for_pause(&cancelled, &recipient, 6)
+                .is_none()
+        );
+        let fired = wheel.start_selected_resident_deadline(
+            10,
+            recipient.clone(),
+            DeliveryKind::ReceiveTimeout,
+        );
+        assert!(wheel.take_next_expired(10).is_some());
+        assert!(
+            wheel
+                .take_selected_for_pause(&fired, &recipient, 11)
+                .is_none()
+        );
+        let due = wheel.start_selected_resident_deadline(
+            12,
+            recipient.clone(),
+            DeliveryKind::ReceiveTimeout,
+        );
+        let paused = wheel.take_selected_for_pause(&due, &recipient, 13).unwrap();
+        assert_eq!(paused.remaining_ms(), 0);
+        wheel.reserve_selected_insertion().unwrap();
+        let replacement = wheel.commit_selected_rearm(paused, 1_000).unwrap();
+        let (_, payload, reference, kind) = wheel.take_next_expired(1_000).unwrap().into_parts();
+        assert_eq!(reference, replacement);
+        assert!(payload.is_none());
+        assert_eq!(kind, DeliveryKind::ReceiveTimeout);
+    }
+
+    #[test]
     fn selected_resident_deadline_carries_no_message_owner() {
         let mut wheel = timer_wheel();
         let resident = wheel.identity_domain.mint_pid(17, 0).unwrap();
@@ -279,6 +378,51 @@ impl FiredTimer {
             self.timer_ref,
             self.kind,
         )
+    }
+}
+
+/// One exact timer removed from its wheel by the recipient's suspend owner.
+///
+/// The original reference is no longer readable or cancellable. The sole
+/// detached payload moves here until final release or recipient retirement.
+/// Rearming mints a new internal reference without rebuilding the payload.
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a paused timer must be rearmed or retired with its recipient"]
+pub struct PausedTimer {
+    original_ref: Ref,
+    destination: SelectedTimerDestination,
+    payload: Option<SelectedTimerPayload>,
+    remaining_ms: u64,
+    kind: DeliveryKind,
+}
+
+impl PausedTimer {
+    /// Original wheel identity, retained for owner-qualified cohort matching.
+    pub fn original_ref(&self) -> &Ref {
+        &self.original_ref
+    }
+
+    /// Milliseconds preserved at the original pause boundary.
+    pub fn remaining_ms(&self) -> u64 {
+        self.remaining_ms
+    }
+
+    /// Exhaustive proof that this moved timer retains no resident word roots.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        let Self {
+            original_ref,
+            destination,
+            payload,
+            remaining_ms,
+            kind,
+        } = self;
+        let _: &Ref = original_ref;
+        let _: &SelectedTimerDestination = destination;
+        let _: &Option<SelectedTimerPayload> = payload;
+        let _: &u64 = remaining_ms;
+        let _: &DeliveryKind = kind;
     }
 }
 
@@ -601,12 +745,88 @@ impl TimerWheel {
         reason = "the existing insertion protocol exposes opaque capacity or sequence refusal before publication"
     )]
     pub fn reserve_selected_insertion(&mut self) -> Result<(), ()> {
-        if self.seq == u64::MAX {
-            return Err(());
-        }
-        self.entries.try_reserve(1).map_err(|_| ())?;
-        self.heap.try_reserve(1).map_err(|_| ())?;
+        self.reserve_selected_insertions(1)
+    }
+
+    /// Admit a complete paused cohort before any of its timers rearms.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn reserve_selected_insertions(&mut self, count: usize) -> Result<(), ()> {
+        let count_u64 = u64::try_from(count).map_err(|_| ())?;
+        self.seq.checked_add(count_u64).ok_or(())?;
+        self.entries.try_reserve(count).map_err(|_| ())?;
+        self.heap.try_reserve(count).map_err(|_| ())?;
         Ok(())
+    }
+
+    /// Move only an exact live timer addressed directly to this recipient.
+    ///
+    /// Cancellation, prior expiry and another recipient leave no paused entry.
+    /// Name-addressed timers remain ordinary fire-time resolved messages.
+    #[doc(hidden)]
+    pub fn take_selected_for_pause(
+        &mut self,
+        reference: &Ref,
+        recipient: &Pid,
+        now: u64,
+    ) -> Option<PausedTimer> {
+        reference.local_parts(&self.identity_domain)?;
+        let entry = self.entries.get(reference)?;
+        if !matches!(&entry.destination, SelectedTimerDestination::Pid(pid) if pid == recipient) {
+            return None;
+        }
+        let (original_ref, live) = self.entries.remove_entry(reference)?;
+        Some(PausedTimer {
+            original_ref,
+            destination: live.destination,
+            payload: live.payload,
+            remaining_ms: live.deadline.saturating_sub(now),
+            kind: live.kind,
+        })
+    }
+
+    /// Rearm one moved timer after complete wheel capacity admission.
+    ///
+    /// Refusal returns its exact original payload and remaining duration.
+    /// The new internal reference has this wheel's home; any reference in a
+    /// wrapped message remains part of the unchanged detached payload.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_selected_rearm(
+        &mut self,
+        paused: PausedTimer,
+        now: u64,
+    ) -> Result<Ref, PausedTimer> {
+        if paused
+            .original_ref
+            .local_parts(&self.identity_domain)
+            .is_none()
+            || self.entries.capacity() == self.entries.len()
+            || self.heap.capacity() == self.heap.len()
+            || self.seq == u64::MAX
+        {
+            return Err(paused);
+        }
+        let reference = self.fresh_timer_ref();
+        let deadline = now.saturating_add(paused.remaining_ms);
+        let seq = self.seq;
+        self.seq += 1;
+        self.entries.insert(
+            reference.clone(),
+            LiveTimer {
+                destination: paused.destination,
+                payload: paused.payload,
+                deadline,
+                kind: paused.kind,
+                seq,
+            },
+        );
+        self.heap.push(Reverse(HeapSlot {
+            deadline,
+            seq,
+            timer_ref: reference.clone(),
+        }));
+        Ok(reference)
     }
 
     /// Install one fully built selected message timer without allocation.
