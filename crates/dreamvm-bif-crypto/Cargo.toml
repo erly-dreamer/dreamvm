@@ -27,19 +27,14 @@ erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 inventory = { workspace = true }
 ring = { workspace = true }
-# SHA3 (sha3_256, sha3_512) -- ring 0.17 does not expose SHA-3; tiny-keccak is
-# the idiomatic pure-Rust alternative. OTP source: lib/crypto/c_src/crypto.c
-# uses OpenSSL's EVP_sha3_256/EVP_sha3_512.
-tiny-keccak = { workspace = true }
 # MD5 -- ring 0.17 does not expose MD5 (dropped as too-weak-for-ring's threat model).
 # md-5 is the RustCrypto crate used by the wider ecosystem.
 # OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
 md-5 = { workspace = true }
 # v0.4 A2 algorithm sweep: RustCrypto ecosystem crates sharing digest 0.10.
 # sha2: SHA-224, SHA-384, SHA-512/224, SHA-512/256 (ring exposes 256/512 only).
-# sha3: SHA3-224, SHA3-384 (plus sha3_256/sha3_512 and SHAKE128/256).
-#       Replaces tiny-keccak for the full SHA-3 family; tiny-keccak is kept for
-#       sha3_256/sha3_512 compat (same bytes; using sha3 crate going forward).
+# sha3: the SHA-3 family (SHA3-224/256/384/512) and SHAKE128/256. ring 0.17
+#       does not expose SHA-3. OTP: lib/crypto/c_src/hash.c EVP_sha3_* path.
 # ripemd: RIPEMD-160. OTP: lib/crypto/c_src/hash.c EVP_ripemd160 path.
 # sm3: Chinese national standard SM3. OTP 25+: lib/crypto/c_src/hash.c EVP_sm3 path.
 # hmac: HMAC over any digest 0.10 hash. OTP: lib/crypto/c_src/mac.c HMAC path.
@@ -53,9 +48,8 @@ digest = { workspace = true }
 pbkdf2 = { workspace = true }
 # v0.6 crypto sweep additions.
 blake2 = { workspace = true }
-aes-gcm = { workspace = true }
 # ghash: GHASH universal hash for AES-GCM non-96-bit-IV J0 derivation.
-# The aes-gcm crate's AeadInPlace trait is structurally fixed at U12 nonces;
+# The RustCrypto AES-GCM AEAD interface is structurally fixed at U12 nonces;
 # direct use of ghash + the aes block cipher lets us compute the J0 pre-counter
 # block for arbitrary IV lengths per NIST SP 800-38D Section 7.1.
 ghash = { workspace = true }
@@ -117,13 +111,11 @@ sha1 = { workspace = true }
 md4 = { workspace = true }
 # Native public_key:der_decode/2 and certificate DER helpers.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
-# pkcs8 0.10.x: PKCS#8 PrivateKeyInfo DER parser for der_decode('PrivateKeyInfo', Der).
 # The `verify` feature turns on x509-parser's ring-backed signature verification
 # (RSA PKCS#1/PSS, ECDSA P-256/P-384, Ed25519), reused by the OCSP staple
 # validator (src/ocsp.rs). ring is already a direct dependency, so this pulls in
 # no new backend -- just the feature-gated verify path.
 x509-parser = { workspace = true, features = ["verify"] }
-pkcs8 = { workspace = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.
 ml-kem = { workspace = true }
@@ -146,13 +138,6 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # belongs to OTP's pubkey_pem BEAM module.
 rustls-pemfile = { workspace = true }
 dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-serde = { workspace = true }
-toml = { workspace = true }
-# #pk-1/#pk-2/#pk-3 test helpers: generate test certs and RSA keys in-process.
-rcgen = { workspace = true }
-sha2 = { workspace = true }
 tempfile = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.

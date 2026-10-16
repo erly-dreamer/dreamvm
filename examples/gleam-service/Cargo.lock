@@ -36,20 +36,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aes-gcm"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
-dependencies = [
- "aead",
- "aes",
- "cipher",
- "ctr",
- "ghash",
- "subtle",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -792,7 +778,6 @@ name = "dreamvm-bif-crypto"
 version = "0.8.0-dev"
 dependencies = [
  "aes",
- "aes-gcm",
  "blake2",
  "blowfish",
  "chacha20",
@@ -823,7 +808,6 @@ dependencies = [
  "p384",
  "p521",
  "pbkdf2",
- "pkcs8 0.10.2",
  "poly1305 0.9.1",
  "rand 0.8.7",
  "rc2",
@@ -835,7 +819,6 @@ dependencies = [
  "sha3 0.10.9",
  "sm3",
  "sm4",
- "tiny-keccak",
  "x25519-dalek",
  "x448",
  "x509-parser",
@@ -4453,15 +4436,6 @@ checksum = "71e552d1249bf61ac2a52db88179fd0673def1e1ad8243a00d9ec9ed71fee3dd"
 dependencies = [
  "num-conv",
  "time-core",
-]
-
-[[package]]
-name = "tiny-keccak"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
-dependencies = [
- "crunchy",
 ]
 
 [[package]]
