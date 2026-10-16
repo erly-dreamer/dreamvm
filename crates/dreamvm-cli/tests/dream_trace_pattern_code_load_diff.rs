@@ -450,3 +450,104 @@ fn a_pattern_armed_after_a_load_survives_the_slot_boundary() {
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
     );
 }
+
+const REFUSED_ON_LOAD_SRC: &str = r#"-module(dream_late_mod).
+-on_load(init/0).
+-export([f/0]).
+init() ->
+    whereis(dream_onload_trace_probe) !
+        {hook,self(),erlang:trace_info({?MODULE,f,0},call_count)},
+    receive continue -> {error,refused} after 5000 -> {error,hook_timeout} end.
+f() -> new.
+"#;
+
+const REFUSED_ON_LOAD_PROBE_SRC: &str = r#"-module(dream_onload_trace_probe).
+-export([main/1]).
+line(K,V) -> io:format("~s -> ~w~n",[K,V]).
+cc() -> erlang:trace_info({dream_late_mod,f,0},call_count).
+main([Dir]) ->
+    true = register(?MODULE,self()),
+    {ok,Old} = file:read_file(filename:join([Dir,"old","dream_late_mod.beam"])),
+    {ok,Refused} = file:read_file(filename:join([Dir,"refused","dream_late_mod.beam"])),
+    {module,dream_late_mod} = code:load_binary(dream_late_mod,"old",Old),
+    exercise("unarmed",false,Refused),
+    exercise("rearmed",true,Refused),
+    halt(0).
+exercise(Label,Rearm,Bin) ->
+    1 = erlang:trace_pattern({dream_late_mod,f,0},true,[call_count]),
+    ok = dream_late_mod:f(),
+    line(Label ++ "_before",cc()),
+    Parent = self(),
+    spawn(fun() -> Parent ! {loaded,code:load_binary(dream_late_mod,"refused",Bin)} end),
+    Hook = receive {hook,Pid,Count} -> line(Label ++ "_hook",Count),Pid
+           after 5000 -> error(hook_not_entered) end,
+    ok = dream_late_mod:f(),
+    line(Label ++ "_during",cc()),
+    case Rearm of
+        true -> 1 = erlang:trace_pattern({dream_late_mod,f,0},true,[call_count]),
+                ok = dream_late_mod:f();
+        false -> ok
+    end,
+    Hook ! continue,
+    receive {loaded,Result} -> line(Label ++ "_load",Result)
+    after 5000 -> error(load_not_finished) end,
+    line(Label ++ "_after",cc()),
+    ok = dream_late_mod:f(),
+    line(Label ++ "_later",cc()).
+"#;
+
+#[test]
+fn on_load_admission_clears_old_breakpoints_before_the_hook() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("trace-pattern-refused-on-load");
+    let old = dir.join("old");
+    let refused = dir.join("refused");
+    std::fs::create_dir_all(&old).expect("create old code directory");
+    std::fs::create_dir_all(&refused).expect("create refused code directory");
+    let erlc = otp_root.join("bin/erlc");
+    compile(&erlc, &old, "dream_late_mod", LATE_SRC);
+    compile(&erlc, &refused, "dream_late_mod", REFUSED_ON_LOAD_SRC);
+    compile(
+        &erlc,
+        &dir,
+        "dream_onload_trace_probe",
+        REFUSED_ON_LOAD_PROBE_SRC,
+    );
+    let otp = verdicts(&run(erl_command(
+        otp_root.join("bin/erl"),
+        false,
+        &otp_root,
+        &dir,
+        "dream_onload_trace_probe",
+        &dir,
+    )));
+    assert_eq!(
+        otp,
+        [
+            "unarmed_before -> {call_count,1}",
+            "unarmed_hook -> {call_count,false}",
+            "unarmed_during -> {call_count,false}",
+            "unarmed_load -> {error,on_load_failure}",
+            "unarmed_after -> {call_count,false}",
+            "unarmed_later -> {call_count,false}",
+            "rearmed_before -> {call_count,1}",
+            "rearmed_hook -> {call_count,false}",
+            "rearmed_during -> {call_count,false}",
+            "rearmed_load -> {error,on_load_failure}",
+            "rearmed_after -> {call_count,1}",
+            "rearmed_later -> {call_count,2}",
+        ]
+        .join("\n")
+    );
+    let dream = verdicts(&run(erl_command(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "dream_onload_trace_probe",
+        &dir,
+    )));
+    assert_eq!(dream, otp);
+}
