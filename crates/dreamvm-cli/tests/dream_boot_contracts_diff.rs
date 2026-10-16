@@ -93,6 +93,37 @@ fn named_boot_uses_the_original_supervised_kernel_child() {
 }
 
 #[test]
+fn kernel_state_reports_the_original_startup_origin() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_boot_origin_{}", std::process::id());
+    for named in [false, true] {
+        let expression = if named {
+            "S=net_kernel:get_state(),erlang:display({maps:get(started,S),maps:get(name_type,S)}),halt()."
+        } else {
+            "{ok,_}=net_kernel:start([dream_dynamic_origin,shortnames]),S=net_kernel:get_state(),erlang:display({maps:get(started,S),maps:get(name_type,S)}),ok=net_kernel:stop(),halt()."
+        };
+        for dream in [false, true] {
+            let mut command = launcher(&otp, dream);
+            if named {
+                command.args(["-sname", &name]);
+            }
+            let output = run(command
+                .args(["-noshell", "-boot", "no_dot_erlang", "-eval", expression])
+                .env("DREAM_OTP_ROOT", &otp));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                if named {
+                    "{static,static}"
+                } else {
+                    "{dynamic,static}"
+                },
+                "named={named}, dream={dream}"
+            );
+        }
+    }
+}
+
+#[test]
 fn named_auth_and_bif_queries_share_cookie_updates() {
     let Some(otp) = otp_root() else { return };
     let name = format!("dream_boot_cookie_{}", std::process::id());
