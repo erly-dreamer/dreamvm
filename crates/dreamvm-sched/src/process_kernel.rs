@@ -26809,7 +26809,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         vm: &dreamvm_bif_erlang::VmRegistries,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
-        use dreamvm_interp::SelectedSendFailure as Failure;
         let PendingResidentSend::RuntimeDebuggerUnprepared { request } = pending else {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
@@ -26900,14 +26899,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_native_unprepared(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        _task: &mut crate::Task<crate::LatencyPolicy>,
         _heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
-        use dreamvm_interp::SelectedSendFailure as Failure;
         let PendingResidentSend::NativeUnprepared {
             target,
             source,
