@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T14:51:55Z"
-git_commit       = "b5d968268457c2b482e5b027e82489f00d31e8db"
+generated_at     = "2026-10-16T16:14:46Z"
+git_commit       = "5f383e5b96fdf6f5ffb5aa8e5aa98dc04bcec687"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -486,7 +486,7 @@ unlink_kill_sever = "ea595c95ea7ed3541ac4da8643ecd431f5f800614b17d523d97e238a0b5
 update_record_test = "54890b969909c6bf55bc99c88dd069b06275e38814877cfa1e5fd06a6547db38"
 uri_string_differential = "29114280f1a3163d8b782ed09ff23d8f05159a21d2f0d2d3f21c38cb5c4474ea"
 wait_timeout_test = "a8ac0eefb71b3d2347d2cd40bd72287de4ea776c1894c24fb4444f01eeb53ce6"
-waiting_suspend = "bc49a372e4d1349a73733378535e8fa78c49ccfc405c56b223ec573d06507267"
+waiting_suspend = "d95388cf06c75677e1e602ef864fb34c3702027017998d852c3643ca88909691"
 writable_binary = "e0ef2be929c89d08c128bfe0fa4b0e76a38aded0e6ed44591e3bb359cb6b60ca"
 xcache_caller = "99e4f6a288eec9ba9ab1bbd7499ddc7d31bd0c4d9951ab7c12e5f1e088b8443d"
 xcache_target_gen1 = "594b7b07e89b71136b39d7cc46ef82155c7191c6bc60db8941e1cb8a047617db"

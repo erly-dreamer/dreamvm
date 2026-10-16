@@ -7,10 +7,10 @@
 %% survive it verbatim), while `kill` terminates a separate suspended target
 %% without first resuming its BEAM code.
 %%
-%% This fixture deliberately uses no receive timeout. OTP pauses a process
-%% receive timer at suspension and restores its remaining duration on the last
-%% resume. DREAM's timer representation does not yet preserve that duration,
-%% so timed receive suspension is a separately tracked compatibility gap.
+%% The original run uses an unbounded receive. The remaining-duration control
+%% also follows OTP process_SUITE:suspend_process_pausing_proc_timer_aux: a
+%% real two-second receive is held for five seconds, then must retain enough
+%% time to accept a message one second after the final hold is released.
 %%
 %% OTP authority:
 %%   erts/emulator/beam/erl_process.c
@@ -20,7 +20,7 @@
 %%     ERTS_MON_TYPE_SUSPEND demonitor handling,
 %%     erts_proc_sig_handle_incoming, execute_sys_tasks
 -module(waiting_suspend).
--export([run/0, timer_refs_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
+-export([run/0, timer_refs_run/0, remaining_timer_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
 
 run() ->
     Parent = self(),
@@ -206,3 +206,52 @@ timer_refs_run() ->
     ExitDelivery = receive exit_timer_delivered -> delivered after 5000 -> missing end,
     {OldPaused, OldCancel, NewPaused, NamedDelivered, DirectHeld, Nested,
      StillPaused, InvalidAfter, FinalDelivery, ExitHeld, ExitDelivery}.
+
+%% The elapsed lower bound accompanies the exact continued result. It is not
+%% a scheduling speed claim; both engines run the same bounded timeout law.
+remaining_timer_run() -> {remaining(nested), remaining(suspender_exit)}.
+remaining(Release) ->
+    Parent = self(),
+    {P, Watch} = spawn_monitor(fun() ->
+        Parent ! {ready,self()},
+        Result = receive go -> continued after 2000 -> expired end,
+        Parent ! {result,self(),Result},
+        receive stop -> ok end
+    end),
+    receive {ready,P} -> ok after 5000 -> error(no_ready) end,
+    waiting = await_status(P,waiting,1000),
+    {Holder,HolderWatch} = case Release of
+        nested ->
+            true = erlang:suspend_process(P), true = erlang:suspend_process(P),
+            {self(),none};
+        suspender_exit ->
+            H = spawn_monitor(fun() ->
+                true = erlang:suspend_process(P), true = erlang:suspend_process(P),
+                Parent ! {held,self()}, receive finish -> ok end
+            end),
+            receive {held,HPid} when HPid =:= element(1,H) -> ok end,
+            H
+    end,
+    receive after 5000 -> ok end,
+    {status,suspended} = process_info(P,status),
+    Held = receive {result,P,R0} -> R0 after 0 -> held end,
+    Partial = case Release of
+        nested ->
+            true = erlang:resume_process(P),
+            {status,FirstStatus} = process_info(P,status), FirstStatus;
+        suspender_exit -> suspended
+    end,
+    Started = erlang:monotonic_time(millisecond),
+    case Release of
+        nested -> true = erlang:resume_process(P);
+        suspender_exit ->
+            exit(Holder,kill),
+            receive {'DOWN',HolderWatch,process,Holder,killed} -> ok end
+    end,
+    receive after 1000 -> ok end,
+    P ! go,
+    Result = receive {result,P,R1} -> R1 after 5000 -> missing end,
+    Remaining = erlang:monotonic_time(millisecond) - Started >= 1000,
+    P ! stop,
+    Down = receive {'DOWN',Watch,process,P,Reason} -> Reason after 5000 -> missing end,
+    {Held,Partial,Result,Remaining,Down}.

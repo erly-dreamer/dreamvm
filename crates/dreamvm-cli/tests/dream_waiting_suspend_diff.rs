@@ -170,3 +170,23 @@ fn suspended_recipient_timer_refs_match_canonical_otp() {
         );
     }
 }
+
+#[test]
+fn suspended_receive_remaining_duration_matches_canonical_otp() {
+    let Some(otp) = canonical_otp() else {
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
+    let expected = "{{held,suspended,continued,true,normal},{held,suspended,continued,true,normal}}";
+    let oracle = run_bounded(otp_command(&otp, fixture_dir, "remaining_timer_run"));
+    assert_run(&oracle, "C BEAM remaining receive", expected);
+    for schedulers in ["1", "2"] {
+        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "remaining_timer_run"));
+        assert_run(
+            &dream,
+            &format!("DREAM remaining receive with {schedulers} schedulers"),
+            expected,
+        );
+    }
+}
