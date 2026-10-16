@@ -65,9 +65,16 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
     rare.suspending.insert(earlier.clone(), 2);
     rare.suspending.insert(later.clone(), 3);
     rare.active_suspends.insert(earlier.clone());
-    rare.last_calls
-        .push_back((module.clone(), function.clone(), 1));
-    rare.last_calls.push_back((module, function, 2));
+    rare.last_calls.push_back(SavedCallEvent::Mfa(
+        module.atom().clone(),
+        function.atom().clone(),
+        1,
+    ));
+    rare.last_calls.push_back(SavedCallEvent::Mfa(
+        module.atom().clone(),
+        function.atom().clone(),
+        2,
+    ));
     let observed = ProcessStatus::Waiting;
     let full = process.selected_process_info_snapshot_at(heap, &observed);
     assert_eq!(full.status, SelectedProcessInfoStatus::Waiting);
@@ -91,7 +98,10 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
     assert_eq!(
         full.last_calls
             .iter()
-            .map(|call| call.2)
+            .map(|call| match call {
+                SavedCallEvent::Mfa(_, _, arity) => *arity,
+                _ => panic!("the original snapshot inputs are MFA markers"),
+            })
             .collect::<Vec<_>>(),
         [1, 2]
     );

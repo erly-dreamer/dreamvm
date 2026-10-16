@@ -7117,3 +7117,15 @@ cannot hide a later introspection or fatal-exit request. This does not poll
 the parked native continuation. A live future with an interrupting exit keeps
 its original interruption policy; a no-future wait can expose a trappable EXIT
 message while retaining its original continuation.
+
+## Saved-call history publication
+
+Selected `process_info(_, last_calls)` builds either the original MFA tuple or
+its send, receive or timeout atom from one bounded process-owned ring. Accepted
+send terminals append once through the current resident owner, including
+accepted sends whose destination is already gone. The explicit `noconnect`
+refusal and invalid-send terminals append no send event. Destination delivery,
+trace publication, reduction charging and suspended-send ownership retain
+their existing authorities. Snapshot preparation still requires its original
+marker-only population before releasing queries; event variants do not weaken
+that admission proof.

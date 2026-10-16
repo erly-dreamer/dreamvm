@@ -3944,8 +3944,7 @@ enum PreparedSelectedProcessMonitor {
 fn prepare_save_calls_history(
     process: &mut dreamvm_process::Process,
     depth: usize,
-) -> Result<std::collections::VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>, ()>
-{
+) -> Result<std::collections::VecDeque<dreamvm_process::SavedCallEvent>, ()> {
     if depth != 0 {
         process.try_prepare_selected_save_calls()?;
     }
@@ -3957,7 +3956,7 @@ fn prepare_save_calls_history(
 fn commit_save_calls_history(
     process: &mut dreamvm_process::Process,
     depth: usize,
-    calls: std::collections::VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+    calls: std::collections::VecDeque<dreamvm_process::SavedCallEvent>,
 ) {
     process.flags.save_calls_depth = (depth != 0).then_some(depth);
     if depth == 0 {
@@ -5316,11 +5315,20 @@ fn prepare_selected_introspect_plan(
                             } else {
                                 let mut values = Vec::new();
                                 values.try_reserve_exact(process.last_calls.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                                for (module, function, arity) in &process.last_calls {
-                                    let module = builder.atom(module.atom().clone())?;
-                                    let function = builder.atom(function.atom().clone())?;
-                                    let arity = builder.unsigned_integer(u64::from(*arity))?;
-                                    values.push(builder.tuple(&[module, function, arity])?);
+                                for event in &process.last_calls {
+                                    use dreamvm_process::SavedCallEvent;
+                                    let value = match event {
+                                        SavedCallEvent::Mfa(module, function, arity) => {
+                                            let module = builder.atom(module.clone())?;
+                                            let function = builder.atom(function.clone())?;
+                                            let arity = builder.unsigned_integer(u64::from(*arity))?;
+                                            builder.tuple(&[module, function, arity])?
+                                        }
+                                        SavedCallEvent::Send => builder.atom(erly_symbols::Atom::known("send"))?,
+                                        SavedCallEvent::Receive => builder.atom(erly_symbols::Atom::known("receive"))?,
+                                        SavedCallEvent::Timeout => builder.atom(erly_symbols::Atom::known("timeout"))?,
+                                    };
+                                    values.push(value);
                                 }
                                 selected_introspect_list(builder, &values)?
                             }
@@ -25296,6 +25304,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     };
+                    self.process_mut()
+                        .push_saved_call(dreamvm_process::SavedCallEvent::Send);
                     task.interp.complete_selected_send(request, result);
                     return Err(RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::BeamContinue,
@@ -28223,6 +28233,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         result: dreamvm_interp::ProcessWord,
         containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
+        self.process_mut()
+            .push_saved_call(dreamvm_process::SavedCallEvent::Send);
         task.interp.complete_selected_send(request, result);
         self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
     }
@@ -28852,6 +28864,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or(Failure::Publication);
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
+                        self.process_mut()
+                            .push_saved_call(dreamvm_process::SavedCallEvent::Send);
                         task.interp.complete_selected_send_trap(request);
                         if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
                             &mut self.context,
@@ -29530,6 +29544,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if badarg {
                     task.interp.complete_selected_send_badarg(request);
                 } else {
+                    self.process_mut()
+                        .push_saved_call(dreamvm_process::SavedCallEvent::Send);
                     task.interp.complete_selected_send(
                         request,
                         beam_completion.expect("a prepared BEAM send retains its completion word"),
@@ -49567,6 +49583,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .take()
             .expect("same original trace containment");
         let settlement = if trapped {
+            self.process_mut()
+                .push_saved_call(dreamvm_process::SavedCallEvent::Send);
             task.interp.complete_selected_send_trap(original);
             self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
         } else {
@@ -54100,6 +54118,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .request
             .take()
             .expect("one original selected send completion");
+        self.process_mut()
+            .push_saved_call(dreamvm_process::SavedCallEvent::Send);
         task.interp.complete_selected_send(request, result);
         pending.published = pending.prepared_callback.take();
         task.pending_resident_materialization.set(Some(

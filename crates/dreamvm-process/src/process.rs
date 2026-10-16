@@ -1362,6 +1362,19 @@ pub struct ProcessHeapObservation {
     pub gc_info: GcInfoSnapshot,
 }
 
+/// One rootless entry in the process-owned bounded saved-call history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedCallEvent {
+    /// An original external function call.
+    Mfa(erly_symbols::Atom, erly_symbols::Atom, u32),
+    /// An accepted send, including a send whose local destination is gone.
+    Send,
+    /// Removal of an actually matched mailbox message.
+    Receive,
+    /// Execution of a receive timeout branch.
+    Timeout,
+}
+
 /// Scalar and identity-only process-control snapshot for selected process_info.
 
 #[derive(Clone)]
@@ -1404,7 +1417,7 @@ pub struct SelectedProcessInfoSnapshot {
     pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
     pub monitored_by: Vec<Pid>,
     pub save_calls_enabled: bool,
-    pub last_calls: Vec<(AtomIndex, AtomIndex, u32)>,
+    pub last_calls: Vec<SavedCallEvent>,
     pub group_leader: Option<Pid>,
     pub trace_flags: u32,
     pub min_bin_vheap_current: usize,
@@ -4020,7 +4033,7 @@ pub struct ProcessRareState {
     /// Ring buffer of the most recent external calls (`process_flag(save_calls,
     /// N)`). Non-empty only when `flags.save_calls_depth` is `Some`. OTP:
     /// `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
-    pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+    pub last_calls: VecDeque<SavedCallEvent>,
 
     /// Parked cross-process introspection requests.
     ///
@@ -4232,7 +4245,7 @@ impl ProcessRareState {
         let _: &RefRegistryMap<IoReplyCell> = io_reply_waiters;
         let _: &RefRegistryMap<IntrospectReplyCell> = introspect_reply_waiters;
         let _: &Option<PendingPurgeScan> = pending_purge_scan;
-        let _: &VecDeque<(AtomIndex, AtomIndex, u32)> = last_calls;
+        let _: &VecDeque<SavedCallEvent> = last_calls;
         let _: &Vec<PendingIntrospect> = pending_introspect;
 
         let _: &Option<ProcessStatus> = selected_introspect_admission_status;
@@ -9977,6 +9990,19 @@ impl Process {
     /// OTP: the C equivalent pushes onto `c_p->u.call_trace.ct` (a circular
     /// buffer in `erts_psd.h`) at `CallExt` sites in `erl_process_lock.h`.
     pub fn push_last_call(&mut self, module: AtomIndex, function: AtomIndex, arity: u32) {
+        self.push_saved_call(SavedCallEvent::Mfa(
+            module.atom().clone(),
+            function.atom().clone(),
+            arity,
+        ));
+    }
+
+    /// Record one committed event in the original bounded history.
+    /// Sensitive execution preserves the existing history without appending.
+    pub fn push_saved_call(&mut self, event: SavedCallEvent) {
+        if self.flags.sensitive {
+            return;
+        }
         let Some(depth) = self.flags.save_calls_depth else {
             return;
         };
@@ -9987,7 +10013,7 @@ impl Process {
         if buf.len() >= depth {
             buf.pop_front();
         }
-        buf.push_back((module, function, arity));
+        buf.push_back(event);
     }
 
     /// Try to consume one complete classified batch into an I/O reply waiter.
@@ -10201,7 +10227,7 @@ struct ProcessRareOwnerFlight {
     io_reply_waiters: RefRegistryMap<IoReplyCell>,
     introspect_reply_waiters: RefRegistryMap<IntrospectReplyCell>,
     pending_purge_scan: Option<PendingPurgeScan>,
-    last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+    last_calls: VecDeque<SavedCallEvent>,
     pending_introspect: Vec<PendingIntrospect>,
     selected_introspect_admission_status: Option<ProcessStatus>,
     resident_introspect_source: Option<ExecutionWord>,

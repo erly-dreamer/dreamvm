@@ -531,8 +531,11 @@ owner. The scheduler first constructs the old value in the caller's heap and
 commits the effect only after that return is publishable. Scalar flags remain
 in `ProcessFlags`; `min_bin_vheap_size` changes the co-seated `ProcessHeap`;
 `monitor_nodes` retains one normalized delivery option plus its refcount; and
-`save_calls` replaces the lazily allocated recent-call ring. No effect owns a
-term or a second lifecycle record.
+`save_calls` replaces the lazily allocated recent-call ring. Its entries are
+rootless canonical MFA identities or send, matched-receive and timeout events.
+The same depth and eviction rule applies to every entry. Original resident
+commit owners append events; sensitive execution freezes the existing history.
+No effect owns a term or a second lifecycle record.
 
 The selected `system_flag/2` boundary carries a validated `SelectedSystemFlag`
 request without copying VM state into the process. Boxed CPU topology retains

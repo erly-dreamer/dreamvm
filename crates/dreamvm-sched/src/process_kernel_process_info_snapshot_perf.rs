@@ -304,9 +304,13 @@ impl Worker {
                     assert!(rare.active_suspends.contains(peer));
                 }
                 assert_eq!(rare.last_calls.len(), self.population);
-                for (module, function, arity) in &rare.last_calls {
+                for event in &rare.last_calls {
+                    let dreamvm_process::SavedCallEvent::Mfa(module, function, arity) = event
+                    else {
+                        panic!("the original prepared history contains only marker calls");
+                    };
                     assert_eq!(
-                        (module.atom().as_str(), function.atom().as_str(), *arity),
+                        (module.as_str(), function.as_str(), *arity),
                         ("process_info_selected_transport", "snapshot_mark", 1)
                     );
                 }

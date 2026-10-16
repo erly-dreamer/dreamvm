@@ -3671,3 +3671,15 @@ Yielding native-record enumeration copies the requested definition ordinal
 through the original ProcessTermScope into the current yielding root slab.
 Capacity refusal preserves the source and ordinal for retry. Name-based
 language field access retains its existing semantics.
+
+## Saved-call events
+
+The original external-call sites and send opcode record their actual MFA in
+the process-owned bounded history. Pinned OTP's JIT lowers Send through the
+`erlang:send/2` light-BIF call, so that opcode contributes the same MFA before
+its accepted send event. The existing selected send holder owns replay; a
+replayed holder does not append another MFA. Timeout execution appends only
+when the original timeout opcode runs, and matched removal records through
+the canonical resident removal commit. Scanning an unmatched message and a
+canceled timeout append no corresponding event. History changes add no
+reduction charge or alternate trace queue.

@@ -5396,6 +5396,7 @@ fn commit_prepared_resident_receive_payload_from(
         .current_resident_receive_candidate(prepared.generation)
         .expect("a prepared selected receive candidate remains exact");
     let token = process.inbox.commit_resident_receive_candidate(candidate);
+    process.push_saved_call(crate::SavedCallEvent::Receive);
     let PreparedResidentReceiveRemoval {
         generation: _,
         mut prepared_rare,
@@ -9477,6 +9478,17 @@ impl<'a> ResidentOps<'a> {
                 return false;
             };
             process.push_last_call(module, function, arity);
+            true
+        })
+    }
+
+    /// Record one committed event in the original resident's saved-call ring.
+    pub fn record_saved_call(&mut self, pid: &Pid, event: crate::SavedCallEvent) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.push_saved_call(event);
             true
         })
     }
