@@ -1945,10 +1945,11 @@ fn selected_sctp_recv_admit<'call>(
     {
         return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
     }
-    // The trap future owns only host state. Dropping it closes this cancellation
-    // channel before it can consume a message after the caller has gone away.
-    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
-    match trap_io_build(
+    let Some(permit) = inner.passive_receive.acquire() else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("ealready"));
+    };
+    match crate::passive_receive::trap_receive(
+        permit,
         async move {
             let Some(descriptor) = as_sctp(&inner.sock_handle) else {
                 return SelectedSctpRecvIo::Error(erly_symbols::Atom::known("einval"));
@@ -1972,7 +1973,6 @@ fn selected_sctp_recv_admit<'call>(
             };
             tokio::select! {
                 biased;
-                _ = cancel_receiver => SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed")),
                 () = &mut closed => SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed")),
                 result = async {
                     match timeout_ms {
@@ -2007,10 +2007,7 @@ fn selected_sctp_recv_admit<'call>(
             }
         }
         Ok(InetTrapAdmission::Trap(future)) => {
-            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
-                let _cancel_on_drop = cancel_sender;
-                future.await
-            }))
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
         }
         Err(InetTrapAdmissionError::NoRuntime) => {
             selected_open_raise(call, ExceptionSpec::NoRuntime)

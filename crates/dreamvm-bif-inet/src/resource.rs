@@ -1147,6 +1147,7 @@ fn normalized_terminal(
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    pub(crate) passive_receive: crate::passive_receive::PassiveReceiveSlot,
     /// Serialize a complete synchronous SETOPTS callback with active framing.
     /// The callback may arm the reader before later encoded options apply.
     /// No guard crosses an await; framing takes this before its option/buffer locks.
@@ -2182,6 +2183,7 @@ impl SocketState {
         };
         Self {
             inner: SocketInner {
+                passive_receive: Default::default(),
                 option_callback: Arc::new(std::sync::Mutex::new(())),
                 allocation_context: dreamvm_alloc::capture_context()
                     .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other)),

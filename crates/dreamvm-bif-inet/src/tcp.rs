@@ -3513,6 +3513,9 @@ fn selected_tcp_recv<'call>(
     {
         return selected_tcp_error(call, args, atom_einval());
     }
+    let Some(permit) = inner.passive_receive.acquire() else {
+        return selected_tcp_error(call, args, erly_symbols::Atom::known("ealready"));
+    };
     if let Some(frame) = frame_mode
         .as_ref()
         .and_then(|mode| crate::resource::try_buffered_frame(&inner, mode))
@@ -3525,7 +3528,8 @@ fn selected_tcp_recv<'call>(
             header,
         );
     }
-    match trap_io_build(
+    match crate::passive_receive::trap_receive(
+        permit,
         async move {
             let receive = async {
                 let io = async {

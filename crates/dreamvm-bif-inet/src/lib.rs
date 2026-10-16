@@ -128,6 +128,7 @@ mod monitor;
 mod net_nif;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. One of
 // six module-scoped unsafe seams; see the scope doc and Cargo.toml.
+mod passive_receive;
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;

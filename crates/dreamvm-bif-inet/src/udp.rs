@@ -133,6 +133,7 @@ struct UdpReconnect {
 /// callers and the reader task can share the handle without ownership transfer.
 #[derive(Clone)]
 pub(crate) struct UdpInner {
+    pub(crate) passive_receive: crate::passive_receive::PassiveReceiveSlot,
     /// Original socket-admission account for the active reader's whole life.
     allocation_context: Option<dreamvm_alloc::AccountingContext>,
     classic_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
@@ -683,6 +684,7 @@ impl UdpSocketState {
         });
         Self {
             inner: UdpInner {
+                passive_receive: Default::default(),
                 allocation_context,
                 classic_activity: None,
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
@@ -3186,16 +3188,21 @@ fn selected_udp_recv_admit<'call>(
             Ok(state) => state,
             Err(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
         };
-    // The generic host trap detaches a Tokio producer when its owner drops the
-    // pending trap. A receive must stop reading after its caller exits, or it
-    // could consume another process's later datagram. Dropping the sender
-    // wakes this host branch and drops its pending receive.
-    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
-    match trap_io_build(
+    let Some(permit) = inner.passive_receive.acquire() else {
+        return selected_udp_error_terminal(call, args, erly_symbols::Atom::known("ealready"));
+    };
+    match crate::passive_receive::trap_receive(
+        permit,
         async move {
+            let closed = inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                return Err(socket_closed_error());
+            }
             tokio::select! {
                 biased;
-                _ = cancel_receiver => Err(socket_closed_error()),
+                () = &mut closed => Err(socket_closed_error()),
                 received = async {
                     match timeout_ms {
                         None => udp_recv(&inner, None).await,
@@ -3230,10 +3237,7 @@ fn selected_udp_recv_admit<'call>(
             }
         }
         Ok(InetTrapAdmission::Trap(future)) => {
-            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
-                let _cancel_on_drop = cancel_sender;
-                future.await
-            }))
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
         }
         Err(InetTrapAdmissionError::NoRuntime) => {
             selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
