@@ -847,7 +847,13 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
+            DatagramSocket::External(s) => {
+                s.async_io(tokio::io::Interest::READABLE, || {
+                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
+                        .map_err(std::io::Error::from)
+                })
+                .await
+            }
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
@@ -2964,6 +2970,16 @@ pub(crate) fn active_budget_for(mode: dreamvm_resources::socket_delivery::Active
 }
 
 impl SocketInner {
+    // inet_drv's prebound close withdraws selection without changing the
+    // connected descriptor state. Passive reads may end while its external
+    // socket still admits writes; owned sockets retain exit_on_close policy.
+    fn closes_on_read_error(&self) -> bool {
+        self.exit_on_close
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            && !matches!(self.socket_fd.as_ref(), SocketDescriptor::External(_))
+    }
+
     fn read_is_terminal(&self) -> bool {
         let terminal = self
             .io_terminal
@@ -3065,10 +3081,7 @@ impl SocketInner {
             } else {
                 TerminalReason::Closed
             };
-            let exit_on_close = self
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0;
+            let exit_on_close = self.closes_on_read_error();
 
             match direction {
                 IoDirection::Read => {
@@ -3096,13 +3109,19 @@ impl SocketInner {
                     )
                 }
                 IoDirection::Write => {
-                    terminal.read_closed = true;
-                    terminal.write_closed = true;
-                    if self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                        terminal.active_notice = Some(reason);
-                    } else {
-                        terminal.delayed_read = Some(reason);
+                    let active = self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                    if active || !matches!(self.socket_fd.as_ref(), SocketDescriptor::External(_)) {
+                        terminal.read_closed = true;
+                        terminal.write_closed = true;
+                        if active {
+                            terminal.active_notice = Some(reason);
+                        } else {
+                            terminal.delayed_read = Some(reason);
+                        }
                     }
+                    // A passive prebound driver stays connected after its
+                    // write error. Its next operation asks the same kernel
+                    // descriptor again, without consuming a synthetic close.
                     (reason.into_error(), true, std::net::Shutdown::Both)
                 }
             }
@@ -3143,10 +3162,7 @@ impl SocketInner {
                 };
             }
 
-            let exit_on_close = self
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0;
+            let exit_on_close = self.closes_on_read_error();
             terminal.read_closed = exit_on_close;
             terminal.read_half_closed = false;
             terminal.packet_read_disabled = !exit_on_close;
@@ -3201,10 +3217,7 @@ impl SocketInner {
                 };
             }
 
-            let exit_on_close = self
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0;
+            let exit_on_close = self.closes_on_read_error();
             terminal.read_half_closed = true;
             terminal.delayed_write = Some(TerminalReason::Closed);
             if exit_on_close {
