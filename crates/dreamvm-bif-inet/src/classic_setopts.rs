@@ -177,7 +177,7 @@ fn take_word(cursor: &mut &[u8]) -> Option<u32> {
     *cursor = &cursor[4..];
     Some(value)
 }
-fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
+pub(crate) fn parse(id: u8, value: i32, cursor: &mut &[u8]) -> Result<Option<O>, ()> {
     let boolean = value != 0;
     let unsigned = value as u32;
     let soft = |set| O::Action(A::Soft(set));

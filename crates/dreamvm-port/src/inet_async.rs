@@ -213,6 +213,11 @@ enum LinkedInetControlAction {
     Reply,
     Connect(dreamvm_bif_inet::InetDriverConnectRequest),
     Receive,
+    Setopts(
+        DreamPort,
+        dreamvm_bif_inet::InetDriverSetoptsRequest,
+        Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    ),
     Bind(InetDriverBindRequest),
     Listen(InetDriverListenRequest),
 }
@@ -327,6 +332,32 @@ impl PreparedLinkedInetControl {
                 table.data_notify.notify_one();
                 Ok(())
             }
+            LinkedInetControlAction::Setopts(port, request, notices) => {
+                let (driver, actual, _, _) =
+                    table.inet_drivers.get_mut(&self.key).ok_or(Error::Badarg)?;
+                if actual != &port {
+                    return Err(Error::Badarg);
+                }
+                let mut notices = notices.into_iter();
+                let result = match driver.setopts_after_admission(request, || {
+                    notices
+                        .next()
+                        .expect("one original numeric-active notice")
+                        .commit();
+                }) {
+                    dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result) => result,
+                    dreamvm_bif_inet::InetDriverBindEffectResult::Stale => {
+                        return Err(Error::Badarg);
+                    }
+                };
+                match result {
+                    Ok(_) => self.reply.push(1),
+                    Err(error) => self.reply.extend_from_slice(
+                        SelectedInetBindReply::from_result(Err(error)).as_bytes(),
+                    ),
+                }
+                Ok(())
+            }
             LinkedInetControlAction::Bind(request) => {
                 let operation = self.operation.as_ref().ok_or(Error::Badarg)?;
                 let (driver, port, _, pending) =
@@ -413,6 +444,65 @@ impl PreparedLinkedInetControl {
 }
 
 impl PortTable {
+    /// Admit the original raw SETOPTS prefix before any callback effect.
+    #[doc(hidden)]
+    pub fn prepare_linked_setopts(
+        &mut self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<Option<PreparedLinkedInetControl>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        let Some((driver, actual, owner, _)) = self.inet_drivers.get(&key) else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        let activity = driver
+            .activity_source()
+            .ok_or(Error::Badarg)?
+            .reserve()
+            .map_err(|_| Error::SystemLimit)?;
+        let request = driver
+            .prepare_setopts_request(data)
+            .map_err(|_| Error::SystemLimit)?;
+        let mut notices = Vec::new();
+        let count = request.passive_notices();
+        notices
+            .try_reserve_exact(count)
+            .map_err(|_| Error::SystemLimit)?;
+        if count != 0 {
+            let deliveries = dreamvm_resources::socket_delivery::current_registry()
+                .filter(|route| route.accepts_owner(owner))
+                .ok_or(Error::Badarg)?;
+            let kind = if driver.protocol() == dreamvm_bif_inet::InetDriverProtocol::Tcp {
+                dreamvm_resources::socket_delivery::SocketKind::Tcp
+            } else {
+                dreamvm_resources::socket_delivery::SocketKind::Udp
+            };
+            for _ in 0..count {
+                notices.push(
+                    deliveries
+                        .prepare_passive_notice(owner.clone(), port.clone(), kind)
+                        .map_err(|_| Error::SystemLimit)?,
+                );
+            }
+        }
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        Ok(Some(PreparedLinkedInetControl {
+            key,
+            reply,
+            operation: None,
+            action: LinkedInetControlAction::Setopts(port.clone(), request, notices),
+            activity,
+            resource: None,
+        }))
+    }
+
     /// Admit a raw linked TCP CONNECT at the descriptor's original Home.
     /// Reply and completion capacity precede the one host effect.
     #[doc(hidden)]

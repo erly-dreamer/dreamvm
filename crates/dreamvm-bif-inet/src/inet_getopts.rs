@@ -1216,6 +1216,22 @@ fn selected_getopts<'call>(
     }))
 }
 
+// A linked raw descriptor uses the same selected host reader policy.
+pub(crate) fn read_linked_kernel_opts(
+    fd: impl std::os::fd::AsFd,
+    request: &[u8],
+) -> crate::resource::KernelOptSnapshot {
+    #[cfg(feature = "getopts-requested-kernel")]
+    {
+        crate::resource::read_requested_kernel_opts(fd, classic_kernel_mask(request))
+    }
+    #[cfg(not(feature = "getopts-requested-kernel"))]
+    {
+        let _ = request;
+        crate::resource::read_kernel_opts(fd)
+    }
+}
+
 // Advisory only: never return an error or execute an option here. In particular,
 // raw reads may consume state (SO_ERROR), so the retained named snapshot still
 // precedes every raw read in the original executor below. A malformed suffix

@@ -193,6 +193,18 @@ main(_) ->
  prim_inet:close(U).
 "#;
 
+const KERNEL_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+ {ok,S}=prim_inet:open(tcp,inet,stream,[{reuseaddr,true},{nodelay,true}]),
+ io:format("OPEN=~0p~n",[prim_inet:getopts(S,[reuseaddr,nodelay])]),
+ ok=prim_inet:setopts(S,[{reuseaddr,true},{nodelay,true}]),
+ io:format("SET=~0p~n",[prim_inet:getopts(S,[reuseaddr,nodelay])]),
+ R=erlang:port_control(S,16#03f1a307,<<10,0:32,16,1:32>>),
+ io:format("PREFIX=~0p~n",[{R,prim_inet:getopts(S,[reuseaddr,nodelay])}]),
+ prim_inet:close(S).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -308,4 +320,18 @@ fn linked_prim_inet_type_and_descriptor_survive_backing_transition() {
         "CONNECTED={{ok,{inet,stream}},true}\nDATAGRAM={{ok,{inet,dgram}},true}"
     );
     assert_eq!(verdict(&run_probe(TYPE_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_kernel_options_follow_open_and_error_prefix() {
+    let stock = verdict(&run_probe(KERNEL_OPTIONS_PROBE, false));
+    assert_eq!(
+        stock,
+        concat!(
+            "OPEN={ok,[{reuseaddr,false},{nodelay,false}]}\n",
+            "SET={ok,[{reuseaddr,true},{nodelay,true}]}\n",
+            "PREFIX={[0,101,105,110,118,97,108],{ok,[{reuseaddr,true},{nodelay,false}]}}"
+        )
+    );
+    assert_eq!(verdict(&run_probe(KERNEL_OPTIONS_PROBE, true)), stock);
 }

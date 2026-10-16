@@ -1207,7 +1207,7 @@ impl ConnectKernelOpt {
             Self::DontRoute(value) => socket_set_dontroute(fd, *value),
             Self::Broadcast(value) => socket_set_broadcast(fd, *value),
             Self::ReusePort(value) => crate::resource::socket_set_reuse_port(fd, *value),
-            Self::Ipv6Only(value) => socket_set_ipv6_v6only(fd, *value),
+            Self::Ipv6Only(value) => socket_set_ipv6_v6only(fd, *value)?,
             Self::RecvTos(value) => socket_set_recvtos(fd, *value),
             Self::RecvTclass(value) => socket_set_recvtclass(fd, *value),
             Self::RecvTtl(value) => socket_set_recvttl(fd, *value),

@@ -5209,8 +5209,11 @@ pub fn socket_set_recvtclass(fd: impl AsFd, val: bool) {
 /// Apply `IPV6_V6ONLY` (restrict AF_INET6 socket to IPv6 only).
 ///
 /// OTP: `prim_inet:setopts` option `ipv6_v6only` -> `IPPROTO_IPV6 / IPV6_V6ONLY`.
-pub fn socket_set_ipv6_v6only(fd: impl AsFd, val: bool) {
-    let _ = socket2::SockRef::from(&fd).set_only_v6(val);
+///
+/// # Errors
+/// Returns the original host refusal; classic SETOPTS propagates this option.
+pub fn socket_set_ipv6_v6only(fd: impl AsFd, val: bool) -> std::io::Result<()> {
+    socket2::SockRef::from(&fd).set_only_v6(val)
 }
 
 /// Apply `SO_DONTROUTE` (bypass normal routing, send directly to interface).

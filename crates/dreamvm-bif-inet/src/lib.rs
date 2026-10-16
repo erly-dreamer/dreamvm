@@ -174,8 +174,8 @@ pub use inet_driver_selected::{
     InetDriverConnectOutcome, InetDriverConnectRequest, InetDriverConnectStart,
     InetDriverGetoptsError, InetDriverListenEffectResult, InetDriverListenError,
     InetDriverListenRequest, InetDriverNameError, InetDriverOpenError, InetDriverPort,
-    InetDriverProtocol, PreparedInetDriverOpen, PreparedInetDriverSetopts,
-    UnsupportedInetDriverOption,
+    InetDriverProtocol, InetDriverSetoptsRequest, PreparedInetDriverOpen,
+    PreparedInetDriverSetopts, UnsupportedInetDriverOption,
 };
 
 #[doc(hidden)]

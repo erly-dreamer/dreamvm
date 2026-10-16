@@ -5449,12 +5449,13 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(payload);
             }
         }
-        if matches!(operation, 0x03f1_a303 | 0x03f1_a32a | 0x03f1_a33c | 0x03f1_a306 | 0x03f1_a31b) {
+        if matches!(operation, 0x03f1_a303 | 0x03f1_a307 | 0x03f1_a32a | 0x03f1_a33c | 0x03f1_a306 | 0x03f1_a31b) {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
             let directory = self.kernel.state().pid_directory_handle();
             let prepared = match operation {
+                0x03f1_a307 => self.io.port_table.prepare_linked_setopts(port, &data),
                 0x03f1_a303 => self.io.port_table.prepare_linked_tcp_connect(port, caller, &data, directory, handle),
                 0x03f1_a32a | 0x03f1_a33c => self.io.port_table.prepare_linked_receive(port, caller, &data, directory, handle,
                     if operation == 0x03f1_a32a { dreamvm_bif_inet::InetDriverProtocol::Tcp } else { dreamvm_bif_inet::InetDriverProtocol::Udp }),

@@ -446,7 +446,9 @@ impl InetDriverPort {
         let reply_len = ids
             .iter()
             .try_fold(1usize, |length, id| {
-                length.checked_add(if *id == 22 && self.local_options.active == 3 {
+                length.checked_add(if *id == 3 {
+                    9
+                } else if *id == 22 && self.local_options.active == 3 {
                     7
                 } else {
                     5
@@ -461,7 +463,55 @@ impl InetDriverPort {
             .try_reserve_exact(reply_len)
             .map_err(|_| InetDriverGetoptsError::Storage)?;
         reply.push(1);
+        let kernel = ids
+            .iter()
+            .any(|id| matches!(*id, 0..=4 | 6..=10 | 16..=18 | 41 | 43 | 44 | 46 | 47 | 51..=53))
+            .then(|| {
+                self.socket
+                    .as_ref()
+                    .map(|socket| crate::inet_getopts::read_linked_kernel_opts(&**socket, ids))
+            })
+            .flatten();
         for &id in ids {
+            if matches!(id, 0..=4 | 6..=10 | 16..=18 | 41 | 43 | 44 | 46 | 47 | 51..=53) {
+                if let Some(kernel) = &kernel {
+                    if id == 3 {
+                        if let Some((enabled, seconds)) = kernel.linger {
+                            reply.push(id);
+                            reply.extend_from_slice(&u32::from(enabled).to_be_bytes());
+                            reply.extend_from_slice(&seconds.to_be_bytes());
+                        }
+                        continue;
+                    }
+                    let value = match id {
+                        0 => kernel.reuseaddr.map(u32::from),
+                        1 => kernel.keepalive.map(u32::from),
+                        2 => kernel.dontroute.map(u32::from),
+                        4 => kernel.broadcast.map(u32::from),
+                        6 => kernel.sndbuf.map(|value| value as u32),
+                        7 => kernel.recbuf.map(|value| value as u32),
+                        8 => kernel.priority.map(|value| value as u32),
+                        9 => kernel.tos,
+                        10 => kernel.nodelay.map(u32::from),
+                        16 => kernel.only_v6.map(u32::from),
+                        17 | 18 => kernel.reuseport.map(u32::from),
+                        41 => kernel.tclass,
+                        43 => kernel.recvtos.map(u32::from),
+                        44 => kernel.recvtclass.map(u32::from),
+                        46 => kernel.ttl,
+                        47 => kernel.recvttl.map(u32::from),
+                        51 => kernel.keepcnt,
+                        52 => kernel.keepidle,
+                        53 => kernel.keepintvl,
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        reply.push(id);
+                        reply.extend_from_slice(&value.to_be_bytes());
+                    }
+                }
+                continue;
+            }
             let value = match id {
                 20 => self.local_options.buffer as u32,
                 21 => self.local_options.header,
@@ -651,55 +701,7 @@ impl InetDriverPort {
         &mut self,
         data: &[u8],
     ) -> Result<PreparedInetDriverSetopts<'_>, UnsupportedInetDriverOption> {
-        let mut options = self.local_options;
-        let mut accepted = true;
-        let mut passive_notices = 0;
-        let mut cursor = data;
-        while cursor.len() >= 5 {
-            let record = &cursor[..5];
-            cursor = &cursor[5..];
-            let value = i32::from_be_bytes([record[1], record[2], record[3], record[4]]);
-            match record[0] {
-                20 => options.buffer = value.max(1),
-                21 => options.header = value as u32,
-                22 => {
-                    // inet_set_opts assigns mode before validating a numeric
-                    // delta; a later error preserves this original prefix.
-                    options.active = value;
-                    if value == 3 {
-                        let Some(delta) = cursor.get(..2) else {
-                            accepted = false;
-                            break;
-                        };
-                        let delta =
-                            i16::from_be_bytes(delta.try_into().expect("active delta width"));
-                        cursor = &cursor[2..];
-                        let Some(count) = options.active_count.checked_add(delta) else {
-                            accepted = false;
-                            break;
-                        };
-                        options.active_count = count.max(0);
-                        if options.active_count == 0 {
-                            options.active = 0;
-                            passive_notices += 1;
-                        }
-                    } else {
-                        options.active_count = 0;
-                    }
-                }
-                23 => options.packet = value,
-                24 => options.mode = value,
-                25 => options.deliver = value,
-                26 => options.exit_on_close = value,
-                32 => options.packet_size = value as u32,
-                40 => options.line_delimiter = value as u8,
-                0..=28 | 30..=54 | 99 => return Err(UnsupportedInetDriverOption),
-                _ => {
-                    accepted = false;
-                    break;
-                }
-            }
-        }
+        let (options, accepted, passive_notices) = parse_local_options(self.local_options, data)?;
         Ok(PreparedInetDriverSetopts {
             driver: self,
             options,
@@ -1198,5 +1200,181 @@ impl InetDriverPort {
             request.requested_port()
         };
         InetDriverBindEffectResult::Finished(Ok(port))
+    }
+}
+
+fn parse_local_options(
+    initial: InetDriverLocalOptions,
+    data: &[u8],
+) -> Result<(InetDriverLocalOptions, bool, usize), UnsupportedInetDriverOption> {
+    let mut options = initial;
+    let mut accepted = true;
+    let mut passive_notices = 0;
+    let mut cursor = data;
+    while cursor.len() >= 5 {
+        let record = &cursor[..5];
+        cursor = &cursor[5..];
+        let value = i32::from_be_bytes([record[1], record[2], record[3], record[4]]);
+        match record[0] {
+            20 => options.buffer = value.max(1),
+            21 => options.header = value as u32,
+            22 => {
+                // inet_set_opts assigns mode before validating a numeric
+                // delta; a later error preserves this original prefix.
+                options.active = value;
+                if value == 3 {
+                    let Some(delta) = cursor.get(..2) else {
+                        accepted = false;
+                        break;
+                    };
+                    let delta = i16::from_be_bytes(delta.try_into().expect("active delta width"));
+                    cursor = &cursor[2..];
+                    let Some(count) = options.active_count.checked_add(delta) else {
+                        accepted = false;
+                        break;
+                    };
+                    options.active_count = count.max(0);
+                    if options.active_count == 0 {
+                        options.active = 0;
+                        passive_notices += 1;
+                    }
+                } else {
+                    options.active_count = 0;
+                }
+            }
+            23 => options.packet = value,
+            24 => options.mode = value,
+            25 => options.deliver = value,
+            26 => options.exit_on_close = value,
+            32 => options.packet_size = value as u32,
+            40 => options.line_delimiter = value as u8,
+            0..=28 | 30..=54 | 99 => return Err(UnsupportedInetDriverOption),
+            _ => {
+                accepted = false;
+                break;
+            }
+        }
+    }
+    Ok((options, accepted, passive_notices))
+}
+
+/// Parsed original-descriptor options, admitted before callback activity.
+#[doc(hidden)]
+pub struct InetDriverSetoptsRequest {
+    generation: u64,
+    state: InetDriverState,
+    steps: Vec<InetDriverSetoptsStep>,
+    malformed: bool,
+    passive_notices: usize,
+}
+
+enum InetDriverSetoptsStep {
+    Local(InetDriverLocalOptions, usize),
+    Kernel(crate::tcp::ConnectKernelOpt),
+}
+
+impl InetDriverSetoptsRequest {
+    /// Passive notices reserved before this original option callback runs.
+    #[must_use]
+    pub fn passive_notices(&self) -> usize {
+        self.passive_notices
+    }
+}
+
+impl InetDriverPort {
+    /// Parse the original wire prefix without socket effects.
+    ///
+    /// # Errors
+    /// Returns storage refusal without changing the original descriptor.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "private allocation refusal retains original Home source"
+    )]
+    pub fn prepare_setopts_request(&self, data: &[u8]) -> Result<InetDriverSetoptsRequest, ()> {
+        let mut steps = Vec::new();
+        steps.try_reserve_exact(data.len() / 5).map_err(|_| ())?;
+        let mut cursor = data;
+        let mut options = self.local_options;
+        let mut malformed = false;
+        let mut passive_notices = 0;
+        while cursor.len() >= 5 {
+            let id = cursor[0];
+            let value = i32::from_be_bytes(cursor[1..5].try_into().expect("option width"));
+            if matches!(id, 20..=26 | 32 | 40) {
+                let size = if id == 22 && value == 3 {
+                    cursor.len().min(7)
+                } else {
+                    5
+                };
+                let (next, accepted, notices) = parse_local_options(options, &cursor[..size])
+                    .expect("descriptor-local option grammar");
+                steps.push(InetDriverSetoptsStep::Local(next, notices));
+                options = next;
+                passive_notices += notices;
+                cursor = &cursor[size..];
+                if !accepted {
+                    malformed = true;
+                    break;
+                }
+            } else {
+                cursor = &cursor[5..];
+                match crate::classic_setopts::parse(id, value, &mut cursor)? {
+                    Some(crate::tcp::SelectedInetSetOpt::Kernel(option, _)) => {
+                        steps.push(InetDriverSetoptsStep::Kernel(option));
+                    }
+                    _ => {
+                        malformed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(InetDriverSetoptsRequest {
+            generation: self.socket_generation,
+            state: self.state,
+            steps,
+            malformed,
+            passive_notices,
+        })
+    }
+
+    /// Apply the admitted prefix once on the same original descriptor.
+    /// Kernel options before OPEN are accepted without a host socket effect.
+    #[doc(hidden)]
+    pub fn setopts_after_admission(
+        &mut self,
+        request: InetDriverSetoptsRequest,
+        mut passive: impl FnMut(),
+    ) -> InetDriverBindEffectResult {
+        if request.generation != self.socket_generation || request.state != self.state {
+            return InetDriverBindEffectResult::Stale;
+        }
+        for step in request.steps {
+            match step {
+                InetDriverSetoptsStep::Local(options, notices) => {
+                    self.local_options = options;
+                    for _ in 0..notices {
+                        passive();
+                    }
+                }
+                InetDriverSetoptsStep::Kernel(option) => {
+                    if let Some(socket) = self.socket.as_ref() {
+                        if option.apply(&**socket).is_err() && option.propagates_setopt_error() {
+                            // inet_set_opts propagates callback failure as
+                            // EINVAL, preserving the already applied prefix.
+                            return InetDriverBindEffectResult::Finished(Err(
+                                InetDriverBindError::Invalid,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        InetDriverBindEffectResult::Finished(if request.malformed {
+            Err(InetDriverBindError::Invalid)
+        } else {
+            Ok(0)
+        })
     }
 }
