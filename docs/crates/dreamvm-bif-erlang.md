@@ -2406,6 +2406,19 @@ DTO, and payload without resubmitting the engine; cancellation drops the
 retained result through the existing parked destination. Public selected
 providers require the host runtime for worker execution.
 
+Portable exports use the pinned `re-PCRE2` header with an unsupported
+encoding version, retaining the original source and compile options. OTP
+ignores the encoded field for that version and recompiles the source. The
+crossed real-BEAM literal control qualifies both engine directions.
+
+Import checks the tag, binary header length and title before source or option
+conversion. Unknown versions ignore the encoded field and require a bitstring
+source. Version 1 requires an encoded binary and a matching CRC before
+compilation. The checksum cursor advances over bounded windows rooted in the
+same yielding holder, preserving its offset across scheduler slices. Extra
+header bytes are accepted. These checks retain the original result builder
+and do not introduce a serialized-program decoder.
+
 Version-1 exported patterns still recover their program by compiling the
 original-source and original-options fields after header and CRC admission.
 OTP instead executes the serialized program when decoding succeeds, ignoring
