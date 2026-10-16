@@ -9,7 +9,7 @@ publish = false
 
 # The stock-BEAM NIF is the retained OTP comparison oracle.
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # `big_integer` enables Rustler's `BigInt` for the stock OTP corpus.

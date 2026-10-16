@@ -1,13 +1,28 @@
-# Stock OTP Rustler oracle
+# Linked Rustler application
 
-This directory retains the stock BEAM side of DREAM's former Rustler port
-comparison. The Elixir wrapper, corpus, and Rustler NIF are useful as an
-independent OTP oracle when a selected-runtime NIF port is built. The legacy
-DREAM port and assembly manifests were removed with the owning-term native
-callback authority; this directory is not a DREAM worked example.
+This project keeps one Rustler 0.37.4 source implementation and Elixir wrapper
+for stock OTP and DREAM. The stock build loads a native library; DREAM links
+the same Rust source through its Rustler compatibility shim.
 
-The oracle source lives in [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs),
-the unchanged Elixir NIF wrapper in
-[`lib/ported_nif/native.ex`](lib/ported_nif/native.ex), and the corpus in
-[`lib/ported_nif.ex`](lib/ported_nif.ex). The earlier three-way comparison and
-its measurements remain in Git history.
+Build the DREAM executable from the repository root:
+
+```console
+cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.build.toml
+examples/ported-nif/dreamvm elixir -e 'Application.ensure_all_started(:ported_nif); IO.inspect(PortedNif.verify!())'
+```
+
+The build manifest uses the ordinary Mix application producer and native-crate
+registration. The resulting executable carries OTP, Elixir, the compiled
+application and its linked Rust callbacks. It does not load the stock native
+library. The Rust crate also retains its `cdylib` output for the stock oracle.
+
+Run the retained stock comparison with `just rustler-oracle`. Its corpus and
+lifecycle probes live in [`lib/ported_nif.ex`](lib/ported_nif.ex), the unchanged
+wrapper in [`lib/ported_nif/native.ex`](lib/ported_nif/native.ex), and the Rust
+implementation in [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs).
+Current DREAM qualification uses these same probes; successful assembly alone
+does not establish agreement across the supported profile.
+
+This high-level source profile does not provide the general C NIF ABI or
+handleless worker access. See the [Rustler choice guide](../../docs/guides/rustler-vs-native.md)
+for supported capabilities and boundaries.
