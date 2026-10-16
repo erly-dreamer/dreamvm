@@ -1043,6 +1043,13 @@ impl CanonicalIntegerEncoding {
             }
             SemanticEffectKind::SendCommit if term_consumption => self.word(8),
             SemanticEffectKind::Suspend if term_consumption => self.word(9),
+            SemanticEffectKind::Frame(FrameEffect::Trim { words, remaining })
+                if term_consumption =>
+            {
+                self.word(10);
+                self.word(u64::from(words));
+                self.word(u64::from(remaining));
+            }
             SemanticEffectKind::Frame(FrameEffect::Trim { .. })
             | SemanticEffectKind::Handler(_)
             | SemanticEffectKind::Mailbox(_)
@@ -1159,6 +1166,11 @@ impl CanonicalIntegerEncoding {
             FrameTransfer::Close { slots } => {
                 self.word(2);
                 self.word(u64::from(*slots));
+            }
+            FrameTransfer::Trim { words, remaining } if term_consumption => {
+                self.word(3);
+                self.word(u64::from(*words));
+                self.word(u64::from(*remaining));
             }
             FrameTransfer::Trim { .. }
             | FrameTransfer::Restore(_)
