@@ -66,6 +66,10 @@ impl TypedGenServer for Policy {
                 "convergence_hosted_application",
                 "crash_with_neighbour_chain",
             ),
+            "crash_neighbour_metadata" => (
+                "convergence_hosted_application",
+                "crash_with_neighbour_metadata",
+            ),
             "uncaught_throw" => ("convergence_hosted_application", "throw_outer"),
             "forced_signal" => ("convergence_hosted_application", "signal_outer"),
             "abnormal_exit" | "normal_exit" | "shutdown_exit" | "shutdown_tuple_exit" => {
@@ -286,6 +290,11 @@ fn application_native_failure_reports_neighbour_on_another_home() {
 #[test]
 fn application_native_failure_bounds_and_orders_real_linked_neighbours() {
     application_report_probe("run_neighbour_bound", 3, 2, 0);
+}
+
+#[test]
+fn application_native_neighbour_retains_opaque_initial_call_metadata() {
+    application_report_probe("run_neighbour_metadata", 3, 2, 0);
 }
 
 #[test]

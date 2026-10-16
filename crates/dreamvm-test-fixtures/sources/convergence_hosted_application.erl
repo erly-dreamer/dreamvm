@@ -13,6 +13,7 @@
          run_neighbours/0, run_cross_home_neighbours/0,
          crash_with_neighbour/0, crash_with_cross_home_neighbour/0, neighbour_wait/1,
          run_neighbour_bound/0, crash_with_neighbour_chain/0, chain_neighbour_wait/2,
+         run_neighbour_metadata/0, crash_with_neighbour_metadata/0,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
@@ -66,6 +67,7 @@ handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
 handle_call(crash_cross_home_neighbours, _, _) -> crash_with_cross_home_neighbour();
 handle_call(crash_neighbour_chain, _, _) -> crash_with_neighbour_chain();
+handle_call(crash_neighbour_metadata, _, _) -> crash_with_neighbour_metadata();
 handle_call(uncaught_throw, _, _) -> throw_inner();
 handle_call(forced_signal, _, _) -> signal_wait();
 handle_call(abnormal_exit, _, _) -> abnormal_exit();
@@ -94,6 +96,9 @@ run_cross_home_neighbours() ->
 run_neighbour_bound() ->
     run_neighbours(crash_neighbour_chain).
 
+run_neighbour_metadata() ->
+    run_neighbours(crash_neighbour_metadata).
+
 run_neighbours(Request) ->
     true = register(hosted_neighbour_observer, self()),
     Result = run_failure(Request, error, nested_error,
@@ -104,6 +109,11 @@ run_neighbours(Request) ->
 crash_with_neighbour() ->
     Parent = self(),
     Neighbour = spawn_link(?MODULE, neighbour_wait, [Parent]),
+    crash_after_neighbour_ready(Neighbour, any).
+
+crash_with_neighbour_metadata() ->
+    Metadata = {<<"opaque_module">>, {opaque, function}, 2},
+    Neighbour = spawn_link(?MODULE, neighbour_wait, [{self(), Metadata}]),
     crash_after_neighbour_ready(Neighbour, any).
 
 crash_with_cross_home_neighbour() ->
@@ -121,8 +131,12 @@ crash_after_neighbour_ready(Neighbour, ExpectedHome) ->
     ok = await_signal_wait(Neighbour, erlang:monotonic_time(millisecond) + 5000),
     convergence_mixed_target:nested_error_inner().
 
-neighbour_wait(Parent) ->
-    put('$initial_call', {?MODULE, neighbour_wait, 1}),
+neighbour_wait(Argument) ->
+    {Parent, Initial} = case Argument of
+        Pid when is_pid(Pid) -> {Pid, {?MODULE, neighbour_wait, 1}};
+        {Pid, Metadata} -> {Pid, Metadata}
+    end,
+    put('$initial_call', Initial),
     put('$ancestors', [Parent]),
     put('$process_label', hosted_crash_neighbour),
     hosted_neighbour_observer ! {hosted_neighbour, self()},
@@ -245,6 +259,10 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
     [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
     Neighbour = case Request of
+        crash_neighbour_metadata ->
+            receive {hosted_neighbour, N} -> {metadata, N}
+            after 5000 -> error(missing_neighbour_identity)
+            end;
         crash_neighbour_chain ->
             receive {hosted_neighbour_chain, Chain} -> {chain, Chain}
             after 5000 -> error(missing_neighbour_chain)
@@ -295,6 +313,9 @@ await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, 
     end.
 
 valid_neighbours(undefined, _, _) -> true;
+valid_neighbours({metadata, Neighbour}, Parent, Reports) ->
+    valid_neighbour(Neighbour, Parent, Reports,
+                    {<<"opaque_module">>, {opaque, function}, ['Argument__1', 'Argument__2']});
 valid_neighbours({chain, Chain}, _, Reports) ->
     16 = length(Chain),
     Expected = lists:reverse(lists:sublist(Chain, 15)),
@@ -304,11 +325,15 @@ valid_neighbours({chain, Chain}, _, Reports) ->
         {Pid, Depth}
     end, Reports),
     Expected =:= Actual;
-valid_neighbours(Neighbour, Parent, [{neighbour, Info}]) ->
+valid_neighbours(Neighbour, Parent, Reports) when is_pid(Neighbour) ->
+    valid_neighbour(Neighbour, Parent, Reports, {?MODULE, neighbour_wait, ['Argument__1']});
+valid_neighbours(_, _, _) -> false.
+
+valid_neighbour(Neighbour, Parent, [{neighbour, Info}], Initial) ->
     {pid, Neighbour} = lists:keyfind(pid, 1, Info),
     {registered_name, []} = lists:keyfind(registered_name, 1, Info),
     {process_label, hosted_crash_neighbour} = lists:keyfind(process_label, 1, Info),
-    {initial_call, {?MODULE, neighbour_wait, [_]}} = lists:keyfind(initial_call, 1, Info),
+    {initial_call, Initial} = lists:keyfind(initial_call, 1, Info),
     {current_function, {?MODULE, neighbour_wait, 1}} = lists:keyfind(current_function, 1, Info),
     {ancestors, [Parent]} = lists:keyfind(ancestors, 1, Info),
     {message_queue_len, 0} = lists:keyfind(message_queue_len, 1, Info),
@@ -322,7 +347,7 @@ valid_neighbours(Neighbour, Parent, [{neighbour, Info}]) ->
     {current_stacktrace, [{?MODULE, neighbour_wait, 1, _} | _]} =
         lists:keyfind(current_stacktrace, 1, Info),
     true;
-valid_neighbours(_, _, _) -> false.
+valid_neighbour(_, _, _, _) -> false.
 
 report_label({report, #{label := Label}}) -> Label;
 report_label({_, _}) -> formatted;
