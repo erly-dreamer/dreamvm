@@ -4,7 +4,7 @@ error[E0624]: associated function `from_name` is private
 4 |     let _ = Atom::from_name("not_upstream");
   |                   ^^^^^^^^^ private associated function
   |
- ::: src/lib.rs
+ ::: src/atom.rs
   |
   |     pub(crate) fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
   |     ---------------------------------------------------------------------------- private associated function defined here
@@ -15,7 +15,7 @@ error[E0624]: method `as_str` is private
 5 |     let _ = atom.as_str();
   |                  ^^^^^^ private method
   |
- ::: src/lib.rs
+ ::: src/atom.rs
   |
   |     pub(crate) fn as_str(&self) -> &str {
   |     ----------------------------------- private method defined here
@@ -28,7 +28,7 @@ error[E0277]: can't compare `rustler::Atom` with `dreamvm_term::OwnedTerm`
   |
   = help: the trait `PartialEq<dreamvm_term::OwnedTerm>` is not implemented for `rustler::Atom`
 help: the following other types implement trait `PartialEq<Rhs>`
- --> src/lib.rs
+ --> src/atom.rs
   |
   | #[derive(Clone, PartialEq, Eq, Hash)]
   |                 ^^^^^^^^^ `rustler::Atom` implements `PartialEq`
@@ -45,7 +45,7 @@ error[E0599]: no function or associated item named `from_vec` found for struct `
 note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
       OwnedBinary::new
       OwnedBinary::from_unowned
-  --> src/lib.rs
+  --> src/binary.rs
    |
    |     pub fn new(size: usize) -> Option<Self> {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -67,7 +67,7 @@ error[E0599]: no function or associated item named `from_slice` found for struct
 note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
       OwnedBinary::new
       OwnedBinary::from_unowned
-  --> src/lib.rs
+  --> src/binary.rs
    |
    |     pub fn new(size: usize) -> Option<Self> {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -75,7 +75,7 @@ note: if you're trying to build a new `OwnedBinary` consider using one of the fo
    |     pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 help: there is a method `as_slice` with a similar name, but with different arguments
-  --> src/lib.rs
+  --> src/binary.rs
    |
    |     pub fn as_slice(&self) -> &[u8] {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
