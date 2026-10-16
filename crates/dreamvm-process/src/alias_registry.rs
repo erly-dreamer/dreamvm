@@ -1095,17 +1095,8 @@ impl AliasRegistry {
     /// The caller invokes the returned senders after releasing the registry
     /// lock. User-owned wakeups therefore never run while the node-global alias
     /// table is locked.
-    pub(crate) fn channel_monitor_count(&self, target: &Pid) -> usize {
-        self.channel_monitor_count_unchecked(target)
-    }
-
-    /// Consume every monitored channel alias watching `target`.
-    ///
-    /// The caller invokes the returned senders after releasing the registry
-    /// lock. User-owned wakeups therefore never run while the node-global alias
-    /// table is locked.
     pub fn take_channel_monitors(&mut self, target: &Pid) -> Vec<CompletionSender> {
-        let mut senders = Vec::with_capacity(self.channel_monitor_count_unchecked(target));
+        let mut senders = Vec::with_capacity(self.channel_monitor_count(target));
         self.take_channel_monitors_into(target, &mut senders);
         senders
     }
@@ -1170,7 +1161,8 @@ impl AliasRegistry {
         }
     }
 
-    fn channel_monitor_count_unchecked(&self, target: &Pid) -> usize {
+    /// Number of monitored channel aliases watching `target`.
+    pub(crate) fn channel_monitor_count(&self, target: &Pid) -> usize {
         let Some(target_key) = self.pid_key(target) else {
             return 0;
         };

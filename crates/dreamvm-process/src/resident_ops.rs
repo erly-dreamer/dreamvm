@@ -33,9 +33,8 @@ use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentit
 
 use dreamvm_term::{
     ExecutionWord, OwnedBitstringBytes, OwnedTerm, OwnedTermCohort,
-    RegionSetFragmentDetachRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
-    RegionSetTermRefRejection, RegionSetWritableAppendMode, RegionSetWritableTailFinishRejection,
-    SchedulerTermLease,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    RegionSetWritableAppendMode, RegionSetWritableTailFinishRejection, SchedulerTermLease,
 };
 
 use crate::ProcessHeapObservation;
@@ -43,9 +42,9 @@ use crate::ProcessHeapObservation;
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication, ResidentInboxMsgToken,
     ResidentInboxPublicationPreparationError, ResidentMailboxAwaitCandidate,
-    ResidentMessageTokenIntent, ResidentOwnedSendPayload, ResidentReceiveCandidate,
-    ResidentSeqTraceMetadata, ResidentSignalPublicationPreparationError,
-    ResidentSignalPublicationRecipe, ResidentStagedMessage, ResidentStagedSeqTrace,
+    ResidentOwnedSendPayload, ResidentReceiveCandidate, ResidentSeqTraceMetadata,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentStagedMessage,
 };
 
 use crate::name_registry::SelectedNameRegistryRejection;
@@ -783,12 +782,12 @@ impl ResidentBackend for ProcessTable {
 
     #[cfg(feature = "test-observability")]
     fn record_selective_receive_scan(&mut self, found: bool) {
-        ProcessTable::record_selective_receive_scan(self, found);
+        crate::ProcessState::record_selective_receive_scan(self, found);
     }
 
     #[cfg(feature = "test-observability")]
     fn record_selective_receive_removal(&mut self) {
-        ProcessTable::record_selective_receive_removal(self);
+        crate::ProcessState::record_selective_receive_removal(self);
     }
 }
 
@@ -1919,15 +1918,6 @@ trait CurrentProcessHeapBackend {
         lease: &SchedulerTermLease,
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn detach_exact_current_message(
-        &mut self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection>;
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
@@ -2754,40 +2744,6 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
         self.finish_owned_term_cohort_detach(lease, session)
-    }
-
-    fn detach_exact_current_message(
-        &mut self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        let from = dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone());
-        let mut detach = |label, scalar| {
-            let batch = self.detach_message_root_batch(lease, payload, label, io_reply_tag)?;
-            Ok(ResidentStagedMessage::from_exact_current_source(
-                batch,
-                scalar,
-                priority,
-                from.clone(),
-            ))
-        };
-        match intent {
-            ResidentMessageTokenIntent::Preserve => detach(None, ResidentStagedSeqTrace::Preserve),
-            ResidentMessageTokenIntent::Reset => detach(None, ResidentStagedSeqTrace::Reset),
-            ResidentMessageTokenIntent::User => {
-                process.with_prepared_resident_seq_trace_for_send(|token| {
-                    let label = token.map(|token| token.label);
-                    let scalar = token.map_or(ResidentStagedSeqTrace::Reset, |token| {
-                        ResidentStagedSeqTrace::Live(ResidentSeqTraceMetadata::snapshot(token))
-                    });
-                    detach(label, scalar)
-                })
-            }
-        }
     }
 }
 
@@ -4232,25 +4188,6 @@ impl<'scope> ProcessTermContext<'scope> {
             .borrow_mut()
             .finish_owned_term_cohort_detach(lease, session)
     }
-
-    fn detach_exact_current_message(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        self.heap.borrow_mut().detach_exact_current_message(
-            process,
-            lease,
-            payload,
-            io_reply_tag,
-            priority,
-            intent,
-        )
-    }
 }
 
 trait ProcessTermLender {
@@ -4317,15 +4254,6 @@ trait ProcessTermLender {
         lease: &SchedulerTermLease,
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn detach_exact_current_message(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection>;
 }
 
 impl ProcessTermLender for ProcessTermContext<'_> {
@@ -4436,26 +4364,6 @@ impl ProcessTermLender for ProcessTermContext<'_> {
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
         ProcessTermContext::finish_owned_term_cohort_detach(self, lease, session)
-    }
-
-    fn detach_exact_current_message(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        ProcessTermContext::detach_exact_current_message(
-            self,
-            process,
-            lease,
-            payload,
-            io_reply_tag,
-            priority,
-            intent,
-        )
     }
 }
 
@@ -6562,95 +6470,6 @@ impl ProcessTermContext<'_> {
         })
     }
 
-    /// Detach every role required by one selected ordinary send exactly once.
-    ///
-    /// This synchronous compatibility boundary remains available only to
-    /// callers whose complete source graph is already detached without a
-    /// scheduler-visible continuation.
-    #[doc(hidden)]
-    pub fn prepare_exact_resident_send_sources(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        message: ExecutionWord,
-        ordinary_trace_count: usize,
-    ) -> Result<ResidentSendSources, ResidentSendSourcePreparationFailure> {
-        let max_roles = ordinary_trace_count
-            .checked_add(4)
-            .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(max_roles)
-            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        let mut ordinary_trace_messages = Vec::new();
-        ordinary_trace_messages
-            .try_reserve_exact(ordinary_trace_count)
-            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        process.with_prepared_resident_seq_trace_for_send(|token| {
-            roots.push(message);
-            if let Some(token) = token {
-                roots.push(token.label);
-            }
-            roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
-            if let Some(token) = token {
-                roots.push(message);
-                roots.push(token.label);
-            }
-
-            let cohort = self
-                .detach_owned_term_cohort(lease, &roots)
-                .map_err(ResidentSendSourcePreparationFailure::Detach)?;
-            let mut roles = cohort.into_terms();
-            let payload_message = roles
-                .next()
-                .expect("one selected send retains its payload role");
-            let delivery_token = token.map(|token| {
-                crate::OwnedSeqTraceToken::new(
-                    roles
-                        .next()
-                        .expect("one selected send retains its delivery label role"),
-                    ResidentSeqTraceMetadata::snapshot(token),
-                )
-            });
-            for _ in 0..ordinary_trace_count {
-                ordinary_trace_messages.push(
-                    roles
-                        .next()
-                        .expect("one selected send retains every ordinary trace role"),
-                );
-            }
-            let seq_trace_event = token.map(|token| {
-                let message = roles
-                    .next()
-                    .expect("one selected send retains its sequential event message");
-                let label = roles
-                    .next()
-                    .expect("one selected send retains its sequential event label");
-                (
-                    message,
-                    crate::OwnedSeqTraceToken::new(
-                        label,
-                        ResidentSeqTraceMetadata::snapshot(token),
-                    ),
-                )
-            });
-            assert!(
-                roles.next().is_none(),
-                "one selected send consumes every declared source role"
-            );
-            Ok(ResidentSendSources {
-                payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
-                    payload_message,
-                    delivery_token,
-                )),
-                port_return_message: None,
-                ordinary_trace_messages: std::mem::take(&mut ordinary_trace_messages),
-                seq_trace_event,
-                authored_trace_targets: Vec::new(),
-            })
-        })
-    }
-
     /// Detach a runtime-NIF payload and its ordinary trace roles.
     ///
     /// OTP's `enif_send` path participates in ordinary process tracing but
@@ -7678,89 +7497,6 @@ impl<'a> ResidentOps<'a> {
         self.write_process(&pid, |process| {
             process.is_some_and(|process| process.inbox.remove_delivered_monitor_down(monitor_ref))
         })
-    }
-
-    fn detach_exact_current_resident_message_with_intent(
-        &mut self,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-        intent: ResidentMessageTokenIntent,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        let current = self
-            .current
-            .expect("resident message detachment requires one exact current process");
-        let heap = self.current_heap.expect(
-            "resident message detachment requires the scheduler-bound current heap controller",
-        );
-        visit_process_by_key_mut_owned(self.backend, current.key, |process| {
-            heap.detach_exact_current_message(
-                process.expect("the exact current resident remains seated during detachment"),
-                lease,
-                payload,
-                io_reply_tag,
-                priority,
-                intent,
-            )
-        })
-    }
-
-    /// Detach one exact-current user message after atomically advancing its
-    /// source sequence-trace token.
-    #[doc(hidden)]
-    pub fn detach_exact_current_user_message(
-        &mut self,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        self.detach_exact_current_resident_message_with_intent(
-            lease,
-            payload,
-            io_reply_tag,
-            priority,
-            ResidentMessageTokenIntent::User,
-        )
-    }
-
-    /// Detach one exact-current system message while preserving the receiver's
-    /// installed sequence-trace token.
-    #[doc(hidden)]
-    pub fn detach_exact_current_preserving_message(
-        &mut self,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        self.detach_exact_current_resident_message_with_intent(
-            lease,
-            payload,
-            io_reply_tag,
-            priority,
-            ResidentMessageTokenIntent::Preserve,
-        )
-    }
-
-    /// Detach one exact-current tokenless message which resets the receiver's
-    /// installed sequence-trace token.
-    #[doc(hidden)]
-    pub fn detach_exact_current_resetting_message(
-        &mut self,
-        lease: &SchedulerTermLease,
-        payload: ExecutionWord,
-        io_reply_tag: &AtomIndex,
-        priority: bool,
-    ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
-        self.detach_exact_current_resident_message_with_intent(
-            lease,
-            payload,
-            io_reply_tag,
-            priority,
-            ResidentMessageTokenIntent::Reset,
-        )
     }
 
     /// Reserve one exact current-process signal publication and mint its inert

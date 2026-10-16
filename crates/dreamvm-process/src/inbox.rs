@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
 use dreamvm_gc::{
-    ProcessDetachedMessageRootBatch, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionFragmentInstallPreparationFailure,
     ProcessRegionOwnedTermCohortInstallPreparationFailure,
     ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionRootAdmission,
@@ -678,43 +678,6 @@ impl ResidentOwnedSendPayload {
         }
     }
 
-    /// Bind this source to one process-alias signal recipe.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "rejection returns the unchanged move-only payload without another allocation"
-    )]
-    pub fn into_alias_signal(
-        self,
-        alias: Ref,
-        from: dreamvm_resources::SelectedMessageFrom,
-        priority: bool,
-    ) -> Result<ResidentSignalPublicationRecipe, Self> {
-        let root_count = 1 + usize::from(self.token.is_some());
-        let mut roots = Vec::new();
-        if roots.try_reserve_exact(root_count).is_err() {
-            return Err(self);
-        }
-        let Self { message, token } = self;
-        roots.push(message);
-        let token = match token {
-            None => ResidentStagedSeqTrace::Reset,
-            Some(OwnedSeqTraceToken { label, metadata }) => {
-                roots.push(label);
-                ResidentStagedSeqTrace::Live(metadata)
-            }
-        };
-        Ok(ResidentSignalPublicationRecipe {
-            roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
-            kind: ResidentSignalRecipeKind::AliasMessage {
-                alias,
-                from,
-                token,
-                priority,
-            },
-        })
-    }
-
     /// Bind this source with destination-reserved role storage.
     #[doc(hidden)]
     pub fn into_alias_signal_with_storage(
@@ -1029,13 +992,6 @@ impl ResidentInboxMsgToken {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ResidentMessageTokenIntent {
-    Preserve,
-    Reset,
-    User,
-}
-
 /// One staged mailbox payload with its exact token and priority intent.
 ///
 /// Detached sources own their payload and optional live sequential-trace label
@@ -1052,12 +1008,7 @@ pub struct ResidentStagedMessage {
 }
 
 #[derive(Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the exact detached cohort remains inline so transferring a prepared message needs no new allocation"
-)]
 enum ResidentStagedMessageSource {
-    ExactCurrent(dreamvm_term::RegionSetDetachedMailboxCohort),
     Owned(Vec<dreamvm_term::OwnedTerm>),
     SameOwner(SameOwnerInboxArrival),
 }
@@ -1108,33 +1059,6 @@ impl ResidentStagedMessage {
                 "clock_service",
             )),
         )
-    }
-
-    /// Couple one source-detached payload batch to its exact scalar token state.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the source detacher and token disagree about whether a live
-    /// label role exists. That mismatch is an internal producer invariant.
-    #[doc(hidden)]
-    pub(crate) fn from_exact_current_source(
-        batch: ProcessDetachedMessageRootBatch,
-        token: ResidentStagedSeqTrace,
-        priority: bool,
-        from: dreamvm_resources::SelectedMessageFrom,
-    ) -> Self {
-        let cohort = batch.into_mailbox();
-        assert_eq!(
-            cohort.has_live_label(),
-            matches!(token, ResidentStagedSeqTrace::Live(_)),
-            "one staged resident message couples its exact payload, label, and token metadata"
-        );
-        Self {
-            source: ResidentStagedMessageSource::ExactCurrent(cohort),
-            token,
-            priority,
-            from,
-        }
     }
 
     /// Couple one immutable owned source to its exact mailbox token state.
@@ -7113,45 +7037,6 @@ impl PrevalidatedResidentInboxPublication {
                     return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                 }
                 false
-            }
-            ResidentStagedMessageSource::ExactCurrent(cohort) => {
-                let live_label = token.live_label_mut();
-                let installer = match heap.prepare_fragment_root_install(lease, admit) {
-                    Ok(installer) => installer,
-                    Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
-                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                            failure: ResidentInboxPublicationRetry::Inventory(failure),
-                            message: restore_prevalidated_message(
-                                credit,
-                                ResidentStagedMessageSource::ExactCurrent(cohort),
-                                token,
-                                priority,
-                                from,
-                            ),
-                        });
-                    }
-                    Err(
-                        ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
-                    ) => {
-                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
-                            message: restore_prevalidated_message(
-                                credit,
-                                ResidentStagedMessageSource::ExactCurrent(cohort),
-                                token,
-                                priority,
-                                from,
-                            ),
-                        });
-                    }
-                    Err(ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)) => {
-                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
-                    }
-                };
-                installer
-                    .install_prepared_mailbox_cohort(cohort, &mut payload, live_label)
-                    .map_err(ResidentInboxPublicationInstallFailure::Install)?
-                    .retirement_incident
             }
             ResidentStagedMessageSource::Owned(roles) => {
                 let mut roles = Some(roles);
@@ -13354,17 +13239,6 @@ impl Inbox {
         assert!(slot.installed && slot.payload.is_some());
         slot.payload = None;
         slot.installed = false;
-    }
-
-    /// Return the private resident entry's layout without exposing its word
-    /// fields or message variant.
-    #[must_use]
-    #[doc(hidden)]
-    pub const fn resident_entry_layout() -> (usize, usize) {
-        (
-            std::mem::size_of::<InboxEntry>(),
-            std::mem::align_of::<InboxEntry>(),
-        )
     }
 
     fn publication_snapshot(&self) -> InboxPublicationSnapshot {

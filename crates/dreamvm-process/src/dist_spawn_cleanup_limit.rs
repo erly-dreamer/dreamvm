@@ -52,20 +52,6 @@ impl fmt::Display for DistributedSpawnCleanupLimit {
     }
 }
 
-impl TryFrom<u32> for DistributedSpawnCleanupLimit {
-    type Error = DistributedSpawnCleanupLimitError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<DistributedSpawnCleanupLimit> for u32 {
-    fn from(value: DistributedSpawnCleanupLimit) -> Self {
-        value.get()
-    }
-}
-
 /// A distributed-spawn cleanup budget must retain at least one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistributedSpawnCleanupLimitError {

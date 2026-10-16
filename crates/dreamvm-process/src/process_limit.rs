@@ -43,20 +43,6 @@ impl Default for ProcessLimit {
     }
 }
 
-impl TryFrom<u32> for ProcessLimit {
-    type Error = ProcessLimitError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<ProcessLimit> for u32 {
-    fn from(value: ProcessLimit) -> Self {
-        value.get()
-    }
-}
-
 /// Error returned when a process-count limit is not valid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessLimitError {

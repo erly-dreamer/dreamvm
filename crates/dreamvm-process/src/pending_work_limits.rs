@@ -42,27 +42,6 @@ impl PendingWorkLimit {
     }
 }
 
-impl TryFrom<u64> for PendingWorkLimit {
-    type Error = PendingWorkLimitError;
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<PendingWorkLimit> for u64 {
-    fn from(value: PendingWorkLimit) -> Self {
-        value.get()
-    }
-}
-
-impl From<PendingWorkLimit> for i64 {
-    fn from(value: PendingWorkLimit) -> Self {
-        i64::try_from(value.get())
-            .expect("PendingWorkLimit construction guarantees an i64 representation")
-    }
-}
-
 /// A value outside the finite pending-work-limit domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingWorkLimitError {
@@ -394,7 +373,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PendingWorkLimits>(), 16);
         assert_eq!(PendingWorkLimit::new(1).unwrap().get(), 1);
         assert_eq!(
-            i64::from(PendingWorkLimit::new(PendingWorkLimit::MAX).unwrap()),
+            i64::try_from(PendingWorkLimit::new(PendingWorkLimit::MAX).unwrap().get()).unwrap(),
             i64::MAX
         );
         assert_eq!(PendingWorkLimit::new(0).unwrap_err().value(), 0);

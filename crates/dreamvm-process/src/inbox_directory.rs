@@ -39,25 +39,16 @@ impl InboxDirectory {
         Arc::ptr_eq(&self.live_set, live_set)
     }
 
-    /// `true` when the aggregate route count is zero.
-    ///
-    /// This count is diagnostic. Lookup always consults the exact shard and
-    /// never treats the count as a publication barrier.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.live_set.route_len() == 0
-    }
-
-    /// Total live producer routes (diagnostics and tests).
-    pub fn len(&self) -> usize {
-        self.live_set.route_len()
     }
 }
 
 impl std::fmt::Debug for InboxDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InboxDirectory")
-            .field("entries", &self.len())
+            .field("entries", &self.live_set.route_len())
             .field("shards", &crate::LiveSet::NUM_SHARDS)
             .finish()
     }

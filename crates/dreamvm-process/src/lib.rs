@@ -135,24 +135,6 @@ macro_rules! observe_selective_receive_scan {
     ($table:expr, $found:expr) => {};
 }
 
-/// Record one successful BEAM selective-receive removal when observation is on.
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! observe_selective_receive_removal {
-    ($table:expr, $removed:expr) => {
-        if $removed {
-            $table.record_selective_receive_removal()
-        }
-    };
-}
-
-#[cfg(not(feature = "test-observability"))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! observe_selective_receive_removal {
-    ($table:expr, $removed:expr) => {};
-}
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;
