@@ -18,6 +18,28 @@ use dreamvm_native::prelude::*;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug)]
+struct PhaseError {
+    phase: &'static str,
+    source: Error,
+}
+
+impl std::fmt::Display for PhaseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.phase, self.source)
+    }
+}
+
+impl std::error::Error for PhaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn phase_error(phase: &'static str, source: Error) -> Error {
+    Box::new(PhaseError { phase, source })
+}
+
 /// How long to wait for one `GenServer.call/2` round trip through Elixir into
 /// the Rust service. Milliseconds of real work; the rest is headroom.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,30 +241,58 @@ async fn quote(node: &Node) -> Result<i64, Error> {
 }
 
 fn run_owned() -> Result<RunReport, Error> {
-    let vm = Vm::start_blocking(elixir_config()?)?;
+    let config = elixir_config().map_err(|error| phase_error("owned configuration", error))?;
+    let vm = Vm::start_blocking(config)
+        .map_err(|error| phase_error("owned VM startup", error.into()))?;
     let node = vm.node();
 
     // Elixir sees the Rust service as an ordinary registered GenServer. The
     // enum codecs keep its request and reply protocol typed in Rust.
-    let _engine = node.spawn_service_blocking(
-        ServiceSpec::typed(|| PriceEngine { factor: 2 }).registered(atom("price_engine")),
-    )?;
+    let _engine = node
+        .spawn_service_blocking(
+            ServiceSpec::typed(|| PriceEngine { factor: 2 }).registered(atom("price_engine")),
+        )
+        .map_err(|error| phase_error("owned PriceEngine startup", error.into()))?;
 
-    compile_elixir_blocking(node, FIRST_PRICING_MODULE)?;
+    compile_elixir_blocking(node, FIRST_PRICING_MODULE).map_err(|error| {
+        phase_error(
+            "owned initial compile (Elixir.Code.compile_string/1)",
+            error,
+        )
+    })?;
     // This isolated evaluation is an operator client of the original Rust
     // service. Its system requests do not adopt the service's process scope.
-    let sys_inspected = node.eval_blocking(
-        "Elixir.EmbeddedElixir.Pricing",
-        "inspect_service",
-        &[] as &[i64],
-        scaled(CALL_TIMEOUT),
-    )?;
-    let before_reload = quote_blocking(node)?;
+    let sys_inspected = node
+        .eval_blocking(
+            "Elixir.EmbeddedElixir.Pricing",
+            "inspect_service",
+            &[] as &[i64],
+            scaled(CALL_TIMEOUT),
+        )
+        .map_err(|error| {
+            phase_error(
+                "owned service inspection (EmbeddedElixir.Pricing.inspect_service/0)",
+                error.into(),
+            )
+        })?;
+    let before_reload = quote_blocking(node).map_err(|error| {
+        phase_error(
+            "owned quote before reload (EmbeddedElixir.Pricing.quote/1)",
+            error,
+        )
+    })?;
 
     // Code.compile_string/1 replaces the module generation in this VM. The
     // next call uses the new Elixir code and the same live Rust service.
-    compile_elixir_blocking(node, RELOADED_PRICING_MODULE)?;
-    let after_reload = quote_blocking(node)?;
+    compile_elixir_blocking(node, RELOADED_PRICING_MODULE).map_err(|error| {
+        phase_error("owned reload compile (Elixir.Code.compile_string/1)", error)
+    })?;
+    let after_reload = quote_blocking(node).map_err(|error| {
+        phase_error(
+            "owned quote after reload (EmbeddedElixir.Pricing.quote/1)",
+            error,
+        )
+    })?;
 
     Ok(RunReport {
         sys_inspected,
@@ -253,16 +303,24 @@ fn run_owned() -> Result<RunReport, Error> {
 }
 
 async fn run_lent() -> Result<RunReport, Error> {
-    let vm = Vm::start(elixir_config()?.tokio_handle(tokio::runtime::Handle::current())).await?;
+    let config = elixir_config().map_err(|error| phase_error("lent configuration", error))?;
+    let vm = Vm::start(config.tokio_handle(tokio::runtime::Handle::current()))
+        .await
+        .map_err(|error| phase_error("lent VM startup", error.into()))?;
     let node = vm.node();
 
     let _engine = node
         .spawn_service(
             ServiceSpec::typed(|| PriceEngine { factor: 2 }).registered(atom("price_engine")),
         )
-        .await?;
+        .await
+        .map_err(|error| phase_error("lent PriceEngine startup", error.into()))?;
 
-    compile_elixir(node, FIRST_PRICING_MODULE).await?;
+    compile_elixir(node, FIRST_PRICING_MODULE)
+        .await
+        .map_err(|error| {
+            phase_error("lent initial compile (Elixir.Code.compile_string/1)", error)
+        })?;
     let sys_inspected = node
         .eval(
             "Elixir.EmbeddedElixir.Pricing",
@@ -270,16 +328,39 @@ async fn run_lent() -> Result<RunReport, Error> {
             &[] as &[i64],
             scaled(CALL_TIMEOUT),
         )
-        .await?;
-    let before_reload = quote(node).await?;
-    compile_elixir(node, RELOADED_PRICING_MODULE).await?;
-    let after_reload = quote(node).await?;
+        .await
+        .map_err(|error| {
+            phase_error(
+                "lent service inspection (EmbeddedElixir.Pricing.inspect_service/0)",
+                error.into(),
+            )
+        })?;
+    let before_reload = quote(node).await.map_err(|error| {
+        phase_error(
+            "lent quote before reload (EmbeddedElixir.Pricing.quote/1)",
+            error,
+        )
+    })?;
+    compile_elixir(node, RELOADED_PRICING_MODULE)
+        .await
+        .map_err(|error| {
+            phase_error("lent reload compile (Elixir.Code.compile_string/1)", error)
+        })?;
+    let after_reload = quote(node).await.map_err(|error| {
+        phase_error(
+            "lent quote after reload (EmbeddedElixir.Pricing.quote/1)",
+            error,
+        )
+    })?;
 
     Ok(RunReport {
         sys_inspected,
         before_reload,
         after_reload,
-        shutdown: vm.stop().await?,
+        shutdown: vm
+            .stop()
+            .await
+            .map_err(|error| phase_error("lent VM shutdown", error.into()))?,
     })
 }
 
@@ -290,7 +371,8 @@ fn run_main() -> Result<(), Error> {
         RuntimeMode::Lent => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .build()?
+            .build()
+            .map_err(|error| phase_error("lent host runtime startup", error.into()))?
             .block_on(run_lent())?,
     };
 

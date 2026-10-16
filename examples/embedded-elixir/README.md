@@ -49,6 +49,12 @@ mise exec -- cargo test --frozen \
   --manifest-path examples/embedded-elixir/Cargo.toml
 ```
 
+Errors identify the runtime mode and failed operation, including initial
+compilation, service inspection, calls before or after reload, and reload
+compilation. For example, `lent reload compile
+(Elixir.Code.compile_string/1): eval timed out (runner cancelled)` identifies
+which evaluation failed while preserving its original error as the source.
+
 Calls into the VM take a deadline, sized for a release build on an idle
 machine. `Code.compile_string/1` runs the Elixir compiler inside the VM, so an
 unoptimized build makes it seconds of work rather than milliseconds; the example
