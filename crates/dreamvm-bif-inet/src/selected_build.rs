@@ -499,3 +499,152 @@ pub(crate) fn sctp_event<'build, B: TermSink<'build>>(
         }
     }
 }
+
+#[cfg(test)]
+mod sctp_encoder_tests {
+    use super::*;
+    use dreamvm_term::{
+        AtomIndex, PreparedTermBuildPlan, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+
+    /// Records every construction as a printable tree so the shared encoders
+    /// can be compared with the OTP record layouts without a heap.
+    #[derive(Default)]
+    struct Recorder {
+        nodes: Vec<String>,
+    }
+
+    impl Recorder {
+        fn push(&mut self, text: String) -> Result<usize, RegionSetTermBuildRejection> {
+            self.nodes.push(text);
+            Ok(self.nodes.len() - 1)
+        }
+    }
+
+    impl TermSink<'_> for Recorder {
+        type Value = usize;
+        fn atom_named(&mut self, name: &'static str) -> Result<usize, RegionSetTermBuildRejection> {
+            self.push(name.to_string())
+        }
+        fn small(&mut self, value: i64) -> Result<usize, RegionSetTermBuildRejection> {
+            self.push(value.to_string())
+        }
+        fn nil(&mut self) -> Result<usize, RegionSetTermBuildRejection> {
+            self.push("[]".to_string())
+        }
+        fn cons(&mut self, head: usize, tail: usize) -> Result<usize, RegionSetTermBuildRejection> {
+            let tail = &self.nodes[tail];
+            let text = match tail.strip_prefix('[') {
+                Some("]") => format!("[{}]", self.nodes[head]),
+                Some(rest) => format!("[{},{}", self.nodes[head], rest),
+                None => unreachable!("sctp encoders only build proper lists"),
+            };
+            self.push(text)
+        }
+        fn tuple(&mut self, fields: &[usize]) -> Result<usize, RegionSetTermBuildRejection> {
+            let fields: Vec<&str> = fields.iter().map(|i| self.nodes[*i].as_str()).collect();
+            self.push(format!("{{{}}}", fields.join(",")))
+        }
+        fn binary(&mut self, bytes: Vec<u8>) -> Result<usize, RegionSetTermBuildRejection> {
+            let bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
+            self.push(format!("<<{}>>", bytes.join(",")))
+        }
+    }
+
+    fn info() -> SctpSndRcvInfo {
+        SctpSndRcvInfo {
+            stream: 1,
+            ssn: 2,
+            flags: vec![SctpMsgFlag::Unordered, SctpMsgFlag::Eof],
+            ppid: 3,
+            context: 4,
+            timetolive: 5,
+            tsn: 6,
+            cumtsn: 7,
+            assoc_id: 8,
+        }
+    }
+
+    fn events() -> Vec<SctpEvent> {
+        vec![
+            SctpEvent::AssocChange {
+                state: SctpAssocState::CommUp,
+                error: 0,
+                outbound_streams: 10,
+                inbound_streams: 11,
+                assoc_id: 9,
+            },
+            SctpEvent::PaddrChange {
+                addr: Some("10.0.0.1:2905".parse().unwrap()),
+                state: SctpAddrState::Available,
+                error: 0,
+                assoc_id: 9,
+            },
+            SctpEvent::SendFailed {
+                data_sent: false,
+                error: 2,
+                info: info(),
+                assoc_id: 9,
+                data: vec![1, 2, 3],
+            },
+        ]
+    }
+
+    fn render(
+        build: impl FnOnce(&mut Recorder) -> Result<usize, RegionSetTermBuildRejection>,
+    ) -> String {
+        let mut recorder = Recorder::default();
+        let root = build(&mut recorder).expect("recorder never rejects");
+        recorder.nodes[root].clone()
+    }
+
+    /// `inet_sctp.hrl`: `#sctp_sndrcvinfo{stream, ssn, flags, ppid, context,
+    /// timetolive, tsn, cumtsn, assoc_id}`.
+    #[test]
+    fn sndrcvinfo_matches_the_otp_record() {
+        assert_eq!(
+            render(|sink| sctp_info(sink, info())),
+            "{sctp_sndrcvinfo,1,2,[unordered,eof],3,4,5,6,7,8}"
+        );
+    }
+
+    /// `#sctp_assoc_change{state, error, outbound_streams, inbound_streams,
+    /// assoc_id}`, `#sctp_paddr_change{addr, state, error, assoc_id}` with the
+    /// address as `{IP, Port}`, and `#sctp_send_failed{flags, error, info,
+    /// assoc_id, data}`.
+    #[test]
+    fn events_match_the_otp_records() {
+        let rendered: Vec<String> = events()
+            .into_iter()
+            .map(|event| render(|sink| sctp_event(sink, event)))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "{sctp_assoc_change,comm_up,0,10,11,9}",
+                "{sctp_paddr_change,{{10,0,0,1},2905},addr_available,0,9}",
+                "{sctp_send_failed,false,2,{sctp_sndrcvinfo,1,2,[unordered,eof],3,4,5,6,7,8},9,<<1,2,3>>}",
+            ]
+        );
+    }
+
+    /// The same encoders drive the real resumed-trap builder: every
+    /// representative record builds into a destination term.
+    #[test]
+    fn term_builder_sink_builds_every_representative_term() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        for event in events() {
+            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                assert!(roots.is_empty());
+                let term = sctp_event(builder, event)?;
+                builder.select_result(term)
+            })
+            .expect("the plan builds");
+            dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
+                Ok::<_, std::convert::Infallible>(dreamvm_term::atom_registry::intern_atom(&atom))
+            })
+            .unwrap_or_else(|failure| panic!("the destination build failed: {failure:?}"));
+        }
+    }
+}
