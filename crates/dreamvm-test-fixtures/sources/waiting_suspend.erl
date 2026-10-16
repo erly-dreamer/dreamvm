@@ -20,7 +20,7 @@
 %%     ERTS_MON_TYPE_SUSPEND demonitor handling,
 %%     erts_proc_sig_handle_incoming, execute_sys_tasks
 -module(waiting_suspend).
--export([run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
+-export([run/0, timer_refs_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
 
 run() ->
     Parent = self(),
@@ -149,3 +149,60 @@ traced_wait(Target) ->
 %% Observe the token installed by the actual selected receive boundary.
 token_receiver() ->
     receive _Message -> erlang:seq_trace_info(label) end.
+
+%% Direct-PID BIF timers belong to the recipient cohort, including when another
+%% process creates them. Pausing retires their readable refs; name-addressed
+%% timers still resolve and deliver under the hold. No elapsed-time threshold
+%% supplies the verdict: the original timer refs and mailbox state do.
+timer_refs_run() ->
+    Parent = self(),
+    P = spawn(fun() ->
+        Parent ! {timer_ready, self()},
+        receive named_delivery ->
+            receive direct_during -> Parent ! timer_delivered end
+        end,
+        receive stop -> ok end
+    end),
+    receive {timer_ready, P} -> ok end,
+    true = register(suspend_timer_target, P),
+    Old = erlang:start_timer(60000, P, direct_before),
+    true = erlang:suspend_process(P),
+    true = erlang:suspend_process(P),
+    OldPaused = erlang:read_timer(Old) =:= false,
+    OldCancel = erlang:cancel_timer(Old) =:= false,
+    New = erlang:send_after(0, P, direct_during),
+    NewPaused = erlang:read_timer(New) =:= false,
+    _ = erlang:send_after(0, suspend_timer_target, named_delivery),
+    receive after 50 -> ok end,
+    {messages, Messages} = process_info(P, messages),
+    NamedDelivered = lists:member(named_delivery, Messages),
+    DirectHeld = not lists:member(direct_during, Messages),
+    true = erlang:resume_process(P),
+    {status, Nested} = process_info(P, status),
+    StillPaused = erlang:read_timer(New) =:= false,
+    true = erlang:resume_process(P),
+    InvalidAfter = erlang:read_timer(Old) =:= false,
+    FinalDelivery = receive timer_delivered -> delivered after 5000 -> missing end,
+    exit(P, kill),
+
+    Q = spawn(fun() ->
+        Parent ! {exit_timer_ready, self()},
+        receive exit_tick -> Parent ! exit_timer_delivered end
+    end),
+    receive {exit_timer_ready, Q} -> ok end,
+    {Suspender, Monitor} = spawn_monitor(fun() ->
+        true = erlang:suspend_process(Q),
+        true = erlang:suspend_process(Q),
+        Parent ! exit_timer_held,
+        receive finish -> ok end
+    end),
+    receive exit_timer_held -> ok end,
+    _ = erlang:send_after(0, Q, exit_tick),
+    receive after 50 -> ok end,
+    {messages, ExitMessages} = process_info(Q, messages),
+    ExitHeld = not lists:member(exit_tick, ExitMessages),
+    exit(Suspender, kill),
+    receive {'DOWN', Monitor, process, Suspender, killed} -> ok end,
+    ExitDelivery = receive exit_timer_delivered -> delivered after 5000 -> missing end,
+    {OldPaused, OldCancel, NewPaused, NamedDelivered, DirectHeld, Nested,
+     StillPaused, InvalidAfter, FinalDelivery, ExitHeld, ExitDelivery}.
