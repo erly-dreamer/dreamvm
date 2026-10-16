@@ -1269,7 +1269,7 @@ pub struct InetDriverSetoptsRequest {
 }
 
 enum InetDriverSetoptsStep {
-    Local(InetDriverLocalOptions, usize),
+    Local { bytes: [u8; 7], len: usize },
     Kernel(crate::tcp::ConnectKernelOpt),
 }
 
@@ -1295,7 +1295,6 @@ impl InetDriverPort {
         let mut steps = Vec::new();
         steps.try_reserve_exact(data.len() / 5).map_err(|_| ())?;
         let mut cursor = data;
-        let mut options = self.local_options;
         let mut malformed = false;
         let mut passive_notices = 0;
         while cursor.len() >= 5 {
@@ -1307,13 +1306,14 @@ impl InetDriverPort {
                 } else {
                     5
                 };
-                let (next, accepted, notices) = parse_local_options(options, &cursor[..size])
-                    .expect("descriptor-local option grammar");
-                steps.push(InetDriverSetoptsStep::Local(next, notices));
-                options = next;
-                passive_notices += notices;
+                let mut bytes = [0; 7];
+                bytes[..size].copy_from_slice(&cursor[..size]);
+                steps.push(InetDriverSetoptsStep::Local { bytes, len: size });
+                // Each delta can emit at most one notice. Its actual numeric
+                // update follows the live original descriptor at execution.
+                passive_notices += usize::from(id == 22 && value == 3 && size == 7);
                 cursor = &cursor[size..];
-                if !accepted {
+                if id == 22 && value == 3 && size != 7 {
                     malformed = true;
                     break;
                 }
@@ -1352,10 +1352,18 @@ impl InetDriverPort {
         }
         for step in request.steps {
             match step {
-                InetDriverSetoptsStep::Local(options, notices) => {
+                InetDriverSetoptsStep::Local { bytes, len } => {
+                    let (options, accepted, notices) =
+                        parse_local_options(self.local_options, &bytes[..len])
+                            .expect("admitted descriptor-local option grammar");
                     self.local_options = options;
                     for _ in 0..notices {
                         passive();
+                    }
+                    if !accepted {
+                        return InetDriverBindEffectResult::Finished(Err(
+                            InetDriverBindError::Invalid,
+                        ));
                     }
                 }
                 InetDriverSetoptsStep::Kernel(option) => {
@@ -1376,5 +1384,36 @@ impl InetDriverPort {
         } else {
             Ok(0)
         })
+    }
+}
+
+#[cfg(test)]
+mod linked_setopts_tests {
+    use super::*;
+
+    #[test]
+    fn admitted_local_options_preserve_unrelated_live_descriptor_fields() {
+        let mut driver = InetDriverPort::new(InetDriverProtocol::Tcp, "tcp_inet".to_owned(), true);
+        let request = driver.prepare_setopts_request(&[21, 0, 0, 0, 4]).unwrap();
+        // Callback activity occurs without the table loan. An intervening
+        // local update must not be overwritten by a copied option snapshot.
+        driver
+            .prepare_local_setopts(&[23, 0, 0, 0, 2])
+            .unwrap()
+            .commit();
+        assert!(matches!(
+            driver.setopts_after_admission(request, || panic!("no numeric notice")),
+            InetDriverBindEffectResult::Finished(Ok(_))
+        ));
+        assert_eq!(driver.local_options.header, 4);
+        assert_eq!(driver.local_options.packet, 2);
+
+        let stale = driver.prepare_setopts_request(&[21, 0, 0, 0, 7]).unwrap();
+        driver.prepare_open(&[1, 1, 1]).unwrap().commit();
+        assert!(matches!(
+            driver.setopts_after_admission(stale, || panic!("stale source has no effect")),
+            InetDriverBindEffectResult::Stale
+        ));
+        assert_eq!(driver.local_options.header, 4);
     }
 }
