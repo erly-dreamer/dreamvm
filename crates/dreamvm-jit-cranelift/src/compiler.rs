@@ -139,10 +139,7 @@ pub use self::diagnostics::*;
 #[cfg(test)]
 mod tests;
 
-#[path = "integer_text_provider.rs"]
 pub(crate) mod integer_text_provider;
 #[cfg(feature = "prepared-effect-loop-jit")]
-#[path = "prepared_effect_loop_text_provider.rs"]
 pub(crate) mod prepared_effect_loop_text_provider;
-#[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;

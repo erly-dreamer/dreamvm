@@ -613,7 +613,7 @@ That fixture refuses before entering the selected integer body: its list
 accumulator is in X1, while [`NativeIntegerSlot`](../../crates/dreamvm-interp/src/selected_native_entry.rs)
 admits only Small, Nil, and NonValue, and [fresh integer entry](../../crates/dreamvm-jit-cranelift/src/native_code_service/execution_word_invocation.rs)
 requires every live X argument to be Small. The selected
-[integer provider](../../crates/dreamvm-jit-cranelift/src/integer_text_provider.rs)
+[integer provider](../../crates/dreamvm-jit-cranelift/src/compiler/integer_text_provider.rs)
 lowers the integer body only. It therefore does not deopt once per append
 from generated code; it remains on the bytecode path from entry. The general
 [static compiler's older nil-RHS append helpers](../../crates/dreamvm-jit-cranelift/src/compiler.rs)
