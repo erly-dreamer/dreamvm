@@ -70,6 +70,7 @@ struct DynamicWorkerBinding {
 struct DistributionWorkerCoordinator {
     queued: Mutex<VecDeque<WorkerDistOp>>,
     queued_count: AtomicUsize,
+    #[cfg(test)]
     high_water: AtomicUsize,
 }
 
@@ -117,6 +118,7 @@ impl DistributionWorkerCoordinatorLease {
         Self(Arc::new(DistributionWorkerCoordinator {
             queued: Mutex::new(VecDeque::with_capacity(DYNAMIC_WORKER_QUEUE_CAPACITY)),
             queued_count: AtomicUsize::new(0),
+            #[cfg(test)]
             high_water: AtomicUsize::new(0),
         }))
     }
@@ -190,8 +192,13 @@ impl DistributionWorkerCoordinator {
             return Err(op);
         }
         queued.push_back(op);
-        let count = self.queued_count.fetch_add(1, Ordering::Release) + 1;
-        self.high_water.fetch_max(count, Ordering::Relaxed);
+        #[cfg(not(test))]
+        self.queued_count.fetch_add(1, Ordering::Release);
+        #[cfg(test)]
+        {
+            let count = self.queued_count.fetch_add(1, Ordering::Release) + 1;
+            self.high_water.fetch_max(count, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -844,8 +851,7 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
                 }
                 WorkerDistOp::Sends(batch) => {
-                    let atom_table = scheduler.arc_atom_table();
-                    crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                    crate::driver::flush_dist_sends(&mut self.node, batch).await;
 
                     return drained;
                 }
@@ -948,8 +954,7 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
                 }
                 WorkerDistOp::Sends(batch) => {
-                    let atom_table = scheduler.arc_atom_table();
-                    crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                    crate::driver::flush_dist_sends(&mut self.node, batch).await;
 
                     return drained;
                 }

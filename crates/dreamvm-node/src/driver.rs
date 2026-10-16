@@ -1069,21 +1069,22 @@ impl SelectedDistSpawnHead {
             request_ref,
             options,
         } = request;
+        let identity = SelectedDistSpawnWireIdentity {
+            peer: target_node,
+            request_id: request_ref.to_erly(),
+            from: from.to_erly(),
+            group_leader: group_leader.to_erly(),
+            module,
+            function,
+            arity,
+        };
         Self {
             connection_epoch,
-            requester: from.clone(),
-            request_ref: request_ref.clone(),
+            requester: from,
+            request_ref,
             binding: None,
             stage: Some(SelectedDistSpawnStage::Initial {
-                identity: SelectedDistSpawnWireIdentity {
-                    peer: target_node,
-                    request_id: request_ref.to_erly(),
-                    from: from.to_erly(),
-                    group_leader: group_leader.to_erly(),
-                    module,
-                    function,
-                    arity,
-                },
+                identity,
                 options,
                 arguments: args,
             }),
@@ -1700,11 +1701,10 @@ impl SelectedDistSpawnReplyHead {
                 }
             }
             SelectedDistSpawnReplyStage::Prepared { entry, frame } => {
-                let peer = entry.peer_node.clone();
                 let requester = entry.to.to_erly();
                 let request_ref = entry.request_id.to_erly();
                 let commit = node.commit_selected_dist_spawn_reply(
-                    &peer,
+                    &entry.peer_node,
                     frame,
                     entry.result.as_ref(),
                     &requester,
@@ -1715,7 +1715,7 @@ impl SelectedDistSpawnReplyHead {
                 );
                 match commit {
                     Ok(()) => {
-                        SelectedDistSpawnReplyStage::Installed { peer }
+                        SelectedDistSpawnReplyStage::Installed { peer: entry.peer_node }
                     },
                     Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
                         frame,
@@ -1764,7 +1764,7 @@ impl SelectedDistSpawnReplyHead {
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
-                                quarantine_uncertain_connection(node, &peer, &inbox);
+                                quarantine_uncertain_connection(node, &entry.peer_node, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_spawn_reply",
                                     %error,
@@ -2007,14 +2007,14 @@ fn selected_dist_wire_target(
 ) -> Option<(NodeName, PreparedDistSendTarget)> {
     match target {
         dreamvm_process::DistSendTarget::Pid { pid, priority } => Some((
-            NodeName::parse(pid.node_atom().as_str()).ok()?,
+            NodeName::from_atom(pid.node_atom()).ok()?,
             PreparedDistSendTarget::Pid {
                 pid: pid.to_erly(),
                 priority: *priority,
             },
         )),
         dreamvm_process::DistSendTarget::AliasRef { alias, priority } => Some((
-            NodeName::parse(alias.node_atom().as_str()).ok()?,
+            NodeName::from_atom(alias.node_atom()).ok()?,
             PreparedDistSendTarget::Alias {
                 alias: alias.to_erly(),
                 priority: *priority,
@@ -2153,7 +2153,6 @@ fn selected_dist_token_envelope(
 /// publishes its sends to the peer-pool owner.
 pub struct PendingDistSendBatch {
     sends: Vec<DetachedOwnedDistSend>,
-    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
 
 impl PendingDistSendBatch {
@@ -2163,10 +2162,8 @@ impl PendingDistSendBatch {
     /// Claiming empties the queue, so a claimed batch that is never flushed is
     /// a batch of dropped sends.
     pub fn take_from(scheduler: &mut Scheduler) -> Self {
-        let atom_table = scheduler.arc_atom_table();
-
         let sends = detach_owned_dist_sends(scheduler.dist_outbox().take_sends());
-        Self { sends, atom_table }
+        Self { sends }
     }
 
     /// Whether the claim found nothing to send.
@@ -2497,7 +2494,7 @@ impl DreamNode {
     /// Installation occurs before this method returns. The ready future keeps
     /// the common caller shape without retaining the batch across a yield.
     pub fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) -> std::future::Ready<()> {
-        flush_dist_sends(self, batch.sends, &batch.atom_table)
+        flush_dist_sends(self, batch.sends)
     }
 
     async fn drive_scheduler_once_with_read_policy(
@@ -2765,7 +2762,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
             continue;
         }
 
-        let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
+        let Ok(target_node) = NodeName::from_atom(pending_monitor.target.node_atom()) else {
             scheduler
                 .dist_outbox()
                 .complete_channel_alias_server_down_owned(
@@ -2944,15 +2941,15 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
         }
         // Every target shape carries its node's canonical `erly_symbols::Atom`:
         // `AtomIndex` wraps that identity rather than replacing it (ADR 0004),
-        // so the name is readable without consulting the atom table the flush
-        // uses to rebuild the wire form.
+        // so the name is readable from the original target without an atom-table
+        // lookup.
         let peer = match send.target() {
             DistSendTarget::Pid { pid, .. } => pid.node_atom(),
             DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
             DistSendTarget::RegName { node: node_idx, .. } => node_idx.atom().clone(),
         };
         // An unparseable node name cannot name a peer; the flush drops it too.
-        let Ok(peer) = NodeName::parse(peer.as_str()) else {
+        let Ok(peer) = NodeName::from_atom(peer) else {
             continue;
         };
         // A send addressed to this node's own name is delivered locally, and an
@@ -3234,7 +3231,6 @@ impl DreamNode {
 pub(crate) fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedOwnedDistSend>,
-    _atom_table: &dreamvm_atom_table::AtomTable,
 ) -> std::future::Ready<()> {
     if pending.is_empty() {
         return std::future::ready(());
@@ -3320,7 +3316,7 @@ pub(crate) async fn flush_dist_monitors(
         return;
     }
     for mut entry in pending {
-        let peer_node = NodeName::parse(entry.target.node_atom().as_str()).ok();
+        let peer_node = NodeName::from_atom(entry.target.node_atom()).ok();
         let current_epoch = peer_node
             .as_ref()
             .and_then(|peer| node.selected_dist_spawn_connection_epoch(peer));
@@ -3636,7 +3632,7 @@ pub(crate) async fn flush_dist_relationship_noprocs(
             PendingDistRelationshipNoproc::Monitor { watcher, .. }
             | PendingDistRelationshipNoproc::MonitorName { watcher, .. } => watcher.node_atom(),
         };
-        let peer_node = NodeName::parse(peer_node.as_str()).ok();
+        let peer_node = NodeName::from_atom(peer_node).ok();
         let result = match &entry {
             PendingDistRelationshipNoproc::Link { local, remote } => {
                 node.send_queued_link_noproc(local, remote).await

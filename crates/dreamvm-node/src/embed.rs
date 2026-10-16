@@ -225,8 +225,7 @@ fn build_named_node(
     {
         return Err(NamedNodeBootError::NetKernelAlreadyRegistered);
     }
-    let node_name = Atom::from_utf8(config.name.as_str().as_bytes())
-        .expect("a validated node name always fits in a BEAM atom");
+    let node_name = config.name.as_atom().clone();
 
     let init_args = {
         let current = scheduler.init_args();
@@ -284,7 +283,7 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, creation);
         if let Err(error) = install_net_kernel_host(
             scheduler,
-            node_name.clone(),
+            node_name,
             net_ticktime,
             config.longnames,
             runtime,

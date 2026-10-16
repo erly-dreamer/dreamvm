@@ -4229,7 +4229,6 @@ impl DreamNode {
         if !self.identity_domain.same_vm(inbox.identity_domain()) {
             return Err(DistError::InboundDestinationChanged.into());
         }
-        let atom_table = Arc::clone(&self.atom_table);
         self.identity_domain.retire_node_entries(64);
 
         // --- Phase 0: drain pending nodeups and peer-restart cleanup into the inbox. ---
@@ -4331,6 +4330,7 @@ impl DreamNode {
             return Err(error.into());
         }
 
+        let atom_table = &self.atom_table;
         let mut total = 0;
         for (node, peer) in &mut self.pool {
             if peer.pending_teardown.is_some() {
@@ -4338,7 +4338,7 @@ impl DreamNode {
             }
             let outcome = match peer
                 .conn
-                .retry_decoded_events_to_inbox(inbox, &atom_table)
+                .retry_decoded_events_to_inbox(inbox, atom_table)
                 .await
             {
                 Ok(outcome) => outcome,
