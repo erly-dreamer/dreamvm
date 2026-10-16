@@ -79274,6 +79274,7 @@ impl ProcessKernel {
         prepare_emulator_report_message(self.state(), recipe)
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_process_apply_parent(&mut self, pid: &DreamPid) -> bool {
         let Ok(Some(Some((rust_parent, uncaught)))) = self.residents.with_beam_task(pid, |task| {
             let parent = &task.process_apply_parent.as_ref()?[0];
