@@ -18,9 +18,10 @@ lifecycle qualification, and the
 [public native-function reference](../reference/rust-sdk/native-functions.md)
 describes the available callback surface.
 
-Rustler 0.37.4's call-scoped `Env` does not select owned BEAM calls. `ProcessBifContext::apply` and `apply_fun` belong to the separate
-DREAM-native callback API. Rustler callbacks retain their upstream lexical
-return contract; this compatibility profile adds no reentry method to `Env`.
+Rustler 0.37.4's call-scoped `Env` does not select owned BEAM calls.
+`ProcessBifContext::apply` and `apply_fun` belong to the separate DREAM-native
+callback API. Rustler callbacks retain their upstream lexical return
+contract; this compatibility profile adds no reentry method to `Env`.
 
 Map snapshots and point lookup consume the source document's hidden sequential
 pair-attempt iterator in original wire order. Snapshot collection still refuses

@@ -920,10 +920,13 @@ environments. `ResourceArc` construction and codecs work in normal and
 admitted dirty calls, but remain vetoed during initialization. Initialization
 also supports atom-bearing Serde conversion and may expose bytes from an
 already-owned same-VM resource. Resource callbacks, independent monitors, and
-safe resource-backed binaries are supported. Remaining `Env` verbs and weak
-same-VM resource recovery after ordinary ETF decoding are unfinished
-compatibility work; a crate that uses those paths currently needs a
-DREAM-native port. Load-callback
+safe resource-backed binaries are supported. Ordinary ETF decoding can
+recover a still-live resource through the same VM's weak association and
+matching registration. Encoded bytes are not owners: they cannot resurrect a
+released allocation or import another VM's Rust payload. See
+[resource serialization limits](rustler-resources.md#current-limits).
+Raw environment constructors, independently owned environments and handleless
+worker sends remain outside this profile. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating
 allocation there as a future compatibility feature.
