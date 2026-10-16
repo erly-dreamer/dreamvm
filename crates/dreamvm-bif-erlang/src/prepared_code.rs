@@ -357,7 +357,7 @@ impl PreparedCodeRegistry {
             .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
         for handle in handles {
             let next_index = unique.len();
-            let index = *unique.entry(handle.clone()).or_insert(next_index);
+            let index = *unique.entry(handle).or_insert(next_index);
             order.push(index);
         }
         let rollback_reserved = entries
@@ -381,7 +381,7 @@ impl PreparedCodeRegistry {
         // All scratch allocations finish before any image is removed. The
         // admitted directory capacity covers images plus all rollback seats.
         for handle in handles {
-            let index = unique[handle];
+            let index = unique[&handle];
             if index != owned.len() {
                 continue;
             }
