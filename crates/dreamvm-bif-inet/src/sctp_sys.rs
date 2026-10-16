@@ -110,8 +110,10 @@ pub const SCTP_ADAPTATION_INDICATION: u16 = 32775;
 ///
 /// # Safety contract
 ///
-/// `T` must be a `#[repr(C)]` struct of integer fields only, so every byte of
-/// its representation is initialised and its layout equals the kernel's.
+/// `T` must be a `#[repr(C)]` struct of integer fields only, with no padding
+/// (each encoded `Pod` asserts its size equals the sum of its fields), so every
+/// byte of its representation is initialised and its layout equals the
+/// kernel's.
 fn as_bytes<T: Pod>(value: &T) -> &[u8] {
     // SAFETY: `T: Pod` restricts this to `#[repr(C)]` integer aggregates, whose
     // representation is fully initialised for `size_of::<T>()` bytes. The
@@ -165,6 +167,9 @@ pub struct SndRcvInfo {
     pub ssn: u16,
     /// `SCTP_UNORDERED` / `SCTP_ADDR_OVER` / `SCTP_ABORT` / `SCTP_EOF`.
     pub flags: u16,
+    /// Explicit alignment padding before `ppid`, so no byte of the structure
+    /// is uninitialised when it is viewed as bytes.
+    pub pad: u16,
     /// Payload protocol identifier, carried to the peer in network order.
     pub ppid: u32,
     /// Opaque value returned to the sender on failure.
@@ -181,6 +186,7 @@ pub struct SndRcvInfo {
 
 // SAFETY: `#[repr(C)]` aggregate of integers matching `struct sctp_sndrcvinfo`.
 unsafe impl Pod for SndRcvInfo {}
+const _: () = assert!(size_of::<SndRcvInfo>() == 3 * 2 + 2 + 6 * 4);
 
 /// `struct sctp_initmsg` -- `SCTP_INITMSG`.
 #[repr(C)]
@@ -198,6 +204,7 @@ pub struct InitMsg {
 
 // SAFETY: `#[repr(C)]` aggregate of integers matching `struct sctp_initmsg`.
 unsafe impl Pod for InitMsg {}
+const _: () = assert!(size_of::<InitMsg>() == 4 * 2);
 
 /// `struct sctp_event_subscribe`, truncated to the eight events OTP encodes.
 ///
@@ -230,6 +237,7 @@ pub struct EventSubscribe {
 // SAFETY: `#[repr(C)]` aggregate of `u8` matching the leading fields of
 // `struct sctp_event_subscribe`.
 unsafe impl Pod for EventSubscribe {}
+const _: () = assert!(size_of::<EventSubscribe>() == 8);
 
 /// `struct sctp_rtoinfo` -- `SCTP_RTOINFO`.
 #[repr(C)]
@@ -247,6 +255,7 @@ pub struct RtoInfo {
 
 // SAFETY: `#[repr(C)]` aggregate of integers matching `struct sctp_rtoinfo`.
 unsafe impl Pod for RtoInfo {}
+const _: () = assert!(size_of::<RtoInfo>() == 4 * 4);
 
 /// `struct sctp_assocparams` -- `SCTP_ASSOCINFO`.
 #[repr(C)]
@@ -268,6 +277,7 @@ pub struct AssocParams {
 
 // SAFETY: `#[repr(C)]` aggregate of integers matching `struct sctp_assocparams`.
 unsafe impl Pod for AssocParams {}
+const _: () = assert!(size_of::<AssocParams>() == 4 + 2 * 2 + 3 * 4);
 
 /// `struct sctp_setadaptation` -- `SCTP_ADAPTATION_LAYER`.
 #[repr(C)]
@@ -280,6 +290,7 @@ pub struct SetAdaptation {
 // SAFETY: `#[repr(C)]` single-field integer struct matching
 // `struct sctp_setadaptation`.
 unsafe impl Pod for SetAdaptation {}
+const _: () = assert!(size_of::<SetAdaptation>() == 4);
 
 /// `struct sctp_assoc_value` -- `SCTP_DELAYED_ACK_TIME`.
 #[repr(C)]
@@ -294,6 +305,7 @@ pub struct AssocValue {
 // SAFETY: `#[repr(C)]` aggregate of integers matching
 // `struct sctp_assoc_value`.
 unsafe impl Pod for AssocValue {}
+const _: () = assert!(size_of::<AssocValue>() == 2 * 4);
 
 /// `struct sctp_assoc_change`, the association notification body.
 #[repr(C)]

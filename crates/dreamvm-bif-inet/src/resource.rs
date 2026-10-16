@@ -705,6 +705,18 @@ impl std::os::fd::AsRawFd for DatagramSocket {
     }
 }
 
+/// Repeat a syscall the kernel interrupted before doing any work.
+pub(crate) fn retry_interrupted<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 impl DatagramSocket {
     pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
@@ -780,17 +792,18 @@ impl DatagramSocket {
         }
     }
 
-    pub(crate) async fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::External(io) => std::future::poll_fn(|cx| io.poll_write(cx, bytes)).await,
-            Self::Inet(io) => io.send(bytes).await,
-            Self::Unix(io) => io.send(bytes).await,
-            Self::Registered(io) => {
-                io.async_io(tokio::io::Interest::WRITABLE, |io| io.send(bytes))
-                    .await
-            }
-            Self::Sctp(_) => Err(unsupported_for_sctp()),
+    /// One non-blocking send on the connected peer. OTP's inet driver never
+    /// parks a datagram send: a full send buffer answers `{error, eagain}`
+    /// (`packet_inet_command`), so there is no writability wait to outlive a
+    /// close or a killed caller.
+    pub(crate) fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        if matches!(self, Self::Sctp(_)) {
+            return Err(unsupported_for_sctp());
         }
+        retry_interrupted(|| {
+            nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
+                .map_err(std::io::Error::from)
+        })
     }
 
     /// The bound local address, in `inet:sockname` shape. `None` when the
@@ -902,10 +915,11 @@ impl DatagramSocket {
         }
     }
 
-    /// Send one datagram to `dest`. A family mismatch between the socket and
+    /// Send one datagram to `dest` with a single non-blocking attempt (see
+    /// [`DatagramSocket::send`]). A family mismatch between the socket and
     /// the destination is `EAFNOSUPPORT`, exactly as the kernel reports for a
     /// `sendto(2)` with the wrong `sockaddr` family.
-    pub(crate) async fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
+    pub(crate) fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
         match (self, dest) {
             (DatagramSocket::External(s), endpoint) => {
                 let address = match endpoint {
@@ -913,38 +927,41 @@ impl DatagramSocket {
                     Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
                 };
-                s.async_io(tokio::io::Interest::WRITABLE, || {
+                retry_interrupted(|| {
                     crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
                 })
-                .await
             }
-
-            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
+            // The syscalls bypass Tokio's readiness cache on purpose: a
+            // cleared writable edge would otherwise answer `eagain` for a
+            // socket the kernel would accept.
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => retry_interrupted(|| {
+                rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), addr)
+                    .map_err(std::io::Error::from)
+            }),
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 let address = socket2::SockAddr::from(*addr);
-                s.async_io(tokio::io::Interest::WRITABLE, |socket| {
-                    socket.send_to(data, &address)
-                })
-                .await
+                retry_interrupted(|| s.get_ref().send_to(data, &address))
             }
             (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
                 let address = classic_unix_sockaddr(path)?;
-                s.async_io(tokio::io::Interest::WRITABLE, |socket| {
-                    rustix::net::sendto(socket, data, rustix::net::SendFlags::empty(), &address)
-                        .map_err(std::io::Error::from)
+                retry_interrupted(|| {
+                    rustix::net::sendto(
+                        s.get_ref(),
+                        data,
+                        rustix::net::SendFlags::empty(),
+                        &address,
+                    )
+                    .map_err(std::io::Error::from)
                 })
-                .await
             }
             // Not `UnixDatagram::send_to`: its destination goes through `Path`,
-            // which cannot express a Linux abstract address. The readiness
-            // handshake is the same one tokio's own `send_to` runs.
+            // which cannot express a Linux abstract address.
             (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
                 let address = classic_unix_sockaddr(path)?;
-                s.async_io(tokio::io::Interest::WRITABLE, || {
+                retry_interrupted(|| {
                     rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), &address)
                         .map_err(std::io::Error::from)
                 })
-                .await
             }
             (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
@@ -2606,13 +2623,19 @@ impl SocketState {
     /// exits before any `controlling_process/2` handoff. `controlling_process/2`
     /// later re-targets it through the internal owner update. `None` is used for
     /// off-slot construction (unit tests), which the sweep never runs against.
+    ///
+    /// Fails with the OS error (`EMFILE` at the descriptor limit) when the
+    /// option-handle dup cannot be made, so accept and connect answer
+    /// `{error, emfile}` as OTP does instead of panicking.
     pub(crate) fn new(
         stream: AcceptedStream,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let stream = match stream {
-            AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
+            AcceptedStream::External(io) => {
+                return Ok(Self::from_external(io, owner, io_accounting));
+            }
             stream => stream,
         };
         // Cache addresses before splitting the stream. Both calls are sync
@@ -2624,10 +2647,14 @@ impl SocketState {
             stream
                 .owned_fd()
                 .expect("ordinary stream owns its descriptor")
-                .try_clone_to_owned()
-                .expect("fd dup for socket options"),
+                .try_clone_to_owned()?,
         ));
-        Self::with_descriptor(stream, owner, io_accounting, socket_fd)
+        Ok(Self::with_descriptor(
+            stream,
+            owner,
+            io_accounting,
+            socket_fd,
+        ))
     }
 
     pub(crate) fn from_external(
@@ -2826,6 +2853,21 @@ impl SocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+
+    /// Record the delivery registration id unless another caller already
+    /// did; the loser receives the winner's id. Concurrent first
+    /// `{active, _}` setopts calls race here, and exactly one may own the
+    /// socket's reader.
+    pub(crate) fn claim_delivery_id(&self, id: u64) -> Result<(), u64> {
+        let mut slot = self.delivery_id.lock().expect("delivery_id mutex poisoned");
+        match *slot {
+            Some(winner) => Err(winner),
+            None => {
+                *slot = Some(id);
+                Ok(())
+            }
+        }
     }
 
     /// Return the send timeout in milliseconds, if set.
@@ -4228,47 +4270,55 @@ fn socket_send_command(
         if let (Some(source), Some(bytes)) = (inner.port_activity.as_ref(), command_bytes) {
             source.record_driver_output(bytes);
         }
-        let mut wh = inner.write_half.lock().await;
-        inner.preflight_io(IoDirection::Write)?;
-        match &mut *wh {
-            Some(s) => {
-                let n = data.len();
-                let mut written = 0;
-                while written < n {
-                    match s.write(&data[written..]).await {
-                        Ok(0) => {
-                            return Err(inner
-                                .finish_io_error(
-                                    IoDirection::Write,
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::WriteZero,
-                                        "socket write returned zero",
-                                    ),
-                                    IoErrorDelivery::PassiveCurrent,
-                                )
-                                .0);
-                        }
-                        Ok(bytes) => {
-                            written += bytes;
-                            pending.written(bytes);
-                        }
-                        Err(error) => {
-                            return Err(inner
-                                .finish_io_error(
-                                    IoDirection::Write,
-                                    error,
-                                    IoErrorDelivery::PassiveCurrent,
-                                )
-                                .0);
+        // A close ends the wait whether the writer lock or the kernel buffer
+        // is what it is parked on; the descriptor then drops with this future.
+        let sending = async {
+            let mut wh = inner.write_half.lock().await;
+            inner.preflight_io(IoDirection::Write)?;
+            match &mut *wh {
+                Some(s) => {
+                    let n = data.len();
+                    let mut written = 0;
+                    while written < n {
+                        match s.write(&data[written..]).await {
+                            Ok(0) => {
+                                return Err(inner
+                                    .finish_io_error(
+                                        IoDirection::Write,
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::WriteZero,
+                                            "socket write returned zero",
+                                        ),
+                                        IoErrorDelivery::PassiveCurrent,
+                                    )
+                                    .0);
+                            }
+                            Ok(bytes) => {
+                                written += bytes;
+                                pending.written(bytes);
+                            }
+                            Err(error) => {
+                                return Err(inner
+                                    .finish_io_error(
+                                        IoDirection::Write,
+                                        error,
+                                        IoErrorDelivery::PassiveCurrent,
+                                    )
+                                    .0);
+                            }
                         }
                     }
+                    Ok(())
                 }
-                Ok(())
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "socket is closed",
+                )),
             }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "socket is closed",
-            )),
+        };
+        tokio::select! {
+            result = sending => result,
+            () = socket_closed_signal(&inner) => Err(socket_closed_error()),
         }
     }
 }
@@ -4297,7 +4347,7 @@ fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
 ///   zero-duration-timeout drain loop mirrors the ssl crate's
 ///   `tls_socket_recv`: ready bytes are appended, a pending read ends the drain
 ///   without blocking on the network.
-/// - `length > 0`: read exactly `length` bytes.
+/// - `length > 0`: read exactly `length` bytes ([`socket_recv_exact`]).
 ///
 /// Locks only the read half, so a concurrent `socket_send` is not blocked.
 /// Only called in passive mode. An exhausted active reader task may still be
@@ -4307,10 +4357,13 @@ fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
 /// OTP: `gen_tcp:recv/2,3`.
 pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
+    if length > 0 {
+        return socket_recv_exact(inner, length).await;
+    }
     let mut rh = passive_read_half(inner).await?;
     match &mut *rh {
         Some(s) => {
-            if length == 0 {
+            {
                 // First read blocks until at least one byte (or EOF) arrives.
                 let mut out = vec![0u8; 4096];
                 let n = match s.read(&mut out).await {
@@ -4358,24 +4411,6 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
                 inner.stats.record_recv(out.len());
                 record_passive_port_body(inner, out.len());
                 Ok(out)
-            } else {
-                let mut buf = vec![0u8; length];
-                if let Err(error) = s.read_exact(&mut buf).await {
-                    return Err(if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                        inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent)
-                    } else {
-                        inner
-                            .finish_io_error(
-                                IoDirection::Read,
-                                error,
-                                IoErrorDelivery::PassiveCurrent,
-                            )
-                            .0
-                    });
-                }
-                inner.stats.record_recv(buf.len());
-                record_passive_port_body(inner, buf.len());
-                Ok(buf)
             }
         }
         None => Err(std::io::Error::new(
@@ -4383,6 +4418,42 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
             "socket is closed",
         )),
     }
+}
+
+/// Read exactly `length` bytes, holding partial progress in `recv_buf`.
+///
+/// A receive timeout or a killed caller drops this future mid-read. Bytes
+/// already taken from the kernel stay in `recv_buf` for the next receive, as
+/// they stay in OTP's driver input buffer (`tcp_recv_timeout` only resets
+/// `i_remain`). `recv_buf` is locked before the read half, the order
+/// `socket_recv_framed` uses.
+async fn socket_recv_exact(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    let mut pending = inner.recv_buf.lock().await;
+    let mut rh = passive_read_half(inner).await?;
+    let Some(s) = &mut *rh else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "socket is closed",
+        ));
+    };
+    let mut chunk = vec![0u8; length.saturating_sub(pending.len()).min(64 * 1024)];
+    while pending.len() < length {
+        let want = (length - pending.len()).min(chunk.len());
+        match s.read(&mut chunk[..want]).await {
+            Ok(0) => return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent)),
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Err(error) => {
+                return Err(inner
+                    .finish_io_error(IoDirection::Read, error, IoErrorDelivery::PassiveCurrent)
+                    .0);
+            }
+        }
+    }
+    let buf: Vec<u8> = pending.drain(..length).collect();
+    inner.stats.record_recv(buf.len());
+    record_passive_port_body(inner, buf.len());
+    Ok(buf)
 }
 
 /// Lock the read half for a passive receive, waiting out active-reader
@@ -4429,6 +4500,7 @@ async fn passive_read_half(
 ///
 /// Mirrors the inet driver's `tcp_remain` packet split for the framed
 /// `{packet, _}` modes DREAM honours on the passive `recv` path.
+#[derive(Debug)]
 pub(crate) enum FrameMode {
     /// `{packet, line}` -- one line per frame, delimiter (`\n`) included, just
     /// like OTP's `TCP_PB_LINE`. `recv` returns each line up to and including
@@ -4597,10 +4669,31 @@ fn try_extract_frame_limited(
     if !buf.is_empty() && matches!(mode, FrameMode::Invalid) {
         return Err(FrameError::PacketTooLarge);
     }
+    if header_is_malformed(buf, mode) {
+        return Err(FrameError::PacketTooLarge);
+    }
     if packet_size != 0 && packet_size_exceeded(buf, mode, delim, packet_size as usize) {
         return Err(FrameError::PacketTooLarge);
     }
     Ok(try_extract_frame(buf, mode, delim))
+}
+
+/// A complete header that can never become valid. OTP's `packet_parser`
+/// takes its `error` branch for these and `tcp_remain` fails the receive with
+/// `emsgsize`; a truncated header is still "more".
+fn header_is_malformed(buf: &[u8], mode: &FrameMode) -> bool {
+    match mode {
+        FrameMode::Tpkt => buf.len() >= 4 && buf[0] != 3,
+        FrameMode::Cdr => buf.len() >= 12 && &buf[..4] != b"GIOP",
+        FrameMode::Fcgi => buf.len() >= 8 && buf[0] != 1,
+        FrameMode::Asn1 => asn1_length_index(buf).is_some_and(|idx| {
+            buf.get(idx).is_some_and(|first| {
+                let width = (first & 0x7f) as usize;
+                first & 0x80 != 0 && width > 4 && buf.len() > idx + width
+            })
+        }),
+        _ => false,
+    }
 }
 
 fn packet_size_exceeded(buf: &[u8], mode: &FrameMode, delim: u8, max: usize) -> bool {
@@ -4673,7 +4766,8 @@ fn declared_be_len(buf: &[u8], width: usize) -> Option<usize> {
     )
 }
 
-fn asn1_body_len(buf: &[u8]) -> Option<usize> {
+/// Index of the ASN.1 length field once the whole tag has arrived.
+fn asn1_length_index(buf: &[u8]) -> Option<usize> {
     if buf.len() < 2 {
         return None;
     }
@@ -4690,6 +4784,11 @@ fn asn1_body_len(buf: &[u8]) -> Option<usize> {
     } else {
         idx += 1;
     }
+    Some(idx)
+}
+
+fn asn1_body_len(buf: &[u8]) -> Option<usize> {
+    let idx = asn1_length_index(buf)?;
     let first = *buf.get(idx)?;
     if first & 0x80 == 0 {
         return Some(first as usize);
@@ -4760,11 +4859,9 @@ fn try_extract_sunrm(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// `{packet, tpkt}` (`TCP_PB_TPKT`): header `03 00 LenHi LenLo`; `Len` (bytes
-/// 2..4, big-endian) is the total length *including* the 4-byte header. OTP
-/// rejects a header whose version byte is not `3`; on a
-/// bad version we return `None` (await more bytes) rather than erroring. The
-/// caller's EOF/short-read path surfaces `{error, closed}`, and a malformed
-/// stream never yields a frame.
+/// 2..4, big-endian) is the total length *including* the 4-byte header. A
+/// header whose version byte is not `3` never frames; `header_is_malformed`
+/// turns it into `emsgsize` before this runs.
 fn try_extract_tpkt(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     const HLEN: usize = 4;
     if buf.len() < HLEN {
@@ -6344,6 +6441,7 @@ mod tests {
                 None,
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
             )
+            .expect("socket state")
             .clone_inner(),
             client,
         )
@@ -6379,7 +6477,8 @@ mod tests {
                 AcceptedStream::Tcp(server),
                 None,
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-            );
+            )
+            .expect("socket state");
             let inner = state.clone_inner();
             let (tx, rx) = std::sync::mpsc::channel();
             let registry = dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
@@ -6924,6 +7023,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_recv_keeps_partial_bytes_when_its_timeout_fires() {
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        peer.write_all(&[1, 2, 3]).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            socket_recv(&inner, 5),
+        )
+        .await;
+        assert!(timed_out.is_err(), "only three of five bytes have arrived");
+
+        peer.write_all(&[4, 5]).await.unwrap();
+        let resumed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket_recv(&inner, 5))
+                .await
+                .expect("the first three bytes are still buffered");
+        assert_eq!(resumed.unwrap(), [1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn close_ends_a_send_parked_on_a_full_buffer() {
+        let (inner, _peer_that_never_reads) = loopback_pair_inner().await;
+        let send = tokio::spawn(socket_send(&inner, vec![0u8; 256 << 20]));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!send.is_finished(), "the peer is not reading");
+
+        socket_close(&inner);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), send)
+            .await
+            .expect("close wakes the parked send")
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn datagram_send_to_a_full_receiver_answers_eagain_instead_of_parking() {
+        let dir = std::env::temp_dir().join(format!("dream-udp-eagain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("receiver.sock");
+        let _stalled_receiver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        let sender = DatagramSocket::Unix(tokio::net::UnixDatagram::unbound().unwrap());
+        let destination = Endpoint::Unix(path.as_os_str().as_encoded_bytes().to_vec());
+
+        let datagram = [0u8; 1000];
+        let outcome = (0..100_000).find_map(|_| sender.send_to(&datagram, &destination).err());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let error = outcome.expect("the receiver queue fills long before 100000 datagrams");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[tokio::test]
+    async fn only_the_first_delivery_claim_wins() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect, listener.accept());
+        let _client = client.unwrap();
+        let state = SocketState::new(
+            AcceptedStream::Tcp(accepted.unwrap().0),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .expect("socket state");
+        assert_eq!(state.claim_delivery_id(7), Ok(()));
+        assert_eq!(state.claim_delivery_id(8), Err(7));
+        assert_eq!(state.delivery_id(), Some(7));
+    }
+
+    #[tokio::test]
     async fn passive_read_shapes_share_the_peer_eof_transition() {
         let raw = loopback_inner().await;
         assert_eq!(
@@ -7276,7 +7448,8 @@ mod tests {
             AcceptedStream::Tcp(server),
             None,
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        );
+        )
+        .expect("socket state");
         let inner = state.clone_inner();
         // Seed the {active, once} framing budget the real arm path sets, so the
         // reader delivers (rather than holding raw) the first packet.
@@ -7415,11 +7588,14 @@ mod tests {
             .await
             .expect("join shutdown peer")
             .expect("connect shutdown peer");
-        let resource = dreamvm_resources::Resource::new_unregistered(SocketState::new(
-            AcceptedStream::Tcp(stream),
-            Some(owner.clone()),
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        ));
+        let resource = dreamvm_resources::Resource::new_unregistered(
+            SocketState::new(
+                AcceptedStream::Tcp(stream),
+                Some(owner.clone()),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .expect("socket state"),
+        );
         let inner = resource
             .with_value(SocketState::clone_inner)
             .expect("original socket value");
@@ -7561,9 +7737,11 @@ mod tests {
         assert_eq!(listener_source.io_snapshot().output, 31);
 
         let client = SocketState::new(AcceptedStream::Tcp(client), None, Arc::clone(&accounting))
+            .expect("socket state")
             .with_classic_activity(client_source.clone())
             .clone_inner();
         let server = SocketState::new(AcceptedStream::Tcp(server), None, Arc::clone(&accounting))
+            .expect("socket state")
             .with_classic_activity(server_source.clone())
             .clone_inner();
         let payload = vec![0x5a; 2048];
@@ -7753,6 +7931,7 @@ mod tests {
             None,
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
+        .expect("socket state")
         .clone_inner();
 
         // Pre-buffer one complete {packet,4} frame ("abc") + a partial next prefix.
@@ -8051,6 +8230,39 @@ mod tests {
         let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O']; // only 2 of 7+3
         assert!(try_extract_frame(&mut buf, &FrameMode::Fcgi, b'\n').is_none());
         assert_eq!(buf.len(), 10);
+    }
+
+    /// OTP's packet parser takes its `error` branch for a complete header that
+    /// can never become valid; the receive fails with `emsgsize` instead of
+    /// waiting for bytes that cannot form a frame.
+    #[test]
+    fn complete_but_invalid_headers_are_rejected_not_awaited() {
+        let cases = [
+            (FrameMode::Tpkt, vec![4, 0, 0, 8, b'P', b'K', b'T', b'1']),
+            (FrameMode::Cdr, b"GIOX\x01\0\0\0\0\0\0\0".to_vec()),
+            (FrameMode::Fcgi, vec![2, 1, 0, 1, 0, 0, 0, 0]),
+            (FrameMode::Asn1, vec![0x30, 0x85, 1, 2, 3, 4, 5]),
+        ];
+        for (mode, header) in cases {
+            let mut buf = header.clone();
+            assert_eq!(
+                try_extract_frame_limited(&mut buf, &mode, b'\n', 0),
+                Err(FrameError::PacketTooLarge),
+                "{mode:?}"
+            );
+        }
+        // An ASN.1 length-of-length over 4 is still "more" until its bytes arrive.
+        let mut short = vec![0x30, 0x85, 1, 2];
+        assert_eq!(
+            try_extract_frame_limited(&mut short, &FrameMode::Asn1, b'\n', 0),
+            Ok(None)
+        );
+        // Truncated headers wait for the rest.
+        let mut partial = vec![4, 0, 0];
+        assert_eq!(
+            try_extract_frame_limited(&mut partial, &FrameMode::Tpkt, b'\n', 0),
+            Ok(None)
+        );
     }
 
     #[test]

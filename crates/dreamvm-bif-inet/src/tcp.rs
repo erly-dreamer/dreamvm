@@ -2103,7 +2103,10 @@ fn selected_tcp_accept_completion(
     if meta.soft.priority_explicit && stream.apply_priority(meta.soft.priority).is_err() {
         return SelectedTcpAcceptCompletion::Error(atom_einval());
     }
-    let state = SocketState::new(stream, meta.owner.clone(), meta.accounting);
+    let state = match SocketState::new(stream, meta.owner.clone(), meta.accounting) {
+        Ok(state) => state,
+        Err(error) => return SelectedTcpAcceptCompletion::Error(classic_error_atom(&error)),
+    };
     let state = match meta.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,
@@ -2185,7 +2188,8 @@ pub(crate) fn prepare_linked_connected(
         AcceptedStream::Registered(io) => {
             SocketState::from_registered(io, context.owner.clone(), context.accounting)
         }
-        io => SocketState::new(io, context.owner.clone(), context.accounting),
+        io => SocketState::new(io, context.owner.clone(), context.accounting)
+            .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?,
     };
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
@@ -3745,6 +3749,9 @@ async fn classic_tcp_receive_io(
     }
 }
 
+/// Largest `Length` a passive receive accepts; OTP's `TCP_MAX_PACKET_SIZE`.
+const TCP_MAX_PACKET_SIZE: usize = 0x400_0000;
+
 pub(crate) fn prepare_classic_tcp_receive(
     socket: &Resource<SocketState>,
     length: usize,
@@ -3769,6 +3776,9 @@ pub(crate) fn prepare_classic_tcp_receive(
         || (length > 0 && frame_mode.is_some())
     {
         return Err(atom_einval());
+    }
+    if length > TCP_MAX_PACKET_SIZE {
+        return Err(erly_symbols::Atom::known("enomem"));
     }
     let permit = inner
         .passive_receive
@@ -4720,10 +4730,20 @@ fn tcp_setopt_active_from_original(
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
-                socket
-                    .with_value(|state| state.set_delivery_id(delivery))
+                let claimed = socket
+                    .with_value(|state| state.claim_delivery_id(delivery))
                     .map_err(|_| atom_einval())?;
-                spawn_socket_reader(inner, tx, deliveries.waker(), &handle);
+                match claimed {
+                    Ok(()) => spawn_socket_reader(inner, tx, deliveries.waker(), &handle),
+                    Err(winner) => {
+                        // Another process armed the first reader concurrently;
+                        // its registration stays the socket's only one.
+                        deliveries.deregister(delivery);
+                        if !deliveries.arm(winner, mode, owner.clone(), None) {
+                            return Err(atom_einval());
+                        }
+                    }
+                }
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
@@ -5492,4 +5512,35 @@ fn fresh_socket_monitor_identity(
         .identity_domain()
         .mint_ref(words)
         .expect("socket monitor reference words satisfy OTP bounds")
+}
+
+#[cfg(test)]
+mod receive_length_tests {
+    use super::*;
+    use crate::resource::{AcceptedStream, SocketState};
+
+    #[tokio::test]
+    async fn receive_length_above_otp_packet_bound_is_enomem() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect, listener.accept());
+        let _client = client.unwrap();
+        let (server, _) = accepted.unwrap();
+        let socket = Resource::new_unregistered(
+            SocketState::new(
+                AcceptedStream::Tcp(server),
+                None,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .expect("socket state"),
+        );
+        let at_bound = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE, None);
+        assert!(at_bound.is_ok());
+        drop(at_bound);
+        let over = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE + 1, None);
+        assert_eq!(
+            over.err().map(|atom| atom.as_str().to_owned()),
+            Some("enomem".to_owned())
+        );
+    }
 }

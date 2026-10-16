@@ -167,6 +167,7 @@ mod tests {
             None,
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
+        .expect("socket state")
         .clone_inner();
         let permit = inner.passive_receive.acquire().unwrap();
         let receive = inner.clone();

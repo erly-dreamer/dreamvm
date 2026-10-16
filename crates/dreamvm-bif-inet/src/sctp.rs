@@ -759,6 +759,7 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
         stream: u16::try_from(number(1)?).map_err(|_| ExceptionSpec::Badarg)?,
         ssn: u16::try_from(number(2)?).map_err(|_| ExceptionSpec::Badarg)?,
         flags,
+        pad: 0,
         ppid: u32::try_from(number(4)?)
             .map_err(|_| ExceptionSpec::Badarg)?
             .to_be(),
@@ -3023,6 +3024,7 @@ pub fn bif_sctp_send_4_selected<'call>(
         stream,
         ssn: 0,
         flags: defaults.flags,
+        pad: 0,
         ppid: defaults.ppid,
         context: defaults.context,
         timetolive: defaults.timetolive,

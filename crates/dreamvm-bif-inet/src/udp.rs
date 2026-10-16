@@ -756,6 +756,21 @@ impl UdpSocketState {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
     }
 
+    /// Record the delivery registration id unless another caller already
+    /// did; the loser receives the winner's id. Concurrent first
+    /// `{active, _}` setopts calls race here, and exactly one may own the
+    /// socket's reader.
+    pub(crate) fn claim_delivery_id(&self, id: u64) -> Result<(), u64> {
+        let mut slot = self.delivery_id.lock().expect("delivery_id mutex poisoned");
+        match *slot {
+            Some(winner) => Err(winner),
+            None => {
+                *slot = Some(id);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn binary_mode(&self) -> bool {
         self.inner
             .binary_mode
@@ -2886,48 +2901,46 @@ async fn udp_send_ancillary(
     data: &[u8],
     ancillary: SendAncillary,
 ) -> std::io::Result<usize> {
-    socket
-        .async_io(Interest::WRITABLE, || {
-            use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, sendmsg};
+    crate::resource::retry_interrupted(|| {
+        use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, sendmsg};
 
-            let iov = [IoSlice::new(data)];
-            match destination {
-                SocketAddr::V4(address) => {
-                    let ttl = ancillary.ttl.map(i32::from);
-                    let mut controls = Vec::with_capacity(2);
-                    if let Some(value) = ttl.as_ref() {
-                        controls.push(ControlMessage::Ipv4Ttl(value));
-                    }
-                    if let Some(value) = ancillary.tos.as_ref() {
-                        controls.push(ControlMessage::Ipv4Tos(value));
-                    }
-                    sendmsg(
-                        socket.as_raw_fd(),
-                        &iov,
-                        &controls,
-                        MsgFlags::empty(),
-                        Some(&SockaddrIn::from(address)),
-                    )
-                    .map_err(nix_io_error)
+        let iov = [IoSlice::new(data)];
+        match destination {
+            SocketAddr::V4(address) => {
+                let ttl = ancillary.ttl.map(i32::from);
+                let mut controls = Vec::with_capacity(2);
+                if let Some(value) = ttl.as_ref() {
+                    controls.push(ControlMessage::Ipv4Ttl(value));
                 }
-                SocketAddr::V6(address) => {
-                    let tclass = ancillary.tclass.map(i32::from);
-                    let mut controls = Vec::with_capacity(1);
-                    if let Some(value) = tclass.as_ref() {
-                        controls.push(ControlMessage::Ipv6TClass(value));
-                    }
-                    sendmsg(
-                        socket.as_raw_fd(),
-                        &iov,
-                        &controls,
-                        MsgFlags::empty(),
-                        Some(&SockaddrIn6::from(address)),
-                    )
-                    .map_err(nix_io_error)
+                if let Some(value) = ancillary.tos.as_ref() {
+                    controls.push(ControlMessage::Ipv4Tos(value));
                 }
+                sendmsg(
+                    socket.as_raw_fd(),
+                    &iov,
+                    &controls,
+                    MsgFlags::empty(),
+                    Some(&SockaddrIn::from(address)),
+                )
+                .map_err(nix_io_error)
             }
-        })
-        .await
+            SocketAddr::V6(address) => {
+                let tclass = ancillary.tclass.map(i32::from);
+                let mut controls = Vec::with_capacity(1);
+                if let Some(value) = tclass.as_ref() {
+                    controls.push(ControlMessage::Ipv6TClass(value));
+                }
+                sendmsg(
+                    socket.as_raw_fd(),
+                    &iov,
+                    &controls,
+                    MsgFlags::empty(),
+                    Some(&SockaddrIn6::from(address)),
+                )
+                .map_err(nix_io_error)
+            }
+        }
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -3017,7 +3030,7 @@ async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: &[u8]) -> Result<(), 
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
-            let n = sock.send_to(data, dest).await?;
+            let n = sock.send_to(data, dest)?;
             inner.stats.record_send(n);
             Ok(())
         }
@@ -4061,14 +4074,10 @@ async fn udp_send_connected(inner: &UdpInner, data: Vec<u8>) -> Result<(), std::
     if inner.connected_peer().is_none() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let sent = match sock.as_ref() {
-        DatagramSocket::Inet(socket) => socket.send(&data).await?,
-        DatagramSocket::Unix(socket) => socket.send(&data).await?,
-        DatagramSocket::Registered(_) | DatagramSocket::External(_) => sock.send(&data).await?,
-        DatagramSocket::Sctp(_) => {
-            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-        }
-    };
+    if matches!(sock.as_ref(), DatagramSocket::Sctp(_)) {
+        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    let sent = sock.send(&data)?;
     inner.stats.record_send(sent);
     Ok(())
 }
@@ -4526,10 +4535,21 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                             return Err(atom_einval());
                         }
                         inner.arm_budget(mode);
-                        socket
-                            .with_value(|state| state.set_delivery_id(delivery))
+                        let claimed = socket
+                            .with_value(|state| state.claim_delivery_id(delivery))
                             .map_err(|_| atom_einval())?;
-                        spawn_udp_reader(inner, tx, deliveries.waker(), &handle);
+                        match claimed {
+                            Ok(()) => spawn_udp_reader(inner, tx, deliveries.waker(), &handle),
+                            Err(winner) => {
+                                // Another process armed the first reader
+                                // concurrently; its registration stays the
+                                // socket's only one.
+                                deliveries.deregister(delivery);
+                                if !deliveries.arm(winner, mode, owner.clone(), None) {
+                                    return Err(atom_einval());
+                                }
+                            }
+                        }
                     }
                     if notify_passive {
                         if let Some(slot) = passive.as_mut() {
@@ -5424,16 +5444,12 @@ async fn run_classic_udp_payload(
     } else if inner.connected_peer().is_some() {
         inner.stats.record_send(command.len());
         match socket.as_ref() {
-            DatagramSocket::Inet(socket) => socket.send(command).await,
-            DatagramSocket::Unix(socket) => socket.send(command).await,
-            DatagramSocket::Registered(_) | DatagramSocket::External(_) => {
-                socket.send(command).await
-            }
             DatagramSocket::Sctp(_) => return Err(atom_einval()),
+            socket => socket.send(command),
         }
     } else {
         inner.stats.record_send(command.len());
-        socket.send_to(command, &payload.destination).await
+        socket.send_to(command, &payload.destination)
     };
     match result {
         Ok(_) => Ok(()),
@@ -5521,13 +5537,7 @@ async fn send_classic_udp_controls(
         }
         .map_err(nix_io_error)
     };
-    match socket {
-        DatagramSocket::External(socket) => socket.async_io(Interest::WRITABLE, send).await,
-        DatagramSocket::Inet(socket) => socket.async_io(Interest::WRITABLE, send).await,
-        DatagramSocket::Unix(socket) => socket.async_io(Interest::WRITABLE, send).await,
-        DatagramSocket::Registered(socket) => socket.async_io(Interest::WRITABLE, |_| send()).await,
-        DatagramSocket::Sctp(_) => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
-    }
+    crate::resource::retry_interrupted(send)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

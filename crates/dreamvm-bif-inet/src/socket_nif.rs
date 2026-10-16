@@ -3643,17 +3643,7 @@ fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
                 {
                     return Err(io_reason(&error));
                 }
-                let owned = std::mem::replace(&mut *state, SockState::Closed);
-                let SockState::Raw(owned) = owned else {
-                    unreachable!("selected listen inspected a raw descriptor")
-                };
-                match ModernDatagram::from_socket(slot.domain, owned) {
-                    Ok(socket) => {
-                        *state = SockState::Udp(Arc::new(socket));
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                register_raw_datagram(&mut state, slot.domain)
             }
             _ => return Err("einval"),
         };
@@ -3668,28 +3658,22 @@ fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
                 .listen(backlog)
                 .and_then(|()| socket.set_nonblocking(true))
                 .map_err(|error| io_reason(&error))?;
-            let owned = std::mem::replace(&mut *state, SockState::Closed);
-            let SockState::Raw(socket) = owned else {
-                unreachable!("selected listen inspected a raw descriptor")
-            };
-            let listener = match slot.domain {
-                SockDomain::Inet | SockDomain::Inet6 => {
-                    let listener: std::net::TcpListener = socket.into();
-                    TcpListener::from_std(listener).map(ModernListener::Tcp)
-                }
-                SockDomain::Local => {
-                    let listener: std::os::unix::net::UnixListener = socket.into();
-                    UnixListener::from_std(listener).map(ModernListener::Unix)
-                }
-            };
-            match listener {
-                Ok(listener) => {
-                    *state = SockState::Listener(Arc::new(listener));
-                    slot.listening.store(true, Ordering::Release);
-                    Ok(())
-                }
-                Err(error) => Err(io_reason(&error)),
-            }
+            convert_raw_state(&mut state, |socket| {
+                let listener = match slot.domain {
+                    SockDomain::Inet | SockDomain::Inet6 => {
+                        let listener: std::net::TcpListener = socket.into();
+                        TcpListener::from_std(listener).map(ModernListener::Tcp)
+                    }
+                    SockDomain::Local => {
+                        let listener: std::os::unix::net::UnixListener = socket.into();
+                        UnixListener::from_std(listener).map(ModernListener::Unix)
+                    }
+                };
+                listener.map(|listener| SockState::Listener(Arc::new(listener)))
+            })
+            .map_err(|error| io_reason(&error))?;
+            slot.listening.store(true, Ordering::Release);
+            Ok(())
         }
         _ => Err("einval"),
     }
@@ -4581,27 +4565,15 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
             return selected_open_result(call, args, "error", io_reason(&error));
         }
         if matches!(&*state, SockState::Raw(_)) {
-            let SockState::Raw(socket) = std::mem::replace(&mut *state, SockState::Closed) else {
+            let SockState::Raw(socket) = &*state else {
                 unreachable!("selected connect inspected a raw datagram descriptor")
             };
             if let Err(error) = socket.set_nonblocking(true) {
-                *state = SockState::Raw(socket);
                 return selected_open_result(call, args, "error", io_reason(&error));
             }
-            let preserved = match socket.try_clone() {
-                Ok(preserved) => preserved,
-                Err(error) => {
-                    *state = SockState::Raw(socket);
-                    return selected_open_result(call, args, "error", io_reason(&error));
-                }
-            };
-            *state = match ModernDatagram::from_socket(slot.domain, socket) {
-                Ok(socket) => SockState::Udp(Arc::new(socket)),
-                Err(error) => {
-                    *state = SockState::Raw(preserved);
-                    return selected_open_result(call, args, "error", io_reason(&error));
-                }
-            };
+            if let Err(error) = register_raw_datagram(&mut state, slot.domain) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
         }
         drop(state);
         return call
@@ -4733,6 +4705,40 @@ pub fn bif_ps_nif_connect_1_selected<'call>(
     selected_connect_finalize(call, args, &slot, &owner)
 }
 
+/// Convert the raw descriptor in `state` into its reactor-backed state.
+///
+/// Tokio conversions consume their input even when reactor registration
+/// fails. A duplicate keeps the original socket description live, so a failed
+/// conversion leaves the slot raw and the caller free to retry.
+fn convert_raw_state(
+    state: &mut SockState,
+    convert: impl FnOnce(socket2::Socket) -> io::Result<SockState>,
+) -> io::Result<()> {
+    let SockState::Raw(raw) = state else {
+        unreachable!("conversion inspected a raw descriptor")
+    };
+    let preserved = raw.try_clone()?;
+    let SockState::Raw(raw) = std::mem::replace(state, SockState::Closed) else {
+        unreachable!("conversion inspected a raw descriptor")
+    };
+    match convert(raw) {
+        Ok(converted) => {
+            *state = converted;
+            Ok(())
+        }
+        Err(error) => {
+            *state = SockState::Raw(preserved);
+            Err(error)
+        }
+    }
+}
+
+fn register_raw_datagram(state: &mut SockState, domain: SockDomain) -> io::Result<()> {
+    convert_raw_state(state, |socket| {
+        ModernDatagram::from_socket(domain, socket).map(|socket| SockState::Udp(Arc::new(socket)))
+    })
+}
+
 fn selected_bind_host(slot: &Slot, endpoint: &SocketEndpoint) -> Result<(), &'static str> {
     let _metadata_retirement = socket_meta_selected::ClosedMetadataRetirement(slot);
     let family_matches = matches!(
@@ -4760,14 +4766,8 @@ fn selected_bind_host(slot: &Slot, endpoint: &SocketEndpoint) -> Result<(), &'st
                 socket
                     .set_nonblocking(true)
                     .map_err(|error| io_reason(&error))?;
-                let owned = std::mem::replace(&mut *state, SockState::Closed);
-                let SockState::Raw(socket) = owned else {
-                    unreachable!("selected bind inspected a raw descriptor")
-                };
-                *state = SockState::Udp(Arc::new(
-                    ModernDatagram::from_socket(slot.domain, socket)
-                        .map_err(|error| io_reason(&error))?,
-                ));
+                register_raw_datagram(&mut state, slot.domain)
+                    .map_err(|error| io_reason(&error))?;
             }
             slot.bound.store(true, Ordering::Release);
             Ok(())
@@ -13821,5 +13821,21 @@ mod tests {
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn failed_reactor_conversion_leaves_the_raw_descriptor_for_a_retry() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        let mut state = SockState::Raw(socket);
+        let error = convert_raw_state(&mut state, |_consumed| {
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        let SockState::Raw(socket) = &state else {
+            panic!("a failed conversion must not close the slot");
+        };
+        socket.set_nonblocking(true).unwrap();
     }
 }

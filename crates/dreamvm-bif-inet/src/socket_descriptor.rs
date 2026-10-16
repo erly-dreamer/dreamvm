@@ -338,8 +338,20 @@ impl Nonowning {
         }
     }
     pub(super) fn accept(self) -> io::Result<OwnedFd> {
+        // The accepted descriptor is close-on-exec so spawned port children
+        // never inherit a live socket, as OTP's accept4(SOCK_CLOEXEC) ensures.
         // SAFETY: null address arguments request no peer address output. The
         // kernel validates the listener and returns a fresh accepted descriptor.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let descriptor = unsafe {
+            libc::accept4(
+                self.0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            )
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let descriptor =
             unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) };
         if descriptor < 0 {
@@ -347,7 +359,14 @@ impl Nonowning {
         }
         // SAFETY: accept returned a newly allocated, uniquely owned fd.
         let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
-        Nonowning(descriptor.as_raw_fd()).nonblocking()?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // SAFETY: fcntl takes integer arguments and touches no Rust memory.
+            checked(unsafe {
+                libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC)
+            })?;
+            Nonowning(descriptor.as_raw_fd()).nonblocking()?;
+        }
         Ok(descriptor)
     }
     pub(super) fn nonblocking(self) -> io::Result<()> {
@@ -412,9 +431,10 @@ fn checked(result: libc::c_int) -> io::Result<()> {
 }
 
 pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: dup takes an integer, not a pointer. Invalid ordinals return an
+    // The duplicate is close-on-exec so spawned port children never inherit it.
+    // SAFETY: fcntl takes integers, not pointers. Invalid ordinals return an
     // errno; success creates a new descriptor owned exclusively by this call.
-    let duplicate = unsafe { libc::dup(fd) };
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -425,4 +445,32 @@ pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
 
 pub(super) fn integer_option(fd: RawFd, option: i32) -> io::Result<i32> {
     Nonowning(fd).read_integer_option(libc::SOL_SOCKET, option)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn close_on_exec(fd: RawFd) -> bool {
+        // SAFETY: F_GETFD takes no pointer argument.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn duplicated_descriptor_is_close_on_exec() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let duplicate = duplicate(listener.as_raw_fd()).unwrap();
+        assert!(close_on_exec(duplicate.as_raw_fd()));
+    }
+
+    #[test]
+    fn accepted_descriptor_is_close_on_exec() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let accepted = Nonowning(listener.as_raw_fd()).accept().unwrap();
+        assert!(close_on_exec(accepted.as_raw_fd()));
+    }
 }

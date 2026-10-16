@@ -551,6 +551,20 @@ checks a non-zero limit from the framing header before it allocates or waits
 for the declared body. As in OTP, `packet_size` is not a UDP open option;
 setting the common option later does not limit whole datagrams.
 
+A framed packet whose complete header can never become valid (a TPKT version
+other than 3, a CDR header without `GIOP`, an FCGI version other than 1, or an
+ASN.1 length-of-length over 4) fails like an oversized one with
+`{error, emsgsize}` rather than waiting for more bytes, as the pinned OTP
+`packet_parser` takes its error branch. `gen_tcp:recv/2,3` with a `Length`
+over OTP's 64 MiB `TCP_MAX_PACKET_SIZE` answers `{error, enomem}`, and bytes an
+exact-length receive had already read when its timeout fired stay buffered for
+the next receive.
+
+Classic UDP sends make one non-blocking attempt, as OTP's inet driver does: a
+full send buffer answers `{error, eagain}` and nothing parks on writability,
+so a close or a killed caller has no send wait to end. A TCP send parked on a
+full buffer is ended by a close with `{error, closed}`.
+
 On Linux, classic UDP supports per-datagram IP control values. `recvtos`,
 `recvttl`, and `recvtclass` enable `recvmsg` collection for passive and active
 sockets. A datagram with control values uses OTP's

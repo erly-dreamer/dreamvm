@@ -314,7 +314,10 @@ impl YieldingBifContinuation for Query {
     }
 }
 
-fn snapshot<T: ResourceState>(resource: &Resource<T>, read: impl FnOnce(&T) -> [u64; 10]) -> Option<[u64; 10]> {
+fn snapshot<T: ResourceState>(
+    resource: &Resource<T>,
+    read: impl FnOnce(&T) -> [u64; 10],
+) -> Option<[u64; 10]> {
     resource.with_value(read).ok()
 }
 
@@ -331,11 +334,14 @@ mod tests {
         let (client, accepted) = tokio::join!(connect, listener.accept());
         let _client = client.unwrap();
         let (server, _) = accepted.unwrap();
-        let socket = Resource::new_unregistered(SocketState::new(
-            AcceptedStream::Tcp(server),
-            None,
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        ));
+        let socket = Resource::new_unregistered(
+            SocketState::new(
+                AcceptedStream::Tcp(server),
+                None,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .expect("socket state"),
+        );
         let read = |socket: &SocketState| socket.inner().stats.snapshot();
         assert_eq!(snapshot(&socket, read), Some([0; 10]));
         socket.close();
