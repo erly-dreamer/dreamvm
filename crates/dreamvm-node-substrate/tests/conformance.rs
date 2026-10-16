@@ -173,11 +173,29 @@ impl DreamConformance {
             let _ = self.sched.run_one();
             self.collect_mailbox_messages();
             self.collect_deaths();
-            if fence.is_acknowledged() && !self.sched.has_runnable_work() {
+            if fence.is_acknowledged()
+                && !self.sched.has_runnable_work()
+                && self.tracked_residents_idle()
+            {
                 return;
             }
         }
         panic!("production conformance service did not reach quiescence");
+    }
+
+    /// No tracked resident holds an unfolded signal, a staged arrival, or a
+    /// deferred message build. A queued DOWN is not "runnable work" until its
+    /// recipient is scheduled, so run-queue emptiness alone is not quiescence.
+    fn tracked_residents_idle(&self) -> bool {
+        self.sinks.values().all(|(pid, _)| {
+            self.sched
+                .test_with_resident(pid, |process| {
+                    !process.has_pending_signals()
+                        && !process.has_staged_arrival()
+                        && !process.has_deferred_message_builders()
+                })
+                .unwrap_or(true)
+        })
     }
 
     /// Drive until the operation's actual mailbox or terminal observation arrives.
@@ -411,9 +429,9 @@ impl NodeSubstrate for DreamConformance {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
-            // The observer's DOWN is only one of the target's monitors. Settle
-            // the rest of the exit fan-out so the battery's non-blocking
-            // `observe` sees every watcher's DOWN.
+            // The transmitter's DOWN is one monitor among the target's; settle
+            // the rest of the exit fan-out before the battery's non-blocking
+            // `observe`.
             self.pump();
         }
     }
