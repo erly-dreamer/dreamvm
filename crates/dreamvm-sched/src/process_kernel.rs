@@ -27722,7 +27722,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let runtime = self.tracer_runtime.ok_or((Failure::Resource, work))?;
             evaluation
                 .trace_action
-                .prepare(&runtime, self.services(), self.context.state.atom_table())
+                .prepare(runtime, self.services(), self.context.state.atom_table())
                 .map_err(|failure| (failure, work))?;
             if let Some(crate::selected_message_trace::MessageTraceChange::Waiting {
                 continuation,
@@ -28393,7 +28393,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(fatal(Failure::Detach, incident.is_some(), incident));
                 }
                 let mut remaining = routes.into_iter().zip(ordinary_sources);
-                while let Some((route, message)) = remaining.next() {
+                for (route, message) in remaining.by_ref() {
                     let (route, recipe) = dreamvm_bif_erlang::trace::prepare_selected_send_event(
                         route,
                         message,
