@@ -166,6 +166,7 @@ ets_entries() ->
 ets_endpoint_entries() ->
     {module, ets} = code:ensure_loaded(ets),
     Table = ets:new(entry_endpoints, [ordered_set, public]),
+    Private = ets:new(entry_endpoint_private, [ordered_set, named_table, private]),
     try
         true = ets:insert(Table, [{1.0, first}, {3.0, last}]),
         spawn_probe({ets, first_lookup, [Table]}, "spawn_first_lookup"),
@@ -173,9 +174,12 @@ ets_endpoint_entries() ->
         probe({ets, first_lookup, [Table]}, "hibernate_first_lookup"),
         probe({ets, last_lookup, [Table]}, "hibernate_last_lookup"),
         spawn_probe({ets, first_lookup, [ets_endpoint_not_found]}, "spawn_first_lookup_badarg"),
-        probe({ets, last_lookup, [ets_endpoint_not_found]}, "hibernate_last_lookup_badarg")
+        probe({ets, last_lookup, [ets_endpoint_not_found]}, "hibernate_last_lookup_badarg"),
+        spawn_probe({ets, first_lookup, [[]]}, "spawn_first_lookup_type"),
+        probe({ets, last_lookup, [entry_endpoint_private]}, "hibernate_last_lookup_access")
     after
-        ets:delete(Table)
+        ets:delete(Table),
+        ets:delete(Private)
     end,
     halt(0).
 
@@ -309,7 +313,7 @@ fn ets_endpoint_process_entries_match_otp() {
     let expected = verdicts(&oracle);
     assert_eq!(
         expected.len(),
-        9,
+        12,
         "complete pinned primitive entry controls: {oracle}"
     );
     assert_eq!(
