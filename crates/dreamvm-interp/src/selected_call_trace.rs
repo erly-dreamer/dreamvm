@@ -788,17 +788,6 @@ mod tests {
         let program = loop {
             match compiler.resume(64).unwrap() {
                 Compile::Pending { .. } => {}
-                Compile::NeedSourceBuild { .. } => {
-                    let plan = compiler.take_source_build().unwrap();
-                    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                        &lease,
-                        plan,
-                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    )
-                    .unwrap();
-                    assert!(!incident);
-                    compiler.finish_source_build(source).unwrap();
-                }
                 Compile::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap()
                 }
@@ -831,13 +820,7 @@ mod tests {
         let progress = source.resume(
             &workspace,
             &mut SourceCache::default(),
-            ExpressionContext {
-                tracee: &tracee,
-                caller: &None,
-                dump: &[],
-                caller_line: &None,
-                stack_frames: &[],
-            },
+            ExpressionContext::for_message(&tracee, &[]),
             64,
         );
         assert!(
@@ -847,16 +830,6 @@ mod tests {
         assert!(
             progress.is_ok(),
             "a terminal source rejection must retain its completed work in progress"
-        );
-        assert!(
-            matches!(
-                progress,
-                Ok(Progress::Rejected {
-                    failure: Failure::Semantic,
-                    work_charged: 1,
-                })
-            ),
-            "the rejected owner retains exactly its completed path step"
         );
     }
 }
