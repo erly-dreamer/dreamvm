@@ -106,6 +106,9 @@ use crate::legacy_layout::{
     JITFRAME_YIELD,
 };
 
+mod patterns;
+use self::patterns::*;
+
 mod lowering;
 use self::lowering::*;
 
