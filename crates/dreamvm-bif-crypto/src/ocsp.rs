@@ -68,7 +68,7 @@ pub struct OcspOutcome {
 /// certificates.
 ///
 /// - `ocsp_der`: the stapled `OCSPResponse` DER (never empty; presence is
-///   enforced upstream by the TLS `StaplingVerifier`).
+///   enforced by the caller).
 /// - `issuer_der`: DER of the certificate that issued `end_entity_der` (from
 ///   the verified chain).
 /// - `end_entity_der`: DER of the server's leaf certificate (for CertID match).
@@ -113,8 +113,8 @@ pub fn validate_staple(
 /// Whether `issuer_candidate_der`'s subject DN equals `subject_der`'s issuer
 /// DN, i.e. the candidate is a plausible issuer of the subject certificate.
 ///
-/// The TLS `StaplingVerifier` uses this to recover the issuer certificate from
-/// the configured trust anchors when the leaf is presented without an
+/// Callers use this to recover the issuer certificate from the configured
+/// trust anchors when the leaf is presented without an
 /// intermediate (leaf signed directly by a root). Returns `false` if either
 /// certificate fails to parse.
 pub fn cert_is_issuer_of(issuer_candidate_der: &[u8], subject_der: &[u8]) -> bool {

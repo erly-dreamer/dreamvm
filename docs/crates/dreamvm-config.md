@@ -51,7 +51,6 @@ The current `dream.toml` sections are:
 - `[boot] start_apps`;
 - `[health]` listener enablement and bind address;
 - `[security] cookie_mode`;
-- `[tls] stapling` policy;
 - `[native.verified_against]` wrapper-version metadata.
 
 The file-level process and ETS limits are applied to their runtime registries.
@@ -193,8 +192,8 @@ starts. This crate provides neither a typed synchronization projection nor a
 second wait policy; absence, infinity, malformed lists and linked timer
 failures belong to the running OTP application.
 
-`parse_hosts_erlang` and `read_hosts_erlang` support OTP's host-file format;
-`resolve` also caches that list in `VmConfig` for Rust-side boot tooling.
+OTP's `.hosts.erlang` file is read by the running `net_adm` module; this crate
+carries no Rust-side copy.
 
 ## Boundaries
 
@@ -213,11 +212,11 @@ differential; parsing a callback-shaped option here would not provide that
 behavior.
 
 Before the public config surface is frozen, audit the fields that are parsed
-and carried but do not yet have a complete runtime consumer: application TLS
-stapling, native-wrapper version metadata, the `VmConfig` sync-node copy, and
-the Rust-side `.hosts.erlang` cache. Each should either gain a concrete owner
-or be removed; accepting a setting that has no effect is not a finished user
-experience.
+and carried but do not yet have a complete runtime consumer, starting with
+native-wrapper version metadata. Each should either gain a concrete owner or be
+removed; accepting a setting that has no effect is not a finished user
+experience. OCSP stapling is an OTP per-connection `ssl` option, so it has no
+node-wide `dream.toml` knob; see the backlog entry for the ssl-side wiring.
 
 ## Dependencies
 

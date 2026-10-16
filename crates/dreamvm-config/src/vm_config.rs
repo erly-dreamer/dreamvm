@@ -151,13 +151,6 @@ pub struct NativeConfig {
     pub verified_against: BTreeMap<String, String>,
 }
 
-/// Resolved application-level TLS policy from the `[tls]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TlsConfig {
-    /// Whether the operator requested OCSP stapling for TLS sockets.
-    pub stapling: bool,
-}
-
 // ---------------------------------------------------------------------------
 // Environment-variable substitution (#co-1)
 // ---------------------------------------------------------------------------
@@ -431,9 +424,6 @@ pub struct VmConfig {
     pub boot: BootConfig,
     /// The `HEART_COMMAND` value, when present in the environment.
     pub heart_command: Option<String>,
-    /// Hostnames read from the standard `.hosts.erlang` search path at resolve
-    /// time.
-    pub erlang_hosts: Vec<String>,
     /// HTTP health probe configuration (`[health]` table + `DREAM_HEALTH_BIND`
     /// env var). When `enabled = true`, the daemon binds a minimal HTTP listener
     /// that serves:
@@ -451,8 +441,6 @@ pub struct VmConfig {
     /// Security knobs: how to handle a missing `~/.erlang.cookie` (and future
     /// security-related options). See [`CookieMode`].
     pub security: SecurityConfig,
-    /// Application-level TLS policy from `[tls]`.
-    pub tls: TlsConfig,
     /// Release metadata supplied by the standard `RELEASE_*` environment
     /// variables.
     pub release: ReleaseConfig,
@@ -1391,8 +1379,6 @@ pub struct DreamToml {
     pub health: HealthTable,
     /// `[security]` table.
     pub security: SecurityTable,
-    /// `[tls]` table.
-    pub tls: TlsTable,
     /// `[native]` table.
     pub native: NativeTable,
 }
@@ -1450,15 +1436,6 @@ pub struct SecurityTable {
     /// falls back to the env rung (`DREAM_COOKIE_MODE`), then the built-in
     /// default (`auto_mint`).
     pub cookie_mode: Option<String>,
-}
-
-/// `[tls]` policy for Erlang-visible TLS sockets.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct TlsTable {
-    /// Request OCSP stapling. The runtime currently carries this policy but
-    /// does not yet implement stapling.
-    pub stapling: bool,
 }
 
 /// `[cluster]` table: `seed_nodes = ["n1@h", "n2@h"]`.
@@ -2577,10 +2554,6 @@ pub fn resolve(
         HealthConfig { enabled, bind }
     };
 
-    // Cache the standard host file for Rust-side tooling that needs it before
-    // the interpreter starts. The BEAM-side reader remains authoritative.
-    let erlang_hosts = crate::read_hosts_erlang().unwrap_or_default();
-
     // Security: cookie_mode. Env rung beats file rung beats default (auto_mint).
     // The file value is validated at parse time (DreamToml::parse rejects
     // unrecognised strings); absent keys produce None and fall through to the
@@ -2620,12 +2593,8 @@ pub fn resolve(
         cluster,
         boot,
         heart_command: env.heart_command.clone(),
-        erlang_hosts,
         health,
         security: SecurityConfig { cookie_mode },
-        tls: TlsConfig {
-            stapling: file.tls.stapling,
-        },
         release,
         native: NativeConfig {
             verified_against: file.native.verified_against.clone(),
@@ -2758,12 +2727,10 @@ mod tests {
         // boot_mode defaults to Interactive (the OTP default).
         assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
         assert_eq!(cfg.heart_command, None);
-        assert!(cfg.erlang_hosts.is_empty());
         // Health probe is disabled by default.
         assert!(!cfg.health.enabled);
         assert_eq!(cfg.health.bind, None);
         assert_eq!(cfg.release, ReleaseConfig::default());
-        assert_eq!(cfg.tls, TlsConfig::default());
         assert_eq!(cfg.native, NativeConfig::default());
     }
 
@@ -2900,10 +2867,8 @@ mod tests {
 
     #[test]
     fn retained_metadata_fields_still_parse_and_resolve() {
-        let file = DreamToml::parse(
-            "[tls]\nstapling = true\n[native.verified_against]\nmy_wrapper = \"1.2.3\"\n",
-        )
-        .expect("valid metadata");
+        let file = DreamToml::parse("[native.verified_against]\nmy_wrapper = \"1.2.3\"\n")
+            .expect("valid metadata");
         let env = EnvOverrides {
             heart_command: Some("restart-dream".to_owned()),
             release_vsn: Some("2.0.0".to_owned()),
@@ -2915,7 +2880,6 @@ mod tests {
 
         let config = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
 
-        assert!(config.tls.stapling);
         assert_eq!(
             config.native.verified_against.get("my_wrapper"),
             Some(&"1.2.3".to_owned())

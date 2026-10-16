@@ -17,7 +17,7 @@
 //! flags are surfaced for callers that need release-specific knobs DREAM does
 //! not model as typed fields.
 
-use erly_config::VmArgs;
+use erly_config::{VmArgs, VmFlag};
 
 use crate::{
     BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode,
@@ -331,55 +331,8 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             continue;
         }
 
-        if let Some((name, value)) = glued_numeric_flag_arg(&flag.name) {
-            // OTP's legacy request selects a table implementation, not a
-            // capacity. DREAM retains its own representation and prior limit.
-            if matches!(name, "+P" | "+Q") && value == "legacy" {
-                continue;
-            }
-            match name {
-                "+P" => {
-                    flags.max_processes = parse_bounded_u64(
-                        value,
-                        "+P",
-                        &mut invalid,
-                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
-                        "an integer from 1024 to 134217727",
-                    );
-                }
-                "+Q" => {
-                    flags.max_ports = parse_bounded_u64(
-                        value,
-                        "+Q",
-                        &mut invalid,
-                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
-                        "an integer from 1024 to 134217727",
-                    );
-                }
-                "+S" => match parse_scheduler_arg(value) {
-                    Some((total, online)) => {
-                        flags.schedulers = total;
-                        flags.schedulers_online = online;
-                    }
-                    None => unknown.push(flag.name.clone()),
-                },
-                "+t" => match value.parse::<u64>() {
-                    Ok(n) => flags.atom_table_size = Some(n),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
-                "+A" => match value.parse::<u32>() {
-                    Ok(n) => flags.async_threads = Some(n),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
-                "+e" => match value.parse::<u32>() {
-                    Ok(n) => flags.max_tables = Some(n),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
-                "+zdbbl" => {
-                    flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, &mut invalid);
-                }
-                _ => unreachable!("glued numeric helper returned unsupported flag"),
-            }
+        if let Some((name, value)) = numeric_flag_arg(flag) {
+            parse_numeric_flag(name, value, &mut flags, &mut unknown, &mut invalid);
             continue;
         }
 
@@ -393,88 +346,6 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
 
         match flag.name.as_str() {
             "+D" => flags.debugger_enabled = true,
-            "+P" => {
-                if let Some(value) = flag.args.first() {
-                    if value == "legacy" {
-                        continue;
-                    }
-                    flags.max_processes = parse_bounded_u64(
-                        value,
-                        "+P",
-                        &mut invalid,
-                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
-                        "an integer from 1024 to 134217727",
-                    );
-                } else {
-                    invalid.push(InvalidVmFlag {
-                        flag: "+P",
-                        value: "<missing>".to_owned(),
-                        expected: "an integer from 1024 to 134217727",
-                    });
-                }
-            }
-            "+Q" => {
-                if let Some(value) = flag.args.first() {
-                    if value == "legacy" {
-                        continue;
-                    }
-                    flags.max_ports = parse_bounded_u64(
-                        value,
-                        "+Q",
-                        &mut invalid,
-                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
-                        "an integer from 1024 to 134217727",
-                    );
-                } else {
-                    invalid.push(InvalidVmFlag {
-                        flag: "+Q",
-                        value: "<missing>".to_owned(),
-                        expected: "an integer from 1024 to 134217727",
-                    });
-                }
-            }
-            "+S" => {
-                // OTP accepts `N`, `N:M`, `N:`, and `:M`. Zero resets either
-                // side to its host default; negative values are offsets from
-                // that default. Host-relative resolution happens in the CLI.
-                if let Some(val) = flag.args.first() {
-                    match parse_scheduler_arg(val) {
-                        Some((total, online)) => {
-                            flags.schedulers = total;
-                            flags.schedulers_online = online;
-                        }
-                        None => unknown.push(flag.name.clone()),
-                    }
-                } else {
-                    unknown.push(flag.name.clone());
-                }
-            }
-            "+t" => {
-                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.atom_table_size = Some(n);
-                }
-            }
-            "+A" => {
-                if let Some(n) = parse_u32_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.async_threads = Some(n);
-                }
-            }
-            "+e" => {
-                if let Some(n) = parse_u32_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.max_tables = Some(n);
-                }
-            }
-            "+zdbbl" => {
-                if let Some(value) = flag.args.first() {
-                    flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, &mut invalid);
-                } else {
-                    invalid.push(InvalidVmFlag {
-                        flag: "+zdbbl",
-                        value: "<missing>".to_owned(),
-                        expected: "an integer from 1 to 2097151 kilobytes",
-                    });
-                }
-            }
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
             "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
             "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
@@ -581,21 +452,83 @@ pub fn parse_scheduler_arg(value: &str) -> Option<(Option<i32>, Option<i32>)> {
     }
 }
 
-fn glued_numeric_flag_arg(name: &str) -> Option<(&'static str, &str)> {
+/// Normalizes the capacity flags that OTP accepts glued (`+P4096`) or with a
+/// separate argument (`+P 4096`) into the canonical flag and its value, if any.
+fn numeric_flag_arg(flag: &VmFlag) -> Option<(&'static str, Option<&str>)> {
     for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
-        if let Some(value) = name.strip_prefix(prefix)
-            && !value.is_empty()
-            && value.as_bytes().first().is_some_and(|byte| {
-                matches!(prefix, "+P" | "+Q" | "+zdbbl")
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'+')
-                    || (prefix == "+S" && *byte == b':')
-            })
-        {
-            return Some((prefix, value));
+        let Some(suffix) = flag.name.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix.is_empty() {
+            return Some((prefix, flag.args.first().map(String::as_str)));
+        }
+        let glued = suffix.as_bytes().first().is_some_and(|byte| {
+            matches!(prefix, "+P" | "+Q" | "+zdbbl")
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'+')
+                || (prefix == "+S" && *byte == b':')
+        });
+        if glued {
+            return Some((prefix, Some(suffix)));
         }
     }
     None
+}
+
+fn parse_numeric_flag(
+    name: &'static str,
+    value: Option<&str>,
+    flags: &mut VmFlags,
+    unknown: &mut Vec<String>,
+    invalid: &mut Vec<InvalidVmFlag>,
+) {
+    let expected = match name {
+        "+zdbbl" => "an integer from 1 to 2097151 kilobytes",
+        _ => "an integer from 1024 to 134217727",
+    };
+    let limit = MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT;
+    match (name, value) {
+        // OTP's legacy request selects a table implementation, not a
+        // capacity. DREAM retains its own representation and prior limit.
+        ("+P" | "+Q", Some("legacy")) => {}
+        ("+P" | "+Q" | "+zdbbl", None) => invalid.push(InvalidVmFlag {
+            flag: name,
+            value: "<missing>".to_owned(),
+            expected,
+        }),
+        ("+P", Some(value)) => {
+            flags.max_processes = parse_bounded_u64(value, name, invalid, limit, expected);
+        }
+        ("+Q", Some(value)) => {
+            flags.max_ports = parse_bounded_u64(value, name, invalid, limit, expected);
+        }
+        ("+zdbbl", Some(value)) => {
+            flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, invalid);
+        }
+        // OTP accepts `N`, `N:M`, `N:`, and `:M`. Zero resets either side to
+        // its host default; negative values are offsets from that default.
+        // Host-relative resolution happens in the CLI.
+        ("+S", value) => match value.and_then(parse_scheduler_arg) {
+            Some((total, online)) => {
+                flags.schedulers = total;
+                flags.schedulers_online = online;
+            }
+            None => unknown.push(name.to_owned()),
+        },
+        ("+t", value) => match value.and_then(|v| v.parse().ok()) {
+            Some(n) => flags.atom_table_size = Some(n),
+            None => unknown.push(name.to_owned()),
+        },
+        ("+A", value) => match value.and_then(|v| v.parse().ok()) {
+            Some(n) => flags.async_threads = Some(n),
+            None => unknown.push(name.to_owned()),
+        },
+        ("+e", value) => match value.and_then(|v| v.parse().ok()) {
+            Some(n) => flags.max_tables = Some(n),
+            None => unknown.push(name.to_owned()),
+        },
+        _ => unreachable!("numeric_flag_arg returned an unsupported flag"),
+    }
 }
 
 fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> Option<&'a str> {
@@ -664,30 +597,6 @@ fn report_unrecognized_vm_flags_inner(unknown: &[String], strict: bool) -> Resul
         );
     }
     Ok(())
-}
-
-/// Parse the first element of `args` as a `u64`. On failure, pushes `flag_name`
-/// into `unknown` and returns `None`.
-fn parse_u64_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) -> Option<u64> {
-    match args.first().and_then(|s| s.parse::<u64>().ok()) {
-        Some(n) => Some(n),
-        None => {
-            unknown.push(flag_name.to_owned());
-            None
-        }
-    }
-}
-
-/// Parse the first element of `args` as a `u32`. On failure, pushes `flag_name`
-/// into `unknown` and returns `None`.
-fn parse_u32_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) -> Option<u32> {
-    match args.first().and_then(|s| s.parse::<u32>().ok()) {
-        Some(n) => Some(n),
-        None => {
-            unknown.push(flag_name.to_owned());
-            None
-        }
-    }
 }
 
 fn parse_bounded_u64(
