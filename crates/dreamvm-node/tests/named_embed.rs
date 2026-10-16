@@ -665,7 +665,17 @@ mod foreign_crash_reports {
         );
         let policy_drops = POLICY_DROPS.load(Ordering::SeqCst);
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-        let report = report.expect("actual native foreign report and original caller trace");
+        let report = report.unwrap_or_else(|error| {
+            if let dreamvm_host_runtime::EvalError::Raised(exception) = error {
+                panic!(
+                    "foreign report raised {:?}: {:?}, stack {:?}",
+                    exception.class,
+                    dreamvm_etf::owned_to_etf(exception.reason),
+                    dreamvm_etf::owned_to_etf(exception.stacktrace)
+                );
+            }
+            panic!("foreign report failed: {error:?}");
+        });
         assert_eq!(
             dreamvm_etf::owned_to_etf(report).unwrap(),
             Term::Tuple(vec![Term::Atom(Atom::known("true")); 4])

@@ -8800,8 +8800,10 @@ impl<'store> RunLease<'store> {
             unreachable!("a callback application retains its actual BEAM caller")
         };
         assert!(match &resume {
-            crate::task::ProcessApplyResume::Native(_) => caller.interp.has_parked_direct_process_bif_trap(),
-            crate::task::ProcessApplyResume::DiagnosticQuery => caller.process_apply_parent.as_ref().is_some_and(|parent| matches!(parent[0].result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())),
+            crate::task::ProcessApplyResume::Native(_) =>
+                caller.interp.has_parked_direct_process_bif_trap(),
+            crate::task::ProcessApplyResume::DiagnosticQuery =>
+                caller.has_pending_native_crash_report(),
         });
         let dictionary = caller.interp.take_process_dictionary_for_home();
         parent_storage.push(crate::task::ProcessApplyParent {

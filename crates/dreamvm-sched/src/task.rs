@@ -4447,6 +4447,12 @@ impl<P: SchedulingPolicy> Task<P> {
         scan
     }
 
+    pub(crate) fn has_pending_native_crash_report(&self) -> bool {
+        self.process_apply_parent.as_ref().is_some_and(|parent| {
+            matches!(parent[0].result.as_ref(), Some(ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())
+        })
+    }
+
     pub(crate) fn original_rust_apply_parent(&self) -> Option<&ProcessApplyParent> {
         let mut node = &self.process_apply_parent;
         loop {

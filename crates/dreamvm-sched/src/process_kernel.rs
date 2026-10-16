@@ -78497,7 +78497,8 @@ impl ProcessKernel {
                         && task.process_apply_parent.is_none();
                     let callback = !resident.process().flags.is_fiber
                         && resident.process().pending_trap.is_none()
-                        && task.interp.has_parked_direct_process_bif_trap();
+                        && (task.interp.has_parked_direct_process_bif_trap()
+                            || task.has_pending_native_crash_report());
                     if !fiber && !callback {
                         return Err(ProcessApplyAdmissionFailure::Closed);
                     }
@@ -79085,8 +79086,12 @@ impl ProcessKernel {
                 .with_active_beam(|scope| {
                     let (caller, _, _, _) = scope.into_parts();
                     match &resume {
-                        crate::task::ProcessApplyResume::Native(_) => caller.interp.has_parked_direct_process_bif_trap(),
-                        crate::task::ProcessApplyResume::DiagnosticQuery => caller.process_apply_parent.as_ref().is_some_and(|parent| matches!(parent[0].result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())),
+                        crate::task::ProcessApplyResume::Native(_) => {
+                            caller.interp.has_parked_direct_process_bif_trap()
+                        }
+                        crate::task::ProcessApplyResume::DiagnosticQuery => {
+                            caller.has_pending_native_crash_report()
+                        }
                     }
                 })
                 .unwrap_or(false);
@@ -79439,7 +79444,24 @@ impl ProcessKernel {
         {
             let (task, result, resume) = lease.leave_callback_apply();
             lease.finish_parked();
-            if let Some(incident) = retire_selected_send_values(task) {
+            let retirement_incident = retire_selected_send_values(task);
+            if matches!(resume, crate::task::ProcessApplyResume::DiagnosticQuery) {
+                // Diagnostics cannot replace the already selected terminal.
+                if let Some(incident) = retirement_incident {
+                    if let Some(later) = retire_selected_send_values(result) {
+                        crate::host_attachment::retire_panic_contained(later);
+                    }
+                    crate::host_attachment::retire_panic_contained(incident);
+                    self.finish_native_crash_query(
+                        pid,
+                        Err(dreamvm_messaging::ProcessApplyError::Resources),
+                    );
+                } else {
+                    self.finish_native_crash_query(pid, result);
+                }
+                return true;
+            }
+            if let Some(incident) = retirement_incident {
                 if let Some(later) = retire_selected_send_values(result) {
                     crate::host_attachment::retire_panic_contained(later);
                 }
