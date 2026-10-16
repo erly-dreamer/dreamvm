@@ -857,7 +857,9 @@ impl Expression {
                         if (frame.opcode == Op::Call(Call::AndAlso) && !value)
                             || (frame.opcode == Op::Call(Call::OrElse) && value) =>
                     {
-                        let value = previous.clone();
+                        let value = frame.values[frame.next - 1]
+                            .take()
+                            .ok_or(Failure::Semantic)?;
                         self.frames.pop();
                         self.returned = Some(value);
                         return Ok(None);
@@ -1018,6 +1020,158 @@ fn boolean(value: &OwnedTerm) -> Option<bool> {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_ets::{
+        SelectedTraceMatchCompileProgress as Compile,
+        SelectedTraceMatchEvaluationProgress as Evaluate,
+        SelectedTraceSemanticOperation,
+        SelectedTraceValueRecipeOpcode,
+        SelectedTraceValueShape,
+    };
+
+    #[test]
+    fn short_circuit_moves_deciding_boolean_before_frame_pop() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let wildcard = builder.atom(Atom::known("_"))?;
+            let nil = builder.nil()?;
+            let andalso = builder.atom(Atom::known("andalso"))?;
+            let orelse = builder.atom(Atom::known("orelse"))?;
+            let false_atom = builder.atom(Atom::known("false"))?;
+            let true_atom = builder.atom(Atom::known("true"))?;
+            let andalso_expr = builder.tuple(&[andalso, false_atom, true_atom])?;
+            let orelse_expr = builder.tuple(&[orelse, true_atom, false_atom])?;
+            let body_tail = builder.cons(orelse_expr, nil)?;
+            let body = builder.cons(andalso_expr, body_tail)?;
+            let clause = builder.tuple(&[wildcard, nil, body])?;
+            let source = builder.cons(clause, nil)?;
+            builder.select_result(source)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &lease,
+            plan,
+            |atom: Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+
+        let mut compiler = dreamvm_ets::SelectedTraceMatchCompileWorkspace::new_ets_match_spec(
+            source,
+        );
+        let program = loop {
+            match compiler.resume(64).unwrap() {
+                Compile::Pending { .. } => {}
+                Compile::NeedSourceBuild { .. } => {
+                    let plan = compiler.take_source_build().unwrap();
+                    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        &lease,
+                        plan,
+                        |atom: Atom| atoms.intern(atom.as_str()),
+                    )
+                    .unwrap();
+                    assert!(!incident);
+                    compiler.finish_source_build(source).unwrap();
+                }
+                Compile::NeedCapacity { required, .. } => {
+                    compiler.reserve_capacity(required).unwrap();
+                }
+                Compile::Ready { program, .. } => break program,
+            }
+        };
+
+        let mut workspace = Workspace::new_ets_select(program);
+        let body_recipe = loop {
+            match workspace.resume(64).unwrap() {
+                Evaluate::Pending { .. } => {}
+                Evaluate::NeedCapacity { required, .. } => {
+                    workspace.reserve_capacity(required).unwrap();
+                }
+                Evaluate::NeedSemantic { request, .. } => {
+                    let operation = request.operation();
+                    if let SelectedTraceSemanticOperation::EvaluateBody { recipe } = operation {
+                        break recipe;
+                    }
+                    let reply = match operation {
+                        SelectedTraceSemanticOperation::Describe { .. } => request
+                            .reply_shape(SelectedTraceValueShape::NonContainer),
+                        _ => request.reply_boolean(true),
+                    };
+                    workspace.accept_reply(reply).unwrap();
+                }
+                Evaluate::Ready { .. } => {
+                    panic!("the test body must expose its expression recipes")
+                }
+            }
+        };
+        let body = workspace.value_recipe(body_recipe).unwrap();
+        assert_eq!(body.opcode, Op::Sequence);
+        assert_eq!(body.operands.len(), 2);
+        let andalso_recipe = body.operands[0];
+        let orelse_recipe = body.operands[1];
+        assert_eq!(
+            workspace.value_recipe(andalso_recipe).unwrap().opcode,
+            SelectedTraceValueRecipeOpcode::Call(Call::AndAlso)
+        );
+        assert_eq!(
+            workspace.value_recipe(orelse_recipe).unwrap().opcode,
+            SelectedTraceValueRecipeOpcode::Call(Call::OrElse)
+        );
+
+        let tracee = domain.mint_pid(1, 0).unwrap();
+        let caller = None;
+        let caller_line = None;
+        let context = Context {
+            tracee: &tracee,
+            caller: &caller,
+            dump: &[],
+            caller_line: &caller_line,
+            stack_frames: &[],
+        };
+        let source = OwnedTerm::portable_nil();
+        let cache = SourceCache::default();
+        for (recipe, opcode, atom, expected) in [
+            (andalso_recipe, Call::AndAlso, "false", false),
+            (orelse_recipe, Call::OrElse, "true", true),
+        ] {
+            let mut expression = Expression::new(recipe, false);
+            expression.next = None;
+            expression.frames.push(Frame {
+                recipe,
+                opcode: Op::Call(opcode),
+                values: vec![Some(OwnedTerm::portable_atom(Atom::known(atom))), None],
+                count: 2,
+                next: 1,
+                selected: 0,
+                gathered: Vec::new(),
+                gather_next: 0,
+                boolean_result: Ok(expected),
+                map_keys: Vec::new(),
+            });
+            let mut failed_work = 0;
+            assert!(expression
+                .step(&workspace, &source, &cache, &context, &mut failed_work)
+                .unwrap()
+                .is_none());
+            assert!(expression.frames.is_empty());
+            assert_eq!(
+                expression.returned.as_ref().and_then(boolean),
+                Some(expected)
+            );
+            let returned = expression
+                .step(&workspace, &source, &cache, &context, &mut failed_work)
+                .unwrap()
+                .expect("the deciding Boolean is returned after its frame is popped");
+            assert_eq!(boolean(&returned), Some(expected));
+        }
     }
 }
 fn build_failure(error: RegionSetTermBuildRejection) -> Failure {
