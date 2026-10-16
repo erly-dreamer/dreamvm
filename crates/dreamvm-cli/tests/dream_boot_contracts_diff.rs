@@ -75,7 +75,7 @@ fn embedded_installation_root_survives_code_path_prepend() {
     let ebin = scratch.join("other-root/lib/probe-1/ebin");
     std::fs::create_dir_all(&ebin).unwrap();
     let expression = format!(
-        "R0=code:root_dir(),true=code:add_patha({:?}),R1=code:root_dir(),erlang:display({{root_stability,R0=:=R1}}),halt().",
+        "R0=code:root_dir(),{{ok,[[R0]]}}=init:get_argument(root),{{root,[R0]}}=lists:keyfind(root,1,init:get_arguments()),true=code:add_patha({:?}),R1=code:root_dir(),erlang:display({{root_stability,R0=:=R1}}),halt().",
         ebin.to_str().unwrap()
     );
     for dream in [false, true] {
@@ -112,14 +112,14 @@ fn boot_script_starts_selected_custom_user_once() {
         .arg("30s")
         .arg(otp.join("bin/erlc"))
         .arg("-o")
-        .arg(scratch.as_ref())
+        .arg(&*scratch)
         .arg(&source));
     let name = format!("dream_boot_user_{}", std::process::id());
     for dream in [false, true] {
         let log = scratch.join(if dream { "dream.log" } else { "stock.log" });
         let output = run(launcher(&otp, dream)
             .args(["-sname", &name, "-boot", "no_dot_erlang", "-pa"])
-            .arg(scratch.as_ref())
+            .arg(&*scratch)
             .args([
                 "-noshell",
                 "-user",

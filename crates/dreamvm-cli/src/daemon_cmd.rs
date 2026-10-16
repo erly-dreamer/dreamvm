@@ -4674,9 +4674,9 @@ async fn run_node(
     // `user_sup` has run (or been skipped) by here, so the `-nouser` that kept
     // it away from `-user peer` has done its job. Drop it before any BEAM code
     // can observe a flag the operator never passed; the `peer:start/0` below
-    // reads the `user` entry, which was never touched. The condition repeats
-    // `configure_init_args`' -- an operator's OWN `-nouser` must survive, and
-    // only the appended occurrence is popped.
+    // reads the `user` entry, which was never touched. The original deferral
+    // receipt identifies our appended occurrence; an operator's own nouser
+    // selector survives.
     if deferred_custom_user {
         clear_deferred_user_nouser(&mut scheduler);
     }
@@ -4849,32 +4849,15 @@ async fn run_node(
         return Ok(exit_code);
     }
 
-    // OTP `-user <Mod>`: start `<Mod>:start/0` as the `user` process now -- after
-    // the early kernel-io bring-up and the erl-shim flags, so a custom user
-    // process that opens a `{fd, 0, 1}` control port (peer's stdio io_server)
-    // has its handshake write flushed by the upcoming serve loop. The default
-    // `dreamvm_user_io` `user` was already registered in
-    // `register_kernel_io_processes`; this runs only for a non-default `-user`.
-    //
-    // ONLY on the non-distributed path. A DEFAULT-DISTRIBUTION peer child
-    // (`peer:start(#{name => ...})` with no `connection` option) runs its
-    // `-user peer` process through a SYNCHRONOUS `gen_server:call(OriginProcess,
-    // {starting, node()})` over dist -- which cannot complete until the daemon
-    // serve loop (`run_until_signal`) is live to dial the origin (the call's
-    // `monitor` parks a BEAM-triggered connect), flush the gen_call send, and
-    // deliver the reply. Pumping it to completion here, before dist is even
-    // bound, deadlocks (the origin observes `{'EXIT', timeout}`). On the
-    // distributed path the start is therefore DEFERRED and spawned concurrently
-    // with the serve loop below (`spawn_custom_user_process_concurrent`, after
-    // the dist listener + sync_nodes barrier). The non-distributed standard_io
-    // peer (`peer:start(#{connection => standard_io})`, no node name) has no
-    // dist dependency, so it stays on the byte-identical synchronous path here.
-    // A real kernel boot has already evaluated user_sup's selected startup.
+    // A bare launch has no user_sup to apply the selected user module.
+    // The explicitly deferred peer also needs its original apply here (or
+    // concurrently below) so the serve loop can drive its startup exchange.
+    // A booted kernel owns every other custom-user startup itself.
+    // A completed kernel startup has already evaluated user_sup's selector.
+    // A custom boot script or an application without kernel dependencies need
+    // not start it, so inspect the actual supervisor rather than launch knobs.
     // Only the explicitly suppressed peer startup remains ours afterward.
-    let boot_owns_user = boot_script_ran
-        || !config.boot.start_apps.is_empty()
-        || !args.start.is_empty()
-        || args.shell;
+    let boot_owns_user = !native_host_name_is_free(&scheduler, "kernel_sup");
     if !native_dist_owns
         && (!boot_owns_user || deferred_custom_user)
         && let Some(user_mod) = custom_user_mod(&scheduler)
@@ -5062,18 +5045,9 @@ async fn run_node(
         Some(&mut distribution),
     )?;
 
-    // OTP `-user <Mod>` on the DISTRIBUTED path: spawn `<Mod>:start/0` NOW, to
-    // run concurrently with the serve loop below. Deferred from the early
-    // (pre-dist) boot point because a default-dist peer child's
-    // `gen_server:call(OriginProcess, {starting, node()})` needs the serve loop
-    // live to complete (see the `config.node.is_none()` guard at the synchronous
-    // call site). Spawned (not pumped to completion) so the boot driver returns
-    // immediately and `run_until_signal` -- which the very next line enters --
-    // drives the `-user` process alongside the dist receive loop, the
-    // BEAM-triggered connect drain, and the pending-dist-send flush. The dist
-    // listener is bound and the sync_nodes barrier has run by here, so the
-    // child's connect-back has a reachable origin the instant the serve loop
-    // services its parked connect request.
+    // The native transport is already bound. Run only the remaining bare or
+    // explicitly deferred startup concurrently with its original serve loop,
+    // which carries the peer's startup call and reply.
     if !matches!(deferred_remsh.as_ref(), Some(DeferredRemoteShell::Iex(_)))
         && (!boot_owns_user || deferred_custom_user)
         && let Some(user_mod) = custom_user_mod(&scheduler)
