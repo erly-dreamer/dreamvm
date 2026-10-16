@@ -1146,7 +1146,16 @@ fn selected_getopts<'call>(
 ) -> NativeOutcome<'call> {
     let classic = args.with_term_ref(0, |value| {
         if primitive {
-            return value.as_port().map(|port| Some(port.is_some()));
+            if value.as_port()?.is_none() {
+                return Ok(Some(false));
+            }
+            // A live linked Port without a provider locator belongs to the
+            // loaded wrapper and its original port_control protocol. Do not
+            // start a native continuation that cannot borrow that backing.
+            return match crate::classic_port::selected_socket_input(value)? {
+                Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)) => Ok(None),
+                _ => Ok(Some(true)),
+            };
         }
         use dreamvm_term::RegionSetTermProjectionRejection;
         match crate::classic_port::selected_socket_input(value)? {
