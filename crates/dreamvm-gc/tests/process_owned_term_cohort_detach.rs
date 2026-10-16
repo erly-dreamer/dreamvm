@@ -250,7 +250,6 @@ fn fanout_detaches_once_into_exact_destination_prefixes() {
     let fanout = source
         .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
         .unwrap();
-    assert_eq!(fanout.len(), arities.len());
     source.with_term_scope(|mut scope| {
         scope
             .with_term_ref(compound, |term| {
@@ -260,6 +259,7 @@ fn fanout_detaches_once_into_exact_destination_prefixes() {
     });
 
     let mut cohorts = fanout.into_cohorts();
+    assert_eq!(cohorts.len(), arities.len());
     assert_eq!(cohorts.next().unwrap().len(), 1);
     let traced = cohorts.next().unwrap();
     assert_eq!(traced.len(), 2);
@@ -521,8 +521,9 @@ fn fanout_workload(
         let fanout = source
             .with_term_scope(|mut scope| scope.detach_owned_term_fanout(lease, &roots, &arities))
             .unwrap();
-        digest += fanout.len();
-        drop(std::hint::black_box(fanout));
+        let cohorts = fanout.into_cohorts();
+        digest += cohorts.len();
+        drop(std::hint::black_box(cohorts));
     }
     digest
 }
@@ -597,7 +598,7 @@ fn replacement_fanout_rejects_empty_and_non_singular_schemas_with_source_intact(
     );
     let one =
         fanout_replacement_owner_exit_reason(reason, &[NonZeroUsize::new(1).unwrap()]).unwrap();
-    assert_eq!(one.len(), 1);
+    assert_eq!(one.into_cohorts().len(), 1);
 }
 
 #[test]
@@ -613,7 +614,6 @@ fn replacement_fanout_preserves_compound_aliases_for_one_and_many_destinations()
 
     let arities = [NonZeroUsize::new(1).unwrap(); 3];
     let fanout = fanout_replacement_owner_exit_reason(reason, &arities).unwrap();
-    assert_eq!(fanout.len(), 3);
     let mut cohorts = fanout.into_cohorts();
     assert_eq!(cohorts.len(), 3);
     for expected_remaining in [2, 1, 0] {

@@ -1373,7 +1373,7 @@ mod replacement_owner_exit_fanout_tests {
             let retry =
                 fanout_replacement_owner_exit_reason(reason, &[NonZeroUsize::new(1).unwrap()])
                     .expect("the intact reason retries after the fault clears");
-            assert_eq!(retry.len(), 1);
+            assert_eq!(retry.into_cohorts().len(), 1);
         }
     }
 }
@@ -2145,18 +2145,6 @@ pub struct OwnedTermFanoutIntoIter {
 }
 
 impl OwnedTermFanout {
-    /// Number of destination cohorts in exact publication order.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.cohorts.len()
-    }
-
-    /// The constructor rejects an empty destination set.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
     /// Consume the fanout in exact caller-defined destination order.
     #[must_use]
     pub fn into_cohorts(self) -> OwnedTermFanoutIntoIter {
