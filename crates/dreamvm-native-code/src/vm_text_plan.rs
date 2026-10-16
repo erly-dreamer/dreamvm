@@ -151,7 +151,7 @@ impl VmNativeTextCapacityLimits {
 ///
 /// These are reservation bounds, not predictions. The concrete store reserves
 /// the declared bytes before starting a build, rejects an actual that exceeds
-/// any declaration, and releases unused reservation after the exact P2 ledger
+/// any declaration, and releases unused reservation after the exact artifact ledger
 /// is known. The declaration allocates nothing by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextArtifactLimits {
@@ -179,19 +179,12 @@ impl VmNativeTextArtifactLimits {
         max_retained_requested_bytes: NonZeroU64,
         max_transient_build_bytes: NonZeroU64,
     ) -> Result<Self, VmNativeTextLimitError> {
-        let retained = max_text_mapped_bytes
-            .get()
-            .checked_add(max_material_mapped_bytes.get())
-            .and_then(|value| value.checked_add(max_metadata_bytes.get()))
-            .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
-                dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
-            })?;
-        if retained != max_retained_requested_bytes.get() {
-            return Err(VmNativeTextLimitError::RetainedComponentsMismatch {
-                retained_requested_bytes: max_retained_requested_bytes,
-                component_sum: retained,
-            });
-        }
+        check_retained_component_sum(
+            max_text_mapped_bytes,
+            max_material_mapped_bytes,
+            max_metadata_bytes,
+            max_retained_requested_bytes,
+        )?;
         if max_transient_build_bytes < max_object_bytes {
             return Err(VmNativeTextLimitError::TransientBelowObject {
                 transient_build_bytes: max_transient_build_bytes,
@@ -296,7 +289,7 @@ impl VmNativeTextPrebuildDeclaration {
 
 /// Nonzero aggregate memory ceilings for one VM-local text owner.
 ///
-/// Every dimension mirrors a physically distinct P2 ledger category. Keeping
+/// Every dimension mirrors a physically distinct artifact ledger category. Keeping
 /// them separate prevents the store from hiding mapped or transient bytes
 /// inside a single undifferentiated cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,19 +315,12 @@ impl VmNativeTextMemoryLimits {
         max_metadata_bytes: NonZeroU64,
         max_transient_build_bytes: NonZeroU64,
     ) -> Result<Self, VmNativeTextLimitError> {
-        let retained = max_text_mapped_bytes
-            .get()
-            .checked_add(max_material_mapped_bytes.get())
-            .and_then(|value| value.checked_add(max_metadata_bytes.get()))
-            .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
-                dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
-            })?;
-        if retained != max_retained_requested_bytes.get() {
-            return Err(VmNativeTextLimitError::RetainedComponentsMismatch {
-                retained_requested_bytes: max_retained_requested_bytes,
-                component_sum: retained,
-            });
-        }
+        check_retained_component_sum(
+            max_text_mapped_bytes,
+            max_material_mapped_bytes,
+            max_metadata_bytes,
+            max_retained_requested_bytes,
+        )?;
         Ok(Self {
             max_retained_requested_bytes,
             max_text_mapped_bytes,
@@ -450,7 +436,7 @@ impl VmNativeTextLimits {
 
     /// Evidence-backed production envelope.
     ///
-    /// The values reserve no memory by themselves. The concrete P3 service
+    /// The values reserve no memory by themselves. The concrete text service
     /// applies them without gaining binding, publication, or invocation
     /// authority.
     ///
@@ -502,7 +488,7 @@ impl VmNativeTextLimits {
 /// Exact runtime identity plus the selected budget posture for one VM.
 ///
 /// This value owns no store, compiler, map, publication hook, or callable
-/// entry. It is the checked input retained by one opaque P3 owner.
+/// entry. It is the checked input retained by one opaque text-store owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmNativeTextPlan {
     runtime: RuntimeIdentity,
@@ -656,7 +642,7 @@ pub struct VmNativeTextReservation {
 /// Exact retained physical dimensions after one admitted build seals.
 ///
 /// The text store uses this value to replace conservative pre-build map and
-/// metadata reservations with the P2 ledger's actual retained extents. It
+/// metadata reservations with the artifact ledger's actual retained extents. It
 /// contains no artifact, map, address, or publication authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextRetainedActual {
@@ -1489,6 +1475,29 @@ pub enum VmNativeTextPlanError {
         /// First differing canonical runtime axis.
         dimension: ArtifactDimensionKind,
     },
+}
+
+/// Require the retained ceiling to equal the sum of its three components.
+fn check_retained_component_sum(
+    max_text_mapped_bytes: NonZeroU64,
+    max_material_mapped_bytes: NonZeroU64,
+    max_metadata_bytes: NonZeroU64,
+    max_retained_requested_bytes: NonZeroU64,
+) -> Result<(), VmNativeTextLimitError> {
+    let retained = max_text_mapped_bytes
+        .get()
+        .checked_add(max_material_mapped_bytes.get())
+        .and_then(|value| value.checked_add(max_metadata_bytes.get()))
+        .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
+            dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
+        })?;
+    if retained != max_retained_requested_bytes.get() {
+        return Err(VmNativeTextLimitError::RetainedComponentsMismatch {
+            retained_requested_bytes: max_retained_requested_bytes,
+            component_sum: retained,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

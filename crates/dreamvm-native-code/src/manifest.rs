@@ -5,6 +5,7 @@ use std::fmt::{self, Write};
 
 use sha2::{Digest, Sha256};
 
+use crate::symbol::push_hex_byte;
 use crate::{
     AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion, ArtifactEntryOrdinal,
     ArtifactFunctionSymbol, ArtifactKeyDecodeError, ArtifactKeyDigest, Fingerprint,
@@ -279,12 +280,6 @@ impl ArtifactMaterial {
         }
         Ok(())
     }
-}
-
-fn push_hex_byte(out: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(char::from(HEX[usize::from(byte >> 4)]));
-    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
 /// One function emitted into the per-module object.

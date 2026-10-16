@@ -1,5 +1,6 @@
 //! Passive plans and descriptors for entries retained by static linking.
 
+use crate::symbol::push_hex_byte;
 use crate::{
     AbiHeader, AbiRequirement, AbiVersion, ArtifactAbiRequirements, ArtifactDimensions,
     ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest, ArtifactMaterial,
@@ -257,12 +258,6 @@ impl StaticArtifactRegistrationPlan {
         }
         name
     }
-}
-
-fn push_hex_byte(out: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(char::from(HEX[usize::from(byte >> 4)]));
-    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
 #[cfg(test)]

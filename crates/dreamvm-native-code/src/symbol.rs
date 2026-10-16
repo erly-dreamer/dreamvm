@@ -152,7 +152,7 @@ impl ArtifactFunctionSymbol {
     }
 }
 
-fn push_hex_byte(out: &mut String, byte: u8) {
+pub(crate) fn push_hex_byte(out: &mut String, byte: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(char::from(HEX[usize::from(byte >> 4)]));
     out.push(char::from(HEX[usize::from(byte & 0x0f)]));

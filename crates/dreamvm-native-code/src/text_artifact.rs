@@ -728,12 +728,12 @@ impl TextArtifactLedger {
         self.build_scratch_peak_bytes
     }
 
-    /// Peak exact P2-only scratch while the immutable draft facts are live.
+    /// Peak exact seal-only scratch while the immutable draft facts are live.
     pub const fn seal_scratch_peak_bytes(&self) -> u64 {
         self.seal_scratch_peak_bytes
     }
 
-    /// Larger of the non-overlapping P1 and P2 temporary-byte peaks.
+    /// Larger of the non-overlapping build and seal temporary-byte peaks.
     pub const fn transient_peak_bytes(&self) -> u64 {
         self.transient_peak_bytes
     }
