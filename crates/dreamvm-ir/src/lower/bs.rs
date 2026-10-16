@@ -7,7 +7,8 @@ use crate::{
     Register,
 };
 
-use super::{ModuleLoweringContext, get_arg, lower_operand_val, mismatch, operand_to_register};
+use super::ModuleLoweringContext;
+use super::operand::{get_arg, lower_operand_val, mismatch, operand_to_register};
 
 // ---------------------------------------------------------------------------
 // Binary-match lowering helpers
