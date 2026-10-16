@@ -3,15 +3,17 @@ use std::time::Duration;
 use std::collections::BTreeMap;
 
 use super::{
-    Abort, AbortReason, DRIVER, Engine, SuiteId, SuiteLog, Verdict, comparable_reasons,
-    driver_verdict, included_headers, normalise_reason, parse_suite_log_text, qualified_modules,
-    toml_multiline, unfinished_tail,
+    Abort, AbortReason, DRIVER, Engine, SuiteId, Verdict, driver_verdict, included_headers,
+    qualified_modules, toml_multiline,
 };
 
 // @generated-imports
 use super::baseline::{
     BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
     parse_baseline, render_baseline,
+};
+use super::harvest::{
+    SuiteLog, comparable_reasons, normalise_reason, parse_suite_log_text, unfinished_tail,
 };
 use super::inventory::engine_case_asymmetry;
 use super::status::{SuiteStatus, render_status, suite_status};
@@ -478,7 +480,7 @@ fn a_trailer_followed_by_a_crash_report_is_not_a_finished_run() {
     // Stated as an assertion rather than left to prose, so nobody
     // simplifies the gate back into the weaker check it started as.
     assert!(
-        crashed.contains(super::CT_TRAILER),
+        crashed.contains(super::harvest::CT_TRAILER),
         "searching the file for the trailer would call this run finished"
     );
     assert!(

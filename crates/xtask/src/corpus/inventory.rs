@@ -11,7 +11,8 @@ use crate::workspace::workspace_root;
 use super::baseline::{
     incomplete_record, partial_record_summary, retained_classifications, suite_entry,
 };
-use super::{SuiteId, baselined_suites, is_ct_fixture};
+use super::harvest::is_ct_fixture;
+use super::{SuiteId, baselined_suites};
 
 /// Every suite the fetched corpora offer, keyed by corpus and identified by
 /// its path within that corpus.
