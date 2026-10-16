@@ -174,6 +174,7 @@ impl SupervisedNetKernelHost {
         });
 
         let config = NetKernelConfig {
+            origin: NetKernelStartOrigin::Static,
             node_name,
             net_ticktime: net_ticktime_state,
             longnames,
@@ -243,6 +244,7 @@ pub(crate) struct NetKernelChildFactory {
     connect: Arc<ConnectState>,
     ticktime: Arc<NetTicktimeState>,
     sender: HostOpSender,
+    origin: NetKernelStartOrigin,
 }
 
 impl NetKernelChildFactory {
@@ -254,6 +256,11 @@ impl NetKernelChildFactory {
             connect: Arc::clone(&vm.connect_state),
             ticktime: Arc::clone(&vm.net_ticktime_state),
             sender: scheduler.host_op_sender(),
+            origin: if scheduler.init_args().node_name_mode().is_some() {
+                NetKernelStartOrigin::Static
+            } else {
+                NetKernelStartOrigin::Dynamic
+            },
         }
     }
 
@@ -422,6 +429,7 @@ impl NetKernelChildFactory {
                 Ok(result) => {
                     crate::process_tier::retire_native_home_value(result);
                     let config = NetKernelConfig {
+                        origin: self.origin,
                         node_name: effects.live_node().as_atom().clone(),
                         net_ticktime: self.ticktime,
                         longnames: options.longnames,
@@ -603,8 +611,16 @@ pub fn install_net_kernel_host_with_lifecycle(
     Ok((supervisor_pid, lifecycle))
 }
 
-/// The static net_kernel configuration the host answers state queries from.
+/// The original distribution startup owner, independent of node-name type.
+#[derive(Clone, Copy)]
+enum NetKernelStartOrigin {
+    Static,
+    Dynamic,
+}
+
+/// The immutable net_kernel configuration the host answers state queries from.
 struct NetKernelConfig {
+    origin: NetKernelStartOrigin,
     /// This node's name (the `nodename` reply + the `get_state` `name`).
     node_name: Atom,
     /// The configured net tick time in seconds; the `ticktime` reply scales it
@@ -1192,10 +1208,9 @@ fn serve(
 
 /// Build the `get_state` reply map per OTP's `net_kernel:get_state/0`.
 ///
-/// `#{started => static, name_type => static, name => Node,
-///    name_domain => longnames|shortnames}`. DREAM nodes are statically named
-/// (the dynamic-node-name path is not supported), so `started` / `name_type`
-/// are `static`.
+/// `started` follows the original command-line or runtime startup owner,
+/// matching OTP's supervisor distinction. `name_type` remains `static` because
+/// the separate dynamic-node-name protocol is not supported.
 fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
     let name_domain = if config.longnames {
         "longnames"
@@ -1203,7 +1218,13 @@ fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
         "shortnames"
     };
     EtfTerm::Map(vec![
-        (atom("started"), atom("static")),
+        (
+            atom("started"),
+            atom(match config.origin {
+                NetKernelStartOrigin::Static => "static",
+                NetKernelStartOrigin::Dynamic => "dynamic",
+            }),
+        ),
         (atom("name_type"), atom("static")),
         (atom("name"), EtfTerm::Atom(config.node_name.clone())),
         (atom("name_domain"), atom(name_domain)),
