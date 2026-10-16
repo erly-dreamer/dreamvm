@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+A direct process-BIF settlement retains each enclosing dynamic `apply` input
+frame while the scheduler reads the expanded target X prefix. A same-IP
+preparation yield restores those original outer inputs at the next slot before
+reprojection. A completed call advances its IP and retires the outer frames
+without restoring them. Rustler detachment uses this same handoff; no early
+register restoration substitutes outer inputs for the scheduler's source.
+
 Fixed BIF opcodes resolved through a process-provider alias retain the original
 inline call owner during scheduler settlement. Exact replay validation precedes
 consumption of a completed terminal; only unfinished calls materialize and invoke

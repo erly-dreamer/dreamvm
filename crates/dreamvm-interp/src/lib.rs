@@ -57707,7 +57707,8 @@ fn selected_dynamic_mfa_requires_register_restore(
 fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>) -> bool {
     matches!(
         step,
-        Err(InterpError::PersistentTermSettlementRequested { .. }
+        Err(InterpError::ProcessBifSettlementReady { .. }
+            | InterpError::PersistentTermSettlementRequested { .. }
             | InterpError::EtsSettlementRequested { .. }
             | InterpError::LexicalSemanticWorkspaceRequested { .. }
             | InterpError::LexicalSemanticRootRequested { .. }
@@ -89974,6 +89975,81 @@ mod tests {
             assert!(process.resident_stateless_bif.is_none());
             assert!(process.y_stack.is_empty());
         }
+    }
+
+    /// Constructed direct-call handoff: the scheduler still reads the target
+    /// prefix before a same-IP yield restores the original dynamic apply roots.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn dynamic_apply_retains_outer_during_direct_process_settlement() {
+        let bifs = BifTable::new();
+        let providers = ProcessBifTable::new();
+        let index = providers
+            .lookup("erlang", "is_process_alive", 1)
+            .and_then(|index| providers.selected_index(index))
+            .unwrap();
+        let module = minimal_module(vec![Instruction::Return]);
+        let mut process = make_process();
+        let word = |value| dreamvm_term::execution_word_proof().small(value).unwrap();
+        let outer = [word(11), word(12), word(13)];
+        let target = word(41);
+        process.x_regs[..3].copy_from_slice(&outer);
+        let step = {
+            let mut dispatcher =
+                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+            dispatcher
+                .stage_selected_dynamic_apply_outer(outer, 3)
+                .unwrap();
+            dispatcher.process.x_regs[0] = target;
+            let call = dispatcher
+                .process
+                .prepare_direct_process_bif_call(
+                    index,
+                    ResidentStatelessBifSite::CallExt,
+                    Register::X(0),
+                    Label::NO_FAIL,
+                    false,
+                    dispatcher.cur_module.owner().dispatch_borrow(),
+                    1,
+                )
+                .unwrap();
+            let step = Err(InterpError::ProcessBifSettlementReady {
+                completion: ResidentProcessBifCompletion {
+                    call,
+                    invocation: ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnSmall(7),
+                        retained_pins: Vec::new(),
+                    },
+                    effect: None,
+                },
+            });
+            assert!(!selected_dynamic_mfa_requires_register_restore(&step));
+            dispatcher.finish_selected_dynamic_apply_outer(&step);
+            dispatcher.save_dispatch_module();
+            step
+        };
+        assert!(process.pending_dynamic_apply_replay);
+        assert_eq!(process.pending_dynamic_apply_outer.len(), 1);
+        assert_eq!(process.x_regs[0], target);
+        let Err(InterpError::ProcessBifSettlementReady { completion }) = step else {
+            unreachable!("the original direct completion is retained");
+        };
+        assert_eq!(
+            process
+                .direct_process_bif_argument_word(&completion.call, 0)
+                .unwrap(),
+            target
+        );
+        // A retained preparation yield does not install the staged terminal.
+        // The ordinary next slot restores the original outer input cohort.
+        let result = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+            .with_preemptible(false)
+            .run_slot()
+            .unwrap();
+        assert_eq!(result, outer[0]);
+        assert_eq!(&process.x_regs[..3], &outer);
+        assert!(!process.pending_dynamic_apply_replay);
+        assert!(process.pending_dynamic_apply_outer.is_empty());
     }
 
     /// Constructed replay law for a real process-resolver alias. The scheduler
