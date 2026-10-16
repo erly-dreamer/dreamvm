@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROBE_SRC: &str = r#"-module(dream_hibernate_bif_probe).
--export([main/0, ets_entries/0, park/2]).
+-export([main/0, ets_entries/0, ets_endpoint_entries/0, park/2]).
 
 %% Announce, then hibernate into the requested MFA. The process must survive
 %% the call: hibernate/3 parks, it does not run the target.
@@ -162,6 +162,23 @@ ets_entries() ->
     fold_probe(spawn, ets, error, "spawn_ets_error"),
     fold_probe(hibernate, ets, error, "hibernate_ets_error"),
     halt(0).
+
+ets_endpoint_entries() ->
+    {module, ets} = code:ensure_loaded(ets),
+    Table = ets:new(entry_endpoints, [ordered_set, public]),
+    try
+        true = ets:insert(Table, [{1.0, first}, {3.0, last}]),
+        spawn_probe({ets, first_lookup, [Table]}, "spawn_first_lookup"),
+        spawn_probe({ets, last_lookup, [Table]}, "spawn_last_lookup"),
+        probe({ets, first_lookup, [Table]}, "hibernate_first_lookup"),
+        probe({ets, last_lookup, [Table]}, "hibernate_last_lookup"),
+        spawn_probe({ets, first_lookup, [ets_endpoint_not_found]}, "spawn_first_lookup_badarg"),
+        probe({ets, last_lookup, [ets_endpoint_not_found]}, "hibernate_last_lookup_badarg")
+    after
+        ets:delete(Table)
+    end,
+    halt(0).
+
 "#;
 
 fn run(mut command: Command) -> String {
@@ -279,5 +296,33 @@ fn ets_folds_from_process_entries_match_otp() {
         verdicts(&observed),
         expected,
         "DREAM ETS callback terminals differ.\nDREAM:\n{observed}\nOTP:\n{oracle}"
+    );
+}
+
+/// Direct native primitive entry uses the same selected table and preserves a
+/// genuine failing-BIF frame instead of entering the loaded nif_error stub.
+#[test]
+fn ets_endpoint_process_entries_match_otp() {
+    let Some((oracle, observed)) = run_probe("ets_endpoint_entries") else {
+        return;
+    };
+    let expected = verdicts(&oracle);
+    assert_eq!(
+        expected.len(),
+        9,
+        "complete pinned primitive entry controls: {oracle}"
+    );
+    assert_eq!(
+        expected[..2],
+        [
+            "spawn_first_lookup -> normal",
+            "spawn_last_lookup -> normal"
+        ],
+        "pinned primitive normal exit: {oracle}"
+    );
+    assert_eq!(
+        verdicts(&observed),
+        expected,
+        "DREAM endpoint process entry differs.\nDREAM:\n{observed}\nOTP:\n{oracle}"
     );
 }

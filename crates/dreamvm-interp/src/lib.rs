@@ -873,6 +873,13 @@ pub fn iter_native_entry_intercept_mfas() -> impl Iterator<Item = (&'static str,
     NATIVE_ENTRY_INTERCEPTS
         .iter()
         .map(|entry| (entry.module, entry.function, entry.arity))
+        .chain(
+            SELECTED_PUBLIC_ETS_ENTRIES
+                .iter()
+                .flat_map(|&(function, arities, _)| {
+                    arities.iter().map(move |&arity| ("ets", function, arity))
+                }),
+        )
 }
 
 #[cfg(test)]
@@ -883,7 +890,7 @@ mod native_entry_intercept_inventory_tests {
     fn enumerable_rows_are_the_dispatch_selector_authority() {
         let rows: Vec<_> = iter_native_entry_intercept_mfas().collect();
         assert_eq!(
-            rows,
+            rows[..NATIVE_ENTRY_INTERCEPTS.len()],
             vec![
                 ("erlang", "apply", 2),
                 ("erlang", "apply", 3),
@@ -893,10 +900,115 @@ mod native_entry_intercept_inventory_tests {
             ]
         );
         for (module, function, arity) in rows {
-            assert!(native_entry_intercept_kind(module, function, arity).is_some());
+            assert!(
+                native_entry_intercept_kind(module, function, arity).is_some()
+                    || module == "ets" && selected_public_ets_operation(function, arity).is_some()
+            );
         }
         assert_eq!(native_entry_intercept_kind("erlang", "apply", 1), None);
+        assert!(selected_public_ets_operation("first_lookup", 0).is_none());
+        assert!(selected_public_ets_operation("first_lookup", 2).is_none());
+        assert!(selected_public_ets_operation("select", 4).is_none());
     }
+}
+
+// One descriptor source for ordinary selected ETS dispatch and native
+// process-entry admission. No additional operation is implied by enumeration.
+const SELECTED_PUBLIC_ETS_ENTRIES: &[(&str, &[u32], ResidentEtsOperation)] = &[
+    ("new", &[2], ResidentEtsOperation::New),
+    ("all", &[0], ResidentEtsOperation::All),
+    (
+        "internal_request_all",
+        &[0],
+        ResidentEtsOperation::InternalRequestAll,
+    ),
+    ("info", &[1, 2], ResidentEtsOperation::Info),
+    ("whereis", &[1], ResidentEtsOperation::Whereis),
+    ("rename", &[2], ResidentEtsOperation::Rename),
+    ("setopts", &[2], ResidentEtsOperation::SetOptions),
+    ("safe_fixtable", &[2], ResidentEtsOperation::Fixation),
+    ("first", &[1], ResidentEtsOperation::RawFirst),
+    ("last", &[1], ResidentEtsOperation::RawLast),
+    ("next", &[2], ResidentEtsOperation::RawNext),
+    ("prev", &[2], ResidentEtsOperation::RawPrevious),
+    ("slot", &[2], ResidentEtsOperation::Slot),
+    ("first_lookup", &[1], ResidentEtsOperation::FirstLookup),
+    ("last_lookup", &[1], ResidentEtsOperation::LastLookup),
+    ("next_lookup", &[2], ResidentEtsOperation::NextLookup),
+    ("prev_lookup", &[2], ResidentEtsOperation::PreviousLookup),
+    ("delete", &[1], ResidentEtsOperation::DeleteTable),
+    (
+        "internal_delete_all",
+        &[2],
+        ResidentEtsOperation::ClearObjects,
+    ),
+    ("lookup", &[2], ResidentEtsOperation::Lookup),
+    ("lookup_element", &[3], ResidentEtsOperation::LookupElement),
+    (
+        "lookup_element",
+        &[4],
+        ResidentEtsOperation::LookupElementDefault,
+    ),
+    ("member", &[2], ResidentEtsOperation::Member),
+    ("take", &[2], ResidentEtsOperation::Take),
+    ("delete", &[2], ResidentEtsOperation::DeleteKey),
+    ("delete_object", &[2], ResidentEtsOperation::DeleteObject),
+    ("update_element", &[3], ResidentEtsOperation::UpdateElement),
+    (
+        "update_element",
+        &[4],
+        ResidentEtsOperation::UpdateElementDefault,
+    ),
+    ("update_counter", &[3], ResidentEtsOperation::UpdateCounter),
+    (
+        "update_counter",
+        &[4],
+        ResidentEtsOperation::UpdateCounterDefault,
+    ),
+    ("give_away", &[3], ResidentEtsOperation::GiveAway),
+    ("insert", &[2], ResidentEtsOperation::Insert),
+    ("insert_new", &[2], ResidentEtsOperation::InsertNew),
+    ("foldl", &[3], ResidentEtsOperation::FoldLeft),
+    ("foldr", &[3], ResidentEtsOperation::FoldRight),
+    ("match_object", &[2], ResidentEtsOperation::MatchObject),
+    ("match_object", &[1, 3], ResidentEtsOperation::Select),
+    ("match", &[2], ResidentEtsOperation::Match),
+    ("match", &[1, 3], ResidentEtsOperation::Select),
+    ("select", &[1, 2, 3], ResidentEtsOperation::Select),
+    (
+        "select_reverse",
+        &[1, 2, 3],
+        ResidentEtsOperation::SelectReverse,
+    ),
+    ("select_replace", &[2], ResidentEtsOperation::SelectReplace),
+    (
+        "match_spec_compile",
+        &[1],
+        ResidentEtsOperation::CompileMatchSpec,
+    ),
+    ("match_spec_run_r", &[3], ResidentEtsOperation::RunMatchSpec),
+    (
+        "is_compiled_ms",
+        &[1],
+        ResidentEtsOperation::IsCompiledMatchSpec,
+    ),
+    ("select_count", &[2], ResidentEtsOperation::SelectCount),
+    (
+        "internal_select_delete",
+        &[2],
+        ResidentEtsOperation::SelectDelete,
+    ),
+];
+
+fn selected_public_ets_operation(
+    function: &str,
+    arity: u32,
+) -> Option<(ResidentEtsOperation, &'static str)> {
+    SELECTED_PUBLIC_ETS_ENTRIES
+        .iter()
+        .find_map(|&(name, arities, operation)| {
+            (name == function && arities.contains(&arity)).then_some((operation, name))
+        })
 }
 
 /// Read-only lookup into one VM's hidden activated native-entry catalog.
@@ -73245,75 +73357,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let (operation, static_function) = if static_module == "erts_internal" {
             dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?
         } else {
-            match (func_name, arity) {
-                ("new", 2) => (ResidentEtsOperation::New, "new"),
-                ("all", 0) => (ResidentEtsOperation::All, "all"),
-                ("internal_request_all", 0) => (
-                    ResidentEtsOperation::InternalRequestAll,
-                    "internal_request_all",
-                ),
-                ("info", 1 | 2) => (ResidentEtsOperation::Info, "info"),
-                ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
-                ("rename", 2) => (ResidentEtsOperation::Rename, "rename"),
-                ("setopts", 2) => (ResidentEtsOperation::SetOptions, "setopts"),
-                ("safe_fixtable", 2) => (ResidentEtsOperation::Fixation, "safe_fixtable"),
-                ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
-                ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
-                ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
-                ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
-                ("slot", 2) => (ResidentEtsOperation::Slot, "slot"),
-                ("first_lookup", 1) => (ResidentEtsOperation::FirstLookup, "first_lookup"),
-                ("last_lookup", 1) => (ResidentEtsOperation::LastLookup, "last_lookup"),
-                ("next_lookup", 2) => (ResidentEtsOperation::NextLookup, "next_lookup"),
-                ("prev_lookup", 2) => (ResidentEtsOperation::PreviousLookup, "prev_lookup"),
-                ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
-                ("internal_delete_all", 2) => {
-                    (ResidentEtsOperation::ClearObjects, "internal_delete_all")
-                }
-                ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
-                ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
-                ("lookup_element", 4) => {
-                    (ResidentEtsOperation::LookupElementDefault, "lookup_element")
-                }
-                ("member", 2) => (ResidentEtsOperation::Member, "member"),
-                ("take", 2) => (ResidentEtsOperation::Take, "take"),
-                ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
-                ("delete_object", 2) => (ResidentEtsOperation::DeleteObject, "delete_object"),
-                ("update_element", 3) => (ResidentEtsOperation::UpdateElement, "update_element"),
-                ("update_element", 4) => {
-                    (ResidentEtsOperation::UpdateElementDefault, "update_element")
-                }
-                ("update_counter", 3) => (ResidentEtsOperation::UpdateCounter, "update_counter"),
-                ("update_counter", 4) => {
-                    (ResidentEtsOperation::UpdateCounterDefault, "update_counter")
-                }
-                ("give_away", 3) => (ResidentEtsOperation::GiveAway, "give_away"),
-                ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
-                ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
-                ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
-                ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
-                ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
-                ("match_object", 1 | 3) => (ResidentEtsOperation::Select, "match_object"),
-                ("match", 2) => (ResidentEtsOperation::Match, "match"),
-                ("match", 1 | 3) => (ResidentEtsOperation::Select, "match"),
-                ("select", 1..=3) => (ResidentEtsOperation::Select, "select"),
-                ("select_reverse", 1..=3) => {
-                    (ResidentEtsOperation::SelectReverse, "select_reverse")
-                }
-                ("select_replace", 2) => (ResidentEtsOperation::SelectReplace, "select_replace"),
-                ("match_spec_compile", 1) => {
-                    (ResidentEtsOperation::CompileMatchSpec, "match_spec_compile")
-                }
-                ("match_spec_run_r", 3) => (ResidentEtsOperation::RunMatchSpec, "match_spec_run_r"),
-                ("is_compiled_ms", 1) => {
-                    (ResidentEtsOperation::IsCompiledMatchSpec, "is_compiled_ms")
-                }
-                ("select_count", 2) => (ResidentEtsOperation::SelectCount, "select_count"),
-                ("internal_select_delete", 2) => {
-                    (ResidentEtsOperation::SelectDelete, "internal_select_delete")
-                }
-                _ => return None,
-            }
+            selected_public_ets_operation(func_name, arity)?
         };
         let Some(registry) = self
             .proc_ctx

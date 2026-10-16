@@ -49,6 +49,11 @@ lookup retains that exact key and complete object cohort through bounded import
 and postlease retirement. Endpoints need no anchor comparison; deleted fixed
 seats are skipped before selection. Read-access and table validation use the
 original point holder, without a second first/lookup observation.
+The same private public-point descriptors select ordinary calls and enumerate
+the native process-entry catalog, including exact overload arities. A direct
+spawn or hibernate target therefore re-enters the same selected operation rather
+than the loaded OTP stub. Existing physical entry and callback continuations
+remain unchanged.
 
 Native process-entry images retain ordinary tail dispatch and return custody.
 Their constructor-owned origin makes the current internal instruction coordinate
