@@ -9,7 +9,7 @@ standing and evidence limits.
 
 | Plan | Work left |
 | --- | --- |
-| [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
+| [Term preparation and ownership](term-preparation-and-ownership.md) | Evaluate remaining preparation, copying and scratch optimizations through measured workloads |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the joint interop/performance path and qualify the integrated product |
 | [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
@@ -25,9 +25,10 @@ starting the next. Shared dependencies remain in their owning plans; deleting
 a completed implementation plan does not declare shared shipping evidence done.
 Work on OTP parity closure and conformance coverage last.
 
-The performance recovery plan is excluded from this implementation pass. Its
-independently owned work and evidence remain open, and the joint interop,
-performance and resource shipping requirements are unchanged.
+The performance recovery plan and remaining term optimization candidates are
+excluded from this interoperability implementation pass. Their independently
+owned work and evidence remain open, and the joint interop, performance and
+resource shipping requirements are unchanged.
 
 The first mixed-language consumer can use the interpreter and existing ingress,
 bounded detachment, roots, and dispatch. Full generated execution, resident

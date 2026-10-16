@@ -1,9 +1,11 @@
 # Term preparation and ownership follow-ups
 
-Reduce avoidable graph preparation, copying and proof-only ownership machinery
-while preserving the sole process heap, Fragment manifests and exact BEAM
-semantics. The [OTP performance gap plan](otp-performance-gap-closure.md)
-owns workload priority; this page owns the bounded term changes below.
+Reduce avoidable term preparation, copying and scratch while preserving the
+sole process heap, Fragment manifests and exact BEAM semantics. The
+[OTP performance gap plan](otp-performance-gap-closure.md) owns workload priority
+and measured acceptance; this page retains its term-level optimization
+candidates. These remain independently owned performance work, not prerequisites
+for further interoperability implementation.
 The [backlog](../process/backlog.md) separately owns the resource diagnostic
 crash.
 
@@ -44,12 +46,6 @@ OTP differential for observable behavior. Check affected crate tests and API
 consumers, with a fresh review of each coherent implementation chunk.
 Documentation is maintainer-only for private algorithms; update public
 rustdoc, guides or references if an accepted change alters a user contract.
-
-## Remove unused ownership and separate the audited kernel
-
-| Priority | Current evidence | Change and verification |
-| --- | --- | --- |
-| High | Storage tests are separate in `storage/tests.rs`; portable-hash state, advancement and transfer share the safe `storage/portable_hash.rs` child. The audited raw kernel still contains binary-match and source-free builder/session clusters. | Extract those cohesive safe clusters without changing the checked reader/writer or raw detach projection. Keep shared placement DTOs at the seam and preserve existing reexports. Qualify direct-crate, feature and current Miri filters after each move. |
 
 ## Binary preparation
 
