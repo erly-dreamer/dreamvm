@@ -2312,8 +2312,8 @@ impl DistClient {
 
     /// Enable TLS for outbound distribution connections.
     ///
-    /// After this, [`connect`](Self::connect) / [`connect_peer`](Self::connect_peer)
-    /// dial the peer over a TLS-wrapped socket (mutual-TLS node auth per the
+    /// After this, [`connect_peer`](Self::connect_peer)
+    /// dials the peer over a TLS-wrapped socket (mutual-TLS node auth per the
     /// `DistTlsConfig` posture) instead of plaintext TCP. The transport selector
     /// is config-driven: a node configured with dist-TLS material calls this on
     /// its dialer so it dials out over TLS, paralleling the acceptor side
