@@ -28,6 +28,12 @@
 //! committed call-profile differentials could not see this, because their
 //! fixtures are all loaded before any pattern is set.
 //!
+//! An on-load candidate also clears the previous generation's breakpoints at
+//! staging admission, before its hook runs (`beam_bif_load.c::finish_loading`).
+//! This happens even if the hook refuses and the old code remains current.
+//! The blocked-hook control distinguishes that boundary from failure cleanup:
+//! a pattern rearmed while the hook runs must survive its refusal.
+//!
 //! ## Why this shape and not a simpler one
 //!
 //! **The late module is loaded from a directory that is NOT on the code path.**
