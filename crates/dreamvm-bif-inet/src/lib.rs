@@ -216,7 +216,6 @@ pub use udp::{
     UdpRegistry, clear_current_udp_registry, set_current_udp_registry,
     snapshot_current_udp_registry,
 };
-pub use udp::close_owned_udp_for_owner_with_owned_reason;
 
 // Default UDP flush predicate for gen_udp:controlling_process/2. The selected
 // composition classifies the same OTP shapes through its paused source.

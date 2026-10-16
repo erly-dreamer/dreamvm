@@ -157,9 +157,10 @@ pub use owned_term_visit::{
 };
 pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};
 pub use persistent_term_store::{
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
-    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
-    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
+    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermErase,
+    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
+    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
+    ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
     ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
     ResidentPersistentTermStoreVersion,

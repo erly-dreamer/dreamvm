@@ -2620,8 +2620,7 @@ mod tests {
                     .expect("one fixture return root");
             },
         );
-        let document = outcome.promoted.expect("fixture return root");
-        document
+        outcome.promoted.expect("fixture return root")
     }
 
     #[derive(Debug, PartialEq, Eq)]

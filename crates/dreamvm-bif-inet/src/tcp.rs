@@ -3511,7 +3511,7 @@ impl ClassicTcpRecvResult {
                 let reason = if error.kind() == std::io::ErrorKind::TimedOut {
                     atom_timeout()
                 } else {
-                    io_error_atom(error)
+                    classic_error_atom(error)
                 };
                 return crate::selected_build::error(builder, reason);
             }
@@ -3979,8 +3979,6 @@ pub fn bif_inet_close_1_selected<'call>(
 // ---------------------------------------------------------------------------
 // Owner-EOL cleanup (process exit)
 // ---------------------------------------------------------------------------
-
-pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 
 /// Close and deregister every TCP socket and listener owned by `owner`,
 /// retaining its immutable exit reason for socket monitors and returning the
