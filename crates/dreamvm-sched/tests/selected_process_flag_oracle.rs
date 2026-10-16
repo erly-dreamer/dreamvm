@@ -38,6 +38,7 @@ const EXPECTED_OTP: &str = concat!(
 );
 
 fn fixture_bif_table() -> BifTable {
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
         _args: BifArgs<'call>,
