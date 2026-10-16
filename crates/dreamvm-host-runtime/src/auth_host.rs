@@ -223,6 +223,10 @@ impl TypedGenServer for Auth {
     type Cast = crate::NoMessage;
     type Info = AuthInfo;
 
+    fn trap_exit() -> bool {
+        true
+    }
+
     fn handle_foreign_cast(
         &mut self,
         message: OwnedTerm,

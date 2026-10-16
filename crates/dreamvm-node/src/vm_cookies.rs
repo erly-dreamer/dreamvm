@@ -11,11 +11,13 @@
 //! Lookup order matches `auth`'s `handle_call({get_cookie, Node}, ...)`: the
 //! per-node override written by `erlang:set_cookie(Node, C)` if there is one,
 //! otherwise the VM-wide default. When neither is set the resolver answers
-//! `None`, which leaves the dialer on the cookie distribution was started with.
+//! `None`, which leaves a native-only dialer on its construction cookie. A
+//! retired supervised auth owner instead selects the literal `nocookie`, as
+//! OTP auth:get_cookie does while that original process is absent.
 
 use std::sync::Arc;
 
-use dreamvm_bif_erlang::vm_registries::VmRegistries;
+use dreamvm_bif_erlang::vm_registries::{CookieOwner, VmRegistries};
 use dreamvm_distribution::client::DistCookieResolver;
 use erly_symbols::NodeName;
 
@@ -46,6 +48,9 @@ impl std::fmt::Debug for VmCookieResolver {
 impl DistCookieResolver for VmCookieResolver {
     fn cookie_for(&self, peer_node: &NodeName) -> Option<String> {
         let store = self.registries.cookies.read().ok()?;
+        if matches!(store.owner, CookieOwner::Absent) {
+            return Some("nocookie".to_owned());
+        }
         if let Some(per_node) = store.per_node.get(peer_node.as_str()) {
             return Some(per_node.clone());
         }
