@@ -624,6 +624,11 @@ impl NetKernelHostInput {
                         // Preserve the ordinary gen_server parent terminal.
                         // Its watcher completes only after transport retirement.
                         let retained = tx.prepare_hosted_exit_owned(pid.to_erly(), reason).await;
+                        if retained.is_err() {
+                            // Match the ordinary gen_server's own-generation
+                            // fallback when terminal preparation is rejected.
+                            tx.terminate_local(&pid.to_erly());
+                        }
                         crate::process_tier::retire_native_home_value(retained);
                         None
                     }
