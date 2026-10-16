@@ -186,6 +186,42 @@ fn named_auth_restart_reinitializes_original_cookie_inputs() {
 }
 
 #[test]
+fn named_auth_reloads_original_cookie_file_on_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(otp) = otp_root() else { return };
+    let scratch = tempdir("boot-auth-cookie-file");
+    for dream in [false, true] {
+        let home = scratch.join(if dream { "dream" } else { "stock" });
+        std::fs::create_dir(&home).unwrap();
+        let cookie_file = home.join(".erlang.cookie");
+        std::fs::write(&cookie_file, "original_cookie\n").unwrap();
+        std::fs::set_permissions(&cookie_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let expression = format!(
+            "Before=erlang:get_cookie(),ok=file:write_file({:?},<<\"replacement_cookie\n\">>),ok=supervisor:terminate_child(net_sup,auth),Absent=erlang:get_cookie(),{{ok,_}}=supervisor:restart_child(net_sup,auth),erlang:display({{Before,Absent,erlang:get_cookie()}}),halt().",
+            cookie_file.to_str().unwrap()
+        );
+        let name = format!("dream_boot_auth_file_{}_{}", std::process::id(), dream);
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                &expression,
+            ])
+            .env("HOME", &home)
+            .env_remove("ERL_COOKIE")
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{original_cookie,nocookie,replacement_cookie}"
+        );
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");

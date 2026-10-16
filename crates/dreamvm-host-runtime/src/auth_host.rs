@@ -84,6 +84,18 @@ impl AuthChildFactory {
                     .self_pid()
                     .exact_local_identity_key()
                     .expect("a supervised auth child has its original local PID");
+                let auth = Auth {
+                    cookies: Arc::clone(&cookies),
+                    identity,
+                    owner: owner.clone(),
+                };
+                let otp_initialization = matches!(&initialization, AuthInitialization::Otp);
+                if otp_initialization {
+                    let mut store = cookies.write().expect("cookie store poisoned");
+                    store.owner = CookieOwner::Auth(owner.clone());
+                    store.default_cookie = None;
+                    store.per_node.clear();
+                }
                 let (cookie, peers) = match initialization {
                     AuthInitialization::Configured { cookie, peers } => (cookie, peers),
                     AuthInitialization::Otp => {
@@ -129,15 +141,14 @@ impl AuthChildFactory {
                 };
                 {
                     let mut store = cookies.write().expect("cookie store poisoned");
+                    if otp_initialization && store.owner != CookieOwner::Auth(owner.clone()) {
+                        return Err(OwnedTerm::portable_atom(Atom::known("noproc")));
+                    }
+                    store.owner = CookieOwner::Auth(owner);
                     store.default_cookie = Some(cookie);
                     store.per_node = peers;
-                    store.owner = CookieOwner::Auth(owner.clone());
                 }
-                Ok::<_, OwnedTerm>(Auth {
-                    cookies,
-                    identity,
-                    owner,
-                })
+                Ok::<_, OwnedTerm>(auth)
             })
         })
         .registered(name)
