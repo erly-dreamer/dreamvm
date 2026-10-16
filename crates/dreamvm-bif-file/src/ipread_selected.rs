@@ -7,12 +7,12 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::RegionSetNumber;
 use num_traits::ToPrimitive as _;
 
 use crate::handles::{PrimFileHandle, selected_handle_from_resource};
-use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
+use crate::trap::{FileReply, FileTrapTerminal, admit_blocking_trap, file_resume_recipe};
 
 struct Seed;
 struct Continuation {
@@ -20,7 +20,6 @@ struct Continuation {
     handle: Option<Arc<PrimFileHandle>>,
     offset: Option<Option<RegionSetNumber>>,
     maximum: Option<Option<RegionSetNumber>>,
-    admission_refused: bool,
 }
 
 impl YieldingBifSeed for Seed {
@@ -46,7 +45,6 @@ impl YieldingBifSeed for Seed {
             handle: None,
             offset: None,
             maximum: None,
-            admission_refused: false,
         }))
     }
 }
@@ -56,10 +54,6 @@ impl YieldingBifContinuation for Continuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if self.admission_refused {
-            context.raise_system_limit()?;
-            return Ok(YieldingBifStep::Complete { reductions: 1 });
-        }
         if self.handle.is_none() {
             let handle = context
                 .resource_ref(self.roots[0])?
@@ -91,21 +85,14 @@ impl YieldingBifContinuation for Continuation {
             .maximum
             .take()
             .ok_or(YieldingResumeFailure::InvalidRoot)?;
-        match trap_blocking_resume_future_with(
-            move |token| indirect_read(handle, offset, maximum, token),
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                self.admission_refused = true;
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| indirect_read(handle, offset, maximum, token),
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 

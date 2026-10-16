@@ -12,7 +12,7 @@ use dreamvm_error::{
 };
 use dreamvm_process::{ProcessBifContext, SelectedLoaderFileSource};
 use dreamvm_resources::async_bif::owning_pid_attribution;
-use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::{
     Pid, RegionSetNumber, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
@@ -24,7 +24,7 @@ use crate::pread_pwrite::{
     SelectedListTerminal, SelectedPosition, SelectedPositionedRequest, SelectedPositionedTerminal,
     run_selected_positioned,
 };
-use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
+use crate::trap::{FileReply, FileTrapTerminal, admit_blocking_trap, file_resume_recipe};
 
 const BYTE_SLICE: usize = 64 * 1024;
 const LIST_SLICE: usize = 256;
@@ -455,28 +455,22 @@ impl YieldingBifContinuation for SetCwdContinuation {
             }
             PathCollection::Complete(path) => path,
         };
-        match trap_blocking_resume_future_with(
-            move |_token| {
-                let reply = match std::env::set_current_dir(&path) {
-                    Ok(()) => FileReply::ok(),
-                    Err(error) => crate::reply::selected_error_posix(
-                        erly_file_host_core::posix::io_error_to_posix(&error),
-                    ),
-                };
-                FileTrapTerminal::Return(reply)
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |_token| {
+                    let reply = match std::env::set_current_dir(&path) {
+                        Ok(()) => FileReply::ok(),
+                        Err(error) => crate::reply::selected_error_posix(
+                            erly_file_host_core::posix::io_error_to_posix(&error),
+                        ),
+                    };
+                    FileTrapTerminal::Return(reply)
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 
@@ -559,102 +553,99 @@ impl YieldingBifContinuation for OnePathContinuation {
         };
         let kind = self.kind;
         let encoding = self.encoding;
-        match trap_blocking_resume_future_with(
-            move |token| {
-                let reply = match kind {
-                    OnePathKind::Delete => {
-                        selected_unit_reply(erly_file_host_core::fs_ops::delete(&path))
-                    }
-                    OnePathKind::MakeDir => {
-                        selected_unit_reply(erly_file_host_core::fs_ops::make_dir(&path))
-                    }
-                    OnePathKind::DelDir => {
-                        selected_unit_reply(erly_file_host_core::fs_ops::del_dir(&path))
-                    }
-                    // Pinned OTP's Unix efile_altname ignores the validated
-                    // path and returns ENOTSUP without a filesystem query.
-                    OnePathKind::Altname => FileReply::error_named("enotsup"),
-                    OnePathKind::ReadLink { accept_raw_names } => {
-                        match erly_file_host_core::fs_ops::read_link(&path) {
-                            Ok(bytes) => crate::reply::selected_read_link_reply(
-                                bytes,
-                                accept_raw_names,
-                                encoding,
-                            ),
-                            Err(error) => crate::reply::selected_error_posix(error),
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| {
+                    let reply = match kind {
+                        OnePathKind::Delete => {
+                            selected_unit_reply(erly_file_host_core::fs_ops::delete(&path))
                         }
-                    }
-                    OnePathKind::ReadFile => match crate::ops::blocking_read_file(&path, &token) {
-                        crate::ops::BlockingIo::Ok(bytes) => {
-                            crate::reply::selected_ok_binary(bytes)
+                        OnePathKind::MakeDir => {
+                            selected_unit_reply(erly_file_host_core::fs_ops::make_dir(&path))
                         }
-                        crate::ops::BlockingIo::Posix(error) => {
-                            crate::reply::selected_error_posix(error)
+                        OnePathKind::DelDir => {
+                            selected_unit_reply(erly_file_host_core::fs_ops::del_dir(&path))
                         }
-                        crate::ops::BlockingIo::Closed => FileReply::error_named("closed"),
-                    },
-                    OnePathKind::LoaderReadFile => {
-                        match crate::ops::blocking_read_file(&path, &token) {
-                            crate::ops::BlockingIo::Ok(bytes) => {
-                                crate::reply::selected_ok_binary(bytes)
-                            }
-                            crate::ops::BlockingIo::Posix(_) | crate::ops::BlockingIo::Closed => {
-                                crate::reply::selected_error_atom()
+                        // Pinned OTP's Unix efile_altname ignores the validated
+                        // path and returns ENOTSUP without a filesystem query.
+                        OnePathKind::Altname => FileReply::error_named("enotsup"),
+                        OnePathKind::ReadLink { accept_raw_names } => {
+                            match erly_file_host_core::fs_ops::read_link(&path) {
+                                Ok(bytes) => crate::reply::selected_read_link_reply(
+                                    bytes,
+                                    accept_raw_names,
+                                    encoding,
+                                ),
+                                Err(error) => crate::reply::selected_error_posix(error),
                             }
                         }
-                    }
-                    OnePathKind::ReadFileInfo => {
-                        match erly_file_host_core::fs_ops::read_file_info(
-                            &path,
-                            erly_file::FileTimeFormat::Local,
-                        ) {
-                            Ok(info) => crate::reply::selected_ok_file_info(info),
-                            Err(error) => crate::reply::selected_error_posix(error),
+                        OnePathKind::ReadFile => {
+                            match crate::ops::blocking_read_file(&path, &token) {
+                                crate::ops::BlockingIo::Ok(bytes) => {
+                                    crate::reply::selected_ok_binary(bytes)
+                                }
+                                crate::ops::BlockingIo::Posix(error) => {
+                                    crate::reply::selected_error_posix(error)
+                                }
+                                crate::ops::BlockingIo::Closed => FileReply::error_named("closed"),
+                            }
                         }
-                    }
-                    OnePathKind::LoaderReadFileInfo => {
-                        match erly_file_host_core::fs_ops::read_file_info(
-                            &path,
-                            erly_file::FileTimeFormat::Local,
-                        ) {
-                            Ok(info) => crate::reply::selected_ok_file_info(info),
-                            Err(_) => crate::reply::selected_error_atom(),
+                        OnePathKind::LoaderReadFile => {
+                            match crate::ops::blocking_read_file(&path, &token) {
+                                crate::ops::BlockingIo::Ok(bytes) => {
+                                    crate::reply::selected_ok_binary(bytes)
+                                }
+                                crate::ops::BlockingIo::Posix(_)
+                                | crate::ops::BlockingIo::Closed => {
+                                    crate::reply::selected_error_atom()
+                                }
+                            }
                         }
-                    }
-                    OnePathKind::ReadLinkInfo => {
-                        match erly_file_host_core::fs_ops::read_link_info(
-                            &path,
-                            erly_file::FileTimeFormat::Local,
-                        ) {
-                            Ok(info) => crate::reply::selected_ok_file_info(info),
-                            Err(error) => crate::reply::selected_error_posix(error),
+                        OnePathKind::ReadFileInfo => {
+                            match erly_file_host_core::fs_ops::read_file_info(
+                                &path,
+                                erly_file::FileTimeFormat::Local,
+                            ) {
+                                Ok(info) => crate::reply::selected_ok_file_info(info),
+                                Err(error) => crate::reply::selected_error_posix(error),
+                            }
                         }
-                    }
-                };
-                FileTrapTerminal::Return(reply)
-            },
-            file_resume_recipe,
-            move || {
-                let reply = if matches!(
-                    kind,
-                    OnePathKind::LoaderReadFile | OnePathKind::LoaderReadFileInfo
-                ) {
-                    crate::reply::selected_error_atom()
-                } else {
-                    FileReply::error_named("closed")
-                };
-                file_resume_recipe(FileTrapTerminal::Return(reply))
-            },
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+                        OnePathKind::LoaderReadFileInfo => {
+                            match erly_file_host_core::fs_ops::read_file_info(
+                                &path,
+                                erly_file::FileTimeFormat::Local,
+                            ) {
+                                Ok(info) => crate::reply::selected_ok_file_info(info),
+                                Err(_) => crate::reply::selected_error_atom(),
+                            }
+                        }
+                        OnePathKind::ReadLinkInfo => {
+                            match erly_file_host_core::fs_ops::read_link_info(
+                                &path,
+                                erly_file::FileTimeFormat::Local,
+                            ) {
+                                Ok(info) => crate::reply::selected_ok_file_info(info),
+                                Err(error) => crate::reply::selected_error_posix(error),
+                            }
+                        }
+                    };
+                    FileTrapTerminal::Return(reply)
+                },
+                file_resume_recipe,
+                move || {
+                    let reply = if matches!(
+                        kind,
+                        OnePathKind::LoaderReadFile | OnePathKind::LoaderReadFileInfo
+                    ) {
+                        crate::reply::selected_error_atom()
+                    } else {
+                        FileReply::error_named("closed")
+                    };
+                    file_resume_recipe(FileTrapTerminal::Return(reply))
+                },
+            ),
+        )
     }
 }
 
@@ -719,110 +710,110 @@ impl YieldingBifContinuation for LoaderGetFileContinuation {
         let encoding = self.encoding;
         let caller = self.caller.clone();
         let binary_target = self.path.binary;
-        match trap_blocking_resume_future_with(
-            move |token| {
-                let name = path.as_os_str().as_encoded_bytes();
-                let target = match (binary_target, encoding) {
-                    (true, _) => String::new(),
-                    (false, crate::NativeNameEncoding::Utf8) => std::str::from_utf8(name)
-                        .expect("the atom/list collector emits valid UTF-8")
-                        .to_owned(),
-                    (false, crate::NativeNameEncoding::Latin1) => {
-                        name.iter().map(|byte| char::from(*byte)).collect()
-                    }
-                };
-                let basename = !name.contains(&b'/') && {
-                    #[cfg(windows)]
-                    {
-                        !name.contains(&b'\\') && name.get(1) != Some(&b':')
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        true
-                    }
-                };
-                let search = basename && !source.paths().is_empty();
-                let count = if search { source.paths().len() } else { 1 };
-                let mut last_error = None;
-                for index in 0..count {
-                    if token.is_cancelled() {
-                        return FileTrapTerminal::Return(crate::reply::selected_error_atom());
-                    }
-                    let candidate = if search {
-                        let mut joined = source.paths()[index].as_os_str().to_os_string();
-                        joined.push("/");
-                        joined.push(path.as_os_str());
-                        PathBuf::from(joined)
-                    } else {
-                        path.clone()
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| {
+                    let name = path.as_os_str().as_encoded_bytes();
+                    let target = match (binary_target, encoding) {
+                        (true, _) => String::new(),
+                        (false, crate::NativeNameEncoding::Utf8) => std::str::from_utf8(name)
+                            .expect("the atom/list collector emits valid UTF-8")
+                            .to_owned(),
+                        (false, crate::NativeNameEncoding::Latin1) => {
+                            name.iter().map(|byte| char::from(*byte)).collect()
+                        }
                     };
-                    let result = source
-                        .read_virtual_file(&candidate)
-                        .map(crate::ops::BlockingIo::Ok)
-                        .unwrap_or_else(|| crate::ops::blocking_read_file(&candidate, &token));
-                    match result {
-                        crate::ops::BlockingIo::Ok(bytes) => {
-                            let Some(full_name) = crate::reply::selected_decode_native_name(
-                                candidate.as_os_str().as_encoded_bytes(),
-                                encoding,
-                            ) else {
+                    let basename = !name.contains(&b'/') && {
+                        #[cfg(windows)]
+                        {
+                            !name.contains(&b'\\') && name.get(1) != Some(&b':')
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            true
+                        }
+                    };
+                    let search = basename && !source.paths().is_empty();
+                    let count = if search { source.paths().len() } else { 1 };
+                    let mut last_error = None;
+                    for index in 0..count {
+                        if token.is_cancelled() {
+                            return FileTrapTerminal::Return(crate::reply::selected_error_atom());
+                        }
+                        let candidate = if search {
+                            let mut joined = source.paths()[index].as_os_str().to_os_string();
+                            joined.push("/");
+                            joined.push(path.as_os_str());
+                            PathBuf::from(joined)
+                        } else {
+                            path.clone()
+                        };
+                        let result = source
+                            .read_virtual_file(&candidate)
+                            .map(crate::ops::BlockingIo::Ok)
+                            .unwrap_or_else(|| crate::ops::blocking_read_file(&candidate, &token));
+                        match result {
+                            crate::ops::BlockingIo::Ok(bytes) => {
+                                let Some(full_name) = crate::reply::selected_decode_native_name(
+                                    candidate.as_os_str().as_encoded_bytes(),
+                                    encoding,
+                                ) else {
+                                    return FileTrapTerminal::Return(
+                                        crate::reply::selected_error_atom(),
+                                    );
+                                };
+                                return FileTrapTerminal::Return(FileReply::tuple([
+                                    FileReply::ok(),
+                                    FileReply::binary(bytes),
+                                    full_name,
+                                ]));
+                            }
+                            crate::ops::BlockingIo::Posix(reason) => {
+                                let stop = reason == erly_file::PosixError::Emfile;
+                                last_error = Some(reason);
+                                if stop {
+                                    break;
+                                }
+                            }
+                            crate::ops::BlockingIo::Closed => {
                                 return FileTrapTerminal::Return(
                                     crate::reply::selected_error_atom(),
                                 );
-                            };
-                            return FileTrapTerminal::Return(FileReply::tuple([
-                                FileReply::ok(),
-                                FileReply::binary(bytes),
-                                full_name,
-                            ]));
-                        }
-                        crate::ops::BlockingIo::Posix(reason) => {
-                            let stop = reason == erly_file::PosixError::Emfile;
-                            last_error = Some(reason);
-                            if stop {
-                                break;
                             }
                         }
-                        crate::ops::BlockingIo::Closed => {
-                            return FileTrapTerminal::Return(crate::reply::selected_error_atom());
-                        }
                     }
-                }
-                let reply = crate::reply::selected_error_atom();
-                match last_error {
-                    Some(reason)
-                        if !matches!(
-                            &reason,
-                            erly_file::PosixError::Enoent
-                                | erly_file::PosixError::Enotdir
-                                | erly_file::PosixError::Einval
-                        ) =>
-                    {
-                        FileTrapTerminal::LoaderFileError {
-                            reply,
-                            error: dreamvm_error::LoaderFileError::new(
-                                caller,
-                                target.into_boxed_str(),
-                                reason.to_atom_str().into(),
-                                dreamvm_error::LoaderFileOperation::GetFile,
-                            ),
+                    let reply = crate::reply::selected_error_atom();
+                    match last_error {
+                        Some(reason)
+                            if !matches!(
+                                &reason,
+                                erly_file::PosixError::Enoent
+                                    | erly_file::PosixError::Enotdir
+                                    | erly_file::PosixError::Einval
+                            ) =>
+                        {
+                            FileTrapTerminal::LoaderFileError {
+                                reply,
+                                error: dreamvm_error::LoaderFileError::new(
+                                    caller,
+                                    target.into_boxed_str(),
+                                    reason.to_atom_str().into(),
+                                    dreamvm_error::LoaderFileOperation::GetFile,
+                                ),
+                            }
                         }
+                        _ => FileTrapTerminal::Return(reply),
                     }
-                    _ => FileTrapTerminal::Return(reply),
-                }
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(crate::reply::selected_error_atom())),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+                },
+                file_resume_recipe,
+                || {
+                    file_resume_recipe(
+                        FileTrapTerminal::Return(crate::reply::selected_error_atom()),
+                    )
+                },
+            ),
+        )
     }
 }
 
@@ -989,32 +980,26 @@ impl YieldingBifContinuation for MetadataContinuation {
         let fmt = time.host_format();
         let badarg_on_success = matches!(time, MetadataTime::Badarg);
         let follow_links = self.follow_links;
-        match trap_blocking_resume_future_with(
-            move |_token| {
-                let result = if follow_links {
-                    erly_file_host_core::fs_ops::read_file_info(&path, fmt)
-                } else {
-                    erly_file_host_core::fs_ops::read_link_info(&path, fmt)
-                };
-                let reply = match result {
-                    Ok(_) if badarg_on_success => FileReply::error_named("badarg"),
-                    Ok(info) => crate::reply::selected_ok_file_info(info),
-                    Err(error) => crate::reply::selected_error_posix(error),
-                };
-                FileTrapTerminal::Return(reply)
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |_token| {
+                    let result = if follow_links {
+                        erly_file_host_core::fs_ops::read_file_info(&path, fmt)
+                    } else {
+                        erly_file_host_core::fs_ops::read_link_info(&path, fmt)
+                    };
+                    let reply = match result {
+                        Ok(_) if badarg_on_success => FileReply::error_named("badarg"),
+                        Ok(info) => crate::reply::selected_ok_file_info(info),
+                        Err(error) => crate::reply::selected_error_posix(error),
+                    };
+                    FileTrapTerminal::Return(reply)
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 
@@ -1213,25 +1198,19 @@ impl YieldingBifContinuation for MetadataWriteContinuation {
             PathCollection::Complete(path) => path,
         };
         let operation = self.operation;
-        match trap_blocking_resume_future_with(
-            move |_token| match run_metadata_operation(&path, operation) {
-                Ok(()) => FileTrapTerminal::Return(FileReply::ok()),
-                Err(error) => {
-                    FileTrapTerminal::Return(FileReply::error(crate::errno::errno_to_atom(error)))
-                }
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |_token| match run_metadata_operation(&path, operation) {
+                    Ok(()) => FileTrapTerminal::Return(FileReply::ok()),
+                    Err(error) => FileTrapTerminal::Return(FileReply::error(
+                        crate::errno::errno_to_atom(error),
+                    )),
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 
@@ -1486,32 +1465,28 @@ impl YieldingBifContinuation for PathPairContinuation {
             .take()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let kind = self.kind;
-        match trap_blocking_resume_future_with(
-            move |_token| {
-                let result = match kind {
-                    PathPairKind::Rename => erly_file_host_core::fs_ops::rename(&from, &to),
-                    PathPairKind::MakeLink => erly_file_host_core::fs_ops::make_link(&from, &to),
-                    PathPairKind::MakeSymlink => {
-                        erly_file_host_core::fs_ops::make_symlink(&from, &to)
-                    }
-                };
-                FileTrapTerminal::Return(match result {
-                    Ok(()) => FileReply::ok(),
-                    Err(error) => crate::reply::selected_error_posix(error),
-                })
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |_token| {
+                    let result = match kind {
+                        PathPairKind::Rename => erly_file_host_core::fs_ops::rename(&from, &to),
+                        PathPairKind::MakeLink => {
+                            erly_file_host_core::fs_ops::make_link(&from, &to)
+                        }
+                        PathPairKind::MakeSymlink => {
+                            erly_file_host_core::fs_ops::make_symlink(&from, &to)
+                        }
+                    };
+                    FileTrapTerminal::Return(match result {
+                        Ok(()) => FileReply::ok(),
+                        Err(error) => crate::reply::selected_error_posix(error),
+                    })
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 
@@ -1521,39 +1496,33 @@ impl YieldingBifContinuation for CwdContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let kind = self.0;
-        match trap_blocking_resume_future_with(
-            move |_token| {
-                let reply = match erly_file_host_core::fs_ops::cwd_raw() {
-                    Ok(path) => {
-                        crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes())
-                    }
-                    Err(error) => match kind {
-                        CwdReplyKind::PrimFile => crate::reply::selected_error_posix(
-                            erly_file_host_core::posix::io_error_to_posix(&error),
-                        ),
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |_token| {
+                    let reply = match erly_file_host_core::fs_ops::cwd_raw() {
+                        Ok(path) => {
+                            crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes())
+                        }
+                        Err(error) => match kind {
+                            CwdReplyKind::PrimFile => crate::reply::selected_error_posix(
+                                erly_file_host_core::posix::io_error_to_posix(&error),
+                            ),
+                            CwdReplyKind::Loader => crate::reply::selected_error_atom(),
+                        },
+                    };
+                    FileTrapTerminal::Return(reply)
+                },
+                file_resume_recipe,
+                move || {
+                    let reply = match kind {
+                        CwdReplyKind::PrimFile => FileReply::error_named("closed"),
                         CwdReplyKind::Loader => crate::reply::selected_error_atom(),
-                    },
-                };
-                FileTrapTerminal::Return(reply)
-            },
-            file_resume_recipe,
-            move || {
-                let reply = match kind {
-                    CwdReplyKind::PrimFile => FileReply::error_named("closed"),
-                    CwdReplyKind::Loader => crate::reply::selected_error_atom(),
-                };
-                file_resume_recipe(FileTrapTerminal::Return(reply))
-            },
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+                    };
+                    file_resume_recipe(FileTrapTerminal::Return(reply))
+                },
+            ),
+        )
     }
 }
 
@@ -1598,45 +1567,39 @@ impl YieldingBifContinuation for ListDirContinuation {
         } else {
             String::new()
         };
-        match trap_blocking_resume_future_with(
-            move |token| match kind {
-                ListDirKind::PrimFile => crate::ops::blocking_selected_list_dir(
-                    &path,
-                    &caller,
-                    invalid_name,
-                    encoding,
-                    &token,
-                ),
-                ListDirKind::Loader => crate::ops::blocking_selected_loader_list_dir(
-                    &path,
-                    &caller,
-                    target,
-                    source
-                        .as_ref()
-                        .expect("loader listing retains its virtual source snapshot"),
-                    invalid_name,
-                    encoding,
-                    &token,
-                ),
-            },
-            file_resume_recipe,
-            move || {
-                let reply = match kind {
-                    ListDirKind::PrimFile => FileReply::error_named("closed"),
-                    ListDirKind::Loader => crate::reply::selected_error_atom(),
-                };
-                file_resume_recipe(FileTrapTerminal::Return(reply))
-            },
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| match kind {
+                    ListDirKind::PrimFile => crate::ops::blocking_selected_list_dir(
+                        &path,
+                        &caller,
+                        invalid_name,
+                        encoding,
+                        &token,
+                    ),
+                    ListDirKind::Loader => crate::ops::blocking_selected_loader_list_dir(
+                        &path,
+                        &caller,
+                        target,
+                        source
+                            .as_ref()
+                            .expect("loader listing retains its virtual source snapshot"),
+                        invalid_name,
+                        encoding,
+                        &token,
+                    ),
+                },
+                file_resume_recipe,
+                move || {
+                    let reply = match kind {
+                        ListDirKind::PrimFile => FileReply::error_named("closed"),
+                        ListDirKind::Loader => crate::reply::selected_error_atom(),
+                    };
+                    file_resume_recipe(FileTrapTerminal::Return(reply))
+                },
+            ),
+        )
     }
 }
 
@@ -1706,7 +1669,6 @@ impl YieldingBifSeed for PositionedSeed {
             pending_bytes: None,
             list_terminal: None,
             finished: false,
-            admission_refused: false,
         }))
     }
 }
@@ -1855,7 +1817,6 @@ struct PositionedContinuation {
     pending_bytes: Option<Vec<u8>>,
     list_terminal: Option<SelectedListTerminal>,
     finished: bool,
-    admission_refused: bool,
 }
 
 fn position(
@@ -2001,16 +1962,7 @@ impl DescriptorDecoder {
         context: &mut YieldingResumeContext<'_>,
         data: YieldingRootId,
     ) -> Result<DescriptorDecoded, YieldingResumeFailure> {
-        context.raise_error(&[data], |builder, roots| {
-            let tag = builder.atom(Atom::known("badmatch"))?;
-            let data = builder.existing(
-                roots
-                    .get(0)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-            )?;
-            let reason = builder.tuple(&[tag, data])?;
-            builder.select_result(reason)
-        })?;
+        crate::trap::raise_badmatch(context, data)?;
         Ok(DescriptorDecoded::Terminal(YieldingBifStep::Complete {
             reductions: 1,
         }))
@@ -2261,35 +2213,20 @@ impl PositionedContinuation {
         context: &mut YieldingResumeContext<'_>,
         request: SelectedPositionedRequest,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        match trap_blocking_resume_future_with(
-            move |token| run_selected_positioned(request, token),
-            resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                self.admission_refused = true;
-                context.raise_error(&[], |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let reason = builder.atom(Atom::known("system_limit"))?;
-                    builder.select_result(reason)
-                })?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| run_selected_positioned(request, token),
+                resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 
     fn run(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if self.admission_refused {
-            context.raise_system_limit()?;
-            return Ok(YieldingBifStep::Complete { reductions: 1 });
-        }
         if self.operation == Operation::PwriteOne
             && let Some(step) = self.collect_scalar_bytes(context)?
         {
@@ -3129,22 +3066,16 @@ impl YieldingBifContinuation for OpenContinuation {
             .source
             .take()
             .ok_or(YieldingResumeFailure::InvalidRoot)?;
-        match trap_blocking_resume_future_with(
-            move |token| {
-                crate::handles::selected_open(&path, flags, proper, owner, &token, &source)
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| {
+                    crate::handles::selected_open(&path, flags, proper, owner, &token, &source)
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 
@@ -3421,20 +3352,14 @@ impl YieldingBifContinuation for HandleContinuation {
             HandleOperation::Close => crate::handles::SelectedHandleRequest::Close(handle),
             HandleOperation::Write => crate::handles::SelectedHandleRequest::Write(handle, bytes),
         };
-        match trap_blocking_resume_future_with(
-            move |token| crate::handles::selected_handle_io(request, token),
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| crate::handles::selected_handle_io(request, token),
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 

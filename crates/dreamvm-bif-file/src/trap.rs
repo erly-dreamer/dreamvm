@@ -275,3 +275,52 @@ impl ResumeRecipe for FileResumeRecipe {
 pub(crate) fn file_resume_recipe(terminal: FileTrapTerminal) -> Box<dyn ResumeRecipe + Send> {
     Box::new(FileResumeRecipe { terminal })
 }
+
+/// Finish one blocking-worker admission for a yielding file BIF.
+///
+/// A worker that was admitted becomes the BIF's trap. A saturated or closed
+/// pool raises `error:system_limit` through the destination's canonical
+/// system-limit terminal and completes the BIF.
+///
+/// # Errors
+///
+/// Returns the destination's failure when it rejects the terminal.
+pub(crate) fn admit_blocking_trap(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    submitted: Result<
+        dreamvm_error::TrapFuture,
+        dreamvm_resources::native_trap::BlockingSubmitError,
+    >,
+) -> Result<dreamvm_error::YieldingBifStep, dreamvm_error::YieldingResumeFailure> {
+    match submitted {
+        Ok(future) => Ok(dreamvm_error::YieldingBifStep::Trap {
+            future,
+            reductions: 1,
+        }),
+        Err(_) => {
+            context.raise_system_limit()?;
+            Ok(dreamvm_error::YieldingBifStep::Complete { reductions: 1 })
+        }
+    }
+}
+
+/// Raise `error:{badmatch, Data}` for a retained argument root.
+///
+/// # Errors
+///
+/// Returns the destination's failure when the build or publication fails.
+pub(crate) fn raise_badmatch(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    data: dreamvm_error::YieldingRootId,
+) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+    context.raise_error(&[data], |builder, roots| {
+        let tag = builder.atom(Atom::known("badmatch"))?;
+        let value = builder.existing(
+            roots
+                .first()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let reason = builder.tuple(&[tag, value])?;
+        builder.select_result(reason)
+    })
+}

@@ -5,15 +5,14 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 
 use crate::handles::selected_handle_from_resource;
-use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
+use crate::trap::{FileReply, FileTrapTerminal, admit_blocking_trap, file_resume_recipe};
 
 struct Seed;
 struct Continuation {
     root: YieldingRootId,
-    admission_refused: bool,
 }
 
 impl YieldingBifSeed for Seed {
@@ -34,10 +33,7 @@ impl YieldingBifSeed for Seed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        Ok(Box::new(Continuation {
-            root: *root,
-            admission_refused: false,
-        }))
+        Ok(Box::new(Continuation { root: *root }))
     }
 }
 
@@ -46,10 +42,6 @@ impl YieldingBifContinuation for Continuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if self.admission_refused {
-            context.raise_system_limit()?;
-            return Ok(YieldingBifStep::Complete { reductions: 1 });
-        }
         let handle = context
             .resource_ref(self.root)?
             .and_then(|reference| selected_handle_from_resource(&reference).ok());
@@ -60,44 +52,39 @@ impl YieldingBifContinuation for Continuation {
             })?;
             return Ok(YieldingBifStep::Complete { reductions: 1 });
         };
-        match trap_blocking_resume_future_with(
-            move |token| {
-                let guard = handle
-                    .file_ref()
-                    .lock()
-                    .expect("handle metadata lock poisoned");
-                if token.is_cancelled() {
-                    return FileTrapTerminal::Return(FileReply::error_named("closed"));
-                }
-                let Some(file) = guard.as_ref() else {
-                    return FileTrapTerminal::Return(FileReply::error_named("einval"));
-                };
-                let file = match file.host() {
-                    Ok(file) => file,
-                    Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enotsup")),
-                };
-                let reply = match erly_file_host_core::fs_ops::read_handle_info(
-                    file,
-                    erly_file::FileTimeFormat::Posix,
-                ) {
-                    Ok(info) => crate::reply::selected_file_info_record(info),
-                    Err(error) => crate::reply::selected_error_posix(error),
-                };
-                FileTrapTerminal::Return(reply)
-            },
-            file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
-        ) {
-            Ok(future) => Ok(YieldingBifStep::Trap {
-                future,
-                reductions: 1,
-            }),
-            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
-                self.admission_refused = true;
-                context.raise_system_limit()?;
-                Ok(YieldingBifStep::Complete { reductions: 1 })
-            }
-        }
+        admit_blocking_trap(
+            context,
+            trap_blocking_resume_future_with(
+                move |token| {
+                    let guard = handle
+                        .file_ref()
+                        .lock()
+                        .expect("handle metadata lock poisoned");
+                    if token.is_cancelled() {
+                        return FileTrapTerminal::Return(FileReply::error_named("closed"));
+                    }
+                    let Some(file) = guard.as_ref() else {
+                        return FileTrapTerminal::Return(FileReply::error_named("einval"));
+                    };
+                    let file = match file.host() {
+                        Ok(file) => file,
+                        Err(_) => {
+                            return FileTrapTerminal::Return(FileReply::error_named("enotsup"));
+                        }
+                    };
+                    let reply = match erly_file_host_core::fs_ops::read_handle_info(
+                        file,
+                        erly_file::FileTimeFormat::Posix,
+                    ) {
+                        Ok(info) => crate::reply::selected_file_info_record(info),
+                        Err(error) => crate::reply::selected_error_posix(error),
+                    };
+                    FileTrapTerminal::Return(reply)
+                },
+                file_resume_recipe,
+                || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            ),
+        )
     }
 }
 

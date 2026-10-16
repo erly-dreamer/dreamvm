@@ -7,7 +7,7 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{Pid, RegionSetIntegerSignMagnitude, RegionSetTermBuildRejection};
+use dreamvm_term::{Pid, RegionSetIntegerSignMagnitude};
 use erly_symbols::Atom;
 
 #[dreamvm_bif_macro::bif(
@@ -221,16 +221,7 @@ fn badmatch_data(
     context: &mut YieldingResumeContext<'_>,
     data: YieldingRootId,
 ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-    context.raise_error(&[data], |builder, roots| {
-        let value = builder.existing(
-            roots
-                .first()
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-        )?;
-        let tag = builder.atom(Atom::known("badmatch"))?;
-        let reason = builder.tuple(&[tag, value])?;
-        builder.select_result(reason)
-    })?;
+    crate::trap::raise_badmatch(context, data)?;
     Ok(YieldingBifStep::Complete { reductions: 1 })
 }
 
