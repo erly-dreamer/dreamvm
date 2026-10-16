@@ -154,7 +154,7 @@ Raw SETOPTS applies the admitted prefix in its original order. Kernel options
 before OPEN are accepted but ignored, as in the OTP driver; after OPEN they
 operate on the same socket. A later malformed or rejected option preserves
 earlier effects. GETOPTS reads the original local fields and actual kernel
-options. NAME, PEER, GETTYPE, GETSTATUS, GETSTAT and output subscriptions use
+options. NAME, PEER, GETFD, GETTYPE, GETSTATUS, GETSTAT and output subscriptions use
 the original descriptor or promoted backing. TCP and UDP commands reuse the
 existing framing and datagram delivery owners.
 

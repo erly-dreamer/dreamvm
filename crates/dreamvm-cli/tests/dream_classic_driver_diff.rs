@@ -47,6 +47,7 @@ const LISTEN_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     {ok,L} = prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
+    {ok,LFd} = prim_inet:getfd(L), true = is_integer(LFd),
     {ok,P} = prim_inet:bind(L,{127,0,0,1},0),
     ok = prim_inet:listen(L,5),
     Parent = self(),
@@ -58,8 +59,9 @@ main(_) ->
     Result = prim_inet:accept(L,3000),
     case Result of
         {ok,A} ->
+            {ok,AFd} = prim_inet:getfd(A), true = is_integer(AFd), true = (AFd =/= LFd),
             io:format("LISTEN=~0p~n",[{is_port(A),prim_inet:recv(A,0,3000),
-                erlang:port_info(L,connected) =:= {connected,self()}}]),
+                erlang:port_info(L,connected) =:= {connected,self()},prim_inet:getfd(L) =:= {ok,LFd}}]),
             prim_inet:close(A);
         Error -> io:format("LISTEN=~0p~n",[Error])
     end,
@@ -334,7 +336,7 @@ fn linked_prim_inet_receive_preserves_caller_death_and_owner_close() {
 #[test]
 fn linked_prim_inet_listen_accept_retains_original_port() {
     let stock = verdict(&run_probe(LISTEN_PROBE, false));
-    assert_eq!(stock, "LISTEN={true,{ok,<<\"listener\">>},true}");
+    assert_eq!(stock, "LISTEN={true,{ok,<<\"listener\">>},true,true}");
     assert_eq!(verdict(&run_probe(LISTEN_PROBE, true)), stock);
 }
 
@@ -398,5 +400,32 @@ main(_) ->
 "#;
     let stock = verdict(&run_probe(SOURCE, false));
     assert_eq!(stock, "UDP_CONNECT=ok\nUDP_CONNECTED={true,true,exact}");
+    assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_getfd_preserves_open_and_closed_query_shapes() {
+    const SOURCE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    lists:foreach(fun({Driver,Type,Proto,Tag}) ->
+        S = erlang:open_port({spawn_driver,Driver},[binary]),
+        Unopened = prim_inet:getfd(S),
+        [1] = erlang:port_control(S,16#03f1a301,<<1,Type,Proto>>),
+        {ok,Fd} = prim_inet:getfd(S), true = is_integer(Fd),
+        [1,B0,B1,B2,B3] = erlang:port_control(S,16#03f1a30e,<<91,92,93>>),
+        <<Encoded:32>> = <<B0,B1,B2,B3>>,
+        ok = prim_inet:close(S),
+        io:format("GETFD_~p=~0p~n",[Tag,{Unopened,is_integer(Fd),Encoded =:= Fd,prim_inet:getfd(S)}])
+    end,[{"tcp_inet",1,1,tcp},{"udp_inet",2,2,udp}]).
+"#;
+    let stock = verdict(&run_probe(SOURCE, false));
+    assert_eq!(
+        stock,
+        concat!(
+            "GETFD_tcp={{error,einval},true,true,{error,einval}}\n",
+            "GETFD_udp={{error,einval},true,true,{error,einval}}",
+        )
+    );
     assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
 }

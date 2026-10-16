@@ -154,9 +154,12 @@ socket after activity callbacks, preserving concurrent unrelated local fields.
 Its passive notices retain VM-scoped admission and bind the current Port owner
 before effects. Invalid complete records return EINVAL after the valid prefix;
 OTP's trailing incomplete fixed-width suffix remains ignored. Before OPEN,
-kernel records are accepted without effects. GETOPTS, NAME/PEER, GETTYPE,
+kernel records are accepted without effects. GETOPTS, NAME/PEER, GETFD, GETTYPE,
 GETSTATUS and GETSTAT reuse actual descriptor state or canonical backing.
-TCP shutdown and UDP/TCP commands reuse the original socket owners.
+GETFD returns the original opened descriptor ordinal, including across backing
+promotion, without duplicating or adopting it. Unopened or closed queries
+return EINVAL, and request bytes are ignored. TCP shutdown and UDP/TCP
+commands reuse the original socket owners.
 
 The remaining direct protocol includes FDOPEN/IGNOREFD, TCP UNRECV, fake
 address aliases, legacy interface/service controls, UDP disconnect and variable
