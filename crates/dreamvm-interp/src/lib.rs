@@ -89379,9 +89379,15 @@ mod tests {
             .reserve_direct_process(dreamvm_process::SpawnOpts::default())
             .expect("actual process admission");
         let pid = admission.pid().clone();
-        let mut process =
-            admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        let mut process = admission
+            .with_initial_term_scope(|scope| Process::new_in_term_scope(pid.clone(), scope));
         admission.publish(&mut table);
+        let resident = table
+            .get_mut(&pid)
+            .expect("original send caller remains resident");
+        resident.flags.save_calls_depth = Some(4);
+        resident.rare_mut().last_calls.try_reserve_exact(4).unwrap();
+        process.save_calls_depth = Some(4);
         process.ip = module
             .module()
             .resolve_function(&erly_symbols::Atom::known("bang"), 2)
@@ -89427,11 +89433,32 @@ mod tests {
             process
                 .validate_selected_send_completion(&request)
                 .expect("unrelated publication preserves exact completion");
+            let repeated = match dispatch_loop::<LatencyPolicy>(
+                &mut process,
+                &module,
+                &bifs,
+                Some(&mut ctx),
+                false,
+            ) {
+                Err(InterpError::SelectedSendRequested { request }) => request,
+                other => panic!("the same unpublished send must retain its request: {other:?}"),
+            };
+            assert_eq!(repeated.generation, request.generation);
+            assert_eq!(repeated.resume_ip, request.resume_ip);
             assert_eq!(
                 process.selected_send_message_word(&request).unwrap(),
                 proof.small(47).unwrap()
             );
         });
+        assert_eq!(
+            table.get(&pid).unwrap().rare_opt().unwrap().last_calls,
+            std::collections::VecDeque::from([dreamvm_process::SavedCallEvent::Mfa(
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("send"),
+                2,
+            )]),
+            "the retained original holder records one attempted call and no accepted send",
+        );
     }
 
     #[test]
