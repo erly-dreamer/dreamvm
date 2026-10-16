@@ -1832,6 +1832,12 @@ pub fn bif_set_cookie_1_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("poisoned cookie store terminal");
     };
+    if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
+        drop(store);
+        return call
+            .raise(ExceptionSpec::CookieDistributionNotStarted)
+            .expect("retired auth cookie terminal");
+    }
     let outcome = match call.return_prepared_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -1919,6 +1925,12 @@ pub fn bif_set_cookie_2_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("poisoned cookie store terminal");
     };
+    if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
+        drop(store);
+        return call
+            .raise(ExceptionSpec::CookieDistributionNotStarted)
+            .expect("retired auth cookie terminal");
+    }
     if !local && store.per_node.try_reserve(1).is_err() {
         drop(store);
         return call

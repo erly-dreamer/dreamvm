@@ -398,6 +398,18 @@ impl SystemFlagState {
     }
 }
 
+/// Original lifecycle authority for the canonical cookie data.
+#[derive(Default, PartialEq, Eq)]
+pub enum CookieOwner {
+    /// Native-only runtimes use their original explicit seed directly.
+    #[default]
+    Native,
+    /// The exact supervised auth child currently owns the mutable data.
+    Auth(dreamvm_term::LocalPidIdentityKey),
+    /// The supervised auth owner has retired and cannot serve cookie calls.
+    Absent,
+}
+
 /// Cookie store: VM-wide default + per-node overrides.
 ///
 /// Mirrors OTP's `auth` gen_server state: one default cookie returned by
@@ -405,6 +417,8 @@ impl SystemFlagState {
 /// `erlang:get_cookie/1`.
 #[derive(Default)]
 pub struct CookieStore {
+    /// Original native or supervised authority for the current generation.
+    pub owner: CookieOwner,
     /// Default cookie returned by `erlang:get_cookie/0`; seeded by the
     /// daemon at boot from `-setcookie` / `~/.erlang.cookie`. `None` is
     /// unseeded; an explicitly empty cookie remains `Some("")`.

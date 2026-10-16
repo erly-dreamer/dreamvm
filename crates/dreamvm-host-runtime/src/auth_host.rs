@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use dreamvm_bif_erlang::vm_registries::CookieStore;
+use dreamvm_bif_erlang::vm_registries::{CookieOwner, CookieStore};
 use dreamvm_nif::{
     ConvError, Decode, Encode, OwnedTerm, SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind,
     SelectedTermDocument,
@@ -17,11 +17,34 @@ use crate::{HandleCall, ServiceContext, ServiceSpec, TypedAction, TypedCallReply
 pub(crate) struct AuthChildFactory {
     cookies: Arc<RwLock<CookieStore>>,
     identity: VmIdentityDomain,
+    initialization: AuthInitialization,
+}
+
+// Immutable original launch input, never consulted by cookie requests.
+#[derive(Clone)]
+enum AuthInitialization {
+    Configured {
+        cookie: String,
+        peers: std::collections::HashMap<String, String>,
+    },
+    Otp,
 }
 
 impl AuthChildFactory {
     pub(crate) fn new(scheduler: &Scheduler) -> Self {
+        let initialization = {
+            let registries = scheduler.vm_registries();
+            let store = registries.cookies.read().expect("cookie store poisoned");
+            match &store.default_cookie {
+                Some(cookie) => AuthInitialization::Configured {
+                    cookie: cookie.clone(),
+                    peers: store.per_node.clone(),
+                },
+                None => AuthInitialization::Otp,
+            }
+        };
         Self {
+            initialization,
             cookies: Arc::clone(&scheduler.vm_registries().cookies),
             identity: scheduler.vm_identity_domain().clone(),
         }
@@ -51,57 +74,70 @@ impl AuthChildFactory {
         drop(arguments);
         let cookies = Arc::clone(&self.cookies);
         let identity = self.identity.clone();
+        let initialization = self.initialization.clone();
         Ok(ServiceSpec::typed_async(move |context| {
             let cookies = Arc::clone(&cookies);
             let identity = identity.clone();
+            let initialization = initialization.clone();
             Box::pin(async move {
-                let seeded = cookies
-                    .read()
-                    .expect("cookie store poisoned")
-                    .default_cookie
-                    .is_some();
-                if !seeded {
-                    // Run the pinned initializer only before the canonical
-                    // store exists. Its temporary table retires in BEAM before
-                    // this result can become ready or enter the store.
-                    let result = context
-                        .apply(
-                            Atom::known("dreamvm_boot_driver"),
-                            Atom::known("seed_auth_cookie"),
-                            vec![],
-                        )
-                        .await
-                        .map_err(|failure| match failure {
-                            dreamvm_messaging::ProcessApplyError::Exception { reason, .. } => {
-                                reason
-                            }
-                            dreamvm_messaging::ProcessApplyError::Unavailable => {
-                                OwnedTerm::portable_atom(Atom::known("undef"))
-                            }
-                            dreamvm_messaging::ProcessApplyError::Closed => {
-                                OwnedTerm::portable_atom(Atom::known("noproc"))
-                            }
-                            _ => OwnedTerm::portable_atom(Atom::known("system_limit")),
-                        })?;
-                    let (source, (cookie, peers)) =
+                let owner = context
+                    .self_pid()
+                    .exact_local_identity_key()
+                    .expect("a supervised auth child has its original local PID");
+                let (cookie, peers) = match initialization {
+                    AuthInitialization::Configured { cookie, peers } => (cookie, peers),
+                    AuthInitialization::Otp => {
+                        // Each original auth birth repeats OTP's initialization.
+                        // Its temporary table retires before the new generation
+                        // replaces the canonical default and peer cohort.
+                        let result = context
+                            .apply(
+                                Atom::known("dreamvm_boot_driver"),
+                                Atom::known("seed_auth_cookie"),
+                                vec![],
+                            )
+                            .await
+                            .map_err(|failure| match failure {
+                                dreamvm_messaging::ProcessApplyError::Exception {
+                                    reason, ..
+                                } => reason,
+                                dreamvm_messaging::ProcessApplyError::Unavailable => {
+                                    OwnedTerm::portable_atom(Atom::known("undef"))
+                                }
+                                dreamvm_messaging::ProcessApplyError::Closed => {
+                                    OwnedTerm::portable_atom(Atom::known("noproc"))
+                                }
+                                _ => OwnedTerm::portable_atom(Atom::known("system_limit")),
+                            })?;
+                        let (source, (cookie, peers)) =
                             crate::typed_gen_server::decode_selected_owned::<(
                                 Atom,
                                 Vec<(Atom, Atom)>,
                             )>(result)
                             .map_err(|_| OwnedTerm::portable_atom(Atom::known("system_limit")))?;
-                    drop(source);
-                    let mut store = cookies.write().expect("cookie store poisoned");
-                    if store.default_cookie.is_none() {
-                        store.default_cookie = Some(cookie.as_str().to_owned());
-                        for (node, cookie) in peers {
-                            store
-                                .per_node
-                                .entry(node.as_str().to_owned())
-                                .or_insert_with(|| cookie.as_str().to_owned());
-                        }
+                        drop(source);
+                        (
+                            cookie.as_str().to_owned(),
+                            peers
+                                .into_iter()
+                                .map(|(node, cookie)| {
+                                    (node.as_str().to_owned(), cookie.as_str().to_owned())
+                                })
+                                .collect(),
+                        )
                     }
+                };
+                {
+                    let mut store = cookies.write().expect("cookie store poisoned");
+                    store.default_cookie = Some(cookie);
+                    store.per_node = peers;
+                    store.owner = CookieOwner::Auth(owner.clone());
                 }
-                Ok::<_, OwnedTerm>(Auth { cookies, identity })
+                Ok::<_, OwnedTerm>(Auth {
+                    cookies,
+                    identity,
+                    owner,
+                })
             })
         })
         .registered(name)
@@ -112,6 +148,19 @@ impl AuthChildFactory {
 struct Auth {
     cookies: Arc<RwLock<CookieStore>>,
     identity: VmIdentityDomain,
+    owner: dreamvm_term::LocalPidIdentityKey,
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.cookies.write()
+            && store.owner == CookieOwner::Auth(self.owner.clone())
+        {
+            store.default_cookie = None;
+            store.per_node.clear();
+            store.owner = CookieOwner::Absent;
+        }
+    }
 }
 
 #[derive(Encode, Decode, dreamvm_messaging::Request)]
@@ -199,6 +248,11 @@ impl HandleCall<AuthRequest> for Auth {
         let local = self.identity.wire_identity();
         let value = {
             let mut store = self.cookies.write().expect("cookie store poisoned");
+            if store.owner != CookieOwner::Auth(self.owner.clone()) {
+                return TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
+                    "noproc",
+                )));
+            }
             match request {
                 AuthRequest::GetOurCookie => store.default_cookie.clone(),
                 AuthRequest::GetCookie(node) => store
