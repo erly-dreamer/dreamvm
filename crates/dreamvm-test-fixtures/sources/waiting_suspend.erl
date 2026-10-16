@@ -152,8 +152,8 @@ token_receiver() ->
 
 %% Direct-PID BIF timers belong to the recipient cohort, including when another
 %% process creates them. Pausing retires their readable refs; name-addressed
-%% timers still resolve and deliver under the hold. No elapsed-time threshold
-%% supplies the verdict: the original timer refs and mailbox state do.
+%% timers still resolve and deliver under the hold. A bounded controller wait
+%% lets zero-delay callbacks settle; refs and mailbox state supply the verdict.
 timer_refs_run() ->
     Parent = self(),
     P = spawn(fun() ->
