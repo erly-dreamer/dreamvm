@@ -65971,42 +65971,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             return Ok(());
         }
-        if self.selected_call_trace_is_idle() {
-            if record_saved_entry {
-                self.record_saved_call_entry(module, function, arity);
+        let idle = self.selected_call_trace_is_idle()
+            || (self.process.selected_call_trace.is_none()
+                && !self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.resident_ops.export_lookup())
+                    .is_some_and(|exports| exports.is_exported(module, function, arity)));
+        let mut mark = if idle {
+            if !record_saved_entry {
+                return Ok(());
             }
-            return Ok(());
-        }
-        if self.process.selected_call_trace.is_none()
-            && !self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.resident_ops.export_lookup())
-                .is_some_and(|exports| exports.is_exported(module, function, arity))
-        {
-            if record_saved_entry {
-                self.record_saved_call_entry(module, function, arity);
-            }
-            return Ok(());
-        }
-        // Meta breakpoints are independent of this process's ordinary call flags.
-        // The canonical preflight selects ordinary, meta and profile work.
-        // Reserve the actual continuation frame before expression effects.
-        self.process.call_stack.try_reserve(1).map_err(|_| {
-            InterpError::SelectedTraceSemanticService {
-                resume_ip: self.process.ip,
-                allocation_retry: true,
-            }
-        })?;
-        let mut mark = self.selected_call_trace_preflight_mfa(
-            module.clone(),
-            function.clone(),
-            arity,
-            true,
-            true,
-            tail_call,
-            record_saved_entry,
-        )?;
+            self.record_saved_call_entry(module, function, arity);
+            // History-enabled admission reuses the original exact completed
+            // entry even without tracing. Every provider's retained retry is
+            // the same invocation, without a return-trace frame or new owner.
+            None
+        } else {
+            // Meta breakpoints are independent of ordinary call flags. Reserve
+            // the continuation before any expression or history effect.
+            self.process.call_stack.try_reserve(1).map_err(|_| {
+                InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: true,
+                }
+            })?;
+            self.selected_call_trace_preflight_mfa(
+                module.clone(),
+                function.clone(),
+                arity,
+                true,
+                true,
+                tail_call,
+                record_saved_entry,
+            )?
+        };
         let generation = self
             .process
             .next_selected_call_trace_generation
@@ -77185,63 +77184,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
-    fn replays_saved_call_entry(
-        &self,
-        module: &Atom,
-        function: &Atom,
-        site: DispatchSite,
-        arity: u32,
-        original_lender: Option<&ExecutionModuleDispatchBorrow>,
-    ) -> bool {
-        let caller = self.cur_module.owner().dispatch_borrow();
-        let caller = original_lender.unwrap_or(&caller);
-        let resident_site = if site.is_tail() {
-            ResidentStatelessBifSite::CallExtOnly
-        } else {
-            ResidentStatelessBifSite::CallExt
-        };
-        let stateless_replay = self
-            .bif_table
-            .resolve_bif(module, function, arity)
-            .and_then(|bif| {
-                let target = if let Ok(Some(operation)) = self.selected_pdict_target(bif) {
-                    ResidentBifTarget::ProcessDictionary { bif, operation }
-                } else if let Some(index) = self.bif_table.process_bif_index(bif) {
-                    ResidentBifTarget::InlineProcessBif(
-                        dreamvm_process::ProcessBifIndex::from_validated_slot(index),
-                    )
-                } else {
-                    ResidentBifTarget::Stateless(bif)
-                };
-                self.process
-                    .validate_resident_stateless_bif_replay(
-                        target,
-                        resident_site,
-                        Register::X(0),
-                        Label::NO_FAIL,
-                        site.is_tail(),
-                        caller,
-                        arity as usize,
-                    )
-                    .ok()
-            })
-            .is_some();
-        stateless_replay
-            || (module.as_str() == "erlang"
-                && function.as_str() == "get_module_info"
-                && matches!(arity, 1 | 2)
-                && self
-                    .process
-                    .resident_module_info
-                    .as_ref()
-                    .is_some_and(|holder| {
-                        holder.ready
-                            && holder.resume_ip == self.process.ip
-                            && holder.site == site.into()
-                            && holder.owner.same_dispatch_owner(caller)
-                    }))
-    }
-
     fn record_saved_call_entry(&mut self, module: &Atom, function: &Atom, arity: u32) {
         if self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
@@ -77293,8 +77235,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 == Some(dreamvm_bif_erlang::SavedCallDispatch::YieldInstruction);
         let record_saved_entry = self.process.save_calls_depth.is_some()
             && !is_apply_instruction
-            && !is_yield_instruction
-            && !self.replays_saved_call_entry(module, function, site, arity, original_lender);
+            && !is_yield_instruction;
         let MfaDispatchHints {
             static_bif: static_bif_hint,
             process_bif: process_bif_hint,
