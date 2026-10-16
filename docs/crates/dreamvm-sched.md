@@ -6659,6 +6659,10 @@ return feeds the same report cursor without reinstalling a native callback
 trap or invoking a user continuation. Hidden and disconnected nodes are
 omitted as in proc_lib. RPC keeps its ordinary infinite default, while kill
 and VM close still retire the original ancestry without waiting for it.
+Direct Rust-selected child entry starts at the admitted function address and
+has no initial call-instruction trace event. Nested BEAM call instructions
+retain normal tracing; the diagnostic caller control observes the actual
+`rpc:call/5` reached by the real `rpc:call/4` wrapper.
 
 Ordinary binary matching joins the existing withdrawn-slot construction path.
 The kernel lends its original term scope and State term lease to the original

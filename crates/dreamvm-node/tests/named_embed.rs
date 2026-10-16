@@ -507,7 +507,9 @@ mod foreign_crash_reports {
             };
             let function = match request.as_str() {
                 "probe" => "probe",
-                "crash_foreign_neighbours" => "crash_with_foreign_neighbour",
+                "crash_foreign_neighbours" | "crash_hidden_foreign_neighbours" => {
+                    "crash_with_foreign_neighbour"
+                }
                 _ => panic!("unexpected hosted report request {request}"),
             };
             TypedCallReply::apply(
@@ -547,6 +549,15 @@ mod foreign_crash_reports {
 
     #[test]
     fn native_crash_report_queries_visible_foreign_neighbour_as_original_caller() {
+        check_foreign_neighbour(false);
+    }
+
+    #[test]
+    fn native_crash_report_omits_connected_hidden_foreign_neighbour() {
+        check_foreign_neighbour(true);
+    }
+
+    fn check_foreign_neighbour(hidden: bool) {
         let _serial = serial_test();
         POLICY_DROPS.store(0, Ordering::SeqCst);
         let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
@@ -562,12 +573,13 @@ mod foreign_crash_reports {
         }
         std::fs::write(ebin.join("convergence_hosted_application.app"), b"{application,convergence_hosted_application,[{vsn,\"1\"},{modules,[convergence_hosted_application,convergence_mixed_target]},{applications,[kernel,stdlib]},{mod,{convergence_hosted_application,[]}}]}.").unwrap();
         let epmd = dreamvm_test_epmd::EpmdGuard::start();
-        let peer_name = format!("report_peer_{}@127.0.0.1", std::process::id());
+        let peer_name = format!("report_peer_{hidden}_{}@127.0.0.1", std::process::id());
         let peer_stdout = scratch.path().join("peer.stdout");
         let peer_stderr = scratch.path().join("peer.stderr");
         let mut peer = Peer(
             Command::new(otp.executable("erl").unwrap())
                 .env("ERL_EPMD_PORT", epmd.addr().port().to_string())
+                .args(hidden.then_some("-hidden"))
                 .args([
                     "+S",
                     "1:1",

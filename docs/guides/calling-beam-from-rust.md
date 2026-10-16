@@ -135,6 +135,11 @@ runtime's `dreamvm_native_apply:apply/2` entry frame in its exception stacktrace
 Accepted tail calls discard that frame, even if the called function raises.
 Thread calls use the same method names without `.await`.
 
+A target entered directly from Rust does not emit an initial function-call
+trace event. BEAM call instructions executed inside that target retain their
+ordinary tracing behavior. When tracing a wrapper, observe its nested BEAM
+calls rather than relying on an event for the Rust-selected entry itself.
+
 Initial targets use the runtime's ordinary code path and error handler. A
 missing module can load before the call enters its function; an absent export
 or unavailable file follows ordinary BEAM `undef` behavior. Embedded runtimes

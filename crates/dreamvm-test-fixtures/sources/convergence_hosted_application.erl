@@ -67,7 +67,8 @@ snapshot() ->
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
-handle_call(crash_foreign_neighbours, _, _) -> crash_with_foreign_neighbour();
+handle_call(Request, _, _) when Request =:= crash_foreign_neighbours;
+                                Request =:= crash_hidden_foreign_neighbours -> crash_with_foreign_neighbour();
 handle_call(crash_cross_home_neighbours, _, _) -> crash_with_cross_home_neighbour();
 handle_call(crash_neighbour_chain, _, _) -> crash_with_neighbour_chain();
 handle_call(crash_neighbour_metadata, _, _) -> crash_with_neighbour_metadata();
@@ -98,7 +99,8 @@ run_cross_home_neighbours() ->
 
 run_foreign_neighbours(Peer) ->
     pong = net_adm:ping(Peer),
-    true = lists:member(Peer, nodes()),
+    Visible = lists:member(Peer, nodes()),
+    true = Visible orelse lists:member(Peer, nodes(hidden)),
     {module, rpc} = code:ensure_loaded(rpc),
     %% The real call/4 wrapper calls call/5 under the same dying PID.
     1 = erlang:trace_pattern({rpc, call, 5}, true, [local]),
@@ -106,11 +108,13 @@ run_foreign_neighbours(Peer) ->
     1 = erlang:trace(Original, true, [call, {tracer, self()}]),
     try
         ok = application:set_env(convergence_hosted_application, neighbour_node, Peer),
-        {true, true, true} = run_neighbours(crash_foreign_neighbours),
+        Request = case Visible of true -> crash_foreign_neighbours; false -> crash_hidden_foreign_neighbours end,
+        {true, true, true} = run_neighbours(Request),
         Delivered = erlang:trace_delivered(Original),
         receive {trace_delivered, Original, Delivered} -> ok
         after 5000 -> error(foreign_report_trace_not_delivered) end,
-        true = foreign_report_calls(Original, Peer, 0) > 0,
+        Calls = foreign_report_calls(Original, Peer, 0),
+        true = case Visible of true -> Calls > 0; false -> Calls =:= 0 end,
         {true, true, true, true}
     after
         erlang:trace_pattern({rpc, call, 5}, false, [local])
@@ -308,6 +312,10 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
     [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
     Neighbour = case Request of
+        crash_hidden_foreign_neighbours ->
+            receive {hosted_neighbour, N} -> {hidden, N}
+            after 5000 -> error(missing_hidden_neighbour_identity)
+            end;
         crash_neighbour_metadata ->
             receive {hosted_neighbour, N} -> {metadata, N}
             after 5000 -> error(missing_neighbour_identity)
@@ -364,6 +372,7 @@ await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, 
     end.
 
 valid_neighbours(undefined, _, _) -> true;
+valid_neighbours({hidden, Neighbour}, _, []) when is_pid(Neighbour) -> true;
 valid_neighbours({metadata, Neighbour}, Parent, Reports) ->
     valid_neighbour(Neighbour, Parent, Reports,
                     {<<"opaque_module">>, {opaque, function}, ['Argument__1', 'Argument__2']});
