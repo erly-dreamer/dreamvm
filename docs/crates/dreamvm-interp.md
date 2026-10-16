@@ -43,6 +43,13 @@ materialization instead of entering an unresolved label.
 No second fun resolver or dormant callable-generation lease is introduced.
 Initial and called-body targets share ordinary loading policy.
 
+ETS combined first/last lookup calls select a live endpoint from the same
+version-bound raw-key cursor used by ordinary navigation. The existing selected
+lookup retains that exact key and complete object cohort through bounded import
+and postlease retirement. Endpoints need no anchor comparison; deleted fixed
+seats are skipped before selection. Read-access and table validation use the
+original point holder, without a second first/lookup observation.
+
 Native process-entry images retain ordinary tail dispatch and return custody.
 Their constructor-owned origin makes the current internal instruction coordinate
 absent from exception caller frames. The original synthetic failing-BIF frame,

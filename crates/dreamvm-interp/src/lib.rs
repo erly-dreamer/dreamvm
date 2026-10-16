@@ -4030,6 +4030,8 @@ pub enum ResidentEtsOperation {
     Slot,
     NextLookup,
     PreviousLookup,
+    FirstLookup,
+    LastLookup,
     SuperUser,
     LookupBinaryInfo,
 }
@@ -26168,6 +26170,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsOperation::RawLast
                     | ResidentEtsOperation::RawPrevious
                     | ResidentEtsOperation::PreviousLookup
+                    | ResidentEtsOperation::LastLookup
             );
             let cursor = if matches!(
                 holder.operation,
@@ -26240,7 +26243,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if !live
                     && matches!(
                         holder.operation,
-                        ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawLast
+                        ResidentEtsOperation::RawFirst
+                            | ResidentEtsOperation::RawLast
+                            | ResidentEtsOperation::FirstLookup
+                            | ResidentEtsOperation::LastLookup
                     )
                 {
                     holder.stage = ResidentEtsStage::RawKeys {
@@ -73256,6 +73262,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
                 ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
                 ("slot", 2) => (ResidentEtsOperation::Slot, "slot"),
+                ("first_lookup", 1) => (ResidentEtsOperation::FirstLookup, "first_lookup"),
+                ("last_lookup", 1) => (ResidentEtsOperation::LastLookup, "last_lookup"),
                 ("next_lookup", 2) => (ResidentEtsOperation::NextLookup, "next_lookup"),
                 ("prev_lookup", 2) => (ResidentEtsOperation::PreviousLookup, "prev_lookup"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
@@ -73766,6 +73774,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::RawNext
                                 | ResidentEtsOperation::RawPrevious
                                 | ResidentEtsOperation::Slot
+                                | ResidentEtsOperation::FirstLookup
+                                | ResidentEtsOperation::LastLookup
                                 | ResidentEtsOperation::NextLookup
                                 | ResidentEtsOperation::PreviousLookup
                                 | ResidentEtsOperation::Fixation
@@ -74081,6 +74091,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::RawLast
                             | ResidentEtsOperation::RawNext
                             | ResidentEtsOperation::RawPrevious
+                            | ResidentEtsOperation::FirstLookup
+                            | ResidentEtsOperation::LastLookup
                             | ResidentEtsOperation::NextLookup
                             | ResidentEtsOperation::PreviousLookup
                     ) {
@@ -74648,48 +74660,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let needs_comparison = cursor.ordered_neighbor_needs_comparison();
                     let (ordered, seen_anchor, candidate_live) =
                         (*ordered, *seen_anchor, *candidate_live);
-                    let anchor = holder.key_root.expect("raw next retains its X1 root");
+                    let endpoint = matches!(
+                        operation,
+                        ResidentEtsOperation::FirstLookup | ResidentEtsOperation::LastLookup
+                    );
                     let candidate = holder.candidate_root.expect("checked candidate root");
-                    let purpose = if ordered {
-                        PreparedLexicalSemanticPurpose::ArithmeticOrder
-                    } else {
-                        PreparedLexicalSemanticPurpose::ExactEquality
-                    };
-                    let ip = self.process.ip;
-                    let mut fcalls = self.process.fcalls;
-                    let result = if ordered && !needs_comparison {
-                        Ok(PreparedLexicalSemanticResult::Ordering(
-                            core::cmp::Ordering::Equal,
-                        ))
-                    } else {
-                        self.selected_semantic_pair_with_resident_operands(
-                            &Operand::Register(Register::X(1)),
-                            Some(anchor),
-                            &Operand::Register(Register::X(1)),
-                            Some(candidate),
-                            ip,
-                            &mut fcalls,
-                            purpose,
-                        )
-                    };
-                    self.process.fcalls = fcalls;
                     let mut navigation_order = None;
-                    let (selected, anchor_found) = match result {
-                        Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
-                            if !neighbor_ready {
-                                navigation_order = Some(order);
+                    let (selected, anchor_found) = if endpoint {
+                        // The current live seat is the endpoint. Its retained
+                        // cursor supplies both key and objects, with no anchor
+                        // comparison or second table observation.
+                        (true, false)
+                    } else {
+                        let anchor = holder.key_root.expect("raw next retains its X1 root");
+                        let purpose = if ordered {
+                            PreparedLexicalSemanticPurpose::ArithmeticOrder
+                        } else {
+                            PreparedLexicalSemanticPurpose::ExactEquality
+                        };
+                        let ip = self.process.ip;
+                        let mut fcalls = self.process.fcalls;
+                        let result = if ordered && !needs_comparison {
+                            Ok(PreparedLexicalSemanticResult::Ordering(
+                                core::cmp::Ordering::Equal,
+                            ))
+                        } else {
+                            self.selected_semantic_pair_with_resident_operands(
+                                &Operand::Register(Register::X(1)),
+                                Some(anchor),
+                                &Operand::Register(Register::X(1)),
+                                Some(candidate),
+                                ip,
+                                &mut fcalls,
+                                purpose,
+                            )
+                        };
+                        self.process.fcalls = fcalls;
+                        match result {
+                            Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
+                                if !neighbor_ready {
+                                    navigation_order = Some(order);
+                                }
+                                (neighbor_ready, false)
                             }
-                            (neighbor_ready, false)
+                            Ok(PreparedLexicalSemanticResult::Equality(equal)) if !ordered => {
+                                (seen_anchor && !equal, equal)
+                            }
+                            Ok(_) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Projection,
+                                )));
+                            }
+                            Err(error) => return Some(Err(error)),
                         }
-                        Ok(PreparedLexicalSemanticResult::Equality(equal)) if !ordered => {
-                            (seen_anchor && !equal, equal)
-                        }
-                        Ok(_) => {
-                            return Some(Err(InterpError::EtsSettlementFailed(
-                                ResidentEtsFailure::Projection,
-                            )));
-                        }
-                        Err(error) => return Some(Err(error)),
                     };
                     let request = match self.process.ets_request() {
                         Ok(request) => request,
@@ -74704,7 +74727,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && candidate_live
                         && matches!(
                             operation,
-                            ResidentEtsOperation::NextLookup | ResidentEtsOperation::PreviousLookup
+                            ResidentEtsOperation::NextLookup
+                                | ResidentEtsOperation::PreviousLookup
+                                | ResidentEtsOperation::FirstLookup
+                                | ResidentEtsOperation::LastLookup
                         )
                     {
                         self.process.select_ets_raw_lookup(&request, &owner)
