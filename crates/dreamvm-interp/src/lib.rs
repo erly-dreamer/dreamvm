@@ -75811,8 +75811,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )
         } else {
             self.dispatch_selected_call_fun_with_metadata(
-                fun_register,
-                apply_fun,
+                (fun_register, apply_fun),
                 argument_count,
                 label,
                 site,
@@ -83085,8 +83084,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let metadata = metadata.ok_or(InterpError::MalformedLexicalOperand)?;
         self.dispatch_selected_call_fun_with_metadata(
-            fun_register,
-            fun_word,
+            (fun_register, fun_word),
             arity,
             label,
             site,
@@ -83101,14 +83099,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// selected apply retains its existing badfun and argument-list ordering.
     fn dispatch_selected_call_fun_with_metadata(
         &mut self,
-        fun_register: Register,
-        fun_word: ProcessWord,
+        qualified_fun: (Register, ProcessWord),
         arity: u32,
         label: &'static str,
         site: DispatchSite,
         dealloc: Option<u16>,
         metadata: SelectedFunDispatchMetadata,
     ) -> Result<DispatchStep, InterpError> {
+        let (fun_register, fun_word) = qualified_fun;
         let arity_usize = arity as usize;
         let terms = self
             .proc_ctx
