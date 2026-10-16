@@ -17,9 +17,9 @@ specialized work; the [backlog](backlog.md) owns the wider queue.
 
 Current C1/C3 establishes inert words, explicit heap and Fragment ownership,
 complete roots, ingress, resident storage, and exclusive execution. That
-accepted authority cut does not establish performance recovery or general
-Rust-to-BEAM same-pid apply. Bounded native execution and retained prototypes
-still need integrated qualification.
+accepted authority cut does not establish performance recovery or broader
+generated execution. Those outcomes still need their own integrated
+qualification beyond the supported same-pid endpoints.
 
 Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
 same-pid apply for exported MFAs and owned local or external funs. Initial
@@ -53,8 +53,8 @@ eval remains a separate caller. Supported homes retain nested roots, hosted
 supervision, process-local state and resource terminals. Native proc_lib reports
 query visible foreign neighbours under the dying caller; same-pid trace takeover
 and priority-mail controls retain unread order and one Rust resumption.
-Broader native execution consumes the same handoff. Integrated release qualification and
-attributed cost removal continue together.
+Broader native execution consumes the same handoff. Integrated release
+qualification and attributed cost removal continue together.
 
 Native application uses a real embedded tail-call support module for owned
 funs and unresolved MFAs. Minimal application-only runtimes need

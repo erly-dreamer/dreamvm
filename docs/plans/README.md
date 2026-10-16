@@ -9,10 +9,10 @@ standing and evidence limits.
 
 | Plan | Work left |
 | --- | --- |
+| [Rustler compatibility](rustler-compatibility.md) | Qualify linked application ownership and lifecycle under the retained 0.37.4 source profile |
+| [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the joint interop/performance path and qualify the integrated product |
 | [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
-| [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
-| [Rustler compatibility](rustler-compatibility.md) | Qualify linked application ownership and lifecycle under the retained 0.37.4 source profile |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 
