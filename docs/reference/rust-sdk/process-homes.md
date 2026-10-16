@@ -413,8 +413,9 @@ typed kernel events. Remote pids require a named BEAM-capable runtime with
 distribution; the Rust-only runtime reports `RemoteUnsupported` for those
 lifecycle effects and `SignalUnsupported` for OS-signal subscriptions.
 
-Messages sent through a live process alias, including a priority alias,
-produce ordinary receive-trace events when they enter the mailbox. Tracing
+With receive tracing enabled, messages sent through a live process alias,
+including a priority alias, produce receive-trace events when they enter the
+mailbox. Tracing
 keeps the original pid across same-pid apply. Arrival order in the trace and
 priority order when receiving are separate observations.
 

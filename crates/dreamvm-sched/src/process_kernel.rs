@@ -104464,11 +104464,19 @@ mod tests {
             kernel.finish_prepared_selected_resident_terminal(prepared);
         }
         assert!(!kernel.contains_resident(&target));
+        // Each original terminal reply reaches the same signal-service
+        // boundary before intake can publish its later producer suffix.
+        for _ in &waits {
+            assert!(matches!(
+                kernel.drain_selected_resident_staging(&requester, None),
+                ResidentStagedDrainOutcome::SignalBoundary { .. }
+            ));
+            assert!(kernel.drain_native_process_signals_without_service(&requester));
+        }
         assert!(matches!(
             kernel.drain_selected_resident_staging(&requester, None),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
-        kernel.drain_native_process_signals_without_service(&requester);
         let mut context = Context::from_waker(Waker::noop());
         for wait in &mut waits {
             assert!(matches!(
