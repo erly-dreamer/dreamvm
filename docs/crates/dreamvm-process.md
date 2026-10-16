@@ -666,10 +666,10 @@ delivery lazily opens the cell-owned `Arc<ArrivalIngress>` and retains an exact
 clone in the prepared publication, wake notice, or process-held claim. A
 resident miss resolves once, stages through that ingress, and posts one typed
 notice for the accepted wake generation. Receiver schedulers re-resolve before
-installing the process-held claim. Production has no scheduler handoff and does
-not publish `Moving`.
+installing the process-held claim. The scheduler's owner handoff publishes
+`Moving` through the fenced `begin_owner_migration`.
 
-The owner-transfer routing precursor retains the same installed ingress while
+The owner-transfer routing retains the same installed ingress while
 the route is `Moving`. A move-only consumer fence verifies the exact resident
 claim and refuses a borrowed FIFO front. Producer admission remains open on
 the canonical queue and its existing accepted/observed frontiers. Recoverable
@@ -872,9 +872,8 @@ returns.
 nonwrapping PID, and installs one private directory generation before it returns.
 A genuine exit closes the published generation, removes the resident, publishes
 `Dead`, and returns its slot. An older route pin may retain a weak tombstone but
-cannot retain `+P`. The process-layer movement precursor retains that exact
-generation but has no production scheduler consumer. Any later resident flight
-must own the same cleanup transaction rather than leaving it to an independently
+cannot retain `+P`. The process-layer movement transaction retains that exact
+generation. A resident flight owns the same cleanup transaction rather than leaving it to an independently
 dropped PID token. Its successful destination installation must perform every
 fallible preparation before an allocation-free resident-and-reservation
 transfer disarms cleanup. `ProcessLimit` is the
@@ -1457,9 +1456,10 @@ Separate cross-scheduler lanes carry scheduler and PID controls, timer access,
 inspection, and external completion wakes. The owner revalidates PID-targeted
 work and applies it through Store authority.
 
-The crate-private `begin_migration` precursor consumes that complete resolution
-rather than accepting a separately supplied PID or ingress. It is not exported
-through `PidDirectory` and carries no resident owner or transfer grant. It
+`begin_owner_migration` consumes that complete resolution
+rather than accepting a separately supplied PID or ingress, and carries the
+move-only ingress consumer fence of the owner handoff. (A fence-less
+`begin_migration` exists only for this crate's tests.) It
 revalidates the exact VM, PID, directory generation, epoch, source phase,
 source and destination before changing either `PendingSpawn(e)` or `Active(e)`
 to `Moving(e + 1)`. Selected movement refuses an installed or nonquiet ingress.
@@ -1513,8 +1513,7 @@ claims, one-shot admission release, pin-gated reuse, phase-preserving pending
 movement at destination, restoration and abandonment, terminal route
 exhaustion, a movement flight retained across close with reuse racing its final
 pin drop, zero-pin reclamation after shard unlock, and concurrent last-pin and
-VM-owner drop. It does not claim that the scheduler handoff consumes the
-precursor.
+VM-owner drop. It does not model the scheduler handoff.
 
 Deterministic tests exercise the production lifecycle directly. They cover a
 zero-preexisting-pin close, cross-thread last-pin reclamation, dropped cleanup
@@ -1530,19 +1529,14 @@ close or route exhaustion seals admission and the notice or resident owner
 later purpose-retires its accepted source. Exit, halt, and teardown retain the
 same destructor-order guarantee.
 
-The scheduler has no `begin_migration` call site and has not adopted that
-process-private precursor. The former split-record handoff and
-`MigratingProcess` transaction are deleted. Exact arrival notices retain their
+The scheduler's owner handoff is the production consumer of the fenced
+migration. The former split-record handoff and `MigratingProcess` transaction
+are deleted. Exact arrival notices retain their
 observation and are reclassified at each receiver.
 Selected owner-exit preparation rejects a test-created `Moving` observation
-before consulting placement. Since the crate-private precursor has no
-production caller, a selected deferred close cannot cross a real route
-movement. Adopting resident movement must add the level-triggered settled-route
-wake law before exposing that precursor to the scheduler.
-The precursor continues to model pending-spawn route phase preservation, but no
-production resident movement consumes it. It does not replace the static
-placement directory, join resident or run-lease ownership, restamp an installed
-ingress, or consume owner-granted movement authority.
+before consulting placement. The migration preserves pending-spawn route phase.
+It does not replace the static placement directory or join resident or
+run-lease ownership; the owner handoff supplies those.
 
 The selected cell creates its ingress lazily when a multi-scheduler route is
 first used, and the handle remains stable through close and reclamation. The
@@ -1566,7 +1560,7 @@ state. A private safe packed word holds the `u32` route epoch, checked `u16`
 home, lifecycle tag, and route-presence bit; separate compact fields hold the
 destination during `Moving` and the exact visible source phase retained by
 `Moving`, `Closing`, and `Dead`. Scheduler indices through 65,535 are accepted.
-Fresh publication, route seeding, and `begin_migration` decline larger topology
+Fresh publication, route seeding, and route migration decline larger topology
 inputs before route mutation; the temporary scheduler adapter asserts that its
 already-assembled topology satisfies the same bound.
 

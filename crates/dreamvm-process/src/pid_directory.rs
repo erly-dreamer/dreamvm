@@ -96,10 +96,8 @@ impl PidDirectory {
         let _: &PidMigrationCounters = migration_counters;
         let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
         let _: fn(&ProcessAdmission) = ProcessAdmission::assert_gc_field_contract;
-        // Route movement remains an inactive, process-private precursor until
-        // a later resident-owner cutover can consume it. Retain compile-time
-        // coverage without publishing a capability facade outside this crate.
-        let _ = Self::begin_migration;
+        // Retain compile-time coverage of the migration capability surface
+        // without publishing a facade outside this crate.
         let _ = PidMigration::pid;
         let _ = PidMigration::generation;
         let _ = PidMigration::epoch;
@@ -423,11 +421,12 @@ impl PidDirectory {
         crate::pid_route::classify_re_resolution(observed, self.resolve_route(observed.key().pid()))
     }
 
-    /// Begin one exact visible-phase route transition to `Moving(e + 1)`.
+    /// Begin one exact visible-phase route transition to `Moving(e + 1)`
+    /// without an ingress consumer fence. Test-only twin of
+    /// [`Self::begin_owner_migration`], which production owner handoff uses.
     ///
     /// Every field of the complete observational resolution is revalidated
-    /// under the PID shard. This process-private precursor is not resident
-    /// ownership authority. Abandonment restores the exact source phase.
+    /// under the PID shard. Abandonment restores the exact source phase.
     /// Stale, invalid, or unsupported input leaves the cell, route, producer,
     /// and admission reservation unchanged. Route-epoch exhaustion instead
     /// enters fail-closed `Closing` and retains admission until resident
@@ -438,7 +437,7 @@ impl PidDirectory {
     /// Returns [`PidMigrationError`] for foreign or stale identity, generation,
     /// epoch, source, producer, lifecycle, destination, topology, or exhausted
     /// epoch input.
-    #[doc(hidden)]
+    #[cfg(test)]
     pub(crate) fn begin_migration(
         self: &Arc<Self>,
         resolved: ResolvedPidRoute,

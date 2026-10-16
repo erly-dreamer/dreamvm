@@ -110,6 +110,13 @@ enum ArrivalPhase {
     Dead = 5,
 }
 
+impl ArrivalPhase {
+    /// Whether a process in this phase counts as live to lookups and snapshots.
+    const fn is_live(self) -> bool {
+        matches!(self, Self::PendingSpawn | Self::Active | Self::Moving)
+    }
+}
+
 impl PublicationPhase {
     const fn arrival(self) -> ArrivalPhase {
         match self {
@@ -315,11 +322,7 @@ impl ArrivalState {
                 None
             }
         };
-        if matches!(
-            control.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
-        ) && control.home.is_some() != producer_present
-        {
+        if control.phase.is_live() && control.home.is_some() != producer_present {
             return Err(ArrivalStateError::ProducerPresence);
         }
         if !matches!(control.phase, ArrivalPhase::Closing) && self.close_claimed {
@@ -774,12 +777,8 @@ impl ProcessPublication {
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cell.decode(&state).is_ok_and(|decoded| {
-                    matches!(
-                        decoded.phase,
-                        ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
-                    )
-                })
+                cell.decode(&state)
+                    .is_ok_and(|decoded| decoded.phase.is_live())
             })
     }
 
@@ -836,13 +835,9 @@ impl ProcessPublication {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cell.decode(&state).ok().and_then(|decoded| {
-            matches!(
-                decoded.phase,
-                ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
-            )
-            .then_some(cell.generation)
-        })
+        cell.decode(&state)
+            .ok()
+            .and_then(|decoded| decoded.phase.is_live().then_some(cell.generation))
     }
 
     fn prepare_pending_spawn_activation(
@@ -1207,10 +1202,7 @@ impl ProcessPublication {
         let Ok(decoded) = cell.decode(&state) else {
             return (false, false);
         };
-        let live = matches!(
-            decoded.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
-        );
+        let live = decoded.phase.is_live();
         (live, live && decoded.home.is_some())
     }
 
@@ -2148,14 +2140,8 @@ impl LiveSet {
                             .state
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cell.decode(&state).is_ok_and(|decoded| {
-                            matches!(
-                                decoded.phase,
-                                ArrivalPhase::PendingSpawn
-                                    | ArrivalPhase::Active
-                                    | ArrivalPhase::Moving
-                            ) && decoded.home.is_some()
-                        })
+                        cell.decode(&state)
+                            .is_ok_and(|decoded| decoded.phase.is_live() && decoded.home.is_some())
                     })
                     .count()
             })
@@ -2243,41 +2229,13 @@ impl LiveSet {
     /// every key stored here was minted successfully by this same domain, so
     /// the pid-number-range check cannot fail. A snapshot taken during
     /// ordinary VM operation, before the owning identity domain's final
-    /// handle is dropped, cannot hit this.
+    /// handle is dropped, cannot hit this. It also panics if the scratch
+    /// allocation is refused; use [`Self::try_snapshot`] to handle that.
     pub fn snapshot(&self) -> Vec<Pid> {
-        let guards = self.publication.shards.each_ref().map(|shard| {
-            shard
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.entries.len()).sum());
-        for shard in guards {
-            pids.extend(shard.entries.iter().filter_map(|(key, entry)| {
-                let cell = entry.live()?;
-                let state = cell
-                    .state
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cell.decode(&state)
-                    .is_ok_and(|decoded| {
-                        matches!(
-                            decoded.phase,
-                            ArrivalPhase::PendingSpawn
-                                | ArrivalPhase::Active
-                                | ArrivalPhase::Moving
-                        )
-                    })
-                    .then(|| {
-                        self.publication
-                            .domain
-                            .mint_pid(key.id, key.serial)
-                            .expect("live-set entries were minted by this VM")
-                    })
-            }));
-        }
-        pids.sort_by_key(|pid| (pid.id(), pid.serial()));
-        pids
+        self.try_snapshot()
+            .expect("live-set snapshot scratch allocation")
     }
+
     /// Copy the exact VM's live PID addresses with fallible scratch admission.
     ///
     /// # Errors
@@ -2326,14 +2284,7 @@ impl LiveSet {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cell.decode(&state)
-                    .is_ok_and(|decoded| {
-                        matches!(
-                            decoded.phase,
-                            ArrivalPhase::PendingSpawn
-                                | ArrivalPhase::Active
-                                | ArrivalPhase::Moving
-                        )
-                    })
+                    .is_ok_and(|decoded| decoded.phase.is_live())
                     .then(|| {
                         self.publication
                             .domain
@@ -2363,14 +2314,8 @@ impl LiveSet {
                             .state
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cell.decode(&state).is_ok_and(|decoded| {
-                            matches!(
-                                decoded.phase,
-                                ArrivalPhase::PendingSpawn
-                                    | ArrivalPhase::Active
-                                    | ArrivalPhase::Moving
-                            )
-                        })
+                        cell.decode(&state)
+                            .is_ok_and(|decoded| decoded.phase.is_live())
                     })
                     .count()
             })
@@ -2390,14 +2335,9 @@ impl LiveSet {
                         .state
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    !cell.decode(&state).is_ok_and(|decoded| {
-                        matches!(
-                            decoded.phase,
-                            ArrivalPhase::PendingSpawn
-                                | ArrivalPhase::Active
-                                | ArrivalPhase::Moving
-                        )
-                    })
+                    !cell
+                        .decode(&state)
+                        .is_ok_and(|decoded| decoded.phase.is_live())
                 })
         })
     }
