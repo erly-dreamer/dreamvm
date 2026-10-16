@@ -1344,6 +1344,12 @@ routes and retained object cursors. The ETS layer owns table publication;
 ordered versions retain their separate sorted-key owner. Persistent-term Store
 versions remain specific to persistent-term consumers.
 
+Hash object snapshots bound each advance by physical seat, object and cursor
+steps, including deleted fixation anchors. Pending, object, exhaustion and
+refusal receipts report attempted physical work; object projection refusal
+keeps its original coordinate. The retained immutable version still owns all
+source roots, and no newer table publication enters a resumed scan.
+
 Selected ETS hash statistics borrow the same immutable version used by canonical
 slot traversal. A fixed scalar histogram partitions retained key seats by the
 low hash nibble across the sixteen physical HAMT head slots. Live objects

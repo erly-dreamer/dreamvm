@@ -958,8 +958,14 @@ mod tests {
         let snapshot = table.snapshot();
         let mut cursor = snapshot.begin_objects(false).unwrap();
         let mut sum = 0;
-        while let ResidentEtsHashSnapshotStep::Object(object) = cursor.next().unwrap() {
-            sum += object.as_portable_small().unwrap();
+        loop {
+            match cursor.advance(1).unwrap() {
+                ResidentEtsHashSnapshotStep::Object { object, .. } => {
+                    sum += object.as_portable_small().unwrap()
+                }
+                ResidentEtsHashSnapshotStep::Pending { .. } => {}
+                ResidentEtsHashSnapshotStep::End { .. } => break,
+            }
         }
         assert_eq!(sum, 60);
     }
@@ -980,9 +986,15 @@ mod tests {
             touches: 0,
             accumulator: 0,
         };
-        while let ResidentEtsHashSnapshotStep::Object(object) = cursor.next().unwrap() {
-            recorder.touches += 1;
-            recorder.accumulator += object.as_portable_small().unwrap();
+        loop {
+            match cursor.advance(1).unwrap() {
+                ResidentEtsHashSnapshotStep::Object { object, .. } => {
+                    recorder.touches += 1;
+                    recorder.accumulator += object.as_portable_small().unwrap();
+                }
+                ResidentEtsHashSnapshotStep::Pending { .. } => {}
+                ResidentEtsHashSnapshotStep::End { .. } => break,
+            }
         }
         assert_eq!(recorder.touches, 2);
         assert_eq!(recorder.accumulator, 30);

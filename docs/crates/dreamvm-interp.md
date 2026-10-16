@@ -715,6 +715,12 @@ charged step; each key enters the process through the ETS import terminal.
 `raw_next/2` compares its rooted argument with each candidate under the heap
 owner. Hash tables require the anchor key to exist and skip duplicate bag
 keys; ordered sets choose the first greater key even when the anchor is absent.
+Hash fold continuations retain the original immutable cursor across physical
+scan slices. Deleted fixation anchors consume reductions even when no table
+object is returned. The original per-object semantic charge remains separate.
+Binary-info likewise charges attempted physical snapshot steps before mapping
+a source refusal, then retains its existing semantic visitor receipts.
+
 `erts_internal:ets_lookup_binary_info/2` reuses that exact-key selection and
 the bounded binary-info result builder. An absent key yields an empty cursor
 without scanning unrelated table objects.

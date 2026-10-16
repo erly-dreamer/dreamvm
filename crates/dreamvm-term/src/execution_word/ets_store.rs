@@ -466,13 +466,25 @@ pub struct ResidentEtsHashSnapshot {
     len: usize,
 }
 
-/// One bounded hash-table snapshot step.
+/// One physical-work-bounded hash-table snapshot step.
 #[doc(hidden)]
 pub enum ResidentEtsHashSnapshotStep {
+    /// The same immutable version has more physical work.
+    Pending { work: usize },
     /// The immutable version has no remaining object.
-    End,
+    End { work: usize },
     /// One independently owned table object.
-    Object(OwnedTerm),
+    Object { object: OwnedTerm, work: usize },
+}
+
+/// A snapshot refusal with the physical work attempted before refusal.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsHashSnapshotFailure {
+    /// Original storage refusal.
+    pub rejection: ResidentEtsSetStoreRejection,
+    /// Seat, advance or object steps attempted in this slice.
+    pub work: usize,
 }
 
 #[allow(
@@ -486,18 +498,18 @@ impl ResidentEtsHashSnapshot {
         self.len
     }
 
-    /// Advance by at most one logical table object.
+    /// Examine at most `budget` seat, advance or object steps.
+    /// Empty fixation anchors consume work without becoming table objects.
+    /// Object projection refusal preserves the original object coordinate.
     ///
     /// # Errors
-    ///
-    /// Returns a typed rejection if storage admission, checked bounds, or
-    /// VM-qualified term validation prevents completion.
-    #[allow(
-        clippy::should_implement_trait,
-        reason = "this fallible bounded cursor reports typed progress and retains retry state"
-    )]
-    pub fn next(&mut self) -> Result<ResidentEtsHashSnapshotStep, ResidentEtsSetStoreRejection> {
-        loop {
+    /// Returns original storage refusal and every attempted physical step.
+    pub fn advance(
+        &mut self,
+        budget: usize,
+    ) -> Result<ResidentEtsHashSnapshotStep, ResidentEtsHashSnapshotFailure> {
+        for index in 0..budget {
+            let work = index + 1;
             if let Some(objects) = self.objects.as_ref() {
                 let index = if self.reverse {
                     self.object_position.checked_sub(1)
@@ -507,31 +519,37 @@ impl ResidentEtsHashSnapshot {
                     None
                 };
                 if let Some(index) = index {
-                    let object = ets_root_into_owned(objects[index].clone())?;
-                    self.object_position = if self.reverse {
-                        index
-                    } else {
-                        index
-                            .checked_add(1)
-                            .ok_or(ResidentEtsSetStoreRejection::SystemLimit)?
-                    };
-                    return Ok(ResidentEtsHashSnapshotStep::Object(object));
+                    let object = ets_root_into_owned(objects[index].clone())
+                        .map_err(|rejection| ResidentEtsHashSnapshotFailure { rejection, work })?;
+                    self.object_position = if self.reverse { index } else { index + 1 };
+                    return Ok(ResidentEtsHashSnapshotStep::Object { object, work });
                 }
+                self.cursor
+                    .advance()
+                    .map_err(|rejection| ResidentEtsHashSnapshotFailure {
+                        rejection: ets_hamt_rejection(rejection),
+                        work,
+                    })?;
                 self.objects = None;
-                self.cursor.advance().map_err(ets_hamt_rejection)?;
                 continue;
             }
 
             let Some(entry) = self.cursor.current() else {
-                return Ok(ResidentEtsHashSnapshotStep::End);
+                return Ok(ResidentEtsHashSnapshotStep::End { work });
             };
             let Some(objects) = entry.value().0.as_ref().map(Arc::clone) else {
-                self.cursor.advance().map_err(ets_hamt_rejection)?;
+                self.cursor
+                    .advance()
+                    .map_err(|rejection| ResidentEtsHashSnapshotFailure {
+                        rejection: ets_hamt_rejection(rejection),
+                        work,
+                    })?;
                 continue;
             };
             self.object_position = if self.reverse { objects.len() } else { 0 };
             self.objects = Some(objects);
         }
+        Ok(ResidentEtsHashSnapshotStep::Pending { work: budget })
     }
 }
 
@@ -1569,6 +1587,113 @@ mod tests {
     }
 
     #[test]
+    fn hash_snapshot_budgets_sparse_fixed_anchors_in_both_directions() {
+        let mut version = ResidentEtsHashStoreVersion::new(VmIdentityDomain::new());
+        for key in 0..33 {
+            version = match version.query(key as u64).unwrap().prepare_missing_insert(
+                small(key),
+                vec![small(key * 10), small(key * 10 + 1)],
+                0,
+            ) {
+                Ok(prepared) => prepared.into_version(),
+                Err(_) => panic!("original snapshot bucket prepares"),
+            };
+        }
+        version = version.prepare_fixed_version();
+        for key in 0..33 {
+            if key == 16 {
+                continue;
+            }
+            version = match version
+                .query(key)
+                .unwrap()
+                .select(0)
+                .unwrap()
+                .prepare_remove()
+            {
+                Ok(prepared) => prepared.into_version(),
+                Err(_) => panic!("fixed deletion prepares"),
+            };
+        }
+        assert_eq!(version.statistics().kept_items, 32);
+        for reverse in [false, true] {
+            for budget in [1, 2, 7] {
+                let mut cursor = version.begin_snapshot(reverse).unwrap();
+                assert!(matches!(
+                    cursor.advance(0).unwrap(),
+                    ResidentEtsHashSnapshotStep::Pending { work: 0 }
+                ));
+                let mut values = Vec::new();
+                let mut total = 0;
+                let mut pending = 0;
+                loop {
+                    match cursor.advance(budget).unwrap() {
+                        ResidentEtsHashSnapshotStep::Pending { work } => {
+                            assert_eq!(work, budget);
+                            total += work;
+                            pending += 1;
+                        }
+                        ResidentEtsHashSnapshotStep::Object { object, work } => {
+                            assert!((1..=budget).contains(&work));
+                            total += work;
+                            values.push(object.as_portable_small().unwrap());
+                        }
+                        ResidentEtsHashSnapshotStep::End { work } => {
+                            assert!((1..=budget).contains(&work));
+                            total += work;
+                            break;
+                        }
+                    }
+                }
+                assert!(pending > 0, "sparse anchors retain a continuation");
+                assert_eq!(total, 37, "each seat, object, advance and End is charged");
+                assert_eq!(
+                    values,
+                    if reverse {
+                        vec![161, 160]
+                    } else {
+                        vec![160, 161]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_snapshot_projection_refusal_preserves_the_object_and_attempted_work() {
+        use super::super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
+        let vm = VmIdentityDomain::new();
+        let version = ResidentEtsHashStoreVersion::new(vm.clone());
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(vm, Vec::new()).unwrap();
+        let invalid = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::new(store)),
+        );
+        let mut cursor = version.begin_snapshot(false).unwrap();
+        // The sealed ETS boundary cannot publish a bare nested Store root.
+        // Exercise its existing typed projection refusal without a fake VM.
+        cursor.objects = Some(Arc::from([invalid]));
+        for _ in 0..2 {
+            let failure = match cursor.advance(1) {
+                Err(failure) => failure,
+                Ok(_) => panic!("an invalid private root must refuse projection"),
+            };
+            assert_eq!(
+                failure,
+                ResidentEtsHashSnapshotFailure {
+                    rejection: ResidentEtsSetStoreRejection::Invariant,
+                    work: 1
+                }
+            );
+            assert_eq!(cursor.object_position, 0);
+        }
+        cursor.objects = Some(Arc::from([owned_into_ets_root(small(71))]));
+        assert!(
+            matches!(cursor.advance(1).unwrap(), ResidentEtsHashSnapshotStep::Object { object, work: 1 } if object.as_portable_small() == Some(71))
+        );
+        assert_eq!(cursor.object_position, 1);
+    }
+
+    #[test]
     fn hash_snapshot_reverses_keys_and_objects_without_skipping_a_bucket() {
         let empty = ResidentEtsHashStoreVersion::new(VmIdentityDomain::new());
         let one = match empty.query(0x11).unwrap().prepare_missing_insert(
@@ -1591,9 +1716,10 @@ mod tests {
             let mut snapshot = two.begin_snapshot(reverse).unwrap();
             let mut values = Vec::new();
             loop {
-                match snapshot.next().unwrap() {
-                    ResidentEtsHashSnapshotStep::End => return values,
-                    ResidentEtsHashSnapshotStep::Object(object) => {
+                match snapshot.advance(1).unwrap() {
+                    ResidentEtsHashSnapshotStep::End { .. } => return values,
+                    ResidentEtsHashSnapshotStep::Pending { .. } => continue,
+                    ResidentEtsHashSnapshotStep::Object { object, .. } => {
                         let OwnedTermStorage::Inline(value) = object.storage else {
                             panic!("fixture objects are immediate")
                         };

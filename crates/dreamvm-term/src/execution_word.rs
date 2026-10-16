@@ -132,9 +132,9 @@ pub use ets_store::{
     ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
     ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
     ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotFailure,
-    ResidentEtsHashSlotStep, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
-    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
-    ResidentEtsSetStoreRejection,
+    ResidentEtsHashSlotStep, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotFailure,
+    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
+    ResidentEtsObjectCursor, ResidentEtsSetStoreRejection,
 };
 #[cfg(any(test, feature = "test-observability"))]
 #[doc(hidden)]

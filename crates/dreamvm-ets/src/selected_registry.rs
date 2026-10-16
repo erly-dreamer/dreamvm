@@ -791,10 +791,16 @@ impl ResidentAcTabHostQuery {
         }
         if self.current.is_none() {
             let object = match &mut self.rows {
-                ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
-                    Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                    Ok(ResidentEtsHashSnapshotStep::End) => None,
-                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                ResidentEtsBinaryInfoSource::Hash(rows) => match rows.advance(1) {
+                    Ok(ResidentEtsHashSnapshotStep::Object { object, .. }) => Some(object),
+                    Ok(ResidentEtsHashSnapshotStep::End { .. }) => None,
+                    Ok(ResidentEtsHashSnapshotStep::Pending { .. }) => {
+                        return Ok(ResidentAcTabHostQueryStep::Pending);
+                    }
+                    Err(failure)
+                        if failure.rejection
+                            == dreamvm_term::ResidentEtsSetStoreRejection::Allocation =>
+                    {
                         return Err(ResidentAcTabHostQueryRejection::Allocation);
                     }
                     Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
@@ -993,10 +999,16 @@ impl ResidentAcTabApplicationMasters {
         }
 
         let object = match &mut self.rows {
-            ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
-                Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                Ok(ResidentEtsHashSnapshotStep::End) => None,
-                Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+            ResidentEtsBinaryInfoSource::Hash(rows) => match rows.advance(1) {
+                Ok(ResidentEtsHashSnapshotStep::Object { object, .. }) => Some(object),
+                Ok(ResidentEtsHashSnapshotStep::End { .. }) => None,
+                Ok(ResidentEtsHashSnapshotStep::Pending { .. }) => {
+                    return Ok(ResidentAcTabApplicationMastersStep::Pending);
+                }
+                Err(failure)
+                    if failure.rejection
+                        == dreamvm_term::ResidentEtsSetStoreRejection::Allocation =>
+                {
                     return Err(ResidentAcTabHostQueryRejection::Allocation);
                 }
                 Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
@@ -1146,6 +1158,8 @@ pub enum ResidentEtsBinaryInfoProgress {
     Pending {
         /// Exact semantic events consumed in this slice.
         work_charged: usize,
+        /// Physical hash snapshot steps attempted in this slice.
+        scan_work: usize,
     },
     /// One retained binary occurrence was observed.
     Descriptor {
@@ -1153,9 +1167,14 @@ pub enum ResidentEtsBinaryInfoProgress {
         info: BinaryRefcInfo,
         /// Exact semantic events consumed in this slice.
         work_charged: usize,
+        /// Physical hash snapshot steps attempted in this slice.
+        scan_work: usize,
     },
     /// The frozen table graph is complete.
-    End,
+    End {
+        /// Physical hash snapshot steps attempted before exhaustion.
+        scan_work: usize,
+    },
 }
 
 /// Why a version-bound binary-info traversal could not continue.
@@ -1165,6 +1184,15 @@ pub enum ResidentEtsBinaryInfoRejection {
     Allocation,
     /// The immutable table or term graph failed its sealed contract.
     Projection,
+}
+
+/// Binary observation refusal and its attempted physical scan work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsBinaryInfoFailure {
+    /// Original observation refusal.
+    pub rejection: ResidentEtsBinaryInfoRejection,
+    /// Physical hash snapshot steps attempted before refusal.
+    pub scan_work: usize,
 }
 
 #[derive(Default)]
@@ -1235,44 +1263,94 @@ impl ResidentEtsBinaryInfoCursor {
     /// Panics if the internal current-object state is absent after selection.
     pub fn advance(
         &mut self,
-    ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection> {
+    ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoFailure> {
         if self.current.is_none() {
             let object = match &mut self.source {
                 ResidentEtsBinaryInfoObjects::Table(ResidentEtsBinaryInfoSource::Hash(cursor)) => {
-                    match cursor.next() {
-                        Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                        Ok(ResidentEtsHashSnapshotStep::End) => None,
-                        Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
-                            return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                    let step =
+                        cursor
+                            .advance(1)
+                            .map_err(|failure| ResidentEtsBinaryInfoFailure {
+                                rejection: if failure.rejection
+                                    == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                                {
+                                    ResidentEtsBinaryInfoRejection::Allocation
+                                } else {
+                                    ResidentEtsBinaryInfoRejection::Projection
+                                },
+                                scan_work: failure.work,
+                            })?;
+                    return Ok(match step {
+                        ResidentEtsHashSnapshotStep::Pending { work } => {
+                            ResidentEtsBinaryInfoProgress::Pending {
+                                work_charged: 0,
+                                scan_work: work,
+                            }
                         }
-                        Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
-                    }
+                        ResidentEtsHashSnapshotStep::End { work } => {
+                            ResidentEtsBinaryInfoProgress::End { scan_work: work }
+                        }
+                        ResidentEtsHashSnapshotStep::Object { object, work } => {
+                            self.current =
+                                Some(OwnedTermVisitCursor::new_for_diagnostic_observation(object));
+                            ResidentEtsBinaryInfoProgress::Pending {
+                                work_charged: 0,
+                                scan_work: work,
+                            }
+                        }
+                    });
                 }
                 ResidentEtsBinaryInfoObjects::Table(ResidentEtsBinaryInfoSource::Ordered(
                     cursor,
                 )) => match cursor.next() {
                     Ok(object) => object,
                     Err(crate::ResidentEtsOrderedRejection::Allocation) => {
-                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                        return Err(ResidentEtsBinaryInfoFailure {
+                            rejection: ResidentEtsBinaryInfoRejection::Allocation,
+                            scan_work: 0,
+                        });
                     }
-                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
+                    Err(_) => {
+                        return Err(ResidentEtsBinaryInfoFailure {
+                            rejection: ResidentEtsBinaryInfoRejection::Projection,
+                            scan_work: 0,
+                        });
+                    }
                 },
                 ResidentEtsBinaryInfoObjects::HashKey(cursor) => match cursor.next() {
                     Ok(object) => object,
                     Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
-                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                        return Err(ResidentEtsBinaryInfoFailure {
+                            rejection: ResidentEtsBinaryInfoRejection::Allocation,
+                            scan_work: 0,
+                        });
                     }
-                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
+                    Err(_) => {
+                        return Err(ResidentEtsBinaryInfoFailure {
+                            rejection: ResidentEtsBinaryInfoRejection::Projection,
+                            scan_work: 0,
+                        });
+                    }
                 },
                 ResidentEtsBinaryInfoObjects::OrderedKey(cursor) => cursor.next(),
                 ResidentEtsBinaryInfoObjects::Empty => None,
             };
             let Some(object) = object else {
-                return Ok(ResidentEtsBinaryInfoProgress::End);
+                return Ok(ResidentEtsBinaryInfoProgress::End { scan_work: 0 });
             };
             self.current = Some(OwnedTermVisitCursor::new_for_diagnostic_observation(object));
         }
 
+        self.advance_current()
+            .map_err(|rejection| ResidentEtsBinaryInfoFailure {
+                rejection,
+                scan_work: 0,
+            })
+    }
+
+    fn advance_current(
+        &mut self,
+    ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection> {
         let cursor = self.current.as_mut().expect("a table object was selected");
         let mut observer = ResidentEtsBinaryInfoObserver::default();
         let progress =
@@ -1310,7 +1388,10 @@ impl ResidentEtsBinaryInfoCursor {
                             ResidentEtsBinaryInfoRejection::Projection
                         }
                     })?;
-                return Ok(ResidentEtsBinaryInfoProgress::Pending { work_charged });
+                return Ok(ResidentEtsBinaryInfoProgress::Pending {
+                    work_charged,
+                    scan_work: 0,
+                });
             }
         };
         if ready {
@@ -1321,8 +1402,15 @@ impl ResidentEtsBinaryInfoCursor {
             );
         }
         Ok(match observer.info {
-            Some(info) => ResidentEtsBinaryInfoProgress::Descriptor { info, work_charged },
-            None => ResidentEtsBinaryInfoProgress::Pending { work_charged },
+            Some(info) => ResidentEtsBinaryInfoProgress::Descriptor {
+                info,
+                work_charged,
+                scan_work: 0,
+            },
+            None => ResidentEtsBinaryInfoProgress::Pending {
+                work_charged,
+                scan_work: 0,
+            },
         })
     }
 }
@@ -5042,6 +5130,21 @@ mod tests {
                 ),
                 "an empty logical table still has physical anchors to visit in later slices"
             );
+            let mut scan_work = 1;
+            loop {
+                match cursor.advance().unwrap() {
+                    ResidentEtsBinaryInfoProgress::Pending {
+                        work_charged: 0,
+                        scan_work: 1,
+                    } => scan_work += 1,
+                    ResidentEtsBinaryInfoProgress::End { scan_work: 1 } => {
+                        scan_work += 1;
+                        break;
+                    }
+                    _ => panic!("deleted anchors have physical work and no semantic events"),
+                }
+            }
+            assert_eq!(scan_work, 33, "all anchors and final End are charged");
         }
 
         #[test]
@@ -6065,7 +6168,10 @@ mod tests {
         .unwrap();
 
         let mut empty = table.begin_binary_info().unwrap();
-        assert_eq!(empty.advance().unwrap(), ResidentEtsBinaryInfoProgress::End);
+        assert_eq!(
+            empty.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::End { scan_work: 1 }
+        );
 
         let key = OwnedTerm::portable_small(7).unwrap();
         let object = OwnedTerm::portable_small(71).unwrap();
@@ -6080,9 +6186,26 @@ mod tests {
             .unwrap_or_else(|_| panic!("one absent small key must publish"));
 
         let mut frozen = table.begin_binary_info().unwrap();
+        assert_eq!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 0,
+                scan_work: 1
+            }
+        );
+        assert_eq!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 0,
+                scan_work: 1
+            }
+        );
         assert!(matches!(
             frozen.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::Pending { work_charged: 0 }
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 0,
+                scan_work: 0
+            }
         ));
         let next = table.hash().unwrap().snapshot().query(0x72).unwrap();
         let mutation = next
@@ -6099,16 +6222,26 @@ mod tests {
             .unwrap_or_else(|_| panic!("the second absent small key must publish"));
         assert!(matches!(
             frozen.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::Pending { work_charged: 1 }
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 1,
+                scan_work: 0
+            }
         ));
         assert_eq!(
             frozen.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::End,
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 0,
+                scan_work: 1
+            }
+        );
+        assert_eq!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::End { scan_work: 1 },
             "a frozen cursor never admits an object from a newer publication"
         );
         assert_eq!(
             frozen.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::End,
+            ResidentEtsBinaryInfoProgress::End { scan_work: 1 },
             "a completed cursor never recaptures a newer table publication"
         );
 
@@ -6123,15 +6256,21 @@ mod tests {
         let mut keyed = ResidentEtsBinaryInfoCursor::from_hash_key(selected.objects().unwrap());
         assert!(matches!(
             keyed.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::Pending { work_charged: 0 }
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 0,
+                scan_work: 0
+            }
         ));
         assert!(matches!(
             keyed.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::Pending { work_charged: 1 }
+            ResidentEtsBinaryInfoProgress::Pending {
+                work_charged: 1,
+                scan_work: 0
+            }
         ));
         assert_eq!(
             keyed.advance().unwrap(),
-            ResidentEtsBinaryInfoProgress::End,
+            ResidentEtsBinaryInfoProgress::End { scan_work: 0 },
             "a keyed cursor does not enter a second table key"
         );
     }

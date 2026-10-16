@@ -23234,9 +23234,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<usize, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        let progress = {
+            let holder = self.resident_ets.as_mut().expect("validated holder");
+            let ResidentEtsStage::InfoBinaryScan {
+                cursor, pending, ..
+            } = &mut holder.stage
+            else {
+                return Err(ResidentEtsFailure::StaleRequest);
+            };
+            pending.is_none().then(|| cursor.advance())
+        };
+        if let Some(progress) = &progress {
+            let scan_work = match progress {
+                Ok(
+                    ResidentEtsBinaryInfoProgress::Pending { scan_work, .. }
+                    | ResidentEtsBinaryInfoProgress::Descriptor { scan_work, .. }
+                    | ResidentEtsBinaryInfoProgress::End { scan_work },
+                ) => *scan_work,
+                Err(failure) => failure.scan_work,
+            };
+            self.charge_reductions(u32::try_from(scan_work).unwrap_or(u32::MAX));
+        }
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let ResidentEtsStage::InfoBinaryScan {
-            cursor,
+            cursor: _,
             descriptors,
             pending,
         } = &mut holder.stage
@@ -23244,15 +23265,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentEtsFailure::StaleRequest);
         };
 
-        if pending.is_none() {
-            match cursor.advance().map_err(|rejection| match rejection {
+        if let Some(progress) = progress {
+            match progress.map_err(|failure| match failure.rejection {
                 ResidentEtsBinaryInfoRejection::Allocation => ResidentEtsFailure::Allocation,
                 ResidentEtsBinaryInfoRejection::Projection => ResidentEtsFailure::Projection,
             })? {
-                ResidentEtsBinaryInfoProgress::Pending { work_charged } => {
+                ResidentEtsBinaryInfoProgress::Pending { work_charged, .. } => {
                     return Ok(work_charged);
                 }
-                ResidentEtsBinaryInfoProgress::Descriptor { info, work_charged } => {
+                ResidentEtsBinaryInfoProgress::Descriptor {
+                    info, work_charged, ..
+                } => {
                     *pending = Some((info, work_charged));
                     if descriptors.len() == descriptors.capacity()
                         && descriptors.try_reserve(1).is_err()
@@ -23265,7 +23288,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     descriptors.push(info);
                     return Ok(work_charged);
                 }
-                ResidentEtsBinaryInfoProgress::End => {}
+                ResidentEtsBinaryInfoProgress::End { .. } => {}
             }
         } else {
             if descriptors.len() == descriptors.capacity() && descriptors.try_reserve(1).is_err() {
@@ -27322,19 +27345,41 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         source: ResidentEtsFoldSource::Hash(cursor),
                         ..
                     },
-            } => match cursor.next() {
-                Ok(dreamvm_term::ResidentEtsHashSnapshotStep::End) => None,
-                Ok(dreamvm_term::ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                Err(rejection) => {
-                    return Err(
-                        if rejection == dreamvm_term::ResidentEtsSetStoreRejection::Allocation {
-                            ResidentEtsFailure::Allocation
-                        } else {
-                            ResidentEtsFailure::Table
-                        },
-                    );
+            } => {
+                let step =
+                    cursor.advance(usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64));
+                let work = match &step {
+                    Ok(
+                        dreamvm_term::ResidentEtsHashSnapshotStep::Pending { work }
+                        | dreamvm_term::ResidentEtsHashSnapshotStep::Object { work, .. }
+                        | dreamvm_term::ResidentEtsHashSnapshotStep::End { work },
+                    ) => *work,
+                    Err(failure) => failure.work,
+                };
+                self.fcalls = self
+                    .fcalls
+                    .saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+                match step {
+                    Ok(dreamvm_term::ResidentEtsHashSnapshotStep::Pending { .. }) => {
+                        return Ok(false);
+                    }
+                    Ok(dreamvm_term::ResidentEtsHashSnapshotStep::End { .. }) => None,
+                    Ok(dreamvm_term::ResidentEtsHashSnapshotStep::Object { object, .. }) => {
+                        Some(object)
+                    }
+                    Err(failure) => {
+                        return Err(
+                            if failure.rejection
+                                == dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                            {
+                                ResidentEtsFailure::Allocation
+                            } else {
+                                ResidentEtsFailure::Table
+                            },
+                        );
+                    }
                 }
-            },
+            }
             ResidentEtsStage::FoldCursor {
                 cursor:
                     ResidentEtsFoldCursor {
