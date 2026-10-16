@@ -318,6 +318,12 @@ request and resume IP. Later trace or module publication does not invalidate
 that send. Completion still validates register and continuation mutations
 before any event or payload becomes visible.
 
+A selected Rustler load callback's accepted sends remain ordinary process
+side effects even when that callback rejects the load or panics. The existing
+initialization holder drains those effects before returning the load error;
+only an accepted callback retains a registration transaction for publication.
+Cancellation and teardown retain the same original owner and cleanup rules.
+
 Selected module NIF initialization acquires the canonical code mutation
 permission before beginning an attempt. A busy permission parks the exact
 instruction and its source through the existing mutation retry holder. Only a

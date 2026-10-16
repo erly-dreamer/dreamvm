@@ -23525,27 +23525,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 document,
                             );
                             let effects = env.into_effects();
-                            if accepted {
-                                if let Err(failure) = task.interp.finish_resident_nif_init_callback(
+                            if let Err(failure) = task.interp.finish_resident_nif_init_callback(
+                                &request,
+                                source,
+                                accepted.then_some(transaction),
+                                effects,
+                            ) {
+                                return Self::rollback_running_resident_nif_init(
+                                    task,
+                                    code_server,
                                     &request,
-                                    source,
-                                    transaction,
-                                    effects,
-                                ) {
-                                    return Self::rollback_running_resident_nif_init(
-                                        task,
-                                        code_server,
-                                        &request,
-                                        failure,
-                                    );
-                                }
-                                return RunningResidentNifInitSettlement::Retry {
-                                    request,
-                                    allocation_retry: false,
-                                };
+                                    failure,
+                                );
                             }
-                            drop(effects);
-                            false
+                            return RunningResidentNifInitSettlement::Retry {
+                                request,
+                                allocation_retry: false,
+                            };
                         }
                     }
                 } else {
@@ -23555,7 +23551,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if let Err(failure) = task.interp.finish_resident_nif_init_callback(
                         &request,
                         source,
-                        transaction,
+                        Some(transaction),
                         Vec::new(),
                     ) {
                         return Self::rollback_running_resident_nif_init(
@@ -23635,15 +23631,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 let (attempt, transaction, receipt) = terminal.into_parts();
+                let initialized = transaction.is_some();
                 let finalized = Self::finalize_running_resident_nif_init(
                     task,
                     code_server,
                     attempt,
-                    Some(transaction.finish()),
+                    transaction.map(dreamvm_resources::NativeResourceTransaction::finish),
                 );
                 match task
                     .interp
-                    .install_resident_nif_init_result(receipt, true, finalized)
+                    .install_resident_nif_init_result(receipt, initialized, finalized)
                 {
                     Ok(request) => RunningResidentNifInitSettlement::ResultReady(request),
                     Err(failure) => RunningResidentNifInitSettlement::Fatal(failure),

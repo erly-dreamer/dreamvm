@@ -908,6 +908,12 @@ or imported literal roles. Capacity misses retain the exact prepared PID and
 publication receipt for the complete running-inventory fallback; other result
 shapes keep their existing build paths.
 
+A selected Rustler load callback's accepted sends remain ordinary process
+side effects even when that callback rejects the load or panics. The existing
+initialization holder drains those effects before returning the load error;
+only an accepted callback retains a registration transaction for publication.
+Cancellation and teardown retain the same original owner and cleanup rules.
+
 Selected NIF initialization consumes the code-server finalization completion
 without dropping its attempt under the registry or running owner guards. The
 slot transfers its unique cleanup receipt before lease completion and retires

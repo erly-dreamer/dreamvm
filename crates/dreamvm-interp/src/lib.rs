@@ -7017,7 +7017,7 @@ enum ResidentNifInitStage {
     },
     CallbackComplete {
         source: OwnedTerm,
-        transaction: dreamvm_resources::NativeResourceTransaction,
+        transaction: Option<dreamvm_resources::NativeResourceTransaction>,
         effects: std::collections::VecDeque<ResidentNifInitEffect>,
     },
 }
@@ -7033,7 +7033,7 @@ pub enum ResidentNifInitProgressStage {
     CallbackComplete,
 }
 
-/// One source-free message staged by a successful module-init callback.
+/// One source-free message staged by a module-init callback.
 #[doc(hidden)]
 pub struct ResidentNifInitEffect {
     target: Pid,
@@ -7518,7 +7518,7 @@ impl ResidentCodeMutationRetirement {
 #[must_use = "a resident NIF-init terminal must finalize its code-server attempt"]
 pub struct ResidentNifInitTerminal {
     attempt: dreamvm_code_server::ModuleNifLoadAttempt,
-    transaction: dreamvm_resources::NativeResourceTransaction,
+    transaction: Option<dreamvm_resources::NativeResourceTransaction>,
     receipt: ResidentNifInitResultReceipt,
 }
 
@@ -7528,7 +7528,7 @@ impl ResidentNifInitTerminal {
         self,
     ) -> (
         dreamvm_code_server::ModuleNifLoadAttempt,
-        dreamvm_resources::NativeResourceTransaction,
+        Option<dreamvm_resources::NativeResourceTransaction>,
         ResidentNifInitResultReceipt,
     ) {
         (self.attempt, self.transaction, self.receipt)
@@ -31365,13 +31365,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }))
     }
 
-    /// Retain a successful callback's resources and effects without replay.
+    /// Retain callback effects and its accepted registration without replay.
+    /// A veto keeps no transaction but still publishes its ordinary sends.
     #[doc(hidden)]
     pub fn finish_resident_nif_init_callback(
         &mut self,
         request: &ResidentNifInitRequest,
         source: OwnedTerm,
-        transaction: dreamvm_resources::NativeResourceTransaction,
+        transaction: Option<dreamvm_resources::NativeResourceTransaction>,
         effects: Vec<ResidentNifInitEffect>,
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
@@ -100736,7 +100737,7 @@ pub(crate) enum ResidentNifInitStageOwnerFlight {
     },
     CallbackComplete {
         source: OwnedTerm,
-        transaction: dreamvm_resources::NativeResourceTransaction,
+        transaction: Option<dreamvm_resources::NativeResourceTransaction>,
         effects: std::collections::VecDeque<ResidentNifInitEffect>,
     },
 }
