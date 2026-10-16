@@ -10,14 +10,20 @@ use crate::stack_trace::StackTrace;
 
 /// Presence schema for the ordered term roles in one owned exception.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnedExceptionTermLayout {
-    top_frame_args: bool,
-    synthetic_top_frame: bool,
-    prebuilt_top_frame: bool,
-    captured_stack: bool,
-    top_frame_error_info: bool,
-    provided_stacktrace: bool,
+    /// Original call arguments follow the value.
+    pub top_frame_args: bool,
+    /// Synthetic module, function, and arguments follow (three roles).
+    pub synthetic_top_frame: bool,
+    /// A prebuilt non-MFA top frame follows.
+    pub prebuilt_top_frame: bool,
+    /// A captured stack follows.
+    pub captured_stack: bool,
+    /// Top-frame error info follows.
+    pub top_frame_error_info: bool,
+    /// A caller-provided stacktrace follows.
+    pub provided_stacktrace: bool,
 }
 
 /// Why an exception role layout cannot represent one resident holder.
@@ -29,31 +35,19 @@ pub enum OwnedExceptionTermLayoutRejection {
 }
 
 impl OwnedExceptionTermLayout {
-    /// Describe exactly which optional term roles follow the required value.
+    /// Check that the described roles can coexist.
+    ///
+    /// The default layout is the required value alone.
     ///
     /// # Errors
     ///
     /// Returns [`OwnedExceptionTermLayoutRejection::ConflictingTopFrame`] when
     /// both the synthetic MFA form and the prebuilt non-MFA form are present.
-    pub fn new(
-        top_frame_args: bool,
-        synthetic_top_frame: bool,
-        prebuilt_top_frame: bool,
-        captured_stack: bool,
-        top_frame_error_info: bool,
-        provided_stacktrace: bool,
-    ) -> Result<Self, OwnedExceptionTermLayoutRejection> {
-        if synthetic_top_frame && prebuilt_top_frame {
+    pub fn validated(self) -> Result<Self, OwnedExceptionTermLayoutRejection> {
+        if self.synthetic_top_frame && self.prebuilt_top_frame {
             return Err(OwnedExceptionTermLayoutRejection::ConflictingTopFrame);
         }
-        Ok(Self {
-            top_frame_args,
-            synthetic_top_frame,
-            prebuilt_top_frame,
-            captured_stack,
-            top_frame_error_info,
-            provided_stacktrace,
-        })
+        Ok(self)
     }
 
     /// Number of ordered term roles represented by this schema.
@@ -206,8 +200,12 @@ impl ResidentExceptionInstallMetadata {
                 .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, true, false)
-                .expect("binary failure value and error-info roles cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                top_frame_error_info: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("binary failure value and error-info roles cannot conflict"),
         }
     }
 
@@ -225,8 +223,7 @@ impl ResidentExceptionInstallMetadata {
                 .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only generic error layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -258,8 +255,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                .expect("a private-NIF synthetic frame cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                synthetic_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a private-NIF synthetic frame cannot conflict"),
         }
     }
 
@@ -276,8 +277,7 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(3),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only badarg layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -295,8 +295,12 @@ impl ResidentExceptionInstallMetadata {
                 .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, true, false)
-                .expect("a badopt value and error-info layout cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                top_frame_error_info: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a badopt value and error-info layout cannot conflict"),
         }
     }
 
@@ -356,8 +360,7 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only map error layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -367,8 +370,7 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only call-fun error layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -406,8 +408,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(6),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(true, false, false, false, false, false)
-                .expect("a function-clause argument layout cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                top_frame_args: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a function-clause argument layout cannot conflict"),
         }
     }
 
@@ -429,8 +435,13 @@ impl ResidentExceptionInstallMetadata {
             flags,
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
-                .expect("a synthetic MFA frame cannot conflict with a prebuilt frame"),
+            layout: OwnedExceptionTermLayout {
+                synthetic_top_frame: true,
+                top_frame_error_info: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a synthetic MFA frame cannot conflict with a prebuilt frame"),
         }
     }
 
@@ -462,8 +473,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(6),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
-                .expect("a prebuilt Erlang function-clause frame has a valid role layout"),
+            layout: OwnedExceptionTermLayout {
+                prebuilt_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a prebuilt Erlang function-clause frame has a valid role layout"),
         }
     }
 
@@ -485,8 +500,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(6),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, true, false, false)
-                .expect("a function-clause value and captured trace cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                captured_stack: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a function-clause value and captured trace cannot conflict"),
         }
     }
 
@@ -505,8 +524,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error(),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
-                .expect("a prebuilt cookie error frame has a valid role layout"),
+            layout: OwnedExceptionTermLayout {
+                prebuilt_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a prebuilt cookie error frame has a valid role layout"),
         }
     }
 
@@ -532,8 +555,13 @@ impl ResidentExceptionInstallMetadata {
             flags,
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
-                .expect("a synthetic BIF frame cannot conflict with extended information"),
+            layout: OwnedExceptionTermLayout {
+                synthetic_top_frame: true,
+                top_frame_error_info: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a synthetic BIF frame cannot conflict with extended information"),
         }
     }
 
@@ -554,8 +582,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                .expect("an exit synthetic MFA frame cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                synthetic_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("an exit synthetic MFA frame cannot conflict"),
         }
     }
 
@@ -575,8 +607,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(9),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                .expect("an undef synthetic MFA frame cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                synthetic_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("an undef synthetic MFA frame cannot conflict"),
         }
     }
 
@@ -610,8 +646,12 @@ impl ResidentExceptionInstallMetadata {
             flags: ExceptionFlags::generic_error().with_reason_code(9),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
-                .expect("an undef lambda frame cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                prebuilt_top_frame: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("an undef lambda frame cannot conflict"),
         }
     }
 
@@ -647,8 +687,7 @@ impl ResidentExceptionInstallMetadata {
             flags,
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only exception layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -685,9 +724,13 @@ impl ResidentExceptionInstallMetadata {
         if error_info {
             metadata.flags = metadata.flags.with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO);
         }
-        metadata.layout =
-            OwnedExceptionTermLayout::new(top_frame_args, false, false, false, error_info, false)
-                .expect("a caller-frame exception layout cannot conflict");
+        metadata.layout = OwnedExceptionTermLayout {
+            top_frame_args,
+            top_frame_error_info: error_info,
+            ..Default::default()
+        }
+        .validated()
+        .expect("a caller-frame exception layout cannot conflict");
         metadata.omit_raise_site_frame = omit_raise_site_frame;
         metadata
     }
@@ -716,8 +759,12 @@ impl ResidentExceptionInstallMetadata {
             flags,
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, true)
-                .expect("a value and provided trace cannot conflict"),
+            layout: OwnedExceptionTermLayout {
+                provided_stacktrace: true,
+                ..Default::default()
+            }
+            .validated()
+            .expect("a value and provided trace cannot conflict"),
         }
     }
 
@@ -740,8 +787,7 @@ impl ResidentExceptionInstallMetadata {
                 .with_reason_code(15),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only exception layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -763,8 +809,7 @@ impl ResidentExceptionInstallMetadata {
                 .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                .expect("a value-only exception layout cannot conflict"),
+            layout: OwnedExceptionTermLayout::default(),
         }
     }
 
@@ -1062,11 +1107,28 @@ mod tests {
 
         let value = OwnedTerm::portable_small(17).unwrap();
         assert_eq!(
-            OwnedExceptionTermLayout::new(true, true, true, true, true, true),
+            OwnedExceptionTermLayout {
+                top_frame_args: true,
+                synthetic_top_frame: true,
+                prebuilt_top_frame: true,
+                captured_stack: true,
+                top_frame_error_info: true,
+                provided_stacktrace: true,
+            }
+            .validated(),
             Err(OwnedExceptionTermLayoutRejection::ConflictingTopFrame)
         );
         let terms = OwnedTermCohort::new((0..8).map(|_| value.clone()).collect()).unwrap();
-        let layout = OwnedExceptionTermLayout::new(true, true, false, true, true, true).unwrap();
+        let layout = OwnedExceptionTermLayout {
+            top_frame_args: true,
+            synthetic_top_frame: true,
+            captured_stack: true,
+            top_frame_error_info: true,
+            provided_stacktrace: true,
+            ..Default::default()
+        }
+        .validated()
+        .unwrap();
         let exception = OwnedException::from_term_cohort(
             Class::Error,
             ExceptionFlags::new(),
@@ -1108,8 +1170,7 @@ mod tests {
         assert_eq!(visited, roles);
 
         let one_value = OwnedTerm::portable_small(23).unwrap();
-        let one_layout =
-            OwnedExceptionTermLayout::new(false, false, false, false, false, false).unwrap();
+        let one_layout = OwnedExceptionTermLayout::default();
         let one = OwnedException::from_term_cohort(
             Class::Throw,
             ExceptionFlags::new(),

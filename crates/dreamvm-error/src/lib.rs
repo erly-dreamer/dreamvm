@@ -426,24 +426,11 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
         retirement: Box<dyn MailboxResumeRecipe + Send>,
         terminal: MailboxResumeTerminal,
     ) -> Result<MailboxResumeDisposition, ResumeFailure> {
-        if self.terminal != ResumeContextTerminal::Unattempted {
-            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
-        }
-        self.terminal = ResumeContextTerminal::Failed;
-        match self
-            .destination
-            .install_mailbox_return(MailboxResumeRequest::new(retirement, terminal))
-        {
-            Ok(()) => {
-                self.terminal = ResumeContextTerminal::Returned;
-                Ok(MailboxResumeDisposition::committed())
-            }
-            Err(MailboxResumeRejection::Retry(request)) => {
-                self.terminal = ResumeContextTerminal::Unattempted;
-                Ok(MailboxResumeDisposition::retry(request))
-            }
-            Err(MailboxResumeRejection::Failed(failure)) => Err(failure),
-        }
+        install_mailbox_terminal(
+            &mut self.terminal,
+            self.destination,
+            MailboxResumeRequest::new(retirement, terminal),
+        )
     }
 
     /// Return one exact role of the matched message.
@@ -545,27 +532,38 @@ impl<'resume> MailboxResumeContext<'resume> {
         &mut self,
         request: MailboxResumeRequest,
     ) -> Result<MailboxResumeDisposition, ResumeFailure> {
-        if self.terminal != ResumeContextTerminal::Unattempted {
-            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
-        }
-        self.terminal = ResumeContextTerminal::Failed;
-        match self.destination.install_mailbox_return(request) {
-            Ok(()) => {
-                self.terminal = ResumeContextTerminal::Returned;
-                Ok(MailboxResumeDisposition::committed())
-            }
-            Err(MailboxResumeRejection::Retry(request)) => {
-                self.terminal = ResumeContextTerminal::Unattempted;
-                Ok(MailboxResumeDisposition::retry(request))
-            }
-            Err(MailboxResumeRejection::Failed(failure)) => Err(failure),
-        }
+        install_mailbox_terminal(&mut self.terminal, self.destination, request)
     }
 
     /// Consume the context into its scheduler-observed terminal latch.
     #[must_use]
     pub fn into_terminal(self) -> ResumeContextTerminal {
         self.terminal
+    }
+}
+
+/// The single-use terminal latch both mailbox contexts share: refuse a second
+/// attempt, hold `Failed` while the destination decides, and restore
+/// `Unattempted` only on a retryable refusal.
+fn install_mailbox_terminal(
+    terminal: &mut ResumeContextTerminal,
+    destination: &mut dyn MailboxResumeDestination,
+    request: MailboxResumeRequest,
+) -> Result<MailboxResumeDisposition, ResumeFailure> {
+    if *terminal != ResumeContextTerminal::Unattempted {
+        return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+    }
+    *terminal = ResumeContextTerminal::Failed;
+    match destination.install_mailbox_return(request) {
+        Ok(()) => {
+            *terminal = ResumeContextTerminal::Returned;
+            Ok(MailboxResumeDisposition::committed())
+        }
+        Err(MailboxResumeRejection::Retry(request)) => {
+            *terminal = ResumeContextTerminal::Unattempted;
+            Ok(MailboxResumeDisposition::retry(request))
+        }
+        Err(MailboxResumeRejection::Failed(failure)) => Err(failure),
     }
 }
 
@@ -1259,17 +1257,7 @@ impl<'resume> ResumeContext<'resume> {
                     ResumeDisposition::committed_return()
                 })
             }
-            Err(failure)
-                if !failure.retirement_incident()
-                    && matches!(
-                        failure.kind(),
-                        ResumeFailureKind::Resource
-                            | ResumeFailureKind::RootInventory
-                            | ResumeFailureKind::AtomResolution
-                            | ResumeFailureKind::Build
-                            | ResumeFailureKind::Install
-                    ) =>
-            {
+            Err(failure) if failure.is_retryable() => {
                 self.terminal = ResumeContextTerminal::Unattempted;
                 Ok(ResumeDisposition::retry(recipe))
             }
@@ -1311,17 +1299,7 @@ impl<'resume> ResumeContext<'resume> {
                     ResumeDisposition::committed_raise()
                 })
             }
-            Err(failure)
-                if !failure.retirement_incident()
-                    && matches!(
-                        failure.kind(),
-                        ResumeFailureKind::Resource
-                            | ResumeFailureKind::RootInventory
-                            | ResumeFailureKind::AtomResolution
-                            | ResumeFailureKind::Build
-                            | ResumeFailureKind::Install
-                    ) =>
-            {
+            Err(failure) if failure.is_retryable() => {
                 self.terminal = ResumeContextTerminal::Unattempted;
                 Ok(ResumeDisposition::retry(recipe))
             }
@@ -1822,6 +1800,20 @@ impl ResumeFailure {
     pub fn retirement_incident(&self) -> bool {
         self.retirement_incident
     }
+
+    /// Whether the same recipe may retry: a resource-shaped refusal with no
+    /// contained retirement incident.
+    fn is_retryable(&self) -> bool {
+        !self.retirement_incident
+            && matches!(
+                self.kind,
+                ResumeFailureKind::Resource
+                    | ResumeFailureKind::RootInventory
+                    | ResumeFailureKind::AtomResolution
+                    | ResumeFailureKind::Build
+                    | ResumeFailureKind::Install
+            )
+    }
 }
 
 #[cfg(test)]
@@ -2030,7 +2022,7 @@ mod resume_context_tests {
             ExceptionFlags::new(),
             StackTrace::empty(),
             false,
-            OwnedExceptionTermLayout::new(false, false, false, false, false, false).unwrap(),
+            OwnedExceptionTermLayout::default(),
             dreamvm_term::OwnedTermCohort::new(vec![dreamvm_term::OwnedTerm::portable_nil()])
                 .unwrap(),
         )

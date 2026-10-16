@@ -1361,9 +1361,11 @@ fn supervised_nested_error_bridge<'call>(
                     panic!("actual nested child raises its BEAM error")
                 };
                 assert_eq!(class, atom("error"));
-                let layout = dreamvm_error::OwnedExceptionTermLayout::new(
-                    false, false, false, false, false, true,
-                )
+                let layout = dreamvm_error::OwnedExceptionTermLayout {
+                    provided_stacktrace: true,
+                    ..Default::default()
+                }
+                .validated()
                 .unwrap();
                 let exception = dreamvm_error::OwnedException::from_term_cohort(
                     dreamvm_error::Class::Error,

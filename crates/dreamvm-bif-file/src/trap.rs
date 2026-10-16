@@ -234,8 +234,12 @@ impl ResumeRecipe for FileResumeRecipe {
                 terms.push(OwnedTerm::portable_atom(Atom::known("prim_file")));
                 terms.push(OwnedTerm::portable_atom(Atom::known("build_fd_data")));
                 terms.push(OwnedTerm::portable_small(5).expect("frame arity fits immediate"));
-                let layout = OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                    .expect("one synthetic frame schema");
+                let layout = OwnedExceptionTermLayout {
+                    synthetic_top_frame: true,
+                    ..Default::default()
+                }
+                .validated()
+                .expect("one synthetic frame schema");
                 let terms = OwnedTermCohort::new(terms)
                     .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
                 let exception = OwnedException::from_term_cohort(

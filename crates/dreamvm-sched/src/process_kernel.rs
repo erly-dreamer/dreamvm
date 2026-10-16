@@ -108142,8 +108142,7 @@ mod tests {
         use dreamvm_term::OwnedTermCohort;
 
         let (mut kernel, pid) = selected_parked_trap_kernel();
-        let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-            .expect("one value role is a valid exception layout");
+        let layout = OwnedExceptionTermLayout::default();
         let exception = OwnedException::from_term_cohort(
             Class::Throw,
             ExceptionFlags::new(),

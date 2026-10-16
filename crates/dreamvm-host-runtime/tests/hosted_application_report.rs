@@ -251,9 +251,12 @@ fn raise_original(
             dreamvm_error::Class::Throw => "throw",
         })
     );
-    let layout =
-        dreamvm_error::OwnedExceptionTermLayout::new(false, false, false, false, false, true)
-            .unwrap();
+    let layout = dreamvm_error::OwnedExceptionTermLayout {
+        provided_stacktrace: true,
+        ..Default::default()
+    }
+    .validated()
+    .unwrap();
     dreamvm_error::resume::raise_owned(
         dreamvm_error::OwnedException::from_term_cohort(
             expected_class,

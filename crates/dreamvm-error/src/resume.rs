@@ -281,7 +281,7 @@ mod tests {
             ExceptionFlags::new(),
             StackTrace::empty(),
             false,
-            OwnedExceptionTermLayout::new(false, false, false, false, false, false).unwrap(),
+            OwnedExceptionTermLayout::default(),
             OwnedTermCohort::new(vec![OwnedTerm::portable_nil()]).unwrap(),
         )
         .unwrap()

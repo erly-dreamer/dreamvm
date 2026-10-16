@@ -15,8 +15,7 @@ pub(crate) fn raise_atom(
     context: &mut ResumeContext<'_>,
     atom: Atom,
 ) -> Result<ResumeDisposition, ResumeFailure> {
-    let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-        .map_err(|_| build_failure())?;
+    let layout = OwnedExceptionTermLayout::default();
     let terms =
         OwnedTermCohort::new(vec![OwnedTerm::portable_atom(atom)]).map_err(|_| build_failure())?;
     let exception = OwnedException::from_term_cohort(

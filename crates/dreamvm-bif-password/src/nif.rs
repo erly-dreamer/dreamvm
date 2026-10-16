@@ -123,8 +123,7 @@ fn resume_build_failure() -> ResumeFailure {
 }
 
 fn owned_generic_error(atom: Atom) -> Result<OwnedException, ResumeFailure> {
-    let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-        .map_err(|_| resume_build_failure())?;
+    let layout = OwnedExceptionTermLayout::default();
     let terms = OwnedTermCohort::new(vec![OwnedTerm::portable_atom(atom)])
         .map_err(|_| resume_build_failure())?;
     OwnedException::from_term_cohort(
