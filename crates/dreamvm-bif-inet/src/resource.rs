@@ -3222,9 +3222,9 @@ fn drain_active_frames(
 
     // The reader owns the read half exclusively in active mode, so no passive
     // `recv` (the only other `recv_buf` user) runs concurrently; `try_lock`
-    // therefore always succeeds. It returns immediately (no `.await`), and we
-    // hold the guard only across synchronous `Vec` work, so the reactor thread
-    // never blocks.
+    // therefore normally succeeds. The callback gate above can briefly wait
+    // for synchronous SETOPTS; neither guard crosses an await. Buffer access
+    // itself remains nonblocking.
     let mut leftover = match inner.recv_buf.try_lock() {
         Ok(g) => g,
         Err(_) => {
@@ -5707,6 +5707,106 @@ mod tests {
 
     async fn loopback_inner() -> SocketInner {
         loopback_pair_inner().await.0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_reader_frames_after_complete_option_callback() {
+        use dreamvm_resources::socket_delivery::{ActiveMode, SocketMessage};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        for already_armed in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind option callback peer");
+            let address = listener.local_addr().expect("peer address");
+            let connect =
+                tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
+            let (server, _) = listener
+                .accept()
+                .await
+                .expect("accept option callback peer");
+            let mut peer = connect
+                .await
+                .expect("join connector")
+                .expect("connect peer");
+            let state = SocketState::new(
+                AcceptedStream::Tcp(server),
+                None,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            );
+            let inner = state.clone_inner();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let registry = dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            );
+            let mut sender = Some(tx);
+            if already_armed {
+                inner.arm_budget(ActiveMode::Once);
+                spawn_socket_reader(
+                    inner.clone(),
+                    sender.take().expect("one reader"),
+                    registry.waker(),
+                    &tokio::runtime::Handle::current(),
+                );
+                peer.write_all(b"before")
+                    .await
+                    .expect("initial ready bytes");
+                assert!(matches!(
+                    rx.recv_timeout(Duration::from_secs(5)).expect("initial list frame"),
+                    SocketMessage::FramedList(bytes) if bytes == b"before"
+                ));
+            }
+            let initial_reads = inner.stats.snapshot()[1];
+            peer.write_all(b"ready")
+                .await
+                .expect("ready callback bytes");
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+            let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+            let callback = std::thread::spawn(move || {
+                let _callback = state.inner().option_callback.lock().expect("callback gate");
+                // The encoded callback can arm before applying its later mode.
+                state.inner().arm_budget(ActiveMode::Once);
+                armed_tx.send(()).expect("publish active prefix");
+                let _ = finish_rx.recv();
+                state.update_soft_opts(|options| options.binary_mode = 1);
+            });
+            armed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("callback active prefix");
+            if let Some(sender) = sender.take() {
+                spawn_socket_reader(
+                    inner.clone(),
+                    sender,
+                    registry.waker(),
+                    &tokio::runtime::Handle::current(),
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while inner.read_half.lock().await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("original reader owns the ready socket before callback completion");
+            assert!(
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "framing cannot publish through an unfinished option callback"
+            );
+            finish_tx
+                .send(())
+                .expect("complete original option callback");
+            callback.join().expect("join option callback");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)).expect("binary frame after callback"),
+                SocketMessage::Data(bytes) if bytes == b"ready"
+            ));
+            assert_eq!(inner.stats.snapshot()[1], initial_reads + 1);
+            assert_eq!(inner.active_budget.load(Ordering::SeqCst), 0);
+            inner.closed.store(true, Ordering::Release);
+            inner.shutdown.notify_waiters();
+        }
     }
 
     #[tokio::test]
