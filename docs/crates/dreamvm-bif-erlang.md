@@ -963,16 +963,11 @@ Arguments are rooted once, and each bounded continuation retains its encode or
 decode cursor across scheduler yields, allocation retry, and moving
 collection. Completed atom, export, MagicRef, result, and exception effects
 publish through the typed yielding destination without replaying the BIF.
-The decode input copy initializes and reads bounded byte windows. Recoverable
-source or destination refusal consumes a reduction while retaining the same
-cursor and recipe for retry.
-
-The direct-crate `etf-copy-window-append` feature is a default-off private
-measurement seam for the selected `binary_to_term/{1,2}` DecodeCopy append.
-Feature-off retains the original resize-and-copy path; feature-on appends each
-borrowed window to the pre-reserved input Vec. It has no workspace feature
-forwarding or public API and remains a measured candidate pending matched
-fixed-work evidence.
+The decode input reserves its final buffer once, then appends bounded borrowed
+source windows before advancing the cursor. Recoverable source, build, or root
+refusals retain the byte prefix and cursor for retry; a missing source remains
+`badarg`. The original roots and per-window reduction contract remain
+unchanged.
 The selected decoder derives its term-count envelope from the first term's
 byte limit. This admits compact graphs beyond 65,536 terms while keeping
 checked allocation and the scalar-byte limit.

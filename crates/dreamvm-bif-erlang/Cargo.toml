@@ -12,9 +12,6 @@ default = []
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
 
-# Private default-off measured peer for selected ETF decode-window appends.
-etf-copy-window-append = []
-
 # Private normal-library workload; the scheduler support is a dev dependency.
 prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
 

@@ -2343,32 +2343,17 @@ impl SelectedEtfContinuation {
             } => {
                 let take = (target_len - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
                 let end = copied + take;
-                #[cfg(not(feature = "etf-copy-window-append"))]
-                bytes.resize(end, 0);
-                #[cfg(feature = "etf-copy-window-append")]
-                bytes.truncate(copied);
                 if take != 0 {
-                    let copied_window = {
-                        #[cfg(feature = "etf-copy-window-append")]
-                        {
-                            context
-                                .with_binary_window(self.source, copied, take, |source| {
-                                    bytes.extend_from_slice(source);
-                                })
-                                // Match the copy adapter's source allocation-refusal path.
-                                .map(|window| window.is_some())
-                                .map_err(|failure| match failure {
-                                    YieldingResumeFailure::Allocation => {
-                                        YieldingResumeFailure::Projection
-                                    }
-                                    failure => failure,
-                                })
-                        }
-                        #[cfg(not(feature = "etf-copy-window-append"))]
-                        {
-                            context.copy_binary_window(self.source, copied, &mut bytes[copied..end])
-                        }
-                    };
+                    let copied_window = context
+                        .with_binary_window(self.source, copied, take, |source| {
+                            bytes.extend_from_slice(source);
+                        })
+                        // Match the copy adapter's source allocation-refusal path.
+                        .map(|window| window.is_some())
+                        .map_err(|failure| match failure {
+                            YieldingResumeFailure::Allocation => YieldingResumeFailure::Projection,
+                            failure => failure,
+                        });
                     match copied_window {
                         Ok(true) => {}
                         Ok(false) => {
@@ -2380,8 +2365,6 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory,
                         ) => {
-                            #[cfg(feature = "etf-copy-window-append")]
-                            bytes.truncate(copied);
                             self.runtime = SelectedEtfRuntime::DecodeCopy {
                                 bytes,
                                 copied,
@@ -2390,8 +2373,6 @@ impl SelectedEtfContinuation {
                             return Ok(YieldingBifStep::Yielded { reductions: 1 });
                         }
                         Err(error) => {
-                            #[cfg(feature = "etf-copy-window-append")]
-                            bytes.truncate(copied);
                             return Err(error);
                         }
                     }
