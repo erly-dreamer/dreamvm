@@ -39,8 +39,9 @@ and foreign table references cannot recover a live marker.
 
 Hash tables use the selected term-owned persistent hash store. Ordered sets use
 immutable ordered versions. These are the directory's only storage owners;
-set and bag tables share the hash publication path. Mutations prepare an unpublished version; the
-scheduler imports a result into the caller's process heap before committing
+set and bag tables share the hash publication path. Mutations prepare an
+unpublished version; the scheduler imports a result into the caller's process
+heap before committing
 that version. Publication swaps the prepared version under the table lock,
 then releases that lock before retiring the previous version or unused source
 owners, so resource destructors can reenter table observations. The registry's
