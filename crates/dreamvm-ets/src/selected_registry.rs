@@ -5039,7 +5039,9 @@ mod tests {
             assert_eq!(old.statistics().kept_items, 1);
             let anchor = old.query(0x71).unwrap();
             assert_eq!(anchor.candidate_count(), 1);
-            assert_eq!(anchor.candidate(0).unwrap().unwrap().object_count, 0);
+            let candidate = anchor.candidate(0).unwrap().unwrap();
+            assert_eq!(candidate.key.as_portable_small(), Some(7));
+            assert_eq!(candidate.object_count, 0);
             let mut receipt = exit_request(&registry, &fixers[0]);
             ready(&registry, &mut receipt);
             let displaced = registry.commit_fixation(&mut receipt, time()).unwrap();
@@ -5055,6 +5057,16 @@ mod tests {
                 "accepted original source survives publication"
             );
             assert_eq!(old.query(0x71).unwrap().candidate_count(), 1);
+            assert_eq!(
+                old.query(0x71)
+                    .unwrap()
+                    .candidate(0)
+                    .unwrap()
+                    .unwrap()
+                    .key
+                    .as_portable_small(),
+                Some(7)
+            );
             assert!(
                 table.metadata.try_write().is_ok(),
                 "postlease retirement holds no metadata guard"
