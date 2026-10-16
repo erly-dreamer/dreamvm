@@ -37,7 +37,7 @@
 //! `std::sync::Mutex` and `Arc` only. No Tokio, no `.await`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Port, Ref, VmIdentityDomain};
@@ -130,36 +130,22 @@ pub enum SelectedInboundDistSpawnRejection {
     SystemLimit,
 }
 
-/// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
-/// counter.
+/// Shared inner storage.
 ///
-/// This is a depth metric threshold, not a hard bound: crossing it never
-/// drops or blocks. Inbound dist events are framed protocol data decoded off
-/// the wire -- dropping one corrupts the peer's link/monitor/message state, and
-/// blocking the producer risks a self-deadlock in the synchronous
-/// no-runtime `run_scheduled` path, where the frame decoder and the scheduler
-/// drain can be the same thread. The inbox therefore remains unbounded but
-/// observed: it records a high-water gauge and counts every push that lands at
-/// or over this depth, so an operator (or a future flow-control gate) can see
-/// the backlog. A true hard bound belongs upstream as inbound TCP flow control,
-/// where the dist frame reader stops reading (closing the peer's send window)
-/// when [`DistInboxReceiver::depth`] is over the cap; that is a
-/// distribution-layer change beyond this event-inbox seam.
-pub const DIST_INBOX_SOFT_CAP: usize = 8192;
-
-/// Shared inner storage plus the resilience depth metrics.
+/// The queue is unbounded on purpose: inbound dist events are framed protocol
+/// data decoded off the wire, and dropping one corrupts the peer's
+/// link/monitor/message state. Blocking the producer risks a self-deadlock in
+/// the synchronous no-runtime `run_scheduled` path, where the frame decoder and
+/// the scheduler drain can be the same thread. A hard bound belongs upstream as
+/// inbound TCP flow control, where the dist frame reader stops reading when
+/// [`DistInboxReceiver::depth`] is high.
 struct DistInboxInner {
     /// The VM whose authority domain receives every queued event.
     identity_domain: VmIdentityDomain,
     /// The queued events, consumed from one durable FIFO head.
     queue: Mutex<VecDeque<DistEvent>>,
-    /// Current queued depth for empty fast paths and metrics.
+    /// Current queued depth for the empty fast paths.
     queued: AtomicUsize,
-    /// Highest queued depth ever observed (monotonic gauge).
-    high_water: AtomicUsize,
-    /// Count of pushes that landed while the queue was at or over
-    /// [`DIST_INBOX_SOFT_CAP`] (monotonic).
-    soft_cap_hits: AtomicU64,
 }
 
 impl DistInboxInner {
@@ -168,8 +154,6 @@ impl DistInboxInner {
             identity_domain,
             queue: Mutex::new(VecDeque::new()),
             queued: AtomicUsize::new(0),
-            high_water: AtomicUsize::new(0),
-            soft_cap_hits: AtomicU64::new(0),
         }
     }
 }
@@ -901,54 +885,7 @@ pub enum DistEvent {
     },
 }
 
-impl DistEvent {
-    /// Process directly targeted by this event, when the wire operation names a
-    /// pid rather than a registered name, alias, or node-wide resource.
-    ///
-    /// A coordinator may use this to choose an initial scheduler. The receiving
-    /// scheduler resolves ownership again before applying the event so static
-    /// non-base placement cannot strand the delivery.
-    pub fn target_pid(&self) -> Option<&Pid> {
-        match self {
-            Self::Send { to, .. }
-            | Self::Exit { to, .. }
-            | Self::Link { to, .. }
-            | Self::Unlink { to, .. }
-            | Self::UnlinkAck { to, .. }
-            | Self::MonitorP { to, .. }
-            | Self::DemonitorP { to, .. }
-            | Self::SetGroupLeader { to, .. }
-            | Self::SpawnReply { to, .. } => Some(to),
-            Self::SpawnRequestReplyLost { child, .. } => Some(child),
-            Self::MonitorPExit {
-                recipient: DistMonitorRecipient::Process(to),
-                ..
-            } => Some(to),
-            Self::NativeFiberSendComplete { sender, .. } => Some(sender),
-            Self::BusyDistPort { sus_pid, .. } | Self::SuspendDistSender { sus_pid, .. } => {
-                Some(sus_pid)
-            }
-            Self::MonitorPExit {
-                recipient: DistMonitorRecipient::ChannelAlias,
-                ..
-            }
-            | Self::RegSend { .. }
-            | Self::NodeUp { .. }
-            | Self::NodeUpShard { .. }
-            | Self::MonitorNodeConnectFailed { .. }
-            | Self::ResumeDistSendersShard { .. }
-            | Self::MonitorPName { .. }
-            | Self::RegExit { .. }
-            | Self::AliasExit { .. }
-            | Self::DemonitorPName { .. }
-            | Self::AliasSend { .. }
-            | Self::SpawnRequest { .. }
-            | Self::NodeDownShard { .. }
-            | Self::ResumeDistSenders { .. }
-            | Self::NodeDown { .. } => None,
-        }
-    }
-}
+impl DistEvent {}
 
 /// The pid-or-registered-name object carried by a distributed process monitor.
 ///
@@ -1037,7 +974,7 @@ impl DistInboxSender {
         events: &mut Vec<DistEvent>,
         commit: impl FnOnce(),
     ) -> Result<(), std::collections::TryReserveError> {
-        let (depth, overflow) = {
+        {
             let mut queue = self
                 .inner
                 .queue
@@ -1045,19 +982,9 @@ impl DistInboxSender {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.try_reserve(events.len())?;
             commit();
-            let before = queue.len();
-            let overflow = events
-                .len()
-                .saturating_sub(DIST_INBOX_SOFT_CAP.saturating_sub(before).saturating_sub(1));
             queue.extend(events.drain(..));
-            let depth = queue.len();
-            self.inner.queued.store(depth, Ordering::Release);
-            (depth, overflow)
-        };
-        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
-        self.inner
-            .soft_cap_hits
-            .fetch_add(overflow as u64, Ordering::Relaxed);
+            self.inner.queued.store(queue.len(), Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1067,24 +994,16 @@ impl DistInboxSender {
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn try_push_one(&self, event: DistEvent) -> Result<(), DistEvent> {
-        let depth = {
-            let mut queue = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if queue.try_reserve(1).is_err() {
-                return Err(event);
-            }
-            queue.push_back(event);
-            let depth = queue.len();
-            self.inner.queued.store(depth, Ordering::Release);
-            depth
-        };
-        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
-        if depth >= DIST_INBOX_SOFT_CAP {
-            self.inner.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.try_reserve(1).is_err() {
+            return Err(event);
         }
+        queue.push_back(event);
+        self.inner.queued.store(queue.len(), Ordering::Release);
         Ok(())
     }
 
@@ -1094,26 +1013,17 @@ impl DistInboxSender {
     /// expected to be negligible: the consumer either withdraws one selected
     /// FIFO head or drains the default queue in one short critical section.
     ///
-    /// Records the resilience depth metrics on the way out (high-water gauge and
-    /// the [`DIST_INBOX_SOFT_CAP`] overflow counter). The event is always
-    /// enqueued -- never dropped, never blocked -- because it is framed protocol
-    /// data; see [`DIST_INBOX_SOFT_CAP`] for why hard bounding lives upstream.
+    /// The event is always enqueued -- never dropped, never blocked -- because
+    /// it is framed protocol data; see `DistInboxInner` for why hard bounding
+    /// lives upstream.
     pub fn push(&self, event: DistEvent) {
-        let depth = {
-            let mut q = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push_back(event);
-            let depth = q.len();
-            self.inner.queued.store(depth, Ordering::Release);
-            depth
-        };
-        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
-        if depth >= DIST_INBOX_SOFT_CAP {
-            self.inner.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut q = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.push_back(event);
+        self.inner.queued.store(q.len(), Ordering::Release);
     }
 }
 
@@ -1173,18 +1083,13 @@ impl DistInboxReceiver {
     /// restoration itself performs no semantic work and does not allocate.
     #[doc(hidden)]
     pub fn restore_front(&self, event: DistEvent) {
-        let depth = {
-            let mut queue = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue.push_front(event);
-            let depth = queue.len();
-            self.inner.queued.store(depth, Ordering::Release);
-            depth
-        };
-        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.push_front(event);
+        self.inner.queued.store(queue.len(), Ordering::Release);
     }
 
     /// Returns `true` if no events are queued.
@@ -1199,18 +1104,6 @@ impl DistInboxReceiver {
     /// Current number of undrained events: the live inbox depth.
     pub fn depth(&self) -> usize {
         self.inner.queued.load(Ordering::Acquire)
-    }
-
-    /// Highest depth ever observed on this inbox (monotonic gauge).
-    pub fn high_water(&self) -> usize {
-        self.inner.high_water.load(Ordering::Relaxed)
-    }
-
-    /// Count of pushes that landed while the inbox was at or over
-    /// [`DIST_INBOX_SOFT_CAP`]. Non-zero means the backlog crossed the advisory
-    /// depth threshold at least once.
-    pub fn soft_cap_hits(&self) -> u64 {
-        self.inner.soft_cap_hits.load(Ordering::Relaxed)
     }
 }
 
@@ -1327,42 +1220,18 @@ mod tests {
         assert_eq!(drained.len(), n as usize);
     }
 
-    /// Flooding past the soft cap keeps the depth metric honest: the high-water
-    /// gauge tracks the peak, the soft-cap counter fires, and no event is lost:
-    /// a full drain returns every framed event (no wire corruption). No block, no
-    /// deadlock: a single-threaded push loop that returns is the liveness proof.
+    /// The inbox is unbounded: a flood past any depth retains every framed
+    /// event, since dropping one would corrupt the peer's protocol state.
     #[test]
-    fn flood_past_soft_cap_records_metrics_without_dropping() {
+    fn flood_retains_every_event_without_dropping() {
         let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
-        let n = DIST_INBOX_SOFT_CAP + 512;
+        let n = 8192 + 512;
         for i in 0..n {
             tx.push(send_event((i % 1000) as u32 + 1));
         }
-
-        assert_eq!(
-            rx.depth(),
-            n,
-            "every pushed event is retained (nothing dropped)"
-        );
-        assert!(
-            rx.high_water() >= DIST_INBOX_SOFT_CAP,
-            "high-water gauge reached at least the soft cap: {}",
-            rx.high_water()
-        );
-        assert!(
-            rx.soft_cap_hits() > 0,
-            "pushes past the soft cap are counted"
-        );
-
-        // Draining recovers the peak gauge but returns every event: framed
-        // protocol data is never silently dropped.
-        let drained = rx.drain();
-        assert_eq!(drained.len(), n, "drain returns all flooded events");
+        assert_eq!(rx.depth(), n, "every pushed event is retained");
+        assert_eq!(rx.drain().len(), n, "drain returns all flooded events");
         assert_eq!(rx.depth(), 0, "queue empty after drain");
-        assert!(
-            rx.high_water() >= DIST_INBOX_SOFT_CAP,
-            "high-water is a monotonic gauge; drain does not reset it"
-        );
     }
 
     /// DistInboxNodeDownCause::exit_reason_atom returns the correct OTP atom.

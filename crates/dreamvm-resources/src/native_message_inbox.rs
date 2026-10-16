@@ -52,25 +52,13 @@
 //! path.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
 use crate::cross_sched::OwnedMessageEnvelope;
-
-/// Soft-cap depth at which the native-message inbox flags backlog on its
-/// `soft_cap_hits` counter.
-///
-/// A *depth metric threshold*, not a hard bound. Messages here are owed replies
-/// or emulator lifecycle notifications; dropping one can hang a caller or make
-/// public state stale, so the inbox never drops. Blocking a Tokio producer
-/// would stall the shared reactor. The number of outstanding native operations
-/// and live resources naturally bounds ordinary depth, so a high-water gauge
-/// plus this overflow counter makes abnormal backlog visible without changing
-/// delivery semantics.
-pub const NATIVE_MESSAGE_SOFT_CAP: usize = 4096;
 
 /// One native message pending delivery to a pid.
 #[derive(Debug, Clone)]
@@ -109,11 +97,6 @@ pub struct NativeMessageInbox {
     /// common empty path.
     queued: AtomicUsize,
     registered_queued: AtomicUsize,
-    /// Highest queued depth ever observed (monotonic gauge).
-    high_water: AtomicUsize,
-    /// Count of pushes that landed while the inbox was at or over
-    /// [`NATIVE_MESSAGE_SOFT_CAP`] (monotonic).
-    soft_cap_hits: AtomicU64,
 }
 
 impl NativeMessageInbox {
@@ -127,24 +110,17 @@ impl NativeMessageInbox {
     /// Called from a tokio worker task after the accept future resolves.
     /// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
     ///
-    /// Records the resilience depth metrics (high-water gauge and the
-    /// [`NATIVE_MESSAGE_SOFT_CAP`] overflow counter). The completion is always
-    /// enqueued -- never dropped -- because it is a reply owed to a specific
-    /// waiting acceptor; see [`NATIVE_MESSAGE_SOFT_CAP`].
+    /// The completion is always enqueued -- never dropped -- because it is a
+    /// reply owed to a specific waiting acceptor (or an emulator lifecycle
+    /// notification), and blocking a Tokio producer would stall the shared
+    /// reactor. The number of outstanding native operations bounds the depth.
     pub fn push(&self, to: Pid, message: OwnedMessageEnvelope) {
-        let depth = {
-            let mut buf = self
-                .buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(PidMessage { to, message });
-            buf.len()
-        };
-        self.queued.store(depth, Ordering::Relaxed);
-        self.high_water.fetch_max(depth, Ordering::Relaxed);
-        if depth >= NATIVE_MESSAGE_SOFT_CAP {
-            self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.push(PidMessage { to, message });
+        self.queued.store(buf.len(), Ordering::Relaxed);
     }
 
     /// Push one message addressed to a local registered process.
@@ -153,20 +129,12 @@ impl NativeMessageInbox {
     /// the native equivalent of an emulator service sending to a registered
     /// system process; it never consults another VM's name table.
     pub fn push_registered(&self, to: Atom, message: OwnedMessageEnvelope) {
-        let depth = {
-            let mut buf = self
-                .registered
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(RegisteredMessage { to, message });
-            buf.len()
-        };
-        self.registered_queued.store(depth, Ordering::Relaxed);
-        let total = self.queued.load(Ordering::Relaxed) + depth;
-        self.high_water.fetch_max(total, Ordering::Relaxed);
-        if total >= NATIVE_MESSAGE_SOFT_CAP {
-            self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut buf = self
+            .registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.push(RegisteredMessage { to, message });
+        self.registered_queued.store(buf.len(), Ordering::Relaxed);
     }
 
     /// Current number of undrained messages -- the live inbox depth
@@ -178,17 +146,6 @@ impl NativeMessageInbox {
     /// Whether the inbox currently holds no messages.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Highest depth ever observed on this inbox (monotonic gauge).
-    pub fn high_water(&self) -> usize {
-        self.high_water.load(Ordering::Relaxed)
-    }
-
-    /// Count of pushes that landed while the inbox was at or over
-    /// [`NATIVE_MESSAGE_SOFT_CAP`].
-    pub fn soft_cap_hits(&self) -> u64 {
-        self.soft_cap_hits.load(Ordering::Relaxed)
     }
 
     /// Drain all pending completions in one lock acquisition.
@@ -353,54 +310,6 @@ pub fn fallback_inbox() -> Arc<NativeMessageInbox> {
 /// The slot-scoped current inbox, or the per-thread fallback when off-slot.
 pub fn current_or_fallback() -> Arc<NativeMessageInbox> {
     current_inbox().unwrap_or_else(fallback_inbox)
-}
-
-/// Push one completed `async_accept` result onto the currently-installed
-/// per-VM inbox.
-///
-/// Called from a tokio worker task after the accept future resolves.
-/// See [`NativeMessageInbox::push`].
-pub fn push(to: Pid, message: OwnedMessageEnvelope) {
-    current_or_fallback().push(to, message);
-}
-
-/// Push a native message to a local registered process on the current VM.
-pub fn push_registered(to: Atom, message: OwnedMessageEnvelope) {
-    current_or_fallback().push_registered(to, message);
-}
-
-/// Drain all pending completions on the current per-VM inbox.
-///
-/// See [`NativeMessageInbox::drain`].
-pub fn drain() -> Vec<PidMessage> {
-    current_or_fallback().drain()
-}
-
-/// Drain only the completions whose destination process satisfies `keep`,
-/// leaving the rest queued for another scheduler's slot.
-///
-/// # Why the destination filter exists (multi-scheduler correctness)
-///
-/// This inbox is per-VM (one buffer shared by the `N` sibling scheduler
-/// threads of one VM), but the `prim_inet:async_accept/2` caller awaiting an
-/// `{inet_async, ...}` reply lives in exactly one scheduler's resident Store.
-/// A scheduler that drained a completion for a process it does not own would
-/// find the destination absent from its local Store and drop the message, so
-/// the accepted connection's reply is lost and the acceptor hangs.
-///
-/// `keep` lets each scheduler take only its own completions
-/// (resident membership), leaving every other completion queued for the
-/// owning scheduler. At `N == 1` the call site passes `|_| true`, so the
-/// behaviour is byte-identical to [`drain`].
-///
-/// See [`NativeMessageInbox::drain_where`].
-pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
-    current_or_fallback().drain_where(keep)
-}
-
-/// Drain registered-name messages accepted by `keep` from the current VM.
-pub fn drain_registered_where(keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
-    current_or_fallback().drain_registered_where(keep)
 }
 
 #[cfg(test)]
