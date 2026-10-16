@@ -40,10 +40,11 @@
 //! itself, so on malformed input it returns `{error, -1}` as a normal value,
 //! not an exception.
 
+use crate::{selected_access_failure, selected_terminal_failure};
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeCall,
-    NativeCallInstallRejection, NativeOutcome, RegionSetListVisit, RegionSetTermWalkControl,
-    RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef, TermRefWalkEvent,
+    BifArgs, ExceptionSpec, NativeBuild, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
+    TermRef, TermRefWalkEvent,
 };
 
 use dreamvm_error::{
@@ -110,42 +111,6 @@ fn selected_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildReject
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     copy.extend_from_slice(bytes);
     Ok(copy)
-}
-
-fn selected_terminal_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: NativeCallInstallRejection,
-) -> NativeOutcome<'call> {
-    let exception = match failure {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        NativeCallInstallRejection::Build(_)
-        | NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    };
-    call.raise(exception)
-        .expect("a rejected prepublication build leaves the exception terminal available")
-}
-
-fn selected_access_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: BifArgAccessRejection,
-) -> NativeOutcome<'call> {
-    let exception = match failure {
-        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::Projection(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    };
-    call.raise(exception)
-        .expect("a rejected lexical projection leaves the exception terminal available")
 }
 
 fn selected_iolist_failure<'call>(

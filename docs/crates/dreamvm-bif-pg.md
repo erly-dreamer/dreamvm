@@ -35,12 +35,6 @@ Demonitor finishes unsubscribe and removes queued notifications for its exact
 reference before publishing `ok`. Process exit reports subscriber death before
 member death to the same host.
 
-`PgScope<A>` is also a public source-free async client wrapper around
-`erly_pg_tokio::PgClient<A>`. It returns portable ETF groups and canonical PID
-identities. Its task owns distribution state and per-request correlation;
-sharing the wrapper does not serialize complete round trips. This separate
-client API does not register runtime callbacks or own process heap terms.
-
 ## Boundaries
 
 Distribution framing belongs to `dreamvm-distribution`; process lifecycle and
@@ -58,10 +52,9 @@ adapter's result recipe limits.
 
 ## Evidence
 
-The existing `tests/bif_dispatch.rs` retains source-free async client query,
-concurrent completion, timeout and connection-close behavior tests. The
-committed `tests/oracles/pg_oracle.toml` remains input to the pinned OTP oracle
-generator; the deleted raw-dispatch test is not current runtime evidence.
+The committed `tests/oracles/pg_oracle.toml` remains input to the pinned OTP
+oracle generator; the deleted raw-dispatch test is not current runtime
+evidence.
 
 Current runtime evidence is the existing real-BEAM CLI differential
 `dream_pg_demonitor_flush_diff`, real host-runtime subscriber/member lifecycle
@@ -85,8 +78,7 @@ Lexical registration uses `dreamvm-bif-macro` and `dreamvm-bif-traits`.
 `dreamvm-process`, `dreamvm-term`, `dreamvm-error`, `dreamvm-etf`, and
 `dreamvm-resources` supply the current request, identity, resume, canonical
 conversion and installed-service boundaries. `dreamvm-host-runtime` supplies
-the supervised host. `erly-pg-tokio`, `erly-erldist-tokio`, `erly-etf`,
-`erly-symbols` and Tokio supply source-free client and host protocol work.
+the supervised host. `erly-etf` and `erly-symbols` supply the protocol identities and terms.
 
 ## Runtime stance
 

@@ -11,16 +11,10 @@
 //! constructed in the destination process. Membership notifications preserve
 //! FIFO order across publication retry. A standalone VM without an installed
 //! host leaves these calls to the loaded bytecode implementation.
-//!
-//! [`PgScope`] is a separate source-free async client for querying a remote
-//! peer through `erly-pg-tokio`. Its results are portable ETF values and
-//! canonical protocol identities, rather than process-resident terms.
 
 #![forbid(unsafe_code)]
 
-pub mod scope;
 mod selected;
 
-pub use scope::{PgScope, PgScopeProd};
 #[doc(hidden)]
 pub use selected::{SelectedPgService, install_selected_pg_service};

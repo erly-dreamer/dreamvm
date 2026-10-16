@@ -26,14 +26,6 @@ dreamvm-process = { path = "../dreamvm-process" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 inventory = { workspace = true }
-erly-pg-tokio = { workspace = true }
-erly-erldist-tokio = { workspace = true }
-tokio = { workspace = true }
-
-[dev-dependencies]
-erly-otp-harness = { workspace = true, features = ["mock-tokio"] }
-erly-erldist = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

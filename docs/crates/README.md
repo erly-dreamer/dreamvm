@@ -123,8 +123,8 @@ own.
 ### Layer 8
 
 - [`dreamvm-bif-pg`](dreamvm-bif-pg.md) — Provides the BIF surface for OTP's
-  `:pg` (process groups) module, consuming `erly-pg-tokio` for the pg query
-  protocol.
+  `:pg` (process groups) module over the VM's installed
+  process-group host.
 - [`dreamvm-build`](dreamvm-build.md) — `dreamvm-build` packages an
   already-compiled OTP application directory for embedding in a Rust
   executable.

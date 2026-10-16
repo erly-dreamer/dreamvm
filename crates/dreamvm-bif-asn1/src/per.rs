@@ -36,12 +36,10 @@
 //! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
 //! most-significant end.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
-};
+use crate::{selected_access_failure, selected_terminal_failure};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::RegionSetTermProjectionRejection;
 
 use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
@@ -112,42 +110,6 @@ fn selected_per_error<'call>(
         builder.select(result)
     })
     .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
-}
-
-fn selected_terminal_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: NativeCallInstallRejection,
-) -> NativeOutcome<'call> {
-    let exception = match failure {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        NativeCallInstallRejection::Build(_)
-        | NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    };
-    call.raise(exception)
-        .expect("a rejected prepublication build leaves the exception terminal available")
-}
-
-fn selected_access_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: BifArgAccessRejection,
-) -> NativeOutcome<'call> {
-    let exception = match failure {
-        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::Projection(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    };
-    call.raise(exception)
-        .expect("a rejected lexical projection leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

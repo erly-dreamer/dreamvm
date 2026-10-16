@@ -80,6 +80,47 @@ pub mod ber_document;
 mod iolist;
 mod per;
 
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+};
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+
+fn selected_terminal_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        NativeCallInstallRejection::Build(_)
+        | NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected prepublication build leaves the exception terminal available")
+}
+
+fn selected_access_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: BifArgAccessRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::Projection(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected lexical projection leaves the exception terminal available")
+}
+
 /// Retain both selected ASN.1 lexical provider modules in the final binary.
 ///
 /// The inventory rows share object files with these callbacks. The facade

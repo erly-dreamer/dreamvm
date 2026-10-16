@@ -1722,3 +1722,14 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   - distributed and hooked Common Test suites;
   - bounded Phoenix soak and structured reporting;
   - a pre-1.0 migration-documentation smoke test.
+
+- **`dreamvm-bif-asn1` BER document boundary.** `ber_document` is a
+  `#[doc(hidden)] pub mod` documented as shared with same-layer consumers, but
+  no crate outside bif-asn1 uses it, and about a dozen accessors (`source`,
+  `node`, `rest_range`, `class`, `number`, `tag_encoding`, `length_encoding`,
+  `tag_range`, `length_range`, `source_range`, `end_of_contents_range`) have
+  only the integration test `tests/ber_document_contract.rs` as a caller.
+  Demote the module to private, move that contract test in-crate, and delete
+  the accessors whose facts the test can read through `decode()`; reword the
+  scope doc to drop the consumer claim. Needs the test rewritten rather than
+  weakened, so it is not a drive-by.

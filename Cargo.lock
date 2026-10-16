@@ -1513,14 +1513,9 @@ dependencies = [
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
- "erly-erldist",
- "erly-erldist-tokio",
  "erly-etf",
- "erly-otp-harness",
- "erly-pg-tokio",
  "erly-symbols",
  "inventory",
- "tokio",
 ]
 
 [[package]]
@@ -2687,20 +2682,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-app-runtime-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-app-runtime",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
 name = "erly-app-runtime-tokio"
 version = "0.1.0"
 dependencies = [
@@ -3491,24 +3472,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-otp-harness"
-version = "0.1.0"
-dependencies = [
- "erly-app-runtime-blocking",
- "erly-companion-beams",
- "erly-epmd-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-test-epmd",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "erly-persistent-term"
 version = "0.1.0"
 dependencies = [
@@ -3773,10 +3736,6 @@ dependencies = [
 
 [[package]]
 name = "erly-term-hash"
-version = "0.1.0"
-
-[[package]]
-name = "erly-test-epmd"
 version = "0.1.0"
 
 [[package]]

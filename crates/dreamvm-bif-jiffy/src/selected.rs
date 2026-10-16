@@ -17,11 +17,6 @@ use dreamvm_term::{OwnedBinaryBytes, RegionSetNumber};
 use num_bigint::BigInt as NumBigInt;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-/// Baseline scheduler charge for one selected encode activation.
-pub const ENCODE_COST: u32 = 10;
-/// Baseline scheduler charge for one selected decode activation.
-pub const DECODE_COST: u32 = 10;
-
 const DEFAULT_BYTES_PER_RED: u32 = 10;
 const REDUCTIONS_PER_SLICE: usize = 4_000;
 
@@ -271,6 +266,47 @@ fn parse_atom_option(name: &str, target: OptionTarget<'_>) -> bool {
     true
 }
 
+/// Parses one more option while a cursor remains. `Some(step)` ends the
+/// resume early: either to yield for the next option or because an invalid
+/// option raised.
+fn drain_options(
+    context: &mut YieldingResumeContext<'_>,
+    cursor: &mut Option<YieldingRootId>,
+    target: OptionTarget<'_>,
+) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+    let Some(root) = *cursor else {
+        return Ok(None);
+    };
+    match parse_options(context, root, target)? {
+        OptionProgress::Continue => Ok(Some(YieldingBifStep::Yielded { reductions: 1 })),
+        OptionProgress::Done => {
+            *cursor = None;
+            Ok(None)
+        }
+        OptionProgress::Raised => {
+            *cursor = None;
+            Ok(Some(YieldingBifStep::Complete { reductions: 1 }))
+        }
+    }
+}
+
+fn slice_reductions(work: usize, bytes_per_red: u32) -> u32 {
+    work.div_ceil(bytes_per_red.max(1) as usize)
+        .clamp(1, REDUCTIONS_PER_SLICE)
+        .try_into()
+        .expect("one selected jiffy slice is bounded")
+}
+
+fn positive_small_u32(
+    context: &mut YieldingResumeContext<'_>,
+    value: YieldingRootId,
+) -> Result<Option<u32>, YieldingResumeFailure> {
+    Ok(context
+        .small_integer(value)?
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value != 0))
+}
+
 fn parse_tuple_option(
     context: &mut YieldingResumeContext<'_>,
     name: &str,
@@ -279,28 +315,16 @@ fn parse_tuple_option(
 ) -> Result<bool, YieldingResumeFailure> {
     match (name, target) {
         ("bytes_per_red" | "bytes_per_iter", OptionTarget::Encode(options)) => {
-            let Some(value) = context.small_integer(value)? else {
+            let Some(value) = positive_small_u32(context, value)? else {
                 return Ok(false);
             };
-            let Ok(value) = u32::try_from(value) else {
-                return Ok(false);
-            };
-            if value == 0 {
-                return Ok(false);
-            }
             options.bytes_per_red = value;
             Ok(true)
         }
         ("bytes_per_red" | "bytes_per_iter", OptionTarget::Decode(options, _)) => {
-            let Some(value) = context.small_integer(value)? else {
+            let Some(value) = positive_small_u32(context, value)? else {
                 return Ok(false);
             };
-            let Ok(value) = u32::try_from(value) else {
-                return Ok(false);
-            };
-            if value == 0 {
-                return Ok(false);
-            }
             options.bytes_per_red = value;
             Ok(true)
         }
@@ -384,10 +408,7 @@ impl EncodeContinuation {
     }
 
     fn reductions(&self, work: usize) -> u32 {
-        work.div_ceil(self.options.bytes_per_red.max(1) as usize)
-            .clamp(1, REDUCTIONS_PER_SLICE)
-            .try_into()
-            .expect("one selected jiffy slice is bounded")
+        slice_reductions(work, self.options.bytes_per_red)
     }
 
     fn write_indent(&mut self, indent: usize) {
@@ -811,17 +832,12 @@ impl YieldingBifContinuation for EncodeContinuation {
         if let Some(null) = self.unused_null.take() {
             context.release_root(null)?;
         }
-        if let Some(cursor) = self.options_cursor {
-            match parse_options(context, cursor, OptionTarget::Encode(&mut self.options))? {
-                OptionProgress::Continue => {
-                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                }
-                OptionProgress::Done => self.options_cursor = None,
-                OptionProgress::Raised => {
-                    self.options_cursor = None;
-                    return Ok(YieldingBifStep::Complete { reductions: 1 });
-                }
-            }
+        if let Some(step) = drain_options(
+            context,
+            &mut self.options_cursor,
+            OptionTarget::Encode(&mut self.options),
+        )? {
+            return Ok(step);
         }
         let start = self.out.len();
         let limit = (self.options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE);
@@ -992,10 +1008,7 @@ impl DecodeContinuation {
     }
 
     fn reductions(&self, work: usize) -> u32 {
-        work.div_ceil(self.options.bytes_per_red.max(1) as usize)
-            .clamp(1, REDUCTIONS_PER_SLICE)
-            .try_into()
-            .expect("one selected jiffy slice is bounded")
+        slice_reductions(work, self.options.bytes_per_red)
     }
 
     fn raise_fault(
@@ -1391,21 +1404,12 @@ impl YieldingBifContinuation for DecodeContinuation {
             })?;
             self.initialized_null = true;
         }
-        if let Some(cursor) = self.options_cursor {
-            match parse_options(
-                context,
-                cursor,
-                OptionTarget::Decode(&mut self.options, &mut self.null_term),
-            )? {
-                OptionProgress::Continue => {
-                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                }
-                OptionProgress::Done => self.options_cursor = None,
-                OptionProgress::Raised => {
-                    self.options_cursor = None;
-                    return Ok(YieldingBifStep::Complete { reductions: 1 });
-                }
-            }
+        if let Some(step) = drain_options(
+            context,
+            &mut self.options_cursor,
+            OptionTarget::Decode(&mut self.options, &mut self.null_term),
+        )? {
+            return Ok(step);
         }
         if !self.flatten.is_empty() || self.input.is_some() {
             let limit = (self.options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE);

@@ -16,8 +16,6 @@
 
 mod selected;
 
-pub use selected::{DECODE_COST, ENCODE_COST};
-
 /// Retain the selected Jiffy lexical provider in the final binary.
 ///
 /// The facade calls this link anchor before collecting the BIF inventory.

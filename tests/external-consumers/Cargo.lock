@@ -1294,12 +1294,9 @@ dependencies = [
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
- "erly-erldist-tokio",
  "erly-etf",
- "erly-pg-tokio",
  "erly-symbols",
  "inventory",
- "tokio",
 ]
 
 [[package]]

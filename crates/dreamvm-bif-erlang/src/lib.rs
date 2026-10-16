@@ -630,45 +630,11 @@ pub use stdlib::arm_signal_watcher;
 /// clock. The unit the emulator stamps its own log events with.
 pub use time_calendar::os_system_time_us;
 // The process-aware BIF registration types live in the lower
-// `dreamvm-process` crate so sibling BIF providers can use them. Re-exported here
-// for backward compatibility with downstream consumers that referenced
-// `dreamvm_bif_erlang::ProcessBifFn`.
+// `dreamvm-process` crate so sibling BIF providers can use them. Only the
+// send costs, which the interpreter's send-site accounting reads, are exported.
 
 pub use process::SELECTED_PROCESS_BIF_REGISTRY;
-pub use process::{
-    CANCEL_TIMER_COST,
-    DEMONITOR1_COST,
-    DEMONITOR2_COST,
-    FUNCTION_EXPORTED_COST,
-    // Process ownership costs.
-    GROUP_LEADER0_COST,
-    GROUP_LEADER2_COST,
-    LINK_COST,
-    MONITOR2_COST,
-    MONITOR3_COST,
-    PROCESS_FLAG_COST,
-    PROCESS_INFO_COST,
-    ProcessBifEntryView,
-    ProcessBifKind,
-    ProcessBifTable,
-    // Name-registry BIF costs.
-    REGISTER_COST,
-    REGISTERED_COST,
-    // Core process BIF costs.
-    SELF_COST,
-    SEND_AFTER_COST,
-    SEND_COST,
-    // Spawn and messaging costs.
-    SEND3_COST,
-    SPAWN_COST,
-    SPAWN_LINK_COST,
-    UNLINK_COST,
-    UNREGISTER_COST,
-    WHEREIS_COST,
-    // Cross-scheduler routing helpers exposed for the multi-scheduler integration
-    // tests (the BIF bodies route a `CrossSchedSignal` when the target is owned by
-    // a sibling scheduler; the tests drive these primitives across two real tables).
-};
+pub use process::{ProcessBifEntryView, ProcessBifKind, ProcessBifTable, SEND_COST, SEND3_COST};
 
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,

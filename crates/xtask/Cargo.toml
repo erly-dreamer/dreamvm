@@ -37,7 +37,7 @@ dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # dreamvm-bif-jiffy is included so duplicate checks and the BIF gap sweep cover
 # its registry.
-# dreamvm-bif-pg is intentionally omitted: it pulls in tokio + erly-pg-tokio
+# dreamvm-bif-pg is intentionally omitted: it pulls in the host runtime
 # which would substantially increase xtask build time. pg BIFs live on the
 # `pg` module (not `erlang`/`lists`/etc), making cross-crate MFA collisions
 # with the covered surface unlikely. Any duplicate would still surface at
