@@ -1464,56 +1464,9 @@ impl DreamNode {
     /// the cert/key/CA come from `ssl_dist_opts` (`certfile`/`keyfile`/
     /// `cacertfile`).
     ///
-    /// # Panics
-    ///
-    /// Panics if rebuilding the dialer on the TLS path rejects this node's
-    /// own `local_name`/cookie. That identity was already validated when
-    /// this `DreamNode` was constructed (see [`Self::with_epmd`]), so the
-    /// rebuild cannot fail through ordinary use; a panic here would mean the
-    /// identity was mutated inconsistently between construction and this
-    /// call, which the public API does not allow.
+    /// TLS selection preserves the dialer's current node identity and creation.
     pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
-        // Rebuild the dialer onto the TLS path, preserving the current
-        // visibility. `DistClient::with_tls` consumes the client, so reconstruct
-        // it from the node's identity rather than mutating in place. The
-        // local_name was already validated when this `DreamNode` was
-        // constructed, so a rebuild from the same identity cannot fail by
-        // construction -- fail fast rather than silently leaving the dialer on
-        // the plaintext path while the listener binds TLS (an asymmetric posture
-        // that would be far harder to diagnose). See resilience.md.
-        let mut dialer = if self.dynamic_name && self.identity_incarnation.is_none() {
-            DistClient::dynamic_with_epmd(
-                self.local_name.host(),
-                &self.cookie,
-                Arc::clone(&self.atom_table),
-                self.epmd_addr,
-            )
-            .expect("dynamic local_name validated at DreamNode construction")
-        } else {
-            DistClient::with_epmd(
-                self.local_name.as_str(),
-                &self.cookie,
-                Arc::clone(&self.atom_table),
-                self.epmd_addr,
-            )
-            .expect("local_name validated at DreamNode construction")
-        }
-        .with_io_accounting(Arc::clone(&self.io_accounting))
-        .with_net_ticktime(self.net_ticktime);
-        // A rebuilt dialer starts from the construction cookie again, so the
-        // late-binding resolver has to be re-applied or a TLS node silently
-        // loses `erlang:set_cookie/{1,2}`.
-        if let Some(resolver) = &self.cookie_resolver {
-            dialer = dialer.with_cookie_resolver(Arc::clone(resolver));
-        }
-        if !self.dynamic_name {
-            dialer.set_visibility(self.published);
-        }
-        self.dialer = dialer.with_tls(tls.clone());
-        // The rebuild reset the dialer to the default `+zdbbl` limit; re-apply
-        // the configured watermark so a TLS node still honours `+zdbbl`.
-        self.dialer
-            .set_dist_buf_busy_limit(self.dist_buf_busy_limit);
+        self.dialer = self.dialer.with_tls(tls.clone());
         self.tls = Some(tls);
         self
     }
