@@ -49900,15 +49900,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let Some(function) = module.function_at_ip(function_ip) else {
                 return;
             };
-            let location = module.location_at_ip(line_ip);
-            frames.push(ResidentStacktraceFrame {
-                module: module.atom(module.name).atom().clone(),
-                function: module.atom(function.name).atom().clone(),
-                arity: i64::from(function.arity),
-                file: location.as_ref().map(|location| location.file.to_string()),
-                line: location.map_or(0, |location| location.line),
-            });
-        };
         // Builtin catalog coordinates are not BEAM callers. The exact native
         // entry intercept also admits OTP's exported apply instruction wrappers;
         // those retain their genuine wrapper frame behind any BIF error prefix.
@@ -49924,7 +49915,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             });
         if !omit_raise_site && (!current.is_native_process_entry() || instruction_wrapper) {
-            append(&mut frames, current, self.ip, self.ip);
+            append(current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
         // Resolve return-frame owners only while the requested prefix has room.
