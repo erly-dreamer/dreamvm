@@ -103381,6 +103381,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prepared_send_trace_cursor_type_layout() {
+        use crate::task::{
+            PendingResidentMaterialization, PendingResidentMaterializationFlight,
+            PendingResidentSend, PendingResidentSendFlight, PreparedResidentSendTraces,
+            ResidentMaterializationSeat, ResidentMaterializationSeatFlight,
+        };
+
+        let layouts = [
+            (
+                "PreparedResidentSendTraces",
+                std::mem::size_of::<PreparedResidentSendTraces>(),
+                std::mem::align_of::<PreparedResidentSendTraces>(),
+            ),
+            (
+                "PendingResidentSend",
+                std::mem::size_of::<PendingResidentSend>(),
+                std::mem::align_of::<PendingResidentSend>(),
+            ),
+            (
+                "PendingResidentSendFlight",
+                std::mem::size_of::<PendingResidentSendFlight>(),
+                std::mem::align_of::<PendingResidentSendFlight>(),
+            ),
+            (
+                "PendingResidentMaterialization",
+                std::mem::size_of::<PendingResidentMaterialization>(),
+                std::mem::align_of::<PendingResidentMaterialization>(),
+            ),
+            (
+                "Option<PendingResidentMaterialization>",
+                std::mem::size_of::<Option<PendingResidentMaterialization>>(),
+                std::mem::align_of::<Option<PendingResidentMaterialization>>(),
+            ),
+            (
+                "PendingResidentMaterializationFlight",
+                std::mem::size_of::<PendingResidentMaterializationFlight>(),
+                std::mem::align_of::<PendingResidentMaterializationFlight>(),
+            ),
+            (
+                "Option<PendingResidentMaterializationFlight>",
+                std::mem::size_of::<Option<PendingResidentMaterializationFlight>>(),
+                std::mem::align_of::<Option<PendingResidentMaterializationFlight>>(),
+            ),
+            (
+                "ResidentMaterializationSeat",
+                std::mem::size_of::<ResidentMaterializationSeat>(),
+                std::mem::align_of::<ResidentMaterializationSeat>(),
+            ),
+            (
+                "ResidentMaterializationSeatFlight",
+                std::mem::size_of::<ResidentMaterializationSeatFlight>(),
+                std::mem::align_of::<ResidentMaterializationSeatFlight>(),
+            ),
+        ];
+
+        println!(
+            "schema=dreamvm-private-type-layout-v1 composition=unit-test types=9 claim=listed-types-only excludes=Task,ProcessImpl,RSS"
+        );
+        for (name, size, align) in layouts {
+            println!("type={name} size={size} align={align}");
+        }
+    }
+
     #[cfg(feature = "prepared-send-trace-cursor")]
     #[test]
     fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
