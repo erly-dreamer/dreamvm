@@ -1870,6 +1870,59 @@ impl ResidentSendTraceRecipe {
         self
     }
 
+    /// Prepare the exact `[Target, Message]` arguments for this send event.
+    /// The original recipe retains both sources until its filter completes.
+    #[doc(hidden)]
+    pub fn match_spec_arguments(&self) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), ()> {
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(2).map_err(|_| ())?;
+        sources.push(self.message.clone());
+        let target = self.target.clone();
+        if let ResidentSendTraceRecipeTarget::Owned(target) = &target {
+            sources.push(target.clone());
+        }
+        let plan = PreparedTermBuildPlan::build(sources.len(), move |builder, roots| {
+            let message = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let target = match target {
+                ResidentSendTraceRecipeTarget::Rootless(target) => match target {
+                    ResidentSendTraceTarget::Pid(pid) => builder.pid(pid)?,
+                    ResidentSendTraceTarget::Alias(reference) => builder.reference(reference)?,
+                    ResidentSendTraceTarget::Port(port) => builder.port(port)?,
+                    ResidentSendTraceTarget::Registered(atom) => builder.atom(atom)?,
+                    ResidentSendTraceTarget::RegisteredAtNode { name, node } => {
+                        let name = builder.atom(name)?;
+                        let node = builder.atom(node)?;
+                        builder.tuple(&[name, node])?
+                    }
+                },
+                ResidentSendTraceRecipeTarget::Owned(_) => builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+                ResidentSendTraceRecipeTarget::None => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+            };
+            let tail = builder.nil()?;
+            let tail = builder.cons(message, tail)?;
+            let arguments = builder.cons(target, tail)?;
+            builder.select_result(arguments)
+        })
+        .map_err(|_| ())?;
+        Ok((sources, plan))
+    }
+
+    /// Retain the timestamp observed after this event's filter completes.
+    #[doc(hidden)]
+    pub fn set_timestamp(&mut self, timestamp: dreamvm_trace::message::TraceTimestampSnapshot) {
+        self.timestamp = timestamp;
+    }
+
     fn root_count(&self) -> usize {
         1 + usize::from(self.match_spec_result.is_some())
             + usize::from(matches!(

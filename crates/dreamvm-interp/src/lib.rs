@@ -43999,9 +43999,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         SelectedSendFailure,
     > {
         let holder = self.validate_selected_send_request(request)?;
-        if holder.routes.iter().any(|route| route.program.is_some()) {
-            return Err(SelectedSendFailure::UnsupportedPattern);
-        }
         Ok((holder.target.clone(), holder.routes.clone(), holder.policy))
     }
 
@@ -81331,9 +81328,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resume_ip: self.process.ip,
             })?
         };
-        if routes.iter().any(|route| route.program.is_some()) {
-            return Err(SelectedSendFailure::UnsupportedPattern.into());
-        }
         let generation = self
             .process
             .next_selected_send_generation

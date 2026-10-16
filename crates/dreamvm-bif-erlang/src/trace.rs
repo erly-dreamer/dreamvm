@@ -2241,63 +2241,43 @@ pub fn snapshot_selected_proc_routes(
         .selected_proc_routes(tracee)
 }
 
-/// Convert one unconditional selected send route into a destination recipe.
-///
-/// A route carrying a compiled message match program is returned intact for
-/// the interpreter's bounded semantic evaluator. This helper never treats a
-/// program as unconditional and never consults ambient VM state.
+/// Freeze one selected send event and its original compiled route.
+/// A filtered route observes its timestamp only after evaluation completes.
 #[doc(hidden)]
-#[allow(
-    clippy::result_large_err,
-    reason = "refusal returns the exact route and move-only message without allocating"
-)]
-pub fn prepare_unconditional_selected_send_event(
+pub fn prepare_selected_send_event(
     route: SelectedMessageTraceRoute,
     message: dreamvm_term::OwnedTerm,
     tracee: &DreamPid,
     target: ResidentSendTraceTarget,
     operation: ResidentSendTraceOperation,
-) -> Result<
-    (SelectedTraceDestination, ResidentSendTraceRecipe),
-    (SelectedMessageTraceRoute, dreamvm_term::OwnedTerm),
-> {
-    if route.program.is_some() {
-        return Err((route, message));
-    }
-    let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags));
-    Ok((
-        route.destination,
+) -> (SelectedMessageTraceRoute, ResidentSendTraceRecipe) {
+    let timestamp = if route.program.is_some() {
+        dreamvm_trace::message::TraceTimestampSnapshot::None
+    } else {
+        dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags))
+    };
+    (
+        route,
         ResidentSendTraceRecipe::new(message, tracee.clone(), target, operation, timestamp),
-    ))
+    )
 }
 
-/// Convert one unconditional selected send route whose authored target was
-/// detached from the running process as an owned source role.
+/// Freeze the same event with its exact detached authored target.
 #[doc(hidden)]
-#[allow(
-    clippy::result_large_err,
-    reason = "refusal returns the exact route, message, and target owners without allocating"
-)]
-pub fn prepare_unconditional_selected_send_event_with_owned_target(
+pub fn prepare_selected_send_event_with_owned_target(
     route: SelectedMessageTraceRoute,
     message: dreamvm_term::OwnedTerm,
     tracee: &DreamPid,
     target: dreamvm_term::OwnedTerm,
     operation: ResidentSendTraceOperation,
-) -> Result<
-    (SelectedTraceDestination, ResidentSendTraceRecipe),
+) -> (SelectedMessageTraceRoute, ResidentSendTraceRecipe) {
+    let timestamp = if route.program.is_some() {
+        dreamvm_trace::message::TraceTimestampSnapshot::None
+    } else {
+        dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags))
+    };
     (
-        SelectedMessageTraceRoute,
-        dreamvm_term::OwnedTerm,
-        dreamvm_term::OwnedTerm,
-    ),
-> {
-    if route.program.is_some() {
-        return Err((route, message, target));
-    }
-    let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags));
-    Ok((
-        route.destination,
+        route,
         ResidentSendTraceRecipe::with_owned_target(
             message,
             tracee.clone(),
@@ -2305,7 +2285,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
             operation,
             timestamp,
         ),
-    ))
+    )
 }
 
 /// Call-entry snapshot required to emit one later selected `exception_from`.

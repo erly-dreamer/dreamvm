@@ -2502,6 +2502,11 @@ pub(crate) enum PendingNativeFiberSendSuccess {
 // retaining its refusal must not add a new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentOrdinarySendTrace {
+    Filter {
+        route: dreamvm_trace::registry::SelectedMessageTraceRoute,
+        recipe: dreamvm_process::ResidentSendTraceRecipe,
+        evaluation: Option<crate::selected_message_trace::PendingMessageTraceEvaluation>,
+    },
     Recipe {
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentSendTraceRecipe,
@@ -2592,6 +2597,17 @@ pub(crate) fn prepared_resident_send_traces_from_fresh(
 }
 
 impl PendingResidentOrdinarySendTrace {
+    pub(crate) fn from_recipe(
+        route: dreamvm_trace::registry::SelectedMessageTraceRoute,
+        recipe: dreamvm_process::ResidentSendTraceRecipe,
+    ) -> Self {
+        if route.program.is_some() {
+            Self::Filter { route, recipe, evaluation: None }
+        } else {
+            Self::Recipe { tracer: route.destination, recipe, flags: route.flags }
+        }
+    }
+
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::ModuleEvent(event)
