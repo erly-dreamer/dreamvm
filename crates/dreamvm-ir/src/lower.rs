@@ -1552,20 +1552,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 2)?;
             let dst = require_dst_reg(op, args, 0, "dst")?;
             // arg 1 is a List of element operands.
-            let raw = get_arg(op, args, 1, "elements")?;
-            let items = match raw {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "elements",
-                        &format!(
-                            "expected List for put_tuple2 elements, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let items = require_list(op, args, 1, "elements", "put_tuple2 elements")?;
             let mut elements = Vec::with_capacity(items.len());
             for item in items {
                 elements.push(lower_operand_val(op, item, "element", atom_table)?);
@@ -1700,27 +1687,7 @@ fn lower_instruction_into(
                 ));
             }
             // arg 2: {list, [field_atom, dst_reg, field_atom, dst_reg, ...]}.
-            let raw_list = get_arg(op, args, 2, "elements")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "elements",
-                        &format!(
-                            "expected List for get_record_elements, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
-            if items.len() % 2 != 0 {
-                return Err(mismatch(
-                    op,
-                    "elements",
-                    "get_record_elements list must have an even number of elements",
-                ));
-            }
+            let items = require_pair_list(op, args, 2, "elements", "get_record_elements")?;
             let mut elements = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
                 let field = match &chunk[0] {
@@ -1851,27 +1818,7 @@ fn lower_instruction_into(
             let dst = require_dst_reg(op, args, 3, "dst")?;
             let live = require_u(op, args, 4, "live")?;
             // arg 5: {list, [field_atom, val, field_atom, val, ...]}
-            let raw_list = get_arg(op, args, 5, "updates")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "updates",
-                        &format!(
-                            "expected List for put_record updates, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
-            if items.len() % 2 != 0 {
-                return Err(mismatch(
-                    op,
-                    "updates",
-                    "put_record updates list must have an even number of elements",
-                ));
-            }
+            let items = require_pair_list(op, args, 5, "updates", "put_record updates")?;
             let mut updates = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
                 let field = lower_operand_val(op, &chunk[0], "field", atom_table)?;
@@ -1925,20 +1872,7 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         "init_yregs" => {
             expect_arg_count(op, args, 1)?;
-            let raw = get_arg(op, args, 0, "regs")?;
-            let items = match raw {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "regs",
-                        &format!(
-                            "expected List for init_yregs, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let items = require_list(op, args, 0, "regs", "init_yregs")?;
             let mut regs = Vec::with_capacity(items.len());
             for item in items {
                 match item {
@@ -2111,27 +2045,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
-            let raw_list = get_arg(op, args, 2, "pairs")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "pairs",
-                        &format!(
-                            "expected List for get_map_elements, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
-            if items.len() % 2 != 0 {
-                return Err(mismatch(
-                    op,
-                    "pairs",
-                    "get_map_elements list must have even count",
-                ));
-            }
+            let items = require_pair_list(op, args, 2, "pairs", "get_map_elements")?;
             let mut pairs = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
                 // Key may be a literal atom/integer or a register (dynamic key).
@@ -2153,20 +2067,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
-            let raw_list = get_arg(op, args, 2, "keys")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "keys",
-                        &format!(
-                            "expected List for has_map_fields, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let items = require_list(op, args, 2, "keys", "has_map_fields")?;
             let mut keys = Vec::with_capacity(items.len());
             for item in items {
                 keys.push(lower_operand_val(op, item, "key", atom_table)?);
@@ -2268,27 +2169,7 @@ fn lower_instruction_into(
             let src = lower_operand(op, args, 0, "src", atom_table)?;
             let fail = require_label(op, args, 1, "fail")?;
             // arg 2 is {list, [arity_u, label, arity_u, label, ...]}
-            let raw_list = get_arg(op, args, 2, "cases")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "cases",
-                        &format!(
-                            "expected List for select_tuple_arity, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
-            if items.len() % 2 != 0 {
-                return Err(mismatch(
-                    op,
-                    "cases",
-                    "select_tuple_arity list must have even count",
-                ));
-            }
+            let items = require_pair_list(op, args, 2, "cases", "select_tuple_arity")?;
             let mut cases = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
                 let arity = match &chunk[0] {
@@ -2359,27 +2240,7 @@ fn lower_instruction_into(
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
             // arg 4: {list, [offset_u, val, offset_u, val, ...]}
-            let raw_list = get_arg(op, args, 4, "updates")?;
-            let items = match raw_list {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "updates",
-                        &format!(
-                            "expected List for update_record updates, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
-            if items.len() % 2 != 0 {
-                return Err(mismatch(
-                    op,
-                    "updates",
-                    "update_record list must have even count",
-                ));
-            }
+            let items = require_pair_list(op, args, 4, "updates", "update_record updates")?;
             let mut updates = Vec::with_capacity(items.len() / 2);
             for chunk in items.chunks_exact(2) {
                 let offset = match &chunk[0] {
@@ -2603,19 +2464,7 @@ fn lower_instruction_into(
             // Arg 1: destination register.
             let dst = require_dst_reg(op, args, 1, "dst")?;
             // Arg 2: List of environment operands (num_free items).
-            let env_list = match get_arg(op, args, 2, "env")? {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "env",
-                        &format!(
-                            "expected List for env operands, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let env_list = require_list(op, args, 2, "env", "env operands")?;
             if env_list.len() != source_row.num_free as usize {
                 return Err(mismatch(
                     op,
@@ -2891,19 +2740,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let ctx = lower_operand(op, args, 1, "ctx", atom_table)?;
-            let cmd_list = match get_arg(op, args, 2, "commands")? {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "commands",
-                        &format!(
-                            "expected List for bs_match commands, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let cmd_list = require_list(op, args, 2, "commands", "bs_match commands")?;
             let commands = lower_bs_match_commands(op, cmd_list)?;
             out.push(Instruction::BsMatch {
                 fail,
@@ -2941,19 +2778,7 @@ fn lower_instruction_into(
             let live = require_u(op, args, 2, "live")?;
             let unit = require_u(op, args, 3, "unit")?;
             let dst = require_dst_reg(op, args, 4, "dst")?;
-            let seg_list = match get_arg(op, args, 5, "segments")? {
-                DisasmOperand::List(items) => items,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "segments",
-                        &format!(
-                            "expected List for bs_create_bin segments, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let seg_list = require_list(op, args, 5, "segments", "bs_create_bin segments")?;
             let segments = lower_bs_create_bin_segments(op, seg_list, atom_table)?;
             out.push(Instruction::BsCreateBin {
                 fail,
@@ -4591,23 +4416,7 @@ fn lower_map_pair_list(
     pos: usize,
     atom_table: &impl PortableValueLowerer,
 ) -> Result<Vec<(Operand, Operand)>, IrError> {
-    let raw = get_arg(op, args, pos, "pairs")?;
-    let items = match raw {
-        DisasmOperand::List(items) => items,
-        other => {
-            return Err(mismatch(
-                op,
-                "pairs",
-                &format!(
-                    "expected List for map pair list, got {:?}",
-                    std::mem::discriminant(other)
-                ),
-            ));
-        }
-    };
-    if items.len() % 2 != 0 {
-        return Err(mismatch(op, "pairs", "map pair list must have even count"));
-    }
+    let items = require_pair_list(op, args, pos, "pairs", "map pair list")?;
     let mut pairs = Vec::with_capacity(items.len() / 2);
     for chunk in items.chunks_exact(2) {
         let key = lower_operand_val(op, &chunk[0], "key", atom_table)?;
@@ -4627,28 +4436,7 @@ fn lower_select_list(
     pos: usize,
     atom_table: &impl PortableValueLowerer,
 ) -> Result<Vec<(ModuleValue, Label)>, IrError> {
-    let raw = get_arg(op, args, pos, "cases")?;
-    let items = match raw {
-        DisasmOperand::List(items) => items,
-        other => {
-            return Err(mismatch(
-                op,
-                "cases",
-                &format!(
-                    "expected List for select_val cases, got {:?}",
-                    std::mem::discriminant(other)
-                ),
-            ));
-        }
-    };
-
-    if items.len() % 2 != 0 {
-        return Err(mismatch(
-            op,
-            "cases",
-            "select_val case list must have an even number of elements",
-        ));
-    }
+    let items = require_pair_list(op, args, pos, "cases", "select_val cases")?;
 
     let mut cases = Vec::with_capacity(items.len() / 2);
     for pair in items.chunks_exact(2) {
@@ -4732,6 +4520,46 @@ fn get_arg<'a>(
         opcode: op,
         reason: format!("missing operand {pos} ({name})"),
     })
+}
+
+/// Fetch operand `pos` as a `List`, naming `what` in the mismatch error.
+fn require_list<'a>(
+    op: Opcode,
+    args: &'a [DisasmOperand],
+    pos: usize,
+    field: &'static str,
+    what: &str,
+) -> Result<&'a [DisasmOperand], IrError> {
+    match get_arg(op, args, pos, field)? {
+        DisasmOperand::List(items) => Ok(items),
+        other => Err(mismatch(
+            op,
+            field,
+            &format!(
+                "expected List for {what}, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+/// Like [`require_list`], for lists of adjacent pairs (`chunks_exact(2)`).
+fn require_pair_list<'a>(
+    op: Opcode,
+    args: &'a [DisasmOperand],
+    pos: usize,
+    field: &'static str,
+    what: &str,
+) -> Result<&'a [DisasmOperand], IrError> {
+    let items = require_list(op, args, pos, field, what)?;
+    if items.len() % 2 != 0 {
+        return Err(mismatch(
+            op,
+            field,
+            &format!("{what} must have an even number of elements"),
+        ));
+    }
+    Ok(items)
 }
 
 /// Construct an `OperandMismatch` error.
