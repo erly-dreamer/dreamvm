@@ -5055,6 +5055,7 @@ mod tests {
             (true, "load_and_run"),
             (false, "load_and_run_reentry"),
             (true, "load_and_run_reentry"),
+            (true, "load_and_repeat_reentry"),
             (false, "load_and_run_traced"),
             (true, "load_and_run_traced"),
             (false, "load_and_run_trace_takeover"),
@@ -5073,7 +5074,8 @@ mod tests {
             (false, "retained_ping_pong"),
             (true, "retained_ping_pong"),
         ] {
-            let reentry = function_name == "load_and_run_reentry";
+            let cold_reentry = function_name == "load_and_repeat_reentry";
+            let reentry = function_name == "load_and_run_reentry" || cold_reentry;
             if reentry {
                 OWNED_REENTRY_ENTERED.store(0, Ordering::SeqCst);
                 OWNED_REENTRY_RESUMED.store(0, Ordering::SeqCst);
@@ -5175,7 +5177,7 @@ mod tests {
             vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
                 otp.ebin_dirs().unwrap(),
             ));
-            if native && ordinary {
+            if native && (ordinary || cold_reentry) {
                 vm.configure_native_code_service(
                     input,
                     crate::runtime_native_code_service_factory(),
@@ -5202,7 +5204,7 @@ mod tests {
                 .expect("actual original scheduler");
             assert_eq!(
                 builds.load(std::sync::atomic::Ordering::Relaxed),
-                usize::from(native && !ordinary),
+                usize::from(native && !ordinary && !cold_reentry),
                 "only the prebuilt control assembles through its custom factory"
             );
             let activated = scheduler
@@ -5262,7 +5264,7 @@ mod tests {
             }
             if retained {
                 arguments = vec![erly_etf::Term::Integer(5000)];
-            } else if ordinary {
+            } else if ordinary || cold_reentry {
                 arguments.push(erly_etf::Term::SmallInteger(32));
             }
             let invocation = scheduler
@@ -5298,7 +5300,7 @@ mod tests {
             let killed = externally_killed || limited;
             let expected = if retained {
                 erly_etf::Term::Integer(5000)
-            } else if ordinary {
+            } else if ordinary || cold_reentry {
                 erly_etf::Term::SmallInteger(32)
             } else if killed {
                 erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("killed")), payload])
@@ -5314,8 +5316,9 @@ mod tests {
             let effects =
                 crate::execution_word_lowering::term_invocation::test_observation::snapshot();
             if reentry {
-                assert_eq!(OWNED_REENTRY_ENTERED.load(Ordering::SeqCst), 1);
-                assert_eq!(OWNED_REENTRY_RESUMED.load(Ordering::SeqCst), 1);
+                let expected = if cold_reentry { 32 } else { 1 };
+                assert_eq!(OWNED_REENTRY_ENTERED.load(Ordering::SeqCst), expected);
+                assert_eq!(OWNED_REENTRY_RESUMED.load(Ordering::SeqCst), expected);
             }
             if !native || function_name == "load_and_run_traced" {
                 // Canonical call tracing deliberately excludes native entry.
@@ -5329,10 +5332,21 @@ mod tests {
                 "{function_name}: actual callback enters native: {calls:?}"
             );
             if reentry {
-                assert_eq!(
-                    calls.term_returns, 1,
-                    "original native callback returns once"
-                );
+                if cold_reentry {
+                    assert!(
+                        calls.term_returns > 0 && calls.term_returns <= 32,
+                        "ordinary cold admission reaches original native callback returns: {calls:?}"
+                    );
+                    assert!(
+                        calls.term_pending > 0 && calls.resumes > 0,
+                        "original native callback suspends and reenters: {calls:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        calls.term_returns, 1,
+                        "original native callback returns once"
+                    );
+                }
                 continue;
             }
             if retained {

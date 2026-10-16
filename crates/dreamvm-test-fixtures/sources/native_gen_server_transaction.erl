@@ -8,7 +8,8 @@
          load_and_run_trace_takeover/2, load_and_run_reentry/2,
          owned_reentry/0, reentry_child/0, prepare_reentry/2,
          reentry_dictionary/0,
-         run/1, start_link/0, repeat/2, load_and_repeat/3]).
+         run/1, start_link/0, repeat/2, load_and_repeat/3,
+         load_and_repeat_reentry/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 load_and_run(Wrapper, Payload) ->
@@ -90,6 +91,17 @@ run_killed(Payload, HeapLimit) ->
 load_and_repeat(Wrapper, Payload, Count) ->
     load_wrapper(Wrapper),
     repeat(Payload, Count).
+
+load_and_repeat_reentry(Wrapper, Payload, Count) ->
+    load_wrapper(Wrapper),
+    repeat_reentry(Payload, 0, Count).
+
+repeat_reentry(_Payload, Count, Count) -> Count;
+repeat_reentry(Payload, Previous, Count) ->
+    %% Each original process keeps its child-once marker. Reuse the module,
+    %% not a process whose reentry has already completed.
+    {0, 1, Payload} = run(Payload, reentry),
+    repeat_reentry(Payload, Previous + 1, Count).
 
 repeat(Payload, Count) ->
     {ok, Server} = start_link(),
