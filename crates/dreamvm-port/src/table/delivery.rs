@@ -328,3 +328,216 @@ impl GuardedPortMonitorDowns<'_> {
         self.pending.is_empty()
     }
 }
+
+impl PortTable {
+    /// Bind the selected source clock before any port worker is admitted.
+    /// The callback returns `None` when runnable-port profiling is disabled.
+    #[doc(hidden)]
+    pub fn bind_selected_port_profile_timestamp(
+        &self,
+        source: Arc<
+            dyn Fn() -> Option<(u64, dreamvm_trace::message::TraceTimestampSnapshot)> + Send + Sync,
+        >,
+        cancel: Arc<dyn Fn(u64) + Send + Sync>,
+    ) {
+        self.profile_activity.bind_timestamp(source);
+        self.profile_activity.bind_cancel(cancel);
+    }
+
+    /// Borrow the oldest selected OS-port activity edge without withdrawing it.
+    #[doc(hidden)]
+    pub fn selected_port_profile_front(&self) -> Option<crate::PortProfileEdge> {
+        self.profile_activity.front()
+    }
+
+    /// Commit delivery of the current selected OS-port activity edge.
+    #[doc(hidden)]
+    pub fn selected_port_profile_pop(&self) {
+        self.profile_activity.pop();
+    }
+
+    /// Stage a bounded selected host-delivery cohort and borrow its FIFO.
+    ///
+    /// Exact destination-queue capacity is reserved while every source still
+    /// resides in its port receiver or ram-file reply queue. The method then
+    /// withdraws no more than the censused cohort and appends it without
+    /// further growth. A concurrent reader arrival remains in its receiver for
+    /// the next call. Every withdrawn source then lives in the table's durable
+    /// FIFO; dropping the returned guard leaves its uncommitted suffix there in
+    /// exact order for retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortIdentityError::Storage`] before withdrawing any new
+    /// source when exact stable-FIFO capacity cannot be reserved.
+    #[doc(hidden)]
+    pub fn guard_port_deliveries(
+        &mut self,
+    ) -> Result<GuardedPortDeliveries<'_>, PortIdentityError> {
+        let os_count = self.ports.values().try_fold(0_usize, |count, port| {
+            count.checked_add(port.pending_message_count())
+        });
+        let ram_count = self
+            .ram_files
+            .values()
+            .try_fold(0_usize, |count, (ram, _, _)| {
+                count.checked_add(ram.pending_len())
+            });
+        let additional = os_count
+            .and_then(|count| ram_count.and_then(|ram| count.checked_add(ram)))
+            .ok_or(PortIdentityError::Storage)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_port_delivery_reservation) {
+            return Err(PortIdentityError::Storage);
+        }
+        self.reserve_pending_port_delivery_capacity(additional)?;
+
+        for (port_id, port) in &mut self.ports {
+            let census = port.pending_message_count();
+            let mut staged = 0_usize;
+            for _ in 0..census {
+                let Ok(mut message) = port.messages.try_recv() else {
+                    break;
+                };
+                if let PortMessage::ReadEpisode(episode) = &mut message {
+                    episode.bind_accounting(
+                        Arc::clone(&port.bytes_in),
+                        Arc::clone(&self.io_accounting),
+                    );
+                }
+                self.pending_port_deliveries
+                    .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
+                        port: port.id.clone(),
+                        owner: port.owner_pid.clone(),
+                        binary_mode: port.binary_mode,
+                        owner_linked: self
+                            .id_gen
+                            .selected_port_linked_to(*port_id, &port.owner_pid),
+                        message,
+                    }));
+                staged += 1;
+            }
+            subtract_pending_messages(&self.pending_messages, staged);
+        }
+        for (port_id, (ram, port, owner)) in &mut self.ram_files {
+            let replies = ram.take_pending();
+            let reply_count = replies.len();
+            for reply in replies {
+                let bytes = reply.head.len() + reply.binary_tail.as_ref().map_or(0, Vec::len);
+                self.io_accounting.record_input(bytes);
+                self.pending_port_deliveries
+                    .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
+                        port: port.clone(),
+                        owner: owner.clone(),
+                        binary_mode: ram.binary_mode,
+                        owner_linked: self.id_gen.selected_port_linked_to(*port_id, owner),
+                        message: PortMessage::RamReply(reply),
+                    }));
+            }
+            subtract_pending_messages(&self.pending_messages, reply_count);
+        }
+        Ok(GuardedPortDeliveries { table: self })
+    }
+
+    /// Prepare one callback step while its exact raw-read source stays owned.
+    ///
+    /// Storage refusal leaves both original framing and raw input unchanged.
+    /// A missing local seat leaves the source untouched for cancellation.
+    #[doc(hidden)]
+    pub fn prepare_selected_read_episode(
+        &mut self,
+        source: &mut SelectedPortDelivery,
+    ) -> Result<bool, PortIdentityError> {
+        let id = self.require_local_port(&source.port)?;
+        let Some(port) = self.ports.get_mut(&id) else {
+            return Ok(false);
+        };
+        if port.id != source.port {
+            return Ok(false);
+        }
+        if let PortMessage::ReadEpisode(episode) = &mut source.message {
+            episode
+                .prepare(&mut port.read_framing)
+                .map_err(|_| PortIdentityError::Storage)?;
+        }
+        Ok(true)
+    }
+
+    /// Prepare the original FIFO front without withdrawing it on refusal.
+    #[doc(hidden)]
+    pub fn prepare_selected_read_episode_front(&mut self) -> Result<bool, PortIdentityError> {
+        let Some(front) = self.selected_port_delivery_front() else {
+            return Ok(false);
+        };
+        let id = self.require_local_port(&front.port)?;
+        let front = self
+            .pending_port_deliveries
+            .front_mut()
+            .and_then(SelectedPortDeliveryEntry::driver_mut)
+            .expect("same original read front");
+        let Some(port) = self.ports.get_mut(&id) else {
+            return Ok(false);
+        };
+        if port.id != front.port {
+            return Ok(false);
+        }
+        if let PortMessage::ReadEpisode(episode) = &mut front.message {
+            episode
+                .prepare(&mut port.read_framing)
+                .map_err(|_| PortIdentityError::Storage)?;
+        }
+        Ok(true)
+    }
+
+    /// Stage the existing source census into its canonical FIFO without lending it.
+    ///
+    /// # Errors
+    /// Returns source-preserving capacity refusal before withdrawal.
+    #[doc(hidden)]
+    pub fn stage_selected_port_deliveries(&mut self) -> Result<(), PortIdentityError> {
+        self.guard_port_deliveries().map(|_| ())
+    }
+
+    /// Borrow the original FIFO front only for source preparation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_delivery_front(&self) -> Option<&SelectedPortDelivery> {
+        self.pending_port_deliveries
+            .front()
+            .and_then(SelectedPortDeliveryEntry::driver)
+    }
+
+    /// Borrow only the original callback source for admitted progress.
+    #[doc(hidden)]
+    pub fn selected_port_delivery_front_mut(&mut self) -> Option<&mut SelectedPortDelivery> {
+        self.pending_port_deliveries
+            .front_mut()
+            .and_then(SelectedPortDeliveryEntry::driver_mut)
+    }
+
+    /// Withdraw the same front after its destination publication is accepted.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_selected_port_delivery_front(&mut self) -> Option<SelectedPortDelivery> {
+        self.selected_port_delivery_front()?;
+        match self.pending_port_deliveries.pop_front()? {
+            SelectedPortDeliveryEntry::Driver(value) => Some(value),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Canonically remove the exact installed natural-exit front.
+    /// The result retains all displaced owners and callbacks for offloan finish.
+    ///
+    /// # Errors
+    /// Returns the original identity or capacity refusal without withdrawal.
+    ///
+    /// # Panics
+    /// Panics if a checked original front disappears under the exclusive table.
+    #[doc(hidden)]
+    pub fn commit_selected_natural_exit_front(
+        &mut self,
+    ) -> Result<Option<(SelectedPortDelivery, SelectedPortRemoval)>, PortIdentityError> {
+        GuardedPortDeliveries { table: self }.commit_natural_exit_front()
+    }
+}
