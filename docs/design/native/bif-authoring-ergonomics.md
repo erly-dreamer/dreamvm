@@ -1,7 +1,7 @@
 # BIF authoring and cost provenance
 
-Status: Current for lexical declarations and cost metadata. Application
-callback activation is unfinished; automated cost policy is conditional.
+Status: Current for lexical declarations, application callback activation and
+cost metadata. Automated cost policy remains conditional.
 
 The [BIF macro scope](../../crates/dreamvm-bif-macro.md) owns expansion and
 syntax. The [native-function guide](../../guides/native-functions.md)
