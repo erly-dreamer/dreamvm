@@ -4192,9 +4192,9 @@ fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode, delim: u8) -> Option<V
             if buf.len() < n + len {
                 return None;
             }
-            // Drop the prefix, return exactly `len` payload bytes.
-            buf.drain(..n);
-            let frame: Vec<u8> = buf.drain(..len).collect();
+            // Return exactly `len` payload bytes, then remove the whole frame.
+            let frame = buf[n..n + len].to_vec();
+            buf.drain(..n + len);
             Some(frame)
         }
         FrameMode::Sunrm => try_extract_sunrm(buf),
