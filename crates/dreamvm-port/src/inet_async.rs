@@ -291,6 +291,7 @@ impl PortTable {
                 reply.extend_from_slice(&reference.to_be_bytes());
                 drop(_runtime);
                 *pending = Some(operation);
+                self.installed_classic_io += 1;
                 self.data_notify.notify_one();
                 Ok(Some(reply))
             }
@@ -302,6 +303,7 @@ impl PortTable {
                 ));
                 drop(_runtime);
                 *pending = Some(operation);
+                self.installed_classic_io += 1;
                 self.data_notify.notify_one();
                 Ok(Some(reply))
             }
@@ -462,6 +464,7 @@ impl PortTable {
         });
         accepts.next_reference = accepts.next_reference.wrapping_add(1);
         accepts.io = Some(operation);
+        self.installed_classic_io += 1;
         reply.push(1);
         reply.extend_from_slice(&reference.to_be_bytes());
         self.data_notify.notify_one();
@@ -579,6 +582,9 @@ impl PortTable {
     /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {
+        if self.installed_classic_io == 0 {
+            return;
+        }
         let ready = PendingClassicAsyncIo::is_nominated;
         let count = self
             .inet_drivers
@@ -617,6 +623,7 @@ impl PortTable {
                 }
             }
         }
+        self.installed_classic_io -= cohort.len();
         for (key, classic, operation) in cohort {
             self.advance_linked_tcp_connect_operation(key, classic, operation);
         }
@@ -629,18 +636,7 @@ impl PortTable {
         mut operation: PendingClassicAsyncIo,
     ) {
         if operation.poll_host().is_pending() {
-            if classic {
-                let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get_mut(&key)
-                else {
-                    unreachable!("poll cannot withdraw the Port");
-                };
-                accepts.io = Some(operation);
-            } else {
-                self.inet_drivers
-                    .get_mut(&key)
-                    .expect("poll cannot withdraw the Port")
-                    .3 = Some(operation);
-            }
+            self.restore_linked_async_io(key, classic, operation);
             return;
         }
         if matches!(
@@ -651,10 +647,7 @@ impl PortTable {
             )
         ) {
             if self.classic_ports.try_reserve(1).is_err() {
-                self.inet_drivers
-                    .get_mut(&key)
-                    .expect("same original row")
-                    .3 = Some(operation);
+                self.restore_linked_async_io(key, false, operation);
                 return;
             }
             let (driver, port, owner, _) =
@@ -685,10 +678,7 @@ impl PortTable {
             let prepared = match prepared_result {
                 Ok(prepared) => prepared,
                 Err(_) => {
-                    self.inet_drivers
-                        .get_mut(&key)
-                        .expect("same original row")
-                        .3 = Some(operation);
+                    self.restore_linked_async_io(key, false, operation);
                     return;
                 }
             };
@@ -758,11 +748,41 @@ impl PortTable {
         self.data_notify.notify_one();
     }
 
+    fn restore_linked_async_io(
+        &mut self,
+        key: u64,
+        classic: bool,
+        operation: PendingClassicAsyncIo,
+    ) {
+        if classic {
+            let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get_mut(&key)
+            else {
+                unreachable!("poll cannot withdraw the original Port");
+            };
+            assert!(
+                accepts.io.replace(operation).is_none(),
+                "original operation seat remains exclusive"
+            );
+        } else {
+            let seat = &mut self
+                .inet_drivers
+                .get_mut(&key)
+                .expect("original descriptor remains live")
+                .3;
+            assert!(
+                seat.replace(operation).is_none(),
+                "original operation seat remains exclusive"
+            );
+        }
+        self.installed_classic_io += 1;
+    }
+
     pub(super) fn close_linked_async_io(
         &mut self,
         operation: Option<PendingClassicAsyncIo>,
     ) -> Option<ClassicIoWait> {
         let mut operation = operation?;
+        self.installed_classic_io -= 1;
         let future = operation.future.take();
         operation.outcome = None;
         operation.status = Some(Err(erly_symbols::Atom::known("closed")));

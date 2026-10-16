@@ -3938,6 +3938,9 @@ pub struct PortTable {
     // Derived only from operations installed in original Live listener seats.
     // Detached polls, reserved capacity and completed FIFO work are excluded.
     installed_classic_accepts: usize,
+    // Derived only from accepted linked I/O currently in original descriptor
+    // seats. Detached polling and ready deliveries are excluded.
+    installed_classic_io: usize,
     /// Retained selected port-worker edges, shared with admitted OS workers.
     profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
@@ -4808,6 +4811,7 @@ impl PortTable {
             inet_drivers: HashMap::new(),
             classic_ports: HashMap::new(),
             installed_classic_accepts: 0,
+            installed_classic_io: 0,
 
             profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
                 &data_notify,
@@ -9632,22 +9636,23 @@ impl PortTable {
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0
             || !self.pending_port_deliveries.is_empty()
-            || self
-                .inet_drivers
-                .values()
-                .any(|(_, _, _, io)| io.as_ref().is_some_and(PendingClassicAsyncIo::is_nominated))
-            || self.classic_ports.values().any(|seat| match seat {
-                ClassicPortSeat::Pending { .. } => false,
-                ClassicPortSeat::Live { accepts, .. } => {
-                    accepts
-                        .io
-                        .as_ref()
-                        .is_some_and(PendingClassicAsyncIo::is_nominated)
-                        || accepts.operations.iter().any(|operation| {
-                            operation.is_nominated() || !operation.caller_is_live()
-                        })
-                }
-            })
+            || (self.installed_classic_io != 0
+                && self.inet_drivers.values().any(|(_, _, _, io)| {
+                    io.as_ref().is_some_and(PendingClassicAsyncIo::is_nominated)
+                }))
+            || ((self.installed_classic_io != 0 || self.installed_classic_accepts != 0)
+                && self.classic_ports.values().any(|seat| match seat {
+                    ClassicPortSeat::Pending { .. } => false,
+                    ClassicPortSeat::Live { accepts, .. } => {
+                        accepts
+                            .io
+                            .as_ref()
+                            .is_some_and(PendingClassicAsyncIo::is_nominated)
+                            || accepts.operations.iter().any(|operation| {
+                                operation.is_nominated() || !operation.caller_is_live()
+                            })
+                    }
+                }))
     }
 }
 
