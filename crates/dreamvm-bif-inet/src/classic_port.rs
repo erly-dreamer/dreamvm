@@ -210,7 +210,63 @@ impl PreparedClassicOutputSubscriptions {
     }
 }
 
+/// The original resolved UDP CONNECT host body, independent of its caller.
+#[doc(hidden)]
+pub struct PreparedClassicDatagramConnect {
+    future:
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), erly_symbols::Atom>> + Send>>,
+}
+impl PreparedClassicDatagramConnect {
+    /// Poll only the admitted same-descriptor reconnect operation.
+    pub fn poll(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), erly_symbols::Atom>> {
+        self.future.as_mut().poll(context)
+    }
+}
+
 impl ClassicPortResource {
+    /// Prepare linked UDP CONNECT without executing or resolving another socket.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "allocation refusal retains original Home bytes"
+    )]
+    pub fn prepare_datagram_connect(
+        &self,
+        data: &[u8],
+    ) -> Result<Result<PreparedClassicDatagramConnect, erly_symbols::Atom>, ()> {
+        let einval = erly_symbols::Atom::known("einval");
+        let ClassicResource::Datagram(socket) = &self.resource else {
+            return Ok(Err(einval));
+        };
+        if data.len() < 6 {
+            return Ok(Err(einval));
+        }
+        let inner = match socket.with_value(UdpSocketState::clone_inner) {
+            Ok(inner) => inner,
+            Err(_) => return Ok(Err(erly_symbols::Atom::known("closed"))),
+        };
+        let family = match inner.observed_local_endpoint() {
+            Some(crate::resource::Endpoint::Inet(address)) if address.is_ipv4() => Some(1),
+            Some(crate::resource::Endpoint::Inet(_)) => Some(2),
+            Some(crate::resource::Endpoint::Unix(_)) => Some(5),
+            None => return Ok(Err(einval)),
+        };
+        let address = match crate::inet_driver_selected::linked_address(&data[4..], family) {
+            Ok((address, _)) => address,
+            Err(_) => return Ok(Err(einval)),
+        };
+        let Some(endpoint) = crate::resource::socket2_endpoint(address) else {
+            return Ok(Err(einval));
+        };
+        let future = crate::udp::linked_datagram_connect(inner, endpoint)?;
+        Ok(Ok(PreparedClassicDatagramConnect {
+            future: Box::pin(future),
+        }))
+    }
+
     /// Admit PACKET_REQ_RECV through the original datagram passive slot.
     #[doc(hidden)]
     pub fn prepare_datagram_receive(

@@ -25,6 +25,10 @@
 
 #[path = "inet_async.rs"]
 mod inet_async;
+#[path = "linked_datagram_connect.rs"]
+mod linked_datagram_connect;
+pub use linked_datagram_connect::PreparedLinkedDatagramConnect;
+
 pub use inet_async::{PendingClassicAsyncIo, PreparedLinkedInetControl};
 
 use std::collections::{HashMap, VecDeque};

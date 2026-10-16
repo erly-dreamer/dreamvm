@@ -105,9 +105,9 @@ pub use classic_command::{
 };
 #[doc(hidden)]
 pub use classic_port::{
-    ClassicPortLocator, ClassicPortResource, PreparedClassicOutputSubscriptions,
-    PreparedClassicTargetConnect, SelectedSocketInput as SelectedClassicSocketInput,
-    project_selected_classic_socket,
+    ClassicPortLocator, ClassicPortResource, PreparedClassicDatagramConnect,
+    PreparedClassicOutputSubscriptions, PreparedClassicTargetConnect,
+    SelectedSocketInput as SelectedClassicSocketInput, project_selected_classic_socket,
 };
 mod atoms;
 

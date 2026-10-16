@@ -3701,6 +3701,24 @@ async fn udp_recv(
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// The raw driver already supplies a resolved endpoint. Retain this same
+// reconnect body without a caller heap, result recipe or provider lookup.
+pub(crate) fn linked_datagram_connect(
+    inner: UdpInner,
+    endpoint: Endpoint,
+) -> Result<impl std::future::Future<Output = Result<(), erly_symbols::Atom>> + Send, ()> {
+    let mut endpoints = Vec::new();
+    endpoints.try_reserve_exact(1).map_err(|_| ())?;
+    endpoints.push(endpoint);
+    Ok(async move {
+        match udp_reconnect_resolved(&inner, endpoints).await {
+            UdpTrapReply::Atom(_) => Ok(()),
+            UdpTrapReply::Error(reason) => Err(reason),
+            UdpTrapReply::Ip(_) => unreachable!("reconnect returns its operation status"),
+        }
+    })
+}
+
 // gen_udp:connect/3
 // ---------------------------------------------------------------------------
 

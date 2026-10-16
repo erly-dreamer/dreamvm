@@ -1075,91 +1075,13 @@ impl InetDriverPort {
         data: &[u8],
     ) -> Result<InetDriverBindRequest, InetDriverBindError> {
         use InetDriverBindError as Error;
-        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
         if data.len() < 2 {
             return Err(Error::Invalid);
         }
         if self.socket.is_none() {
             return Err(Error::BadPort);
         }
-        let (address, requested_port) = match data[0] {
-            3 | 4 => {
-                if data.len() < 3 {
-                    return Err(Error::Invalid);
-                }
-                let port = u16::from_be_bytes([data[1], data[2]]);
-                let address = match self.opened_family {
-                    Some(1) => {
-                        let ip = if data[0] == 3 {
-                            Ipv4Addr::UNSPECIFIED
-                        } else {
-                            Ipv4Addr::LOCALHOST
-                        };
-                        SocketAddr::V4(SocketAddrV4::new(ip, port))
-                    }
-                    Some(2) => {
-                        let ip = if data[0] == 3 {
-                            Ipv6Addr::UNSPECIFIED
-                        } else {
-                            Ipv6Addr::LOCALHOST
-                        };
-                        SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))
-                    }
-                    _ => return Err(Error::Invalid),
-                };
-                (socket2::SockAddr::from(address), port)
-            }
-            1 => {
-                if data.len() < 7 {
-                    return Err(Error::Invalid);
-                }
-                let port = u16::from_be_bytes([data[1], data[2]]);
-                let ip = Ipv4Addr::new(data[3], data[4], data[5], data[6]);
-                (
-                    socket2::SockAddr::from(SocketAddr::V4(SocketAddrV4::new(ip, port))),
-                    port,
-                )
-            }
-            2 => {
-                if data.len() < 27 {
-                    return Err(Error::Invalid);
-                }
-                let port = u16::from_be_bytes([data[1], data[2]]);
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&data[3..19]);
-                let ip = Ipv6Addr::from(octets);
-                let flowinfo = u32::from_be_bytes([data[19], data[20], data[21], data[22]]);
-                let scope_id = u32::from_be_bytes([data[23], data[24], data[25], data[26]]);
-                (
-                    socket2::SockAddr::from(SocketAddr::V6(SocketAddrV6::new(
-                        ip, port, flowinfo, scope_id,
-                    ))),
-                    port,
-                )
-            }
-            #[cfg(unix)]
-            5 => {
-                use std::os::unix::ffi::OsStrExt;
-                if data.len() < 2 {
-                    return Err(Error::Invalid);
-                }
-                let length = usize::from(data[1]);
-                if data.len() < 2 + length {
-                    return Err(Error::Invalid);
-                }
-                let path = std::ffi::OsStr::from_bytes(&data[2..2 + length]);
-                let address = socket2::SockAddr::unix(path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::InvalidInput {
-                        Error::Invalid
-                    } else {
-                        Error::Host(error)
-                    }
-                })?;
-                (address, 0)
-            }
-            _ => return Err(Error::UnsupportedFamily),
-        };
+        let (address, requested_port) = linked_address(data, self.opened_family)?;
         Ok(InetDriverBindRequest {
             address,
             requested_port,
@@ -1416,4 +1338,94 @@ mod linked_setopts_tests {
         ));
         assert_eq!(driver.local_options.header, 4);
     }
+}
+
+// Shared byte grammar for BIND and already-resolved linked CONNECT addresses.
+pub(crate) fn linked_address(
+    data: &[u8],
+    family: Option<u8>,
+) -> Result<(socket2::SockAddr, u16), InetDriverBindError> {
+    use InetDriverBindError as Error;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    if data.len() < 2 {
+        return Err(Error::Invalid);
+    }
+    let (address, requested_port) = match data[0] {
+        3 | 4 => {
+            if data.len() < 3 {
+                return Err(Error::Invalid);
+            }
+            let port = u16::from_be_bytes([data[1], data[2]]);
+            let address = match family {
+                Some(1) => {
+                    let ip = if data[0] == 3 {
+                        Ipv4Addr::UNSPECIFIED
+                    } else {
+                        Ipv4Addr::LOCALHOST
+                    };
+                    SocketAddr::V4(SocketAddrV4::new(ip, port))
+                }
+                Some(2) => {
+                    let ip = if data[0] == 3 {
+                        Ipv6Addr::UNSPECIFIED
+                    } else {
+                        Ipv6Addr::LOCALHOST
+                    };
+                    SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))
+                }
+                _ => return Err(Error::Invalid),
+            };
+            (socket2::SockAddr::from(address), port)
+        }
+        1 => {
+            if data.len() < 7 {
+                return Err(Error::Invalid);
+            }
+            let port = u16::from_be_bytes([data[1], data[2]]);
+            let ip = Ipv4Addr::new(data[3], data[4], data[5], data[6]);
+            (
+                socket2::SockAddr::from(SocketAddr::V4(SocketAddrV4::new(ip, port))),
+                port,
+            )
+        }
+        2 => {
+            if data.len() < 27 {
+                return Err(Error::Invalid);
+            }
+            let port = u16::from_be_bytes([data[1], data[2]]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&data[3..19]);
+            let ip = Ipv6Addr::from(octets);
+            let flowinfo = u32::from_be_bytes([data[19], data[20], data[21], data[22]]);
+            let scope_id = u32::from_be_bytes([data[23], data[24], data[25], data[26]]);
+            (
+                socket2::SockAddr::from(SocketAddr::V6(SocketAddrV6::new(
+                    ip, port, flowinfo, scope_id,
+                ))),
+                port,
+            )
+        }
+        #[cfg(unix)]
+        5 => {
+            use std::os::unix::ffi::OsStrExt;
+            if data.len() < 2 {
+                return Err(Error::Invalid);
+            }
+            let length = usize::from(data[1]);
+            if data.len() < 2 + length {
+                return Err(Error::Invalid);
+            }
+            let path = std::ffi::OsStr::from_bytes(&data[2..2 + length]);
+            let address = socket2::SockAddr::unix(path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidInput {
+                    Error::Invalid
+                } else {
+                    Error::Host(error)
+                }
+            })?;
+            (address, 0)
+        }
+        _ => return Err(Error::UnsupportedFamily),
+    };
+    Ok((address, requested_port))
 }

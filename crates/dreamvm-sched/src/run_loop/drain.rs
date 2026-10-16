@@ -7743,6 +7743,38 @@ impl Scheduler {
                 }
                 return;
             }
+            SelectedPortHomeCall::DatagramConnect { mut prepared, mut incident } => {
+                let polled = if incident.is_some() { None } else {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.poll_host(&self.io.port_table))) {
+                        Ok(std::task::Poll::Pending) => {
+                            let incident = crate::process_kernel::ProcessKernel::port_receive_input_incident(input, incident);
+                            self.kernel.retain_pending_port_home(
+                                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                    command_execution, port, resume_ip,
+                                    call: SelectedPortHomeCall::DatagramConnect { prepared, incident }, completion,
+                                },
+                            );
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
+                        Ok(std::task::Poll::Ready(())) => Some(prepared.take_reply()),
+                        Err(payload) => { incident = Some(payload); None }
+                    }
+                };
+                if let Err(later) = prepared.retire() {
+                    crate::process_kernel::retain_first_panic(Err(later), &mut incident);
+                }
+                let result = SelectedPortHomeCompletion {
+                    port, resume_ip,
+                    result: match polled {
+                        Some(reply) => dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Control { result: Ok(reply), binary_reply: false },
+                        None => dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::IncidentOnly,
+                    },
+                    incident: crate::process_kernel::ProcessKernel::port_receive_input_incident(input, incident),
+                };
+                self.complete_original_home_port_input(completion, result, input, None);
+                return;
+            }
             SelectedPortHomeCall::ControlAwaitBacking { operation, result, incident } => {
                 let ready = self.io.port_table.linked_setup_is_ready(&port, operation);
                 if matches!(ready, Ok(false)) {
@@ -7772,6 +7804,35 @@ impl Scheduler {
                 return;
             }
             SelectedPortHomeCall::Control { operation, data } => {
+                if operation == 0x03f1_a303 {
+                    let prepared = tokio::runtime::Handle::try_current().ok().map(|handle| {
+                        self.io.port_table.prepare_linked_datagram_connect(&port, &data, handle)
+                    });
+                    match prepared {
+                        Some(Ok(Some(prepared))) => {
+                            let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.activate())).err();
+                            self.apply_original_home_port_request_after_input(
+                                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                    command_execution, port, resume_ip,
+                                    call: SelectedPortHomeCall::DatagramConnect { prepared, incident }, completion,
+                                }, input,
+                            );
+                            return;
+                        }
+                        Some(Err(dreamvm_port::ResidentPortControlError::SystemLimit)) => {
+                            self.kernel.retain_pending_port_home(
+                                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                    command_execution, port, resume_ip,
+                                    call: SelectedPortHomeCall::Control { operation, data }, completion,
+                                },
+                            );
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 let (result, incident) =
                     match self.settle_original_home_port_control(
                         &port,

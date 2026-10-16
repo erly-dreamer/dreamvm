@@ -314,6 +314,11 @@ pub enum SelectedPortHomeCall {
         operation: u32,
         data: Vec<u8>,
     },
+    /// The accepted same-Port UDP reconnect retains its synchronous reply.
+    DatagramConnect {
+        prepared: dreamvm_port::PreparedLinkedDatagramConnect,
+        incident: Option<Box<dyn std::any::Any + Send>>,
+    },
     /// A completed linked setup retains its sole reply until backing admission.
     /// The original callback bytes and host syscall are no longer replayable.
     ControlAwaitBacking {
@@ -353,6 +358,7 @@ impl SelectedPortHomeCall {
                 | dreamvm_port::SelectedFlatPortCommandDriver::Tracer => true,
             },
             Self::ConnectAwait { prepared, .. } => prepared.port() == port,
+            Self::DatagramConnect { prepared, .. } => prepared.port() == port,
             Self::Call(call) => match call {
                 ResidentPortCall::Command { port: original, .. }
                 | ResidentPortCall::Close { port: original }
@@ -437,6 +443,21 @@ impl SelectedPortHomeCall {
             }
             Self::Control { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))
+            }
+            Self::DatagramConnect { prepared, incident } => {
+                let later = prepared.retire();
+                match (incident, later) {
+                    (None, result) => result,
+                    (Some(first), Ok(())) => Err(first),
+                    (Some(first), Err(later)) => {
+                        if let Err(replacement) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                        {
+                            std::mem::forget(replacement);
+                        }
+                        Err(first)
+                    }
+                }
             }
             Self::ControlAwaitBacking {
                 result, incident, ..
