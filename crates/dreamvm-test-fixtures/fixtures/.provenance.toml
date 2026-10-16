@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T04:49:25Z"
-git_commit       = "f5ed7ba049b35223e9d892e48408e41829ad4784"
+generated_at     = "2026-10-16T05:04:12Z"
+git_commit       = "6a78ba19d5dff806f2eb95b1a7415eda32ce85a0"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -64,10 +64,10 @@ convergence_apply_pdict = "0ebd9a045097a87e592e057af2e144117d0265a80f4abbfd5d724
 convergence_fun_dist = "bd9da93750acdce3106d04d54bb010aca8516c11136f57e8da85ae3d9301b1d2"
 convergence_fun_gen_v1 = "696df30fcd5d1c1a48ced6c6802cc26813937b35aac4de0bca8fdc6d47beb07e"
 convergence_fun_gen_v2 = "b3472a22ea774248ccc05c50a079228a4d9b702d0164132f5029b7676329b35c"
-convergence_fun_identity = "552718fdb02e04426cd9c0ab1f697ba52adddeef62aaa5236148f18ba4ee66d6"
-convergence_fun_lifecycle = "7398946e5245e0e7c899a6e9905720e7512411a5145fa10912d1404e976645b4"
-convergence_hosted_application = "6108e0d058c666ed542e1ef569e99c8dc5c1884c32bd5c29ae928cad65ff4ce3"
-convergence_mixed_target = "bb84b560568720d772cfd7a16ec9423f3e23c0743a6e68da128f29c6dfd528a9"
+convergence_fun_identity = "aa9dc8d55d21ab3231184dd9b1ebf05149f215c9b6e57fc03d42ee59e404bbad"
+convergence_fun_lifecycle = "52bbf6e64809f5a300a387266b4ab6a7230fc11125e8c8f0a7bdc26ce12eb9b3"
+convergence_hosted_application = "b3bf985f2b77ded54fbff6c5b96bf5d4b4c08fa735da908916b517e03e5d7d79"
+convergence_mixed_target = "31d6f27f3cbcd8fc5d0134d05e8b7c31d861df4673520ac249a1dc6c3d76f876"
 convergence_mixed_target_v2 = "10b1a0e21a51a96a645bedb20cca632bfe69e01574a9f3cc92cb28d9282b2619"
 convergence_priority_messages = "9664e5c33f99c574045bd8ec3d4aac00048d1ebb12f733bfc0e185233fe22cfa"
 counters_magic_ref_etf = "c87d6de7baf828b4038d965d32a1c3aebadc3aac6fe8622615d79a985b83a79e"
@@ -313,7 +313,6 @@ nif_resource_fixture = "d32bccad5d71c52dbe5d0b94be0723818390d1ff6dc6d2403b6ad840
 node_eval_probe = "2de5e99babc81bac0e56d7d975e0c7d59a0eb0c1e6e0edfc6b65dc976f3b8e36"
 node_import_probe = "0a1dc280b2f262e09a253f264c96d3813d283657d488392faa89073047f4288f"
 observed_gc = "12c99b8eb61bad59d0dbd1785abe2444556ec56a595ba617e5fa1547b50df136"
-on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80925625238798e"
 on_load_driver = "eff863d7bc2f7084c81330e3bab8658a43dd64bd56526db026257ec46edf94c6"
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
 on_load_fail_driver = "78095e43107c27a47d3d58669958f8526476db050c59db75a71e1666aca0a52f"
@@ -494,3 +493,4 @@ xcache_target_gen2 = "b0af7e5debfe1b4c0cb90ecc2de8cfe9718aa783ba12863be4b92b33dd
 xrec_defs = "853eb223088969dc1a3e66ca5b09e2599e83295803188d8c9a1dc0802d933510"
 xrec_user = "4bb873e88df4e7730144731229bb2085813dfbcd083bfb1386bd8c728bf6dee7"
 zstd_probe = "5a5dd5d745d3dec372a18b799c15148ef8e25f447e371d02541c5677e1f2f290"
+on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80925625238798e"

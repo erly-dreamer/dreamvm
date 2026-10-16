@@ -507,9 +507,9 @@ mod foreign_crash_reports {
             };
             let function = match request.as_str() {
                 "probe" => "probe",
-                "crash_foreign_neighbours" | "crash_hidden_foreign_neighbours" => {
-                    "crash_with_foreign_neighbour"
-                }
+                "crash_foreign_neighbours"
+                | "crash_hidden_foreign_neighbours"
+                | "crash_disconnected_foreign_neighbours" => "crash_with_foreign_neighbour",
                 _ => panic!("unexpected hosted report request {request}"),
             };
             TypedCallReply::apply(
@@ -549,15 +549,26 @@ mod foreign_crash_reports {
 
     #[test]
     fn native_crash_report_queries_visible_foreign_neighbour_as_original_caller() {
-        check_foreign_neighbour(false);
+        check_foreign_neighbour("visible");
     }
 
     #[test]
     fn native_crash_report_omits_connected_hidden_foreign_neighbour() {
-        check_foreign_neighbour(true);
+        check_foreign_neighbour("hidden");
     }
 
-    fn check_foreign_neighbour(hidden: bool) {
+    #[test]
+    fn native_crash_report_omits_disconnected_foreign_neighbour() {
+        check_foreign_neighbour("disconnected");
+    }
+
+    fn check_foreign_neighbour(mode: &str) {
+        let hidden = mode == "hidden";
+        let function = if mode == "disconnected" {
+            "run_disconnected_foreign_neighbours"
+        } else {
+            "run_foreign_neighbours"
+        };
         let _serial = serial_test();
         POLICY_DROPS.store(0, Ordering::SeqCst);
         let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
@@ -573,7 +584,7 @@ mod foreign_crash_reports {
         }
         std::fs::write(ebin.join("convergence_hosted_application.app"), b"{application,convergence_hosted_application,[{vsn,\"1\"},{modules,[convergence_hosted_application,convergence_mixed_target]},{applications,[kernel,stdlib]},{mod,{convergence_hosted_application,[]}}]}.").unwrap();
         let epmd = dreamvm_test_epmd::EpmdGuard::start();
-        let peer_name = format!("report_peer_{hidden}_{}@127.0.0.1", std::process::id());
+        let peer_name = format!("report_peer_{mode}_{}@127.0.0.1", std::process::id());
         let peer_stdout = scratch.path().join("peer.stdout");
         let peer_stderr = scratch.path().join("peer.stderr");
         let mut peer = Peer(
@@ -620,7 +631,7 @@ mod foreign_crash_reports {
         }
         let stock_name = format!("report_stock_{}@127.0.0.1", std::process::id());
         let expression = format!(
-            r#"{{ok,_}}=application:ensure_all_started(convergence_hosted_application), io:format("FOREIGN_REPORT=~w~n",[convergence_hosted_application:run_foreign_neighbours('{peer_name}')]), halt()."#
+            r#"{{ok,_}}=application:ensure_all_started(convergence_hosted_application), io:format("FOREIGN_REPORT=~w~n",[convergence_hosted_application:{function}('{peer_name}')]), halt()."#
         );
         let stock = Command::new("timeout")
             .arg("20s")
@@ -669,7 +680,7 @@ mod foreign_crash_reports {
         .expect("named VM starts its original application service");
         let report = vm.node().eval_selected_sources_blocking(
             "convergence_hosted_application",
-            "run_foreign_neighbours",
+            function,
             vec![dreamvm_nif::SelectedEncodeSource::from_owned(
                 Atom::from_utf8(peer_name.as_bytes()).unwrap(),
             )],

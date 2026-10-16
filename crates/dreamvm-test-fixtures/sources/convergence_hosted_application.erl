@@ -11,7 +11,8 @@
          run_forced_signal/0, signal_outer/0, nested_signal_bridge/0, signal_wait/0,
          init_uncaught_worker/0,
          run_neighbours/0, run_cross_home_neighbours/0,
-         run_foreign_neighbours/1, crash_with_foreign_neighbour/0,
+         run_foreign_neighbours/1, run_disconnected_foreign_neighbours/1,
+         crash_with_foreign_neighbour/0,
          await_neighbour_wait/1,
          crash_with_neighbour/0, crash_with_cross_home_neighbour/0, neighbour_wait/1,
          run_neighbour_bound/0, crash_with_neighbour_chain/0, chain_neighbour_wait/2,
@@ -68,7 +69,8 @@ handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
 handle_call(Request, _, _) when Request =:= crash_foreign_neighbours;
-                                Request =:= crash_hidden_foreign_neighbours -> crash_with_foreign_neighbour();
+                                Request =:= crash_hidden_foreign_neighbours;
+                                Request =:= crash_disconnected_foreign_neighbours -> crash_with_foreign_neighbour();
 handle_call(crash_cross_home_neighbours, _, _) -> crash_with_cross_home_neighbour();
 handle_call(crash_neighbour_chain, _, _) -> crash_with_neighbour_chain();
 handle_call(crash_neighbour_metadata, _, _) -> crash_with_neighbour_metadata();
@@ -97,6 +99,11 @@ run_neighbours() ->
 run_cross_home_neighbours() ->
     run_neighbours(crash_cross_home_neighbours).
 
+run_disconnected_foreign_neighbours(Peer) ->
+    ok = application:set_env(convergence_hosted_application, foreign_report_mode, disconnected),
+    try run_foreign_neighbours(Peer)
+    after application:unset_env(convergence_hosted_application, foreign_report_mode) end.
+
 run_foreign_neighbours(Peer) ->
     pong = net_adm:ping(Peer),
     Visible = lists:member(Peer, nodes()),
@@ -108,13 +115,18 @@ run_foreign_neighbours(Peer) ->
     1 = erlang:trace(Original, true, [call, {tracer, self()}]),
     try
         ok = application:set_env(convergence_hosted_application, neighbour_node, Peer),
-        Request = case Visible of true -> crash_foreign_neighbours; false -> crash_hidden_foreign_neighbours end,
+        Disconnected = application:get_env(convergence_hosted_application, foreign_report_mode, connected) =:= disconnected,
+        Request = case {Disconnected, Visible} of
+            {true, _} -> crash_disconnected_foreign_neighbours;
+            {false, true} -> crash_foreign_neighbours;
+            {false, false} -> crash_hidden_foreign_neighbours
+        end,
         {true, true, true} = run_neighbours(Request),
         Delivered = erlang:trace_delivered(Original),
         receive {trace_delivered, Original, Delivered} -> ok
         after 5000 -> error(foreign_report_trace_not_delivered) end,
         Calls = foreign_report_calls(Original, Peer, 0),
-        true = case Visible of true -> Calls > 0; false -> Calls =:= 0 end,
+        true = case Visible andalso not Disconnected of true -> Calls > 0; false -> Calls =:= 0 end,
         {true, true, true, true}
     after
         erlang:trace_pattern({rpc, call, 5}, false, [local])
@@ -141,6 +153,15 @@ crash_with_foreign_neighbour() ->
     receive {neighbour_ready, Neighbour, _} -> ok
     after 5000 -> error(foreign_neighbour_not_ready) end,
     ok = rpc:call(Peer, ?MODULE, await_neighbour_wait, [Neighbour]),
+    case application:get_env(convergence_hosted_application, foreign_report_mode, connected) of
+        disconnected ->
+            _ = process_flag(trap_exit, true),
+            true = disconnect_node(Peer),
+            receive {'EXIT', Neighbour, noconnection} -> ok
+            after 5000 -> error(foreign_disconnect_not_folded) end,
+            false = lists:member(Peer, nodes(connected));
+        connected -> ok
+    end,
     convergence_mixed_target:nested_error_inner().
 
 await_neighbour_wait(Neighbour) ->
@@ -312,8 +333,9 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
     [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
     Neighbour = case Request of
-        crash_hidden_foreign_neighbours ->
-            receive {hosted_neighbour, N} -> {hidden, N}
+        Omitted when Omitted =:= crash_hidden_foreign_neighbours;
+                     Omitted =:= crash_disconnected_foreign_neighbours ->
+            receive {hosted_neighbour, N} -> {omitted, N}
             after 5000 -> error(missing_hidden_neighbour_identity)
             end;
         crash_neighbour_metadata ->
@@ -372,7 +394,7 @@ await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, 
     end.
 
 valid_neighbours(undefined, _, _) -> true;
-valid_neighbours({hidden, Neighbour}, _, []) when is_pid(Neighbour) -> true;
+valid_neighbours({omitted, Neighbour}, _, []) when is_pid(Neighbour) -> true;
 valid_neighbours({metadata, Neighbour}, Parent, Reports) ->
     valid_neighbour(Neighbour, Parent, Reports,
                     {<<"opaque_module">>, {opaque, function}, ['Argument__1', 'Argument__2']});
