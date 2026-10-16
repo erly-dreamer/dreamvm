@@ -712,8 +712,13 @@ acceptance, or test-observability feature. Both builds succeeded. Their
 normalized Cargo artifact graphs each contain 835 rows (394 `opt-level=0`,
 441 `opt-level=3`), including duplicates; exactly one target-profile scheduler
 feature row differs.
-The separate frozen executables and complete build bindings remain in the
-external F-0233 orchestration packet.
+The ordinary-release build packet is
+`/home/dhedlund/audrey/dreamvm/orchestration/sched-f0233-resident-hash-cli-release-builds-2026-10-16/`.
+It contains the complete build bindings and the frozen executables. The OFF
+executable is `frozen/dreamvm-off`, SHA-256
+`426ae661f6c564cf0e7cff053a5610040b987467e907897e36e1b7277d56cdbb`; the ON
+executable is `frozen/dreamvm-on`, SHA-256
+`316f1001cf172cf809fde49ece32ead122237d081fabaae5d9d9659599934706`.
 
 The matched build commands were:
 
@@ -774,7 +779,12 @@ memory saving or general hash quality.
 and final hash value; key identity and equality remain unchanged. The complete
 experiment snapshot also contains three workload-script changes, focused tests,
 and scheduler-scope wording, which are needed for its fixed consumers and
-qualification rather than changes to the hash algorithm.
+qualification rather than changes to the hash algorithm. The preserved source
+is in
+`/home/dhedlund/audrey/dreamvm/orchestration/sched-f0233-candidate-preservation-2026-10-16/`;
+that packet contains the verified `agent-slot-3.bundle` and
+`0001-perf-sched-add-resident-hash-finalizer.patch`, with their checksums in
+`SHA256SUMS.txt`.
 
 ```diff
  fn finish(&self) -> u64 {
@@ -784,10 +794,10 @@ qualification rather than changes to the hash algorithm.
 ```
 
 With the feature disabled, the original `self.0` result remains. Restore the
-frozen source from the external F-0233 packet to replay; the candidate is not
-integrated. The feature can alter `HashMap` iteration order used by migration
-candidate selection, so passing identity and migration invariants does not
-claim identical nomination order or readiness.
+frozen source from the source-preservation packet above to replay; the
+candidate is not integrated. The feature can alter `HashMap` iteration order
+used by migration candidate selection, so passing identity and migration
+invariants does not claim identical nomination order or readiness.
 
 **Reopen when:** A maintained application workload shows that same-VM misses
 or displaced equality checks occur often enough to repay the multiply on
