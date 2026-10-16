@@ -14759,22 +14759,6 @@ impl ProcessTable {
         )
     }
 
-    /// Snapshot this table's message-path counters after its drive loop stops.
-    ///
-    /// The counters belong to this table's caller thread. Runtime owners merge
-    /// sibling snapshots only after joining or otherwise stopping every table
-    /// owner. A transfer handoff is producer admission, not delivery completion.
-    #[cfg(feature = "test-observability")]
-    pub fn message_observation(&self) -> MessageSnapshot {
-        self.message_observation.snapshot()
-    }
-
-    /// Take and reset this stopped table's message-path counters.
-    #[cfg(feature = "test-observability")]
-    pub fn take_message_observation(&mut self) -> MessageSnapshot {
-        self.message_observation.take()
-    }
-
     /// Snapshot this stopped table's physical lookup and route-authority work.
     #[cfg(feature = "test-observability")]
     pub fn authority_observation(&self) -> crate::authority_observation::ProcessAuthoritySnapshot {
@@ -14795,45 +14779,6 @@ impl ProcessTable {
             snapshot.merge_from(outbox.authority_observation.take());
         }
         snapshot
-    }
-
-    /// Snapshot the VM-shared source activity counters after all siblings stop.
-    #[cfg(feature = "test-observability")]
-    pub fn cross_scheduler_activity_observation(
-        &self,
-    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
-        self.cross_sched
-            .as_ref()?
-            .activity
-            .as_ref()
-            .map(|activity| activity.observation())
-    }
-
-    /// Take shared source activity counters after all siblings stop.
-    #[cfg(feature = "test-observability")]
-    pub fn take_cross_scheduler_activity_observation(
-        &self,
-    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
-        self.cross_sched
-            .as_ref()?
-            .activity
-            .as_ref()
-            .map(|activity| activity.take_observation())
-    }
-
-    /// Record one interpreter or JIT selective-receive candidate peek.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_selective_receive_scan(&mut self, found: bool) {
-        self.message_observation
-            .record_selective_receive_scan(found);
-    }
-
-    /// Record one message removed by interpreter or JIT selective receive.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn record_selective_receive_removal(&mut self) {
-        self.message_observation.record_selective_receive_removal();
     }
 
     /// Create a table with shared PID state inside an established VM domain.
@@ -14978,11 +14923,6 @@ impl ProcessTable {
         let _ = self.pid_directory.set_limit(limit);
     }
 
-    /// The configured process limit.
-    pub fn max_processes(&self) -> u32 {
-        self.pid_directory.limit()
-    }
-
     /// Current VM-wide `+P` admission count for fault-injection assertions.
     ///
     /// This is not a process-discovery API. It exists only in fault-injection
@@ -14992,41 +14932,6 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn fault_inject_admitted_process_count(&self) -> u32 {
         self.pid_directory.admitted_count()
-    }
-
-    /// Return this VM's exact joined PID-directory root.
-    #[doc(hidden)]
-    pub fn pid_directory_handle(&self) -> Arc<PidDirectory> {
-        Arc::clone(&self.pid_directory)
-    }
-
-    /// Re-resolve an exact route observation through this table's VM directory.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn re_resolve_pid_route(&self, route: &ResolvedPidRoute) -> crate::PidRouteRelation {
-        self.pid_directory.re_resolve_route(route)
-    }
-
-    /// Return the VM identity shared by this table's runtime siblings.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn identity_domain(&self) -> &VmIdentityDomain {
-        &self.identity_domain
-    }
-
-    /// Capture the narrow identity and name-registry services for this VM.
-    ///
-    /// Runtime assembly calls this once after sibling tables have joined the
-    /// canonical node-global registry, then roots the returned handle beside
-    /// the process table. Per-slot contexts borrow that rooted handle rather
-    /// than cloning shared handles on every dispatch.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn process_services(&self) -> ProcessServices {
-        ProcessServices::new(
-            self.identity_domain.clone(),
-            Arc::clone(&self.name_registry),
-        )
     }
 
     /// Return the provenance-bearing PID stored for a resident process.
@@ -15049,41 +14954,6 @@ impl ProcessTable {
             .map(|process| process.pid.clone())
     }
 
-    /// Mint an ordinary reference in this table's VM identity domain.
-    #[doc(hidden)]
-    pub fn mint_ref(&self) -> DreamRef {
-        process_services::mint_ref(&self.identity_domain)
-    }
-
-    /// Mint a magic-marked reference in this table's VM identity domain.
-    #[doc(hidden)]
-    pub fn mint_magic_ref(&self) -> DreamRef {
-        process_services::mint_magic_ref(&self.identity_domain)
-    }
-
-    /// Return the VM identity retained by Rustler local-pid handles.
-    ///
-    /// Compatibility vocabulary over [`Self::identity_domain`]. Runtime
-    /// assembly should use the canonical accessor.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn local_pid_domain(&self) -> LocalPidDomain {
-        process_services::local_pid_domain(&self.identity_domain)
-    }
-
-    /// Install the per-Scheduler export-lookup hook. Called by
-    /// `Scheduler::new` after constructing the table; the BIF body
-    /// `bif_function_exported/3` reads through this Arc when the
-    /// native-BIF + builtin checks miss.
-    pub fn set_export_lookup(&mut self, lookup: Arc<dyn ExportLookup>) {
-        self.export_lookup = Some(lookup);
-    }
-
-    /// The installed export-lookup hook, if any.
-    pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
-        self.export_lookup.as_ref()
-    }
-
     /// Install this scheduler's native child-spawn seam (the reachability
     /// unblock). The layer-7 scheduler delegates here from its capability
     /// installer; higher runtime layers do not receive this storage surface.
@@ -15098,39 +14968,9 @@ impl ProcessTable {
         self.pending_fiber_apply_cancels.drain().collect()
     }
 
-    /// Install the VM-owned OS-signal state used by this table shard.
-    pub fn set_os_signal_inbox(
-        &mut self,
-        inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
-    ) {
-        self.os_signal_inbox = inbox;
-    }
-
-    /// Record a native process's `Env::trap_signal` subscription.
-    pub fn subscribe_signal(&mut self, pid: Pid, sig_name: &str) {
-        self.os_signal_inbox.subscribe(pid, sig_name);
-    }
-
-    /// Whether the scheduler has OS-signal watchers to arm. A `true` result
-    /// keeps the ordinary slot boundary active so the arm is serviced.
-    pub fn has_pending_signal_arms(&self) -> bool {
-        self.os_signal_inbox.has_pending_arms()
-    }
-
-    /// Take the pending signal-arm requests (the scheduler arms each watcher).
-    pub fn take_pending_signal_arms(&mut self) -> Vec<String> {
-        self.os_signal_inbox.take_pending_arms()
-    }
-
     /// Whether at least one native process subscribed to `sig_name`.
     pub fn has_signal_subscribers(&self, sig_name: &str) -> bool {
         self.os_signal_inbox.has_native_subscribers(sig_name)
-    }
-
-    /// Drop `pid` from `sig_name`'s subscriber list after a failed delivery (a
-    /// dead subscriber).
-    pub fn prune_signal_subscriber(&mut self, sig_name: &str, pid: &Pid) {
-        self.os_signal_inbox.prune_subscriber(sig_name, pid);
     }
 
     /// Consume the one-shot self-GC request flag set by an explicit
@@ -15160,43 +15000,6 @@ impl ProcessTable {
     /// [`ProcessTable::pending_self_signal_drain`]).
     pub fn take_pending_self_signal_drain(&mut self) -> bool {
         std::mem::replace(&mut self.pending_self_signal_drain, false)
-    }
-
-    /// Drop every scheduler-owned outbound artifact from the old distribution
-    /// incarnation.
-    ///
-    /// The dynamic owner first gives the old node coordinator one final chance
-    /// to flush ordinary work. It calls this only after task and worker ingress
-    /// is fenced and peers have been reported down, so anything still present
-    /// cannot be delivered and must never become input to a later same-name
-    /// incarnation.
-    #[doc(hidden)]
-    pub fn clear_pending_distribution_incarnation(&mut self) {
-        self.pending_dist_monitors.clear();
-        self.pending_off_vm_remote_channel_monitors.clear();
-        self.established_off_vm_remote_channel_monitors.clear();
-        self.pending_off_vm_remote_channel_demonitors.clear();
-        self.pending_dist_name_monitor_binds.clear();
-        self.inbound_dist_name_monitors
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-
-        drop(self.pending_dist_demonitors.drain());
-        self.pending_dist_links.clear();
-        self.pending_dist_exits.clear();
-
-        self.pending_dist_group_leaders.clear();
-
-        drop(self.pending_dist_link_exits.drain());
-
-        drop(self.pending_dist_relationship_noprocs.drain());
-        self.pending_dist_unlinks.clear();
-        self.pending_dist_spawn_requests.clear();
-        self.pending_dist_spawn_links.clear();
-        self.pending_dist_spawn_monitors.clear();
-        self.dist_spawn_cleanup.clear_incarnation();
-        self.pending_dist_spawn_req_replies.clear();
     }
 
     /// Compose this table's zero-root proof with its state authorities.
@@ -15237,41 +15040,6 @@ impl ProcessTable {
             detached: ProcessTableDetachedRootAuthority { _private: () },
             state: state.gc_root_authorities(),
         }
-    }
-
-    /// Queue one off-VM channel monitor for distribution establishment.
-    pub fn queue_off_vm_remote_channel_monitor(
-        &mut self,
-        monitor: PendingOffVmRemoteChannelMonitor,
-    ) {
-        self.pending_off_vm_remote_channel_monitors.push(monitor);
-    }
-
-    fn cancel_pending_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) -> bool {
-        let before = self.pending_off_vm_remote_channel_monitors.len();
-        self.pending_off_vm_remote_channel_monitors
-            .retain(|monitor| &monitor.ref_ != ref_);
-        self.pending_off_vm_remote_channel_monitors.len() != before
-    }
-
-    /// Remember which process an inbound registered-name monitor selected and
-    /// queue the corresponding connection-table bind.
-    pub fn bind_inbound_dist_name_monitor(
-        &mut self,
-        peer_node: NodeName,
-        ref_: DreamRef,
-        target: Pid,
-    ) {
-        self.inbound_dist_name_monitors
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((peer_node.clone(), ref_.clone()), target.clone());
-        self.pending_dist_name_monitor_binds
-            .push(PendingDistNameMonitorBind {
-                peer_node,
-                ref_,
-                target,
-            });
     }
 
     /// Remember which process an inbound registered-name monitor selected.
@@ -15354,79 +15122,10 @@ impl ProcessTable {
             .is_some_and(|rare| rare.dist_spawn_reply_state.contains_key(request_ref))
     }
 
-    /// Install the VM-shared late-spawn cleanup registry on a scheduler table.
-    pub fn install_dist_spawn_cleanup_registry(&mut self, registry: Arc<DistSpawnCleanupRegistry>) {
-        self.dist_spawn_cleanup = registry;
-    }
-
-    /// Share this table's VM-wide late-spawn cleanup registry with a sibling.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn dist_spawn_cleanup_registry(&self) -> Arc<DistSpawnCleanupRegistry> {
-        Arc::clone(&self.dist_spawn_cleanup)
-    }
-
-    /// Set how many scheduler homes must apply node-down before quarantine ends.
-    #[doc(hidden)]
-    pub fn set_dist_spawn_cleanup_scheduler_shards(&self, scheduler_shards: usize) {
-        assert!(scheduler_shards > 0, "a VM must have a scheduler home");
-        let mut registry = self
-            .dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            registry.entries.is_empty()
-                && registry.quarantined_peers.is_empty()
-                && registry.pending_quarantines.is_empty(),
-            "distributed-spawn cleanup topology must be configured before use"
-        );
-        registry.scheduler_shards = scheduler_shards;
-    }
-
-    /// Replace the empty cleanup registry with one using `limit`.
-    ///
-    /// Runtime assembly calls this before scheduler siblings are wired or BEAM
-    /// work begins. Reconfiguring a live registry would split ownership, so it
-    /// is an assembly-time operation rather than a mutable runtime policy.
-    #[doc(hidden)]
-    pub fn set_dist_spawn_cleanup_limit(&mut self, limit: DistributedSpawnCleanupLimit) {
-        let registry = self
-            .dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            registry.entries.is_empty()
-                && registry.quarantined_peers.is_empty()
-                && registry.pending_quarantines.is_empty(),
-            "distributed-spawn cleanup limit must be configured before use"
-        );
-        drop(registry);
-        self.dist_spawn_cleanup = Arc::new(DistSpawnCleanupRegistry::new(limit));
-    }
-
     /// Return the configured VM-wide late-spawn cleanup budget.
     #[must_use]
     pub fn dist_spawn_cleanup_limit(&self) -> DistributedSpawnCleanupLimit {
         self.dist_spawn_cleanup.limit()
-    }
-
-    /// Retire cleanup owned by a connection that went down before replying.
-    pub fn drop_dist_spawn_cleanup_for_node(&self, node: &NodeName) {
-        let scheduler_home = self.scheduler_home().unwrap_or(0);
-        let mut registry = self
-            .dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.entries.retain(|_, state| &state.peer_node != node);
-        for ((peer, _), homes) in &mut registry.quarantined_peers {
-            if peer == node {
-                homes.insert(scheduler_home);
-            }
-        }
-        release_completed_dist_spawn_quarantines(&mut registry);
     }
 
     /// Claim a pending quarantine for one direct connection driver.
@@ -15439,17 +15138,6 @@ impl ProcessTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_quarantines
             .remove(&(node.clone(), epoch))
-    }
-
-    /// Number of retained cleanup records (tests and diagnostics).
-    #[must_use]
-    pub fn dist_spawn_cleanup_len(&self) -> usize {
-        self.dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .len()
     }
 
     /// Whether retained post-requester cleanup exists (tests/diagnostics).
@@ -15472,47 +15160,6 @@ impl ProcessTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .contains_key(&(pid_key, ref_key))
-    }
-
-    /// The atom name a pid is registered under, if any.
-    ///
-    /// Returns `None` for unregistered pids. Used by diagnostic traces
-    /// (the `exit_to` family at `DREAM_LOG=dreamvm_*::exit_to=trace`)
-    /// that want to surface a human-readable label for a target process.
-    pub fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
-        process_services::registered_name(&self.identity_domain, &self.name_registry, pid)
-    }
-
-    /// The shared `AtomTable` this table was constructed with.
-    ///
-    /// `bif_send` consults it to map the local node's atom name into an
-    /// `AtomIndex` for the `{Name, Node}` send-target form. Other call
-    /// sites already hold their own `Arc<AtomTable>`; call-scoped resident
-    /// operations project this shared reference without exposing the table.
-    pub fn atom_table(&self) -> &AtomTable {
-        &self.atom_table
-    }
-
-    /// Clone the shared atom table for work that can outlive a scheduler slot.
-    #[must_use]
-    pub fn arc_atom_table(&self) -> Arc<AtomTable> {
-        Arc::clone(&self.atom_table)
-    }
-
-    /// The VM-owned defaults used by subsequent spawns on this table.
-    pub fn spawn_defaults(&self) -> &SpawnDefaultsStore {
-        &self.spawn_defaults
-    }
-
-    /// The VM-owned defaults used to resolve effective pending-work limits.
-    pub fn pending_work_defaults(&self) -> &PendingWorkDefaultsStore {
-        &self.pending_work_defaults
-    }
-
-    /// Clone the store shared by sibling process tables in this VM.
-    #[must_use]
-    pub fn pending_work_defaults_store(&self) -> Arc<PendingWorkDefaultsStore> {
-        Arc::clone(&self.pending_work_defaults)
     }
 
     /// Resolve one resident process's effective pending-work limits.
@@ -15604,55 +15251,6 @@ impl ProcessTable {
             .unwrap_or_else(|_| idx.clone())
     }
 
-    /// Intern a raw node/name atom (e.g. an `erly_symbols::Atom` carried by a
-    /// host-runtime `SendDest::RemoteName`) through this table, returning a
-    /// table-resolvable [`AtomIndex`]. The host path holds only the canonical
-    /// `Atom`, so it cannot pre-pack a valid index; this resolves it once at
-    /// the dist-routing chokepoint. Same rationale as [`Self::intern_for_dist`].
-    pub fn intern_atom_for_dist(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.atom_table
-            .intern(atom.as_str())
-            .unwrap_or_else(|_| AtomIndex::pack(atom.clone(), 0, 0))
-    }
-
-    /// The VM domain's current wire-visible node atom.
-    pub fn local_node(&self) -> erly_symbols::Atom {
-        process_services::local_node(&self.identity_domain)
-    }
-
-    /// Whether `node` is the VM domain's current wire-visible identity.
-    pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
-        process_services::is_local_node(&self.identity_domain, node)
-    }
-
-    /// Retain a pid only when its opaque provenance belongs to this VM.
-    ///
-    /// Distribution ingress classifies source-erased wire values before this
-    /// seam. Matching visible node/id/serial fields never recover authority.
-    pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
-        process_services::canonical_local_pid(&self.identity_domain, pid)
-    }
-
-    /// Whether this table has a node identity that can route distribution work.
-    ///
-    /// The shared domain changes from `nonode@nohost` only after the runtime
-    /// owner activates a distribution incarnation.
-    pub fn has_distribution_identity(&self) -> bool {
-        self.local_node().as_str() != NON_DISTRIBUTED_NODE
-    }
-
-    /// Return a clone of the `Arc<PidGenerator>` for callers that need to mint
-    /// pids from the SAME counter this table spawns from.
-    ///
-    /// The in-process erly host seam (`dreamvm-node-substrate`'s
-    /// `DreamSubstrateTx`) feeds its `local_pid` ops from this so a host's
-    /// self-pid can never collide with a table-spawned pid.
-    /// Mirrors [`Self`]'s `Arc<AtomTable>` sharing and the scheduler's
-    /// `arc_atom_table()` / `arc_pid_gen()` accessors.
-    pub fn arc_pid_gen(&self) -> Arc<PidGenerator> {
-        self.pid_directory.identity_allocator()
-    }
-
     /// Whether `target` is owned by this scheduler's table.
     ///
     /// A physically resident target is local even before a newly spawned
@@ -15685,52 +15283,6 @@ impl ProcessTable {
         }
     }
 
-    /// Install the exact-route PID-control transport.
-    ///
-    /// Selected delivery uses the separate arrival-notice vector; this route
-    /// retains typed scheduler controls. The default profile also uses it for
-    /// payload-free delivery wakes. Without matching multi-scheduler vectors,
-    /// a routed operation is not admitted.
-    #[doc(hidden)]
-    pub fn install_routed_cross_sched_outbox(
-        &mut self,
-        senders: Vec<RoutedCrossSchedSender>,
-        placement_home: PlacementHomeResolver,
-    ) {
-        let outbox = self
-            .cross_sched
-            .as_mut()
-            .expect("the raw scheduler-control outbox must be installed first");
-        assert_eq!(
-            senders.len(),
-            outbox.senders.len(),
-            "raw and exact-route scheduler topology must match"
-        );
-        outbox.routed_senders = Some(senders);
-        outbox.placement_home = Some(placement_home);
-    }
-
-    #[doc(hidden)]
-    pub fn install_arrival_cross_sched_outbox(&mut self, senders: Vec<ArrivalCrossSchedSender>) {
-        let outbox = self
-            .cross_sched
-            .as_mut()
-            .expect("the scheduler-control outbox must be installed first");
-        assert_eq!(senders.len(), outbox.senders.len());
-        outbox.arrival_senders = Some(senders);
-    }
-
-    /// Install the VM-wide cross-scheduler activity tracker.
-    ///
-    /// Production scheduler-set construction installs one shared tracker in
-    /// every `ProcessState`. This standalone `ProcessTable` wrapper composes the
-    /// same state for reference and test use; bare table tests leave it absent.
-    pub fn install_cross_sched_activity(&mut self, activity: Arc<CrossSchedulerActivity>) {
-        if let Some(outbox) = &mut self.cross_sched {
-            outbox.activity = Some(activity);
-        }
-    }
-
     /// Install the shared cross-scheduler inbox directory. The `Environment`
     /// creates one `Arc<InboxDirectory>` and installs a clone into every sibling
     /// table at N>1. A selected sender resolves the stable arrival cell and its
@@ -15746,188 +15298,6 @@ impl ProcessTable {
     /// backing. Scheduler assembly must wire both facades from one VM handle.
     pub fn install_inbox_directory(&mut self, directory: Arc<InboxDirectory>) {
         ProcessState::install_inbox_directory(&mut self.state, directory);
-    }
-
-    /// Whether a cross-scheduler inbox directory is installed (N>1).
-    ///
-    /// Selected N=1 delivery uses the process's owner-local arrival claim and
-    /// installs neither a route nor an ingress. The default profile uses this
-    /// observation to gate its producer ingest-before-push fold.
-    #[inline]
-    pub fn inbox_directory_installed(&self) -> bool {
-        self.inbox_directory.is_some()
-    }
-
-    /// Owning scheduler for a live local pid, according to the stable inbox
-    /// directory.
-    pub fn inbox_owner(&self, pid: &Pid) -> Option<usize> {
-        self.inbox_directory.as_ref()?;
-        match self.pid_directory.resolve_route(pid).ok()?.state() {
-            ResolvedPidRouteState::PendingSpawn { home }
-            | ResolvedPidRouteState::Active { home }
-            | ResolvedPidRouteState::Moving { source: home, .. } => Some(home),
-        }
-    }
-
-    /// This table's scheduler-home index when it belongs to a scheduler set.
-    pub fn scheduler_home(&self) -> Option<usize> {
-        self.cross_sched.as_ref().map(|outbox| outbox.home)
-    }
-
-    /// Whether cross-scheduler delivery is active (multi-scheduler N > 1).
-    #[inline]
-    pub fn cross_sched_installed(&self) -> bool {
-        self.cross_sched.is_some()
-    }
-
-    /// Install the cross-scheduler wakeup poke (multi-scheduler R6).
-    ///
-    /// `wake_home(home)` wakes the scheduler at `home` so a parked sibling drains
-    /// a freshly-routed signal promptly instead of waiting out its bounded park.
-    /// The scheduler (L7) supplies a closure that pokes the destination's
-    /// `sched_inbox_notify`; this layer stays tokio-free. Must be called after
-    /// [`ProcessState::install_cross_sched_outbox`]; a no-op (and warning in debug) if no
-    /// outbox is installed.
-    pub fn set_cross_sched_waker(&mut self, wake_home: Box<dyn Fn(usize) + Send + Sync>) {
-        match &mut self.cross_sched {
-            Some(outbox) => outbox.wake_home = Some(wake_home),
-            None => debug_assert!(
-                false,
-                "set_cross_sched_waker called before install_cross_sched_outbox"
-            ),
-        }
-    }
-
-    /// Whether a cross-scheduler outbox is installed (multi-scheduler R6 / R2
-    /// test). `true` only at N>1 (or in the R2 routing test). The scheduler uses
-    /// this to decide whether its idle park must also wake on the cross-scheduler
-    /// inbox notify (a sibling may route a signal to it); at N=1 no outbox exists
-    /// and the park stays on the pre-R6 port-only wake.
-    pub fn has_cross_sched_outbox(&self) -> bool {
-        self.cross_sched.is_some()
-    }
-
-    /// This table's own `0`-based home-scheduler index, or `None` at N=1 (no
-    /// outbox installed).
-    pub fn cross_sched_home(&self) -> Option<usize> {
-        self.cross_sched.as_ref().map(|outbox| outbox.home)
-    }
-
-    /// Resolve `target`'s `0`-based home-scheduler index via the installed
-    /// resolver, or `None` at N=1 / for a remote-node pid (multi-scheduler M3).
-    ///
-    /// Unlike [`Self::home_is_local`] (a yes/no self-ownership predicate), this
-    /// returns the destination selected by placement policy, not the exact live
-    /// PID-directory owner used by coordination routing. The resolver is the
-    /// override-wrapped pure `pid.id() % N`, so a freshly spawned child without
-    /// an override still resolves to its pure home. Admission uses that result
-    /// to decide whether it must publish a static override. Returns `None` for a
-    /// remote-node pid (it routes via the dist queue, not a sibling) and at N=1
-    /// (no sibling exists).
-    pub fn resolve_home(&self, target: &Pid) -> Option<usize> {
-        let outbox = self.cross_sched.as_ref()?;
-        target.local_parts(&self.identity_domain)?;
-        Some((outbox.home_of)(target))
-    }
-
-    /// Repost one already-classified exact PID record to a scheduler home.
-    ///
-    /// This does not resolve, restamp, stage, or otherwise reinterpret the
-    /// record. The scheduler receiver may call it only after classifying the
-    /// carried observation against the current arrival cell.
-    #[doc(hidden)]
-    /// Repost a notice through its original shared ingress lane.
-    ///
-    /// # Errors
-    /// Returns the untouched notice on admission refusal or receiver closure.
-    #[doc(hidden)]
-    #[allow(clippy::result_large_err)]
-    pub fn repost_arrival_notice_recovering(
-        &self,
-        home: usize,
-        notice: crate::ArrivalWakeNotice,
-    ) -> Result<(), crate::ArrivalWakeNotice> {
-        let Some(outbox) = &self.cross_sched else {
-            return Err(notice);
-        };
-        let Some(sender) = outbox.arrival_sender(home) else {
-            return Err(notice);
-        };
-        sender.try_send_recovering(notice)?;
-        outbox.record_activity();
-        if let Some(wake) = &outbox.wake_home {
-            wake(home);
-        }
-        Ok(())
-    }
-
-    /// Repost the original exact PID control without losing refused custody.
-    ///
-    /// # Errors
-    /// Returns the untouched record on admission refusal or receiver closure.
-    #[doc(hidden)]
-    #[allow(clippy::result_large_err)]
-    pub fn repost_routed_pid_signal_recovering(
-        &self,
-        home: usize,
-        routed: crate::RoutedPidSignal,
-    ) -> Result<(), crate::RoutedPidSignal> {
-        let Some(outbox) = &self.cross_sched else {
-            return Err(routed);
-        };
-        let Some(sender) = outbox
-            .routed_senders
-            .as_ref()
-            .and_then(|senders| senders.get(home))
-        else {
-            return Err(routed);
-        };
-        sender.try_send_recovering(routed)?;
-        outbox.record_activity();
-        if let Some(wake) = &outbox.wake_home {
-            wake(home);
-        }
-        Ok(())
-    }
-
-    /// Route one original rootless control, retaining it on admission refusal.
-    ///
-    /// # Errors
-    /// Returns the untouched control on admission refusal or receiver closure.
-    #[doc(hidden)]
-    #[allow(clippy::result_large_err)]
-    pub fn route_control_to_home_recovering(
-        &self,
-        home: usize,
-        signal: CrossSchedSignal,
-    ) -> Result<(), CrossSchedSignal> {
-        let Some(outbox) = &self.cross_sched else {
-            return Err(signal);
-        };
-        let Some(sender) = outbox.senders.get(home) else {
-            return Err(signal);
-        };
-        sender.try_send_recovering(signal)?;
-        outbox.record_activity();
-        if let Some(wake) = &outbox.wake_home {
-            wake(home);
-        }
-        Ok(())
-    }
-
-    /// Repost one already-classified exact PID control through its installed queue.
-    #[doc(hidden)]
-    pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
-        let Some(outbox) = &self.cross_sched else {
-            return false;
-        };
-        outbox.record_activity();
-        let posted = outbox.post_routed_signal(home, routed);
-        #[cfg(feature = "test-observability")]
-        if posted {
-            outbox.authority_observation.record_exact_wake_repost();
-        }
-        posted
     }
 
     /// Install a newly minted runtime-helper process at an existing pid.
@@ -16866,353 +16236,6 @@ impl ProcessTable {
         self.state.register_child_name(name, pid, observed_alive)
     }
 
-    /// Register `name` -> `port` in the local name table.
-    ///
-    /// Raises `NameRegError` if:
-    /// - The name is already registered by any target.
-    /// - The port already holds a registered name.
-    ///
-    /// Unlike the pid path, `dreamvm-process` keeps no port-liveness table
-    /// (ports live outside this crate), so there is no `ProcessNotAlive`
-    /// precondition for ports; the caller passes a port it knows to be live.
-    /// OTP's `erts_register_name` checks `r.pt->common.u.alive.reg` for the
-    /// already-named guard and rejects a NULL `erts_id2port` lookup.
-    ///
-    /// OTP: `erts_register_name` (the `is_internal_port(id)` branch).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NameRegError::ProcessNotAlive`] when `port` does not carry
-    /// this table's identity-domain local parts (the port-liveness stand-in
-    /// noted above), [`NameRegError::NameAlreadyRegistered`] when `name` is
-    /// already bound to another target, and
-    /// [`NameRegError::PidAlreadyNamed`] when `port` already holds a
-    /// different name.
-    pub fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
-        process_services::register_port(&self.identity_domain, &self.name_registry, name, port)
-    }
-
-    /// Unregister a name from the node-global name registry.
-    ///
-    /// Returns `true` if the name was present and removed; `false` if the
-    /// name was not registered.
-    ///
-    /// OTP: `unregister_1`, which raises `badarg` when the name is not
-    /// registered (the BIF layer, not this method, is responsible for converting
-    /// `false` to `badarg`).
-    pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
-        process_services::unregister_name(&self.name_registry, name)
-    }
-
-    /// Look up the target (pid or port) registered under `name`.
-    ///
-    /// Returns `None` if the name is not registered.
-    ///
-    /// OTP: `erts_whereis_name_to_id`, which returns either
-    /// `rp->p->common.id` (a pid) or `rp->pt->common.id` (a port), and
-    /// `am_undefined` when the name is not in the hash table. The BIF layer
-    /// (`whereis_1`) converts `None` to the atom `undefined`.
-    pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
-        process_services::whereis_name(&self.name_registry, name)
-    }
-
-    /// Look up the name registered by `pid`, if any.
-    ///
-    /// Used by `process_info/2` with key `registered_name` and by the
-    /// exit cleanup path to avoid a scan of the forward map.
-    pub fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {
-        process_services::name_of_pid(&self.identity_domain, &self.name_registry, pid)
-    }
-
-    /// Look up the name registered by `port`, if any.
-    ///
-    /// Port lifecycle owners use this reverse lookup for `port_info/1,2` and
-    /// to release a registration when the port closes.
-    ///
-    /// OTP citation: `register.c::erts_whereis_name_to_id` stores processes
-    /// and ports in the same node-global registry.
-    pub fn name_of_port(&self, port: &DreamPort) -> Option<AtomIndex> {
-        process_services::name_of_port(&self.identity_domain, &self.name_registry, port)
-    }
-
-    /// Remove the name held by `port`, returning it when one was registered.
-    ///
-    /// A port registration has the port's lifetime: every explicit or natural
-    /// close path calls this alongside removing the live port.
-    ///
-    /// OTP citation: `register.c::erts_unregister_name` is called from port
-    /// termination cleanup when `prt->common.u.alive.reg` is set.
-    pub fn unregister_port(&mut self, port: &DreamPort) -> Option<AtomIndex> {
-        process_services::unregister_port(&self.identity_domain, &self.name_registry, port)
-    }
-
-    /// All currently-registered names, order unspecified.
-    ///
-    /// OTP citation: `register.c::registered_0` -- walks the hash table
-    /// and builds a list of all registered atom names.
-    pub fn registered_names(&self) -> Vec<AtomIndex> {
-        process_services::registered_names(&self.name_registry)
-    }
-
-    /// Clone the shared node-global name-registry handle.
-    ///
-    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
-    /// table via [`Self::set_name_registry`] so all N tables share one
-    /// registry. Also exposed for tests asserting the share is real.
-    pub fn name_registry_handle(&self) -> SharedNameRegistry {
-        Arc::clone(&self.name_registry)
-    }
-
-    /// Replace this table's name-registry handle with a shared one.
-    ///
-    /// Called once at sibling construction, before any BEAM code runs, so the
-    /// freshly-created sibling table joins the primary's node-global registry
-    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
-    /// single table keeps the registry it was constructed with).
-    pub fn set_name_registry(&mut self, registry: SharedNameRegistry) {
-        self.name_registry = registry;
-    }
-
-    /// Join another scheduler table's inbound registered-name monitor index.
-    ///
-    /// Called while constructing a sibling, before either table can process
-    /// distribution events concurrently.
-    pub fn share_inbound_dist_name_monitors_with(&mut self, other: &Self) {
-        self.inbound_dist_name_monitors = Arc::clone(&other.inbound_dist_name_monitors);
-    }
-
-    /// Record an exact VM-local alias -> owner `ErlPid` in the node-global alias table
-    /// (K-A chunk 5e). Called by `erlang:alias/0,1` and the `monitor/3
-    /// {alias,_}` path. Visible immediately to every sibling scheduler.
-    ///
-    /// Returns `false` rather than accepting a source-erased or foreign-domain
-    /// reference. Matching node text and reference words do not confer local
-    /// alias authority.
-    pub fn insert_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none()
-            || owner.local_parts(&self.identity_domain).is_none()
-        {
-            return false;
-        }
-        self.alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(alias, owner);
-        #[cfg(feature = "test-observability")]
-        self.message_observation.record_alias_registration();
-        true
-    }
-
-    /// Record an alias `ErlRef` -> a channel completion route in the node-global
-    /// alias table. Off-VM calls, evals, and waits use these routes instead of a
-    /// process mailbox. Channel aliases are never BEAM-visible.
-    pub fn insert_channel_alias(&mut self, alias: DreamRef, sender: CompletionSender) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert_channel(alias, sender);
-        true
-    }
-
-    /// Fallibly install one selected channel alias without allocating after
-    /// mutation.
-    #[doc(hidden)]
-    pub fn try_insert_channel_alias(
-        &mut self,
-        alias: DreamRef,
-        sender: CompletionSender,
-    ) -> Result<(), CompletionSender> {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return Err(sender);
-        }
-        self.alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .try_insert_channel(alias, sender)
-    }
-
-    /// Register one off-VM channel alias as a monitor of `target`.
-    ///
-    /// The alias write lock serializes registration with target exit. The live
-    /// set is inspected while that lock is held, and exit removes the pid while
-    /// holding the same lock, so registration cannot slip between the target's
-    /// monitor fan-out and its liveness removal. `Err(sender)` means the target
-    /// was already gone and lets the scheduler report `noproc` immediately.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(sender)`, handing the caller's [`CompletionSender`] back
-    /// unconsumed, when `alias` or `target` does not carry this table's
-    /// identity-domain local parts, or when `target` is not (or no longer)
-    /// in the live set.
-    pub fn insert_monitored_channel_alias(
-        &mut self,
-        alias: DreamRef,
-        target: Pid,
-        sender: CompletionSender,
-    ) -> Result<(), CompletionSender> {
-        if alias.local_parts(&self.identity_domain).is_none()
-            || target.local_parts(&self.identity_domain).is_none()
-        {
-            return Err(sender);
-        }
-        let mut aliases = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.pid_directory.live_set().contains(&target) {
-            return Err(sender);
-        }
-        aliases.insert_monitored_channel(alias, target, sender);
-        Ok(())
-    }
-
-    /// Fallibly install one selected monitored channel alias while target
-    /// liveness remains serialized by the node-global alias lock.
-    #[doc(hidden)]
-    pub fn try_insert_monitored_channel_alias(
-        &mut self,
-        alias: DreamRef,
-        target: Pid,
-        sender: CompletionSender,
-    ) -> Result<(), SelectedMonitoredChannelAliasAdmissionFailure> {
-        if alias.local_parts(&self.identity_domain).is_none()
-            || target.local_parts(&self.identity_domain).is_none()
-        {
-            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
-                sender,
-            ));
-        }
-        let mut aliases = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.pid_directory.live_set().contains(&target) {
-            return Err(SelectedMonitoredChannelAliasAdmissionFailure::NoProc(
-                sender,
-            ));
-        }
-        aliases
-            .try_insert_monitored_channel(alias, target, sender)
-            .map_err(SelectedMonitoredChannelAliasAdmissionFailure::Retry)
-    }
-
-    /// Take the channel sender for `alias`, if it is a live *channel* alias,
-    /// unregistering it in the same step. A live `Pid` alias, or an absent
-    /// alias, is left untouched and answers `None`, so the hot BEAM send path
-    /// (which resolves via [`Self::resolve_alias`]) never disturbs a process
-    /// alias here, and a late second reply to a spent channel alias drops
-    /// silently.
-    pub fn take_channel_alias(&mut self, alias: &DreamRef) -> Option<CompletionSender> {
-        alias.local_parts(&self.identity_domain)?;
-        let sender = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_channel(alias);
-        if sender.is_some() {
-            self.cancel_pending_off_vm_remote_channel_monitor(alias);
-            if let Some(established) = alias
-                .exact_local_identity_key()
-                .and_then(|key| self.established_off_vm_remote_channel_monitors.remove(&key))
-            {
-                self.pending_off_vm_remote_channel_demonitors
-                    .push(established.into_demonitor());
-            }
-        }
-        sender
-    }
-
-    /// Record an alias `ErlRef` -> owner `ErlPid` AND mark it a *priority alias*
-    /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
-    /// to it inserts the message ahead of ordinary mailbox traffic.
-    pub fn insert_priority_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none()
-            || owner.local_parts(&self.identity_domain).is_none()
-        {
-            return false;
-        }
-        self.alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert_priority(alias, owner);
-        #[cfg(feature = "test-observability")]
-        self.message_observation.record_alias_registration();
-        true
-    }
-
-    /// Resolve an alias ref to its owner pid via the node-global alias table.
-    pub fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {
-        alias.local_parts(&self.identity_domain)?;
-        self.alias_table
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(alias)
-    }
-
-    /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
-    /// returning the owner it was bound to.
-    pub fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
-        alias.local_parts(&self.identity_domain)?;
-        let removed = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(alias);
-        // Record every alias deactivation so a captured delivery timeline shows
-        // whether the alias was deactivated before or after reply conversion.
-        // `was_active` distinguishes a real deactivation from a no-op
-        // remove (already gone).
-        if dreamvm_resources::alias_trace::enabled() {
-            dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
-        }
-        #[cfg(feature = "test-observability")]
-        if removed.is_some() {
-            self.message_observation.record_alias_removal();
-        }
-        removed
-    }
-
-    /// Clone the shared node-global alias-table handle.
-    ///
-    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
-    /// table via [`Self::set_alias_registry`] so all N tables share one alias
-    /// table. Also exposed for tests asserting the share is real.
-    pub fn alias_registry_handle(&self) -> SharedAliasRegistry {
-        Arc::clone(&self.alias_table)
-    }
-
-    /// Replace this table's alias-table handle with a shared one.
-    ///
-    /// Called once at sibling construction, before any BEAM code runs, so the
-    /// freshly-created sibling table joins the primary's node-global alias table
-    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
-    /// single table keeps the registry it was constructed with).
-    pub fn set_alias_registry(&mut self, registry: SharedAliasRegistry) {
-        self.alias_table = registry;
-    }
-
-    /// Clone the shared node-global live-pid set handle (K-A chunk 5f).
-    ///
-    /// Sibling construction receives the primary's PID-directory root, so all
-    /// tables share one live set and cross-scheduler `is_process_alive` sees
-    /// every node-local pid regardless of home scheduler. Also exposed for tests
-    /// asserting the share is real.
-    pub fn live_set_handle(&self) -> SharedLiveSet {
-        self.pid_directory.live_set()
-    }
-
-    /// Snapshot every live local pid in node process-table order.
-    ///
-    /// The returned pids remain addresses, not lifecycle leases. Callers must
-    /// tolerate a process exiting before its later owner-routed query runs.
-    pub fn live_pids(&self) -> Vec<Pid> {
-        self.pid_directory.live_set().snapshot()
-    }
-
     // -----------------------------------------------------------------------
     // Crashdump / introspection snapshot
     // -----------------------------------------------------------------------
@@ -17286,13 +16309,6 @@ impl ProcessTable {
     // -----------------------------------------------------------------------
     // Typed introspection reads (E3, the Rust-facing twin)
     // -----------------------------------------------------------------------
-
-    /// The node-global registered names as their atoms (`erlang:registered/0`).
-    /// The typed-read companion of [`Self::registered_names`], which returns the
-    /// in-VM packed indices.
-    pub fn registered_atoms(&self) -> Vec<erly_symbols::Atom> {
-        process_services::registered_atoms(&self.name_registry)
-    }
 
     /// A typed [`ProcessSummary`](dreamvm_bif_traits::ProcessSummary) of `pid`,
     /// or `None` if it is not live -- the `process_info`-shaped read the
@@ -17407,67 +16423,6 @@ impl ProcessTable {
     // Timers
     // -----------------------------------------------------------------------
 
-    /// Mutable borrow of the per-node timer wheel.
-    ///
-    /// Scheduler and table-level integration code use this low-level borrow.
-    /// Process-aware BIFs instead use the semantic timer operations on
-    /// [`crate::ResidentOps`] and cannot recover the wheel.
-    pub fn timers_mut(&mut self) -> &mut TimerWheel {
-        &mut self.timers
-    }
-
-    /// Shared borrow of the per-scheduler timer wheel (read-only inspection:
-    /// liveness, remaining time, count). The cross-scheduler cancel/read tests
-    /// assert on a sibling wheel's contents through here.
-    pub fn timers(&self) -> &TimerWheel {
-        &self.timers
-    }
-
-    /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
-    /// by [`ProcessState::commit_selected_timer`] in
-    /// this scheduler's wheel. Returns the
-    /// milliseconds remaining until it would fire, or `None` if it already
-    /// fired / was cancelled / is not a live timer of this scheduler. Reading is
-    /// non-destructive; cancelling removes it.
-    ///
-    /// Synchronous and LOCAL: the BIF path above this seam validates identity
-    /// provenance and performs cross-scheduler async routing. A native ref
-    /// comes from selected timer reservation, retains this VM domain,
-    /// and matches the wheel's stable local key directly. A ref for a timer
-    /// armed on a sibling scheduler reads `None` here; the cross-scheduler BIF
-    /// path must route access back to the arming wheel.
-    pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
-        timer_ref.local_parts(&self.identity_domain)?;
-        let now = dreamvm_timer::now_ms();
-        if cancel {
-            self.timers.cancel(timer_ref, now)
-        } else {
-            self.timers.read(timer_ref, now)
-        }
-    }
-
-    /// Whether this worker's timer wheel has a timer whose deadline has ARRIVED
-    /// (`peek_earliest_deadline() <= now`), the deadline-aware liveness fact an
-    /// ordinary scheduler boundary uses before parking. A far-future timer (a
-    /// `gen_server:call` timeout, a net_kernel ticktime) is NOT due and returns
-    /// `false`.
-    ///
-    /// Cost: `now_ms()` (a vDSO monotonic read) is consulted ONLY when a timer
-    /// is on the wheel; the common timer-free slot short-circuits at
-    /// `peek_earliest_deadline() == None` with no clock read.
-    pub fn has_due_timer(&self) -> bool {
-        self.timers
-            .peek_earliest_deadline()
-            .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
-    }
-
-    /// Monotonic-ms deadline of the soonest live timer, or `None` if no timers
-    /// are pending. Lets the scheduler bound an idle park (the A4 idle-wakeup
-    /// loop parks on this deadline).
-    pub fn next_timer_deadline(&mut self) -> Option<u64> {
-        self.timers.next_deadline()
-    }
-
     /// Arm a `receive ... after T` timer for a parked process (A4).
     ///
     /// Registers a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`] timer at
@@ -17547,91 +16502,6 @@ impl ProcessTable {
         if let Some(r) = armed_ref {
             self.cancel_receive_timer_ref(&r);
         }
-    }
-
-    /// Cancel a specific receive-after timer ref in this scheduler's wheel.
-    ///
-    /// The wheel half of receive-timer cancellation: the process-local
-    /// bookkeeping is cleared separately by
-    /// [`Process::take_armed_receive_timer`], which yields the ref passed here.
-    /// Lets the interpreter's `remove_message` fold the token consume and timer
-    /// take into one current-process borrow, then cancel the wheel entry once.
-    /// Reserve original-wheel cancellation storage before resident movement.
-    ///
-    /// # Errors
-    /// Returns refusal before changing armed timer references or wheel entries.
-    #[doc(hidden)]
-    #[allow(clippy::result_unit_err)]
-    pub fn prepare_owner_transfer_timer_cancellations(
-        &mut self,
-        process: &mut Process,
-    ) -> Result<(), ()> {
-        if !process.belongs_to_timer_cancellation_domain(&self.identity_domain) {
-            return Err(());
-        }
-        let refs = process.armed_owner_transfer_timer_refs();
-        if refs.iter().all(Option::is_none) {
-            return Ok(());
-        }
-        let Some(outbox) = self.cross_sched.as_ref() else {
-            return Err(());
-        };
-        let home = outbox.home;
-        let sender = outbox.senders.get(home).ok_or(())?.clone();
-        let mut additions: [Option<PreparedResidentTimerCancellation>; 3] =
-            core::array::from_fn(|_| None);
-        for (index, timer_ref) in refs.iter().enumerate() {
-            let Some(timer_ref) = timer_ref else {
-                continue;
-            };
-            if process.has_prepared_timer_cancellation(timer_ref)
-                || additions
-                    .iter()
-                    .flatten()
-                    .any(|entry| entry.timer_ref == *timer_ref)
-            {
-                continue;
-            }
-            if dreamvm_timer::arming_home_of_ref(timer_ref) != Some(home) {
-                return Err(());
-            }
-            let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
-            batch.push_prepared(CrossSchedSignal::SelectedTimerAccess {
-                requester: process.pid.clone(),
-                arming_home: home,
-                timer_ref: timer_ref.clone(),
-                cancel: true,
-                completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
-            });
-            additions[index] = Some(PreparedResidentTimerCancellation {
-                timer_ref: timer_ref.clone(),
-                home,
-                sender: sender.clone(),
-                batch: Some(batch),
-                retirement: self.timers.retirement_receipt(),
-            });
-        }
-        process.install_prepared_timer_cancellations(refs, additions)
-    }
-
-    /// Notify the original wheel after successful cancellation admission.
-    #[doc(hidden)]
-    pub fn wake_timer_cancellation_home(&self, home: usize) {
-        if let Some(outbox) = &self.cross_sched {
-            outbox.record_activity();
-            if let Some(wake) = &outbox.wake_home {
-                wake(home);
-            }
-        }
-    }
-
-    /// Cancel one exact receive timer reference in this wheel.
-    #[doc(hidden)]
-    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
-        // `now` is only used for the discarded remaining-ms return value.
-        self.timers.cancel(timer_ref, 0);
-        #[cfg(feature = "test-observability")]
-        self.message_observation.record_receive_timer_cancellation();
     }
 
     /// Take the post-receive resume IP recorded when a receive-after timer

@@ -762,19 +762,19 @@ impl ResidentBackend for ProcessTable {
     }
 
     fn identity_domain(&self) -> &VmIdentityDomain {
-        ProcessTable::identity_domain(self)
+        crate::ProcessState::identity_domain(self)
     }
 
     fn atom_table(&self) -> &dreamvm_atom_table::AtomTable {
-        ProcessTable::atom_table(self)
+        crate::ProcessState::atom_table(self)
     }
 
     fn atom_table_handle(&self) -> Arc<dreamvm_atom_table::AtomTable> {
-        ProcessTable::arc_atom_table(self)
+        crate::ProcessState::arc_atom_table(self)
     }
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
-        ProcessTable::export_lookup(self)
+        crate::ProcessState::export_lookup(self)
     }
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
@@ -809,19 +809,19 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
-        ProcessTable::registered_name(self, pid)
+        crate::ProcessState::registered_name(self, pid)
     }
 
     fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
-        ProcessTable::whereis_name(self, name)
+        crate::ProcessState::whereis_name(self, name)
     }
 
     fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {
-        ProcessTable::name_of_pid(self, pid)
+        crate::ProcessState::name_of_pid(self, pid)
     }
 
     fn registered_names(&self) -> Vec<AtomIndex> {
-        ProcessTable::registered_names(self)
+        crate::ProcessState::registered_names(self)
     }
 
     fn selected_registered_atoms(
@@ -834,7 +834,7 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {
-        ProcessTable::resolve_alias(self, alias)
+        crate::ProcessState::resolve_alias(self, alias)
     }
 
     fn is_priority_alias(&self, alias: &DreamRef) -> bool {
@@ -856,7 +856,7 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn inbox_directory_installed(&self) -> bool {
-        ProcessTable::inbox_directory_installed(self)
+        crate::ProcessState::inbox_directory_installed(self)
     }
 
     fn resident_pids(&self) -> Vec<Pid> {
@@ -868,7 +868,7 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn process_limit(&self) -> u32 {
-        ProcessTable::max_processes(self)
+        crate::ProcessState::max_processes(self)
     }
 
     fn process_snapshots(&self) -> Vec<crate::ProcessSnapshot> {
@@ -884,11 +884,11 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn live_set_handle(&self) -> crate::SharedLiveSet {
-        ProcessTable::live_set_handle(self)
+        crate::ProcessState::live_set_handle(self)
     }
 
     fn spawn_defaults(&self) -> crate::SpawnDefaults {
-        ProcessTable::spawn_defaults(self).get()
+        crate::ProcessState::spawn_defaults(self).get()
     }
 
     fn process_heap_observation(&self, pid: &Pid) -> Option<ProcessHeapObservation> {
@@ -896,23 +896,23 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn set_default_fullsweep_after(&self, value: u32) -> u32 {
-        ProcessTable::spawn_defaults(self)
+        crate::ProcessState::spawn_defaults(self)
             .with_mut(|defaults| std::mem::replace(&mut defaults.fullsweep_after, value))
     }
 
     fn set_default_min_heap_size(&self, value: usize) -> usize {
-        ProcessTable::spawn_defaults(self)
+        crate::ProcessState::spawn_defaults(self)
             .with_mut(|defaults| std::mem::replace(&mut defaults.min_heap_size, value))
     }
 
     fn set_default_min_bin_vheap_size(&self, value: usize) -> usize {
         let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, 0);
-        ProcessTable::spawn_defaults(self)
+        crate::ProcessState::spawn_defaults(self)
             .with_mut(|defaults| std::mem::replace(&mut defaults.min_bin_vheap_size, rounded))
     }
 
     fn set_default_backtrace_depth(&self, value: usize) -> usize {
-        ProcessTable::spawn_defaults(self)
+        crate::ProcessState::spawn_defaults(self)
             .with_mut(|defaults| std::mem::replace(&mut defaults.backtrace_depth, value))
     }
 
@@ -923,7 +923,7 @@ impl ResidentSemanticBackend for ProcessTable {
         error_logger: bool,
         include_shared_binaries: bool,
     ) -> (usize, bool, bool, bool) {
-        ProcessTable::spawn_defaults(self).with_mut(|defaults| {
+        crate::ProcessState::spawn_defaults(self).with_mut(|defaults| {
             let prior = (
                 defaults.max_heap_size,
                 defaults.max_heap_size_kill,
@@ -943,11 +943,11 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
-        ProcessTable::cross_sched_home(self).is_some_and(|current| current != arming_home)
+        crate::ProcessState::cross_sched_home(self).is_some_and(|current| current != arming_home)
     }
 
     fn has_due_timer(&self) -> bool {
-        ProcessTable::has_due_timer(self)
+        crate::ProcessState::has_due_timer(self)
     }
 
     fn has_pending_trap_candidates(&self) -> bool {
@@ -972,23 +972,23 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
-        ProcessTable::register_port(self, name, port)
+        crate::ProcessState::register_port(self, name, port)
     }
 
     fn unregister_name(&mut self, name: &AtomIndex) -> bool {
-        ProcessTable::unregister_name(self, name)
+        crate::ProcessState::unregister_name(self, name)
     }
 
     fn insert_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
-        ProcessTable::insert_alias(self, alias, owner)
+        crate::ProcessState::insert_alias(self, alias, owner)
     }
 
     fn insert_priority_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
-        ProcessTable::insert_priority_alias(self, alias, owner)
+        crate::ProcessState::insert_priority_alias(self, alias, owner)
     }
 
     fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
-        ProcessTable::remove_alias(self, alias)
+        crate::ProcessState::remove_alias(self, alias)
     }
 
     fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
@@ -996,7 +996,7 @@ impl ResidentSemanticBackend for ProcessTable {
             drop(reservation);
             return false;
         }
-        let defaults = ProcessTable::spawn_defaults(self).get();
+        let defaults = crate::ProcessState::spawn_defaults(self).get();
 
         let process = Process::new_with_defaults_in_term_domain(
             ProcessTable::identity_domain(self).clone(),
@@ -1208,15 +1208,15 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn subscribe_signal(&mut self, pid: Pid, signal: &str) {
-        ProcessTable::subscribe_signal(self, pid, signal);
+        crate::ProcessState::subscribe_signal(self, pid, signal);
     }
 
     fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
-        ProcessTable::access_native_timer(self, timer_ref, cancel)
+        crate::ProcessState::access_native_timer(self, timer_ref, cancel)
     }
 
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
-        ProcessTable::cancel_receive_timer_ref(self, timer_ref);
+        crate::ProcessState::cancel_receive_timer_ref(self, timer_ref);
     }
 
     fn has_pending_resident_actions(&self) -> bool {
@@ -1280,9 +1280,9 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn access_local_timer(&mut self, timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64> {
         if cancel {
-            ProcessTable::timers_mut(self).cancel(timer_ref, now)
+            crate::ProcessState::timers_mut(self).cancel(timer_ref, now)
         } else {
-            ProcessTable::timers_mut(self).read(timer_ref, now)
+            crate::ProcessState::timers_mut(self).read(timer_ref, now)
         }
     }
 }
@@ -10388,7 +10388,7 @@ mod tests {
             visit_table_process_by_key_mut,
             ProcessTable::identity_domain,
             ProcessTable::atom_table,
-            ProcessTable::arc_atom_table,
+            |table| crate::ProcessState::arc_atom_table(table),
             ProcessTable::export_lookup,
             ProcessTable::trace_code_barrier,
             ResidentSemanticCallbacks::for_process_table_test(),
