@@ -7125,6 +7125,8 @@ mod tests {
         );
     }
 
+    // Linux reports a full AF_UNIX datagram queue as EAGAIN; macOS says ENOBUFS.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn datagram_send_to_a_full_receiver_answers_eagain_instead_of_parking() {
         let dir = std::env::temp_dir().join(format!("dream-udp-eagain-{}", std::process::id()));

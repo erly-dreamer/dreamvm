@@ -971,6 +971,21 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   Land these together in one lane after the `inbox.rs` decomposition, since the
   decomposition moves the same code.
 
+- **`gen_tcp:recv/2,3` length wraps as an int32 in OTP.** `prim_inet.erl` (line
+  821) and `inet_drv.c` (lines 12289 and 13129) carry `Length` as a C `int`, so
+  a `Length` of 2^31 or more behaves like a negative or zero length and
+  `2^32 + K` behaves like `K`. DREAM answers `{error, enomem}` for anything over
+  the 64 MiB `TCP_MAX_PACKET_SIZE` bound. Probe the pinned OTP for lengths
+  around 2^31 and 2^32, then decide whether the wrap is worth reproducing or
+  belongs in `upstream-footguns.md`.
+- **Accept and connect dup the descriptor after dequeueing the connection.**
+  `SocketState::new` duplicates the descriptor for option calls. At the
+  descriptor limit that dup fails with `EMFILE` after `accept(2)` has taken the
+  connection off the listen queue, so the peer sees a close and the caller gets
+  `{error, emfile}`; OTP fails `accept` before dequeueing, leaving the
+  connection queued for a retry. Removing the dup (borrow the descriptor from
+  the retained write half or a `socket2::SockRef`) removes the failure point.
+
 ### Acceptance and test infrastructure
 
 - **Durable worktree build isolation.** The local tracked Cargo-config override
