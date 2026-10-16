@@ -437,7 +437,9 @@ save_calls_activation() ->
      {remote_bif, save_calls_activation_case(remote_bif)},
      {remote_yield, save_calls_activation_case(remote_yield)},
      {remote_apply, save_calls_activation_case(remote_apply)},
-     {remote_fun, save_calls_activation_case(remote_fun)}].
+     {remote_fun, save_calls_activation_case(remote_fun)},
+     {cross_crate_bif, save_calls_activation_case(cross_crate_bif)},
+     {native_wrapper, save_calls_activation_case(native_wrapper)}].
 
 save_calls_activation_case(Mode) ->
     Target = spawn(?MODULE, save_calls_activation_target, [self(), Mode]),
@@ -451,12 +453,13 @@ save_calls_activation_case(Mode) ->
         'receive' -> Target ! token;
         _ -> ok
     end,
-    Target ! {start, {erlang, yield, []}, fun erlang:yield/0},
+    Target ! {start, {erlang, yield, []}, fun erlang:yield/0,
+              {<<"17">>, [self()]}},
     receive {activation_result, Target, Result} -> Result end.
 
 save_calls_activation_target(Parent, Mode) ->
     Parent ! {activation_ready, self()},
-    receive {start, ApplyMfa, ApplyFun} -> ok end,
+    receive {start, ApplyMfa, ApplyFun, {RuntimeBinary, RuntimeList}} -> ok end,
     case Mode of
         remote -> ok;
         remote_bif -> ok;
@@ -506,6 +509,12 @@ save_calls_activation_target(Parent, Mode) ->
             one = ?MODULE:save_calls_mark(one);
         remote_fun ->
             true = ApplyFun(),
+            one = ?MODULE:save_calls_mark(one);
+        cross_crate_bif ->
+            [Parent] = lists:reverse(RuntimeList, []),
+            one = ?MODULE:save_calls_mark(one);
+        native_wrapper ->
+            17 = binary_to_integer(RuntimeBinary),
             one = ?MODULE:save_calls_mark(one)
     end,
     Result = process_info(self(), last_calls),

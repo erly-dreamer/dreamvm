@@ -1205,6 +1205,10 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         "{remote_apply,{last_calls,['receive',{erlang,yield,0},",
         "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
         "{remote_fun,{last_calls,['receive',{erlang,yield,0},",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
+        "{cross_crate_bif,{last_calls,[{lists,reverse,2},",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
+        "{native_wrapper,{last_calls,[{erts_internal,binary_to_integer,2},",
         "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}}]\n",
     );
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
@@ -1286,6 +1290,30 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         history(
             "remote_fun",
             vec![Value::atom("receive"), mfa("yield", 0), marker(), query()],
+        ),
+        history(
+            "cross_crate_bif",
+            vec![
+                Value::tuple([
+                    Value::atom("lists"),
+                    Value::atom("reverse"),
+                    Value::small(2),
+                ]),
+                marker(),
+                query(),
+            ],
+        ),
+        history(
+            "native_wrapper",
+            vec![
+                Value::tuple([
+                    Value::atom("erts_internal"),
+                    Value::atom("binary_to_integer"),
+                    Value::small(2),
+                ]),
+                marker(),
+                query(),
+            ],
         ),
     ]);
     let mut scenario = Scenario::new();
