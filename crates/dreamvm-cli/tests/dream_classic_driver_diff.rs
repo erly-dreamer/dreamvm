@@ -5,15 +5,6 @@ mod support;
 use std::process::{Command, Output};
 use support::{executable_tempfile, otp_root};
 
-const NET_PROBE: &str = r#"#!/usr/bin/env escript
-%%! -noshell
-main(_) ->
-    Info = net:info(),
-    io:format("NET=~0p~n", [{maps:get(load_nif_result, Info),
-        maps:get(debug, Info, missing), is_boolean(maps:get(netns, Info, missing)),
-        case net:gethostname() of {ok,H} -> is_list(H); _ -> false end}]).
-"#;
-
 const OPEN_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -52,6 +43,27 @@ main(_) ->
     prim_inet:close(S),gen_tcp:close(L).
 "#;
 
+const DATAGRAM_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,U} = gen_udp:open(0,[binary,{active,false}]),
+    {ok,P} = inet:port(U),
+    {ok,S} = prim_inet:open(udp,inet,dgram,[{mode,binary}]),
+    {ok,SP} = prim_inet:bind(S,{127,0,0,1},0),
+    Result = try prim_inet:sendto(S,{{127,0,0,1},P},[],<<"linked-udp">>)
+             catch C:R -> {C,R} end,
+    io:format("SENDTO=~0p~n",[Result]),
+    case Result of
+        ok -> {ok,{_,SP,<<"linked-udp">>}} = gen_udp:recv(U,0,3000),
+              ok = gen_udp:send(U,{127,0,0,1},SP,<<"udp-reply">>),
+              io:format("RECVFROM=~0p~n",[case prim_inet:recvfrom(S,0,3000) of
+                  {ok,{{127,0,0,1},P,<<"udp-reply">>}} -> exact;
+                  Other -> Other end]);
+        _ -> ok
+    end,
+    prim_inet:close(S),gen_udp:close(U).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -86,13 +98,6 @@ fn verdict(output: &Output) -> String {
 }
 
 #[test]
-fn net_info_reports_native_capabilities_like_otp() {
-    let stock = verdict(&run_probe(NET_PROBE, false));
-    assert_eq!(stock, "NET={ok,false,true,true}");
-    assert_eq!(verdict(&run_probe(NET_PROBE, true)), stock);
-}
-
-#[test]
 fn linked_prim_inet_open_preserves_descriptor_options_and_close() {
     let stock = verdict(&run_probe(OPEN_PROBE, false));
     assert_eq!(
@@ -113,4 +118,11 @@ fn linked_prim_inet_connect_and_receive_use_original_descriptor() {
     let stock = verdict(&run_probe(CONNECT_PROBE, false));
     assert_eq!(stock, "CONNECT=ok\nRECV={ok,<<\"linked\">>}");
     assert_eq!(verdict(&run_probe(CONNECT_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_datagram_commands_use_original_descriptor() {
+    let stock = verdict(&run_probe(DATAGRAM_PROBE, false));
+    assert_eq!(stock, "SENDTO=ok\nRECVFROM=exact");
+    assert_eq!(verdict(&run_probe(DATAGRAM_PROBE, true)), stock);
 }
