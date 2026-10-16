@@ -8,6 +8,7 @@
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
          save_calls_events/0, save_calls_sensitive/0, save_calls_target/2,
+         save_calls_boundaries/0,
          async_dist_consumer/0, async_dist_plain/0,
          remote_run/0, remote_target/1, remote_exit/0, remote_invalid/3]).
 
@@ -335,9 +336,34 @@ save_calls_start(Mode) ->
     Parent = self(),
     Target = spawn(?MODULE, save_calls_target, [Parent, Mode]),
     receive {Target, waiting} -> ok end,
-    0 = process_flag(Target, save_calls, 16),
+    Depth = case Mode of position -> 1; _ -> 16 end,
+    0 = process_flag(Target, save_calls, Depth),
     Target ! start,
-    receive {Target, Result} -> Result end.
+    case Mode of
+        position ->
+            receive {Target, ready} -> ok end,
+            Info = process_info(Target, last_calls),
+            Target ! stop,
+            receive {Target, done} -> Info end;
+        timer ->
+            receive {Target, armed} -> ok end,
+            save_calls_await_waiting(Target, 1000),
+            Target ! matched,
+            receive {Target, Result} -> Result end;
+        _ -> receive {Target, Result} -> Result end
+    end.
+
+save_calls_await_waiting(Target, Left) when Left > 0 ->
+    case process_info(Target, status) of
+        {status, waiting} -> ok;
+        _ -> save_calls_await_waiting(Target, Left - 1)
+    end;
+save_calls_await_waiting(_Target, 0) -> error(target_never_waited).
+
+save_calls_boundaries() ->
+    {save_calls_start(refusals), save_calls_start(dead_alias),
+     save_calls_start(timer), save_calls_start(depth),
+     save_calls_start(position)}.
 
 save_calls_target(Parent, Mode) ->
     Parent ! {self(), waiting},
@@ -350,6 +376,39 @@ save_calls_target(Parent, Mode) ->
             receive matched -> ok end,
             receive absent -> unexpected after 0 -> ok end,
             process_info(self(), last_calls);
+        refusals ->
+            NoConnect = erlang:send({absent, 'save_calls_absent@127.0.0.1'}, ignored,
+                                    [noconnect]),
+            Badarg = try erlang:send({malformed}, ignored) of
+                _ -> unexpected
+            catch error:badarg -> badarg end,
+            {NoConnect, Badarg, process_info(self(), last_calls)};
+        dead_alias ->
+            {Dead, Ref} = spawn_monitor(fun() -> ok end),
+            receive {'DOWN', Ref, process, Dead, normal} -> ok end,
+            Alias = alias(),
+            true = unalias(Alias),
+            16 = process_flag(save_calls, 16),
+            Dead ! discarded,
+            Alias ! discarded,
+            process_info(self(), last_calls);
+        timer ->
+            Parent ! {self(), armed},
+            receive matched -> ok after 5000 -> error(canceled_timer_fired) end,
+            receive absent -> unexpected after 1 -> ok end,
+            process_info(self(), last_calls);
+        depth ->
+            Previous = process_flag(save_calls, 3),
+            self() ! matched,
+            receive matched -> ok end,
+            receive absent -> unexpected after 0 -> ok end,
+            Info = process_info(self(), last_calls),
+            3 = process_flag(save_calls, 0),
+            {Previous, Info, process_info(self(), last_calls)};
+        position ->
+            one = ?MODULE:save_calls_mark(one),
+            Parent ! {self(), ready},
+            receive stop -> done end;
         sensitive ->
             false = process_flag(sensitive, true),
             one = ?MODULE:save_calls_mark(one),

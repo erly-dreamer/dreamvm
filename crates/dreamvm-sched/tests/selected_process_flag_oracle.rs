@@ -1066,14 +1066,22 @@ fn selected_save_calls_preserves_mixed_events_and_sensitive_history() {
         "{erlang,send,2},send,{erlang,send,2},send,'receive',timeout,",
         "{erlang,process_info,2}]}\n",
         "{last_calls,['receive',{erlang,process_flag,2}]}\n",
+        "{{noconnect,badarg,{last_calls,['receive',{erlang,send,3},",
+        "{erlang,send,2},{erlang,process_info,2}]}},",
+        "{last_calls,[{erlang,send,2},send,{erlang,send,2},send,",
+        "{erlang,process_info,2}]},",
+        "{last_calls,['receive',{erlang,send,2},send,'receive',timeout,",
+        "{erlang,process_info,2}]},",
+        "{16,{last_calls,['receive',timeout,{erlang,process_info,2}]},",
+        "{last_calls,false}},{last_calls,[send]}}\n",
     );
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP is required for the saved-call oracle");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n\",[{FIXTURE}:save_calls_events(), \
-         {FIXTURE}:save_calls_sensitive()]),halt().",
+         io:format(\"~0p~n~0p~n~0p~n\",[{FIXTURE}:save_calls_events(), \
+         {FIXTURE}:save_calls_sensitive(),{FIXTURE}:save_calls_boundaries()]),halt().",
         fixture.display(),
     );
     let output = Command::new("timeout")
@@ -1129,6 +1137,48 @@ fn selected_save_calls_preserves_mixed_events_and_sensitive_history() {
         Value::tuple([
             Value::atom("last_calls"),
             Value::list([Value::atom("receive"), mfa("erlang", "process_flag", 2)]),
+        ]),
+    );
+    let history =
+        |events: Vec<Value>| Value::tuple([Value::atom("last_calls"), Value::list(events)]);
+    assert_eq!(
+        scenario.run("save_calls_boundaries"),
+        Value::tuple([
+            Value::tuple([
+                Value::atom("noconnect"),
+                Value::atom("badarg"),
+                history(vec![
+                    Value::atom("receive"),
+                    mfa("erlang", "send", 3),
+                    mfa("erlang", "send", 2),
+                    mfa("erlang", "process_info", 2)
+                ]),
+            ]),
+            history(vec![
+                mfa("erlang", "send", 2),
+                Value::atom("send"),
+                mfa("erlang", "send", 2),
+                Value::atom("send"),
+                mfa("erlang", "process_info", 2)
+            ]),
+            history(vec![
+                Value::atom("receive"),
+                mfa("erlang", "send", 2),
+                Value::atom("send"),
+                Value::atom("receive"),
+                Value::atom("timeout"),
+                mfa("erlang", "process_info", 2)
+            ]),
+            Value::tuple([
+                Value::small(16),
+                history(vec![
+                    Value::atom("receive"),
+                    Value::atom("timeout"),
+                    mfa("erlang", "process_info", 2)
+                ]),
+                Value::tuple([Value::atom("last_calls"), Value::atom("false")]),
+            ]),
+            history(vec![Value::atom("send")]),
         ]),
     );
 }
