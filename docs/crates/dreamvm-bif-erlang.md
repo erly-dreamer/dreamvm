@@ -131,8 +131,11 @@ On-demand distribution request queues join an already-admitted native child
 to the CLI transport owner. Loaded OTP wrappers and supervisors own option and
 live application environment validation. Start retains the original resident
 effect generation and shared producer lifecycle; no public supervisor reply
-is fabricated by the queue. The stop queue closes only for final VM teardown,
-settling existing replies and rejecting late admission. Ordinary supervisor
+is fabricated by the queue. Final VM teardown closes startup admission and
+settles unstarted requests before joining producers. The same CLI owner
+settles each withdrawn acquisition inline before it can enter final teardown.
+The stop queue closes after final transport teardown, settling existing
+replies and rejecting late admission. Ordinary supervisor
 stop leaves it open for the next distribution incarnation.
 
 ## Purpose

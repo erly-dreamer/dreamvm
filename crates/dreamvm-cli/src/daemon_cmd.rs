@@ -4826,6 +4826,7 @@ async fn run_node(
     };
     let mut scheduler = scheduler;
     if let Some(exit_code) = shim_exit {
+        scheduler.vm_registries().net_kernel_start_queue.close();
         // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
         // Exit immediately without entering the idle/serve loop. This is the
         // normal exit path for `erl -noshell -eval 'halt().'` and
@@ -11067,9 +11068,11 @@ async fn drive_scheduler_until_signal(
                 }
                 code
             };
+            scheduler.vm_registries().net_kernel_start_queue.close();
             if let Some(distribution) = on_demand.take() {
                 finish_on_demand_dist(distribution, scheduler, &handle);
             }
+            scheduler.vm_registries().net_kernel_stop_queue.close();
             scheduler.begin_vm_shutdown();
             if let Some(c) = code {
                 halt_code_drive.store(c, Ordering::Relaxed);
@@ -12236,6 +12239,7 @@ fn finish_on_demand_dist(
 ) {
     use dreamvm_sched::RunResult;
 
+    scheduler.vm_registries().net_kernel_start_queue.close();
     // Stop the original producer segment and auxiliary reply tasks. The child
     // relinquishes its producer credit before awaiting our stop reply.
     handle.block_on(distribution.net_kernel_lifecycle.stop());

@@ -1206,7 +1206,7 @@ pub enum NetKernelStartError {
 
 /// Pending on-demand distribution starts owned by one VM.
 pub struct NetKernelStartQueue {
-    requests: Mutex<Vec<NetKernelStartReq>>,
+    requests: Mutex<Option<Vec<NetKernelStartReq>>>,
 }
 
 impl NetKernelStartQueue {
@@ -1214,14 +1214,33 @@ impl NetKernelStartQueue {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            requests: Mutex::new(Vec::new()),
+            requests: Mutex::new(Some(Vec::new())),
         }
     }
 
     /// Number of requests awaiting this VM's drive loop.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.requests.lock().map(|q| q.len()).unwrap_or_default()
+        self.requests
+            .lock()
+            .map(|q| q.as_ref().map_or(0, Vec::len))
+            .unwrap_or_default()
+    }
+
+    /// Close startup admission when the original transport driver finishes.
+    /// Unstarted child waits receive refusal; already withdrawn acquisition is
+    /// settled synchronously by that same owner before final teardown begins.
+    pub fn close(&self) {
+        let pending = self
+            .requests
+            .lock()
+            .ok()
+            .and_then(|mut requests| requests.take());
+        for request in pending.into_iter().flatten() {
+            let _ = request.reply.send(Err(NetKernelStartError::Failure(
+                "nodistribution".to_owned(),
+            )));
+        }
     }
 
     /// Whether this VM currently has no pending starts.
@@ -1257,6 +1276,7 @@ pub fn request_net_kernel_child_start(
         reply,
     };
     let mut pending = queue.requests.lock().ok()?;
+    let pending = pending.as_mut()?;
     pending.try_reserve(1).ok()?;
     pending.push(request);
     Some(receiver)
@@ -1269,7 +1289,7 @@ pub fn request_net_kernel_child_start(
 /// case -- a single `Mutex::lock` + `mem::take` of an empty queue).
 pub fn drain_net_kernel_start_requests(queue: &NetKernelStartQueue) -> Vec<NetKernelStartReq> {
     if let Ok(mut q) = queue.requests.lock() {
-        std::mem::take(&mut *q)
+        q.as_mut().map(std::mem::take).unwrap_or_default()
     } else {
         Vec::new()
     }
