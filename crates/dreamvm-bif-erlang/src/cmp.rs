@@ -283,7 +283,6 @@ pub fn bif_ne_selected<'call>(
     _call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    #[cfg(feature = "scalar-inequality")]
     if let Some(equal) = bounded_equality(_args, ComparisonOperator::EquivalentEq) {
         // A refused speculative terminal leaves this call's terminal and
         // original argument/pin cohorts unchanged. Keep the original rooted
@@ -309,7 +308,6 @@ pub fn bif_exact_ne_selected<'call>(
     _call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    #[cfg(feature = "scalar-inequality")]
     if let Some(equal) = bounded_equality(_args, ComparisonOperator::ExactEq) {
         // A refused speculative terminal leaves this call's terminal and
         // original argument/pin cohorts unchanged. Keep the original rooted

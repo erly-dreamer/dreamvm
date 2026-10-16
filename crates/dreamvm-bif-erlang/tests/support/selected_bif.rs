@@ -788,9 +788,8 @@ pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
             assert_eq!(call.take_extra_reductions(), u32::from(returned));
             returned
         };
-        let candidate = cfg!(feature = "scalar-inequality");
-        assert_eq!(returned, candidate && rejection.is_none());
-        assert_eq!(terminal.build_attempts, usize::from(candidate));
+        assert_eq!(returned, rejection.is_none());
+        assert_eq!(terminal.build_attempts, 1);
         assert!(terminal.pins.is_empty());
         assert_eq!(resident.borrow().words, original_words);
         if returned {
