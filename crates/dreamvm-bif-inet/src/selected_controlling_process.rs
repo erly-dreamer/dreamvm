@@ -634,7 +634,10 @@ mod tests {
             let old_owner = identity.mint_pid(81, 0).expect("old owner");
             let new_owner = identity.mint_pid(82, 0).expect("new owner");
             let tcp_registry = Arc::new(crate::tcp::TcpRegistry::new());
-            let delivery_registry = Arc::new(SocketDeliveryRegistry::new(identity));
+            let delivery_registry = Arc::new(SocketDeliveryRegistry::new(identity.clone()));
+            crate::monitor::set_current_monitor_registry(Arc::new(
+                crate::InetMonitorRegistry::new_in_domain(identity),
+            ));
             crate::tcp::set_current_tcp_registry(Arc::clone(&tcp_registry));
             dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(
                 &delivery_registry,
@@ -681,6 +684,7 @@ mod tests {
             crate::tcp::test_close_tcp_resource(&self.socket);
             dreamvm_resources::socket_delivery::clear_current_registry();
             crate::tcp::clear_current_tcp_registry();
+            crate::monitor::clear_current_monitor_registry();
             let _ = &self.delivery_registry;
         }
     }
@@ -917,6 +921,7 @@ mod tests {
             .expect("test runtime");
         let identity = VmIdentityDomain::new();
         let delivery_registry = Arc::new(SocketDeliveryRegistry::new(identity.clone()));
+        let monitors = Arc::new(crate::InetMonitorRegistry::new_in_domain(identity.clone()));
         let udp_registry = Arc::new(crate::udp::UdpRegistry::new());
         dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(&delivery_registry));
         crate::udp::set_current_udp_registry(Arc::clone(&udp_registry));
@@ -997,7 +1002,7 @@ mod tests {
                 Some(new_owner)
             );
 
-            crate::udp::close_selected_udp_resource(&state.as_resource_ref());
+            crate::udp::close_selected_udp_resource(&state.as_resource_ref(), &monitors);
         }
         crate::udp::clear_current_udp_registry();
         dreamvm_resources::socket_delivery::clear_current_registry();

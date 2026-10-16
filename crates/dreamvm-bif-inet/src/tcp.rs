@@ -3654,12 +3654,15 @@ pub fn bif_close_1_selected<'call>(
         Ok(Err(_)) | Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
     };
 
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_tcp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        close_selected_tcp_resource(&resource);
+        close_selected_tcp_resource(&resource, &monitors);
     }
     outcome
 }
@@ -3674,10 +3677,15 @@ fn selected_tcp_close_raise<'call>(
 
 #[cfg(test)]
 pub(crate) fn test_close_tcp_resource(resource: &dreamvm_term::ResourceRef) {
-    close_selected_tcp_resource(resource);
+    let monitors = crate::monitor::snapshot_current_monitor_registry()
+        .expect("test fixture installs its VM monitor registry");
+    close_selected_tcp_resource(resource, &monitors);
 }
 
-fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {
+fn close_selected_tcp_resource(
+    resource: &dreamvm_term::ResourceRef,
+    monitors: &crate::monitor::InetMonitorRegistry,
+) {
     let key = resource.as_ptr() as usize;
     let registry = current_or_standalone_tcp_registry();
     if let Some((inner, delivery_id)) = registry.socket(key).and_then(|socket| {
@@ -3691,7 +3699,7 @@ fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(resource);
-        notify_socket_down_atom(key, "normal");
+        notify_socket_down_atom(monitors, key, "normal");
         return;
     }
     if let Some(cell) = registry
@@ -3701,7 +3709,7 @@ fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(resource);
-        notify_socket_down_atom(key, "normal");
+        notify_socket_down_atom(monitors, key, "normal");
     }
 }
 
@@ -3784,15 +3792,18 @@ pub fn bif_inet_close_1_selected<'call>(
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
     };
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_tcp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let outcome = match call.return_atom(args, atom_ok()) {
         Ok(outcome) => outcome,
         Err(failure) => return selected_tcp_raise(call, selected_tcp_install_exception(failure)),
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         if crate::udp::is_live_udp_socket(&resource) {
-            crate::udp::close_selected_udp_resource(&resource);
+            crate::udp::close_selected_udp_resource(&resource, &monitors);
         } else {
-            close_selected_tcp_resource(&resource);
+            close_selected_tcp_resource(&resource, &monitors);
         }
     }
     outcome
@@ -3801,6 +3812,8 @@ pub fn bif_inet_close_1_selected<'call>(
 // ---------------------------------------------------------------------------
 // Owner-EOL cleanup (process exit)
 // ---------------------------------------------------------------------------
+
+pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 
 /// Close and deregister every TCP socket and listener owned by `owner`,
 /// returning the number of resources released.
@@ -3842,19 +3855,6 @@ pub fn bif_inet_close_1_selected<'call>(
 ///
 /// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
 /// driver/port release; sockets follow the same owner-release discipline.
-pub fn close_owned_sockets_for_owner(registry: &TcpRegistry, owner: &dreamvm_term::Pid) -> usize {
-    {
-        close_owned_sockets_for_owner_with_owned_reason(
-            registry,
-            &crate::monitor::current_or_standalone_monitor_registry(),
-            owner,
-            &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
-        )
-    }
-}
-
-pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
-
 /// Close an exiting process's selected TCP resources and retain its immutable
 /// exit reason for every socket monitor. Native backing closes synchronously;
 /// no entered Tokio runtime is required.
@@ -5111,7 +5111,9 @@ pub fn bif_inet_monitor_1_selected<'call>(
         return selected_tcp_close_raise(call, ExceptionSpec::Badarg);
     }
 
-    let registry = crate::monitor::current_or_standalone_monitor_registry();
+    let Some(registry) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_tcp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let mref = fresh_socket_monitor_identity(&registry);
     let returned = mref.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
@@ -5130,7 +5132,7 @@ pub fn bif_inet_monitor_1_selected<'call>(
         && registry.register_owned(resource.clone(), mref, watcher, socket_delivery::waker())
         && !is_live_socket_resource(&resource)
     {
-        notify_socket_down_atom(resource.as_ptr() as usize, "noproc");
+        notify_socket_down_atom(&registry, resource.as_ptr() as usize, "noproc");
     }
     outcome
 }
@@ -5167,7 +5169,9 @@ pub fn bif_inet_cancel_monitor_1_selected<'call>(
         Ok(Err(_)) | Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
     };
     let watcher = async_bif::owning_pid_attribution();
-    let registry = crate::monitor::current_or_standalone_monitor_registry();
+    let Some(registry) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_tcp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let mut terminal = |cancelled| call.return_bool(args, cancelled);
     let result = if let Some(watcher) = watcher {
         registry.cancel_owned_with_terminal(&reference, &watcher, terminal)
@@ -5200,8 +5204,12 @@ pub(crate) fn notify_retained_socket_down(
     registry.socket_down_owned(socket_key, reason);
 }
 
-pub(crate) fn notify_socket_down_atom(socket_key: usize, reason: &'static str) {
-    crate::monitor::current_or_standalone_monitor_registry().socket_down_owned(
+pub(crate) fn notify_socket_down_atom(
+    registry: &crate::monitor::InetMonitorRegistry,
+    socket_key: usize,
+    reason: &'static str,
+) {
+    registry.socket_down_owned(
         socket_key,
         &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
     );

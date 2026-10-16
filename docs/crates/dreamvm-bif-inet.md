@@ -176,7 +176,13 @@ Each `Vm` installs its own `TcpRegistry`, `UdpRegistry`, and
 `PrimSocketRegistry`. `PrimSocketRegistry::new` requires the same
 `VmIdentityDomain` as the VM's ProcessState and resident Store, so a socket created in one VM is
 never found through another VM's registry. Production socket creation captures
-the calling process as the initial owner.
+the calling process as the initial owner. The Resource monitor registry also
+requires this explicit identity domain. Selected monitor, cancel and close
+providers borrow the scheduler-installed registry before publishing a terminal
+or closing a descriptor; a missing installation returns the existing internal
+error terminal instead of creating a standalone identity domain. Direct resource
+fixtures install or pass their own same-domain registry. There is no monitor
+fallback registry.
 
 Ordinary classic inet sockets are canonical Ports with table-owned typed
 backing. Rust-native callers use explicit Resource handles. Connected TCP streams are split into

@@ -2402,6 +2402,9 @@ pub fn bif_inet_udp_close_1_selected<'call>(
         )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
         Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_udp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -2411,7 +2414,7 @@ pub fn bif_inet_udp_close_1_selected<'call>(
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
         && let Some(resource) = resource
     {
-        close_selected_udp_resource(&resource);
+        close_selected_udp_resource(&resource, &monitors);
     }
     outcome
 }
@@ -2449,6 +2452,9 @@ pub fn bif_udp_close_1_selected<'call>(
         Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
 
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_udp_close_raise(call, ExceptionSpec::RustPanic);
+    };
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -2456,7 +2462,7 @@ pub fn bif_udp_close_1_selected<'call>(
         }
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        close_selected_udp_resource(&resource);
+        close_selected_udp_resource(&resource, &monitors);
     }
     outcome
 }
@@ -2469,7 +2475,10 @@ fn selected_udp_close_raise<'call>(
         .expect("one selected inet BIF installs at most one terminal")
 }
 
-pub(crate) fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) {
+pub(crate) fn close_selected_udp_resource(
+    resource: &dreamvm_term::ResourceRef,
+    monitors: &crate::monitor::InetMonitorRegistry,
+) {
     let key = resource.as_ptr() as usize;
     let registry = current_or_standalone_udp_registry();
     if let Some((inner, delivery_id)) = registry.get(key).and_then(|socket| {
@@ -2483,7 +2492,7 @@ pub(crate) fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) 
         udp_socket_close(&inner);
         registry.remove(key);
         crate::tcp::mark_closed(resource);
-        crate::tcp::notify_socket_down_atom(key, "normal");
+        crate::tcp::notify_socket_down_atom(monitors, key, "normal");
     }
 }
 
@@ -2516,17 +2525,6 @@ pub(crate) fn udp_socket_close(inner: &UdpInner) {
 ///
 /// Called from the scheduler's process-exit path alongside
 /// `close_owned_sockets_for_owner` for TCP.
-pub fn close_owned_udp_for_owner(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> usize {
-    {
-        close_owned_udp_for_owner_with_owned_reason(
-            registry,
-            &crate::monitor::current_or_standalone_monitor_registry(),
-            owner,
-            &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
-        )
-    }
-}
-
 /// Close an exiting process's selected UDP resources and retain its immutable
 /// exit reason for every socket monitor. Native backing closes synchronously;
 /// no entered Tokio runtime is required.

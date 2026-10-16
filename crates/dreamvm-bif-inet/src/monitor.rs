@@ -66,12 +66,6 @@ pub struct InetMonitorRegistry {
 }
 
 impl InetMonitorRegistry {
-    /// Create an empty monitor registry for one VM.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::new_in_domain(VmIdentityDomain::new())
-    }
-
     /// Create an empty monitor registry in an established VM identity domain.
     #[doc(hidden)]
     #[must_use]
@@ -258,12 +252,6 @@ impl InetMonitorRegistry {
     }
 }
 
-impl Default for InetMonitorRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod selected_source_tests {
     use super::*;
@@ -301,7 +289,7 @@ mod selected_source_tests {
 
     #[test]
     fn rejected_cancel_terminal_keeps_the_exact_monitor_for_close() {
-        let registry = InetMonitorRegistry::new();
+        let registry = InetMonitorRegistry::new_in_domain(VmIdentityDomain::new());
         let delivery = SocketDeliveryRegistry::new(registry.identity_domain().clone());
         let watcher = registry.identity_domain().mint_pid(1, 0).unwrap();
         let mref = registry.identity_domain().mint_ref([1, 0, 0]).unwrap();
@@ -330,8 +318,6 @@ mod selected_source_tests {
 thread_local! {
     static CURRENT_MONITOR_REGISTRY: RefCell<Option<Arc<InetMonitorRegistry>>> =
         const { RefCell::new(None) };
-    static STANDALONE_MONITOR_REGISTRY: Arc<InetMonitorRegistry> =
-        Arc::new(InetMonitorRegistry::new());
 }
 
 /// Install the classic-inet monitor registry for the current VM.
@@ -348,14 +334,4 @@ pub fn clear_current_monitor_registry() {
 #[doc(hidden)]
 pub fn snapshot_current_monitor_registry() -> Option<Arc<InetMonitorRegistry>> {
     CURRENT_MONITOR_REGISTRY.with(|current| current.borrow().clone())
-}
-
-/// Resolve the scheduler-installed registry or the direct-test fallback.
-pub(crate) fn current_or_standalone_monitor_registry() -> Arc<InetMonitorRegistry> {
-    CURRENT_MONITOR_REGISTRY.with(|current| {
-        current
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| STANDALONE_MONITOR_REGISTRY.with(Arc::clone))
-    })
 }

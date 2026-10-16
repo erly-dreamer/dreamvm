@@ -148,13 +148,6 @@ ADR 0029 owns the architecture. Task guides live in
   timers, calls, replies, and eval behind scheduler-owned effects. Audit new
   native APIs for scheduler state leaking into host tasks. In-process shutdown
   deadlines remain cooperative; hard preemption requires a process boundary.
-- **Retire the remaining classic-inet monitor fallback.** Production resources
-  already capture VM-qualified registries and delivery routes. The monitor
-  module still supplies a standalone thread-local registry for direct tests.
-  Require the explicit VmIdentityDomain at that boundary, migrate its direct
-  consumers, and remove the fallback. The old socket-delivery fallback is not
-  a remaining implementation to migrate; recheck current consumers before
-  widening this cleanup.
 
 - **Resource budgets.** Design Rust-owned memory and scheduling limits only
   after process homes have real attribution and preemption semantics. BEAM heap

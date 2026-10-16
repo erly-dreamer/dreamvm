@@ -200,8 +200,6 @@ pub use socket_nif::{
 };
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
-pub use tcp::close_owned_sockets_for_owner;
-
 pub use tcp::close_owned_sockets_for_owner_with_owned_reason;
 
 pub use tcp::{
@@ -227,8 +225,6 @@ pub use udp::{
 // default uses the scheduler-owned transaction instead.
 
 // UDP equivalent of the above.
-pub use udp::close_owned_udp_for_owner;
-
 pub use udp::close_owned_udp_for_owner_with_owned_reason;
 
 // Default UDP flush predicate for gen_udp:controlling_process/2. The selected

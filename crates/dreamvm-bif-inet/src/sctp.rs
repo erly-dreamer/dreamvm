@@ -1540,6 +1540,9 @@ pub fn bif_sctp_close_1_selected<'call>(
         Ok(resource) => resource,
         Err(exception) => return selected_open_raise(call, exception),
     };
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_open_raise(call, ExceptionSpec::RustPanic);
+    };
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -1547,7 +1550,7 @@ pub fn bif_sctp_close_1_selected<'call>(
         }
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        crate::udp::close_selected_udp_resource(&resource);
+        crate::udp::close_selected_udp_resource(&resource, &monitors);
     }
     outcome
 }
@@ -1613,18 +1616,21 @@ pub fn bif_sctp_listen_2_selected<'call>(
     let Some(descriptor) = as_sctp(&descriptor) else {
         return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
     };
+    let Some(monitors) = crate::monitor::snapshot_current_monitor_registry() else {
+        return selected_open_raise(call, ExceptionSpec::RustPanic);
+    };
     if let Err(error) = socket2::SockRef::from(descriptor.socket()).listen(backlog) {
         return selected_sctp_listen_error(call, args, io_reason_atom(&error));
     }
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => {
-            crate::udp::close_selected_udp_resource(&resource);
+            crate::udp::close_selected_udp_resource(&resource, &monitors);
             return selected_open_raise(call, selected_sctp_error_install_failure(failure));
         }
     };
     if !matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        crate::udp::close_selected_udp_resource(&resource);
+        crate::udp::close_selected_udp_resource(&resource, &monitors);
     }
     outcome
 }
