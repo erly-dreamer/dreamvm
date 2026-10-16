@@ -285,6 +285,34 @@ are quiet, because the churn touches hot dispatch signatures; mark the commit
 perf-relevant and confirm with an instructions:u A/B. Reintroduce a
 parameterised policy in the change that adds a second pool.
 
+### Collapse `VerifiedAgainst` to one pinned version
+
+`VerifiedAgainst` in `dreamvm-code-server/src/nif_interception.rs` carries an
+inclusive `min`/`max` range for the drift check, but every declaration pins
+`min == max`: the eight built-in interceptions, the
+`register_nif_interception!` doc example, the `dreamvm-rustler-macros`
+expansion (both from `CARGO_PKG_VERSION`), and every test fixture. Collapse to a
+single `version` field with an exact-match, non-numeric-is-silent drift check,
+and update the macro `verified: { ... }` grammar, `dreamvm-rustler-shim`,
+`dreamvm-config`, `dreamvm-interp`, `dreamvm-sched` module load, the external
+SDK consumer, and the user-facing NIF-interception docs in one change. The
+range returns when a package is actually validated across a span.
+
+### Drop the unobservable reply `Vec` from `RustProcess::handle_message_owned`
+
+`RustProcess::handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm>`
+promises "independently owned replies", but `DriveRustProcess::drive` discards
+the value (`_replies` in `dreamvm-rust-process/src/host.rs`) and `DriveOutcome`
+carries none. Every implementor in the workspace returns an empty `Vec`; replies
+travel through the scheduler-owned host-effect channel. Change the trait method
+to return `()`, delete the reply slot from `drive_selected_with_residents`'s
+tuple, and update the ~70 implementors (host-runtime hosts, `dreamvm-test`,
+`dreamvm-node*` and `dreamvm-acceptance` test hosts, and the many
+`dreamvm-sched` test and in-source fixtures), the crate rustdoc examples, and
+`docs/crates/dreamvm-rust-process.md`. Mechanical but touches the public SDK
+trait and most crates in one change, so land it as one commit with no other
+lane editing `dreamvm-sched` tests at the same time.
+
 ### Rename the "Rustler" vocabulary on the NIF call document
 
 `NifLoadTermDocument`, `NifCallTermDocument`, and their `NifLoad*` companions in

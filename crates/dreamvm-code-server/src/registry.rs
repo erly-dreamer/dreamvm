@@ -1321,8 +1321,8 @@ impl std::fmt::Debug for CallableGenerationRecord {
 ///
 /// The lease is move-only and never exposes its generation record or registry
 /// owner. Its module projection is borrowed for interpreter dispatch. The
-/// projection does not grant a callable lease, and a source guard keeps it out
-/// of raw-owner construction and caches.
+/// projection does not grant a callable lease and cannot be used to construct
+/// a raw owner or cache.
 #[doc(hidden)]
 #[must_use = "an admitted activation must retain its callable-generation lease"]
 pub struct CallableGenerationLease {

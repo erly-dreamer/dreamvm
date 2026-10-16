@@ -54,7 +54,7 @@
 //!   synthetic root.
 //! - [`RuntimeBundle`]: the selected OTP and Elixir runtime archives plus
 //!   assembled applications for one VM.
-//! - [`BootScript`]: a parsed OTP `.boot` file ready to interpret or harvest
+//! - [`BootScript`]: a parsed OTP `.boot` file ready to harvest
 //!   path directives from.
 //!
 //! # Related crates
@@ -111,8 +111,8 @@ pub use artifacts::{
 };
 pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
-    ApplyEntry, BootContext, BootInstruction, BootScript, BootScriptError, KernelProcessEntry,
-    ResolveError, interpret_boot_script, parse_boot_script,
+    ApplyEntry, BootInstruction, BootScript, BootScriptError, KernelProcessEntry, ResolveError,
+    parse_boot_script,
 };
 pub use boot_image_admission::{
     BootImageAdmission, BootImageFallback, PrepareResolvedModuleError, PreparedResolvedModule,

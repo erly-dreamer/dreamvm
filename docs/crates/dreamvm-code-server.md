@@ -560,8 +560,7 @@ It projects the seven instructions accepted by OTP's `init:eval_script/2`:
 `kernel_load_completed`. `BootScript::resolved_path_dirs` expands `$ROOT` and
 other boot variables using erly's resolver.
 
-`BootContext` is a small interpretation seam useful for projection and unit
-tests. The side-effecting executor is `dreamvm-sched::BootExecutor`: it owns the
+The side-effecting executor is `dreamvm-sched::BootExecutor`: it owns the
 scheduler, loads modules, spawns kernel processes, runs apply directives, and
 boots the interpreted OTP application controller. This crate must not grow a
 parallel controller or scheduler.

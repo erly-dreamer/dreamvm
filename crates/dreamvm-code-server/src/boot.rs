@@ -1,4 +1,4 @@
-//! Boot-script interpreter: parse and execute OTP `.boot` files.
+//! Boot-script projection: parse OTP `.boot` files.
 //!
 //! OTP's `.boot` files (produced from `.script` files by `systools:make_boot/2`)
 //! are ETF-encoded terms that contain the boot sequence for an Erlang node.
@@ -10,8 +10,7 @@
 //! The ETF decode and the closed-set instruction grammar live in the
 //! `erly-boot-script` crate (a typed view over the `{script, {Name, Vsn},
 //! Instructions}` triple). This module is the DREAM consumer: it converts the
-//! typed `erly_boot_script::Instruction` set into DREAM's [`BootInstruction`]
-//! and drives interpretation against a [`BootContext`].
+//! typed `erly_boot_script::Instruction` set into DREAM's [`BootInstruction`].
 //!
 //! # Instruction set
 //!
@@ -50,7 +49,7 @@ use thiserror::Error;
 // BootScriptError
 // ---------------------------------------------------------------------------
 
-/// Error produced while parsing or interpreting a `.boot` file.
+/// Error produced while parsing a `.boot` file.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum BootScriptError {
     /// ETF decode or grammar error, surfaced from `erly-boot-script`.
@@ -60,15 +59,6 @@ pub enum BootScriptError {
     /// ETF decode failures.
     #[error("boot script parse error: {0}")]
     EtfDecode(String),
-
-    /// A `primLoad` instruction failed to load a module (e.g. not found on
-    /// the code path).
-    #[error("primLoad failed: {0}")]
-    PrimLoadFailed(String),
-
-    /// An `apply` instruction failed.
-    #[error("apply failed: {0}")]
-    ApplyFailed(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -140,8 +130,6 @@ pub enum BootInstruction {
     Path(Vec<String>),
 
     /// `{primLoad, [Module]}`: load listed modules.
-    ///
-    /// DREAM triggers [`BootContext::prim_load`].
     PrimLoad(Vec<Atom>),
 
     /// `{kernelProcess, Name, {Mod, Fun, Args}}`: spawn a kernel process.
@@ -272,104 +260,6 @@ fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
             args: mfa.args,
         }),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Interpretation
-// ---------------------------------------------------------------------------
-
-/// Context passed to `interpret_boot_script`.
-///
-/// The caller provides an implementation that handles `primLoad`,
-/// `kernelProcess`, and `apply`. Informational instructions (`progress`,
-/// `preLoaded`, `path`, `kernel_load_completed`) have default no-op handlers.
-pub trait BootContext {
-    /// Handle a `primLoad` instruction: load the listed modules.
-    ///
-    /// Returns an error string if loading fails; otherwise `Ok(())`.
-    ///
-    /// # Errors
-    ///
-    /// The error type is an implementor-defined diagnostic string; this
-    /// trait does not fix its wording. Returns `Err` when the implementor's
-    /// module-load path fails for any of `modules` (a missing BEAM file, a
-    /// bad chunk, a code-server rejection); the boot-script interpreter
-    /// treats a non-empty `Err` as fatal and stops processing further
-    /// instructions.
-    fn prim_load(&mut self, modules: &[Atom]) -> Result<(), String>;
-
-    /// Handle a `kernelProcess` instruction: record the kernel process entry.
-    fn kernel_process(&mut self, entry: &KernelProcessEntry);
-
-    /// Handle an `apply` instruction: invoke MFA synchronously.
-    ///
-    /// Returns an error string if the apply fails; otherwise `Ok(())`.
-    ///
-    /// # Errors
-    ///
-    /// The error type is an implementor-defined diagnostic string; this
-    /// trait does not fix its wording. Returns `Err` when the implementor's
-    /// synchronous MFA invocation fails (the target is undefined, or the
-    /// call raises); [`interpret_boot_script`] treats a non-empty `Err` as
-    /// fatal and stops processing further instructions.
-    fn apply(&mut self, entry: &ApplyEntry) -> Result<(), String>;
-
-    /// Handle a `progress` notification.
-    ///
-    /// `info` is the verbatim `term()` from the `{progress, Info}` directive
-    /// (OTP forwards it unchanged into `init:get_status/0`'s `ProvidedStatus`).
-    ///
-    /// Default: no-op.
-    fn progress(&mut self, _info: &EtfTerm) {}
-
-    /// Handle a `preLoaded` list (informational).
-    ///
-    /// Default: no-op.
-    fn pre_loaded(&mut self, _modules: &[Atom]) {}
-
-    /// Handle a `path` directive: code path entries to add.
-    ///
-    /// Default: no-op. Callers seeding the code path from a boot script
-    /// typically harvest [`BootScript::path_dirs`] before interpretation
-    /// rather than reacting here; this hook exists for callers that want to
-    /// react in script order.
-    fn path(&mut self, _dirs: &[String]) {}
-}
-
-/// Interpret a parsed [`BootScript`] against a [`BootContext`].
-///
-/// Processes each instruction in order per OTP's `init:eval_script/2`.
-/// Returns `Ok(())` on completion.
-///
-/// # Errors
-///
-/// Returns [`BootScriptError::PrimLoadFailed`] when a `primLoad` instruction
-/// fails to load one of its modules, and [`BootScriptError::ApplyFailed`]
-/// when an `apply` instruction raises.
-pub fn interpret_boot_script<C: BootContext>(
-    script: &BootScript,
-    ctx: &mut C,
-) -> Result<(), BootScriptError> {
-    for instr in &script.instructions {
-        match instr {
-            BootInstruction::PreLoaded(mods) => ctx.pre_loaded(mods),
-            BootInstruction::Progress(info) => ctx.progress(info),
-            BootInstruction::Path(dirs) => ctx.path(dirs),
-            BootInstruction::PrimLoad(mods) => {
-                ctx.prim_load(mods)
-                    .map_err(BootScriptError::PrimLoadFailed)?;
-            }
-            BootInstruction::KernelProcess(entry) => ctx.kernel_process(entry),
-            BootInstruction::Apply(entry) => {
-                ctx.apply(entry).map_err(BootScriptError::ApplyFailed)?;
-            }
-            BootInstruction::KernelLoadCompleted => {
-                // Informational: DREAM does not model the prim_load vs
-                // code_server mode switch separately.
-            }
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -652,130 +542,6 @@ mod tests {
         assert!(
             matches!(err, BootScriptError::EtfDecode(_)),
             "a tag outside the OTP closed set must be rejected, got: {err:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // interpret_boot_script: basic interpreter
-    // -----------------------------------------------------------------------
-
-    struct RecordingCtx {
-        pre_loaded: Vec<Vec<String>>,
-        prim_loads: Vec<Vec<String>>,
-        kernel_procs: Vec<String>,
-        applies: Vec<String>,
-        progress_events: Vec<String>,
-        paths: Vec<Vec<String>>,
-    }
-
-    impl RecordingCtx {
-        fn new() -> Self {
-            Self {
-                pre_loaded: vec![],
-                prim_loads: vec![],
-                kernel_procs: vec![],
-                applies: vec![],
-                progress_events: vec![],
-                paths: vec![],
-            }
-        }
-    }
-
-    impl BootContext for RecordingCtx {
-        fn prim_load(&mut self, modules: &[Atom]) -> Result<(), String> {
-            self.prim_loads
-                .push(modules.iter().map(|a| a.as_str().to_string()).collect());
-            Ok(())
-        }
-
-        fn kernel_process(&mut self, entry: &KernelProcessEntry) {
-            self.kernel_procs.push(entry.name.as_str().to_string());
-        }
-
-        fn apply(&mut self, entry: &ApplyEntry) -> Result<(), String> {
-            self.applies.push(format!(
-                "{}:{}",
-                entry.module.as_str(),
-                entry.function.as_str()
-            ));
-            Ok(())
-        }
-
-        fn progress(&mut self, info: &EtfTerm) {
-            let label = match info {
-                EtfTerm::Atom(a) => a.as_str().to_string(),
-                other => format!("{other:?}"),
-            };
-            self.progress_events.push(label);
-        }
-
-        fn pre_loaded(&mut self, modules: &[Atom]) {
-            self.pre_loaded
-                .push(modules.iter().map(|a| a.as_str().to_string()).collect());
-        }
-
-        fn path(&mut self, dirs: &[String]) {
-            self.paths.push(dirs.to_vec());
-        }
-    }
-
-    #[test]
-    fn interpreter_drives_context_for_all_instructions() {
-        let instructions = vec![
-            EtfTerm::Tuple(vec![
-                atom_term("preLoaded"),
-                list(vec![atom_term("erlang")]),
-            ]),
-            EtfTerm::Tuple(vec![atom_term("progress"), atom_term("loading")]),
-            EtfTerm::Tuple(vec![atom_term("primLoad"), list(vec![atom_term("kernel")])]),
-            EtfTerm::Tuple(vec![
-                atom_term("kernelProcess"),
-                atom_term("code_server"),
-                EtfTerm::Tuple(vec![atom_term("code"), atom_term("start"), nil_list()]),
-            ]),
-            EtfTerm::Tuple(vec![
-                atom_term("apply"),
-                EtfTerm::Tuple(vec![atom_term("app"), atom_term("boot"), nil_list()]),
-            ]),
-        ];
-        let bytes = encode_boot(instructions);
-        let script = parse_boot_script(&bytes).expect("must parse");
-
-        let mut ctx = RecordingCtx::new();
-        interpret_boot_script(&script, &mut ctx).expect("must succeed");
-
-        assert_eq!(ctx.pre_loaded.len(), 1);
-        assert_eq!(ctx.pre_loaded[0], vec!["erlang"]);
-        assert_eq!(ctx.progress_events, vec!["loading"]);
-        assert_eq!(ctx.prim_loads.len(), 1);
-        assert_eq!(ctx.prim_loads[0], vec!["kernel"]);
-        assert_eq!(ctx.kernel_procs, vec!["code_server"]);
-        assert_eq!(ctx.applies, vec!["app:boot"]);
-    }
-
-    #[test]
-    fn interpreter_surfaces_prim_load_error() {
-        struct FailCtx;
-        impl BootContext for FailCtx {
-            fn prim_load(&mut self, _: &[Atom]) -> Result<(), String> {
-                Err("module not found".to_string())
-            }
-            fn kernel_process(&mut self, _: &KernelProcessEntry) {}
-            fn apply(&mut self, _: &ApplyEntry) -> Result<(), String> {
-                Ok(())
-            }
-        }
-
-        let instr = EtfTerm::Tuple(vec![
-            atom_term("primLoad"),
-            list(vec![atom_term("no_such_module")]),
-        ]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("parse");
-        let err = interpret_boot_script(&script, &mut FailCtx).unwrap_err();
-        assert!(
-            matches!(err, BootScriptError::PrimLoadFailed(_)),
-            "prim_load failure must surface as PrimLoadFailed; got: {err:?}"
         );
     }
 }
