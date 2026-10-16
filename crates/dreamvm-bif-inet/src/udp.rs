@@ -2521,13 +2521,12 @@ pub(crate) fn udp_socket_close(inner: &UdpInner) {
 // Owner-EOL sweep
 // ---------------------------------------------------------------------------
 
-/// Close and deregister all UDP sockets owned by `owner`. Returns count closed.
+/// Close and deregister all UDP sockets owned by `owner`, retaining its
+/// immutable exit reason for socket monitors and returning the count closed.
+/// Native backing closes synchronously without an entered Tokio runtime.
 ///
 /// Called from the scheduler's process-exit path alongside
-/// `close_owned_sockets_for_owner` for TCP.
-/// Close an exiting process's selected UDP resources and retain its immutable
-/// exit reason for every socket monitor. Native backing closes synchronously;
-/// no entered Tokio runtime is required.
+/// [`crate::close_owned_sockets_for_owner_with_owned_reason`] for TCP.
 ///
 /// # Panics
 ///

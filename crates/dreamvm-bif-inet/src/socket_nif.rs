@@ -10805,6 +10805,94 @@ mod tests {
         Info { pairs: usize, owner_undefined: bool },
     }
 
+    #[test]
+    fn classic_resource_refuses_missing_monitor_registry_before_effects() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("socket runtime");
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let term_runtime = VmIdentityRuntimeOwner::new(identity.clone());
+        let (_owner, lease) = term_runtime.claim_term_domain_owner().expect("term domain");
+        let monitors = Arc::new(crate::InetMonitorRegistry::new_in_domain(identity.clone()));
+        let delivery =
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(identity.clone());
+        let watcher = identity.mint_pid(73, 0).expect("watcher");
+        let reference = identity.mint_ref([73, 0, 0]).expect("monitor reference");
+        let tcp = Arc::new(crate::tcp::TcpRegistry::new());
+        crate::tcp::set_current_tcp_registry(Arc::clone(&tcp));
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("real listener");
+        let address = listener.local_addr().expect("listener address");
+        let state =
+            dreamvm_resources::Resource::new_unregistered(crate::resource::ListenerState::new(
+                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+                crate::resource::Endpoint::Inet(address),
+                Some(watcher.clone()),
+                crate::resource::SoftOpts::default(),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            ));
+        let socket = crate::tcp::test_register_listener_on(&tcp, state);
+        assert!(monitors.register_owned(
+            socket.clone(),
+            reference.clone(),
+            watcher.clone(),
+            delivery.waker(),
+        ));
+        crate::monitor::clear_current_monitor_registry();
+        let resource_plan = || {
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.resource(socket.clone())?;
+                builder.select_result(value)
+            })
+            .expect("resource argument")
+        };
+        for provider in [
+            crate::tcp::bif_close_1_selected_shim,
+            crate::tcp::bif_inet_monitor_1_selected_shim,
+        ] {
+            assert_eq!(
+                selected_socket_test_call_in_domain(&lease, vec![resource_plan()], provider),
+                SocketTestReply::Exception(ExceptionSpec::RustPanic),
+            );
+        }
+        let reference_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.reference(reference.clone())?;
+            builder.select_result(value)
+        })
+        .expect("reference argument");
+        assert_eq!(
+            selected_socket_test_call_in_domain(
+                &lease,
+                vec![reference_plan],
+                crate::tcp::bif_inet_cancel_monitor_1_selected_shim,
+            ),
+            SocketTestReply::Exception(ExceptionSpec::RustPanic),
+        );
+        assert!(crate::tcp::lookup_listener(&socket).is_some());
+        assert!(monitors.contains_resource_monitor(&reference));
+        assert!(monitors.take_owned_downs().is_empty());
+
+        crate::monitor::set_current_monitor_registry(Arc::clone(&monitors));
+        assert_eq!(
+            selected_socket_test_call_in_domain(
+                &lease,
+                vec![resource_plan()],
+                crate::tcp::bif_close_1_selected_shim,
+            ),
+            SocketTestReply::Atom("ok".into()),
+        );
+        assert!(crate::tcp::lookup_listener(&socket).is_none());
+        let downs = monitors.take_owned_downs();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].mref, reference);
+        assert_eq!(downs[0].watcher, watcher);
+        assert!(downs[0].socket.ptr_eq(&socket));
+        crate::monitor::clear_current_monitor_registry();
+        crate::tcp::clear_current_tcp_registry();
+    }
+
     struct SocketTestYieldingDestination<'lease> {
         lease: &'lease dreamvm_term::SchedulerTermLease,
         result: Option<OwnedTerm>,

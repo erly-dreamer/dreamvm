@@ -3816,7 +3816,9 @@ pub fn bif_inet_close_1_selected<'call>(
 pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 
 /// Close and deregister every TCP socket and listener owned by `owner`,
-/// returning the number of resources released.
+/// retaining its immutable exit reason for socket monitors and returning the
+/// number of resources released. Native backing closes synchronously without
+/// requiring an entered Tokio runtime.
 ///
 /// Called from the scheduler's process-exit path (the same site as
 /// `dreamvm_port::PortTable::close_ports_for_owner`) when a process dies. A
@@ -3855,9 +3857,6 @@ pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 ///
 /// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
 /// driver/port release; sockets follow the same owner-release discipline.
-/// Close an exiting process's selected TCP resources and retain its immutable
-/// exit reason for every socket monitor. Native backing closes synchronously;
-/// no entered Tokio runtime is required.
 ///
 /// # Panics
 ///

@@ -60,6 +60,8 @@ pub struct InetMonitorDown {
 /// References and socket identities outlive the process heap on which
 /// `inet:monitor/1` was called. Each record captures the VM's scheduler waker;
 /// the selected path queues typed DOWN envelopes for destination import.
+/// Construction requires the original VM identity domain. Native providers
+/// borrow the scheduler-installed registry before changing socket state.
 pub struct InetMonitorRegistry {
     identity_domain: VmIdentityDomain,
     state: Mutex<MonitorState>,
