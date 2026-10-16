@@ -104375,12 +104375,19 @@ mod tests {
         assert!(kernel.resident_has_staged_ingress(&parent));
         assert!(matches!(
             kernel.drain_selected_resident_staging(&parent, None),
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            }
+        ));
+        assert!(kernel.drain_native_process_signals(&parent));
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&parent, None),
             ResidentStagedDrainOutcome::Drained {
                 retirement_incident: false,
             }
         ));
         assert!(!kernel.resident_has_staged_ingress(&parent));
-        assert!(kernel.drain_native_process_signals(&parent));
+
         assert!(
             kernel
                 .with_resident(&parent, |process| {
@@ -104963,7 +104970,9 @@ mod tests {
             // after its exact resident Action has installed that prefix.
             assert!(matches!(
                 kernel.drain_selected_resident_staging(&observer, None),
-                ResidentStagedDrainOutcome::Drained { .. }
+                ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident: false
+                }
             ));
             for _ in 0..64 {
                 if kernel
@@ -104986,6 +104995,13 @@ mod tests {
                     .unwrap(),
                 "the original DOWN fold settles"
             );
+            assert!(matches!(
+                kernel.drain_selected_resident_staging(&observer, None),
+                ResidentStagedDrainOutcome::Drained {
+                    retirement_incident: false,
+                }
+            ));
+            assert!(!kernel.resident_has_staged_ingress(&observer));
             let message = kernel
                 .test_take_mailbox_message(&observer)
                 .unwrap()
@@ -105107,7 +105123,11 @@ mod tests {
             if kernel.resident_has_staged_ingress(&observer) {
                 assert!(matches!(
                     kernel.drain_selected_resident_staging(&observer, None),
-                    ResidentStagedDrainOutcome::Drained { .. }
+                    ResidentStagedDrainOutcome::SignalBoundary {
+                        retirement_incident: false
+                    } | ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: false
+                    }
                 ));
             }
             if kernel
@@ -105116,11 +105136,19 @@ mod tests {
                         && process.resident_signal_fold_request().is_none()
                 })
                 .unwrap()
+                && !kernel.resident_has_staged_ingress(&observer)
             {
                 break;
             }
             kernel.drain_native_process_signals(&observer);
         }
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&observer, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!kernel.resident_has_staged_ingress(&observer));
         assert!(
             kernel
                 .with_resident(&observer, |process| {
@@ -109607,7 +109635,9 @@ mod tests {
         #[cfg(feature = "beam")]
         assert!(matches!(
             kernel.drain_selected_resident_staging(&host, None),
-            ResidentStagedDrainOutcome::Drained { .. }
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false
+            }
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
@@ -109618,17 +109648,37 @@ mod tests {
 
         assert!(kernel.drain_native_process_signals(&host));
         for _ in 0..64 {
+            #[cfg(feature = "beam")]
+            if kernel.resident_has_staged_ingress(&host) {
+                assert!(matches!(
+                    kernel.drain_selected_resident_staging(&host, None),
+                    ResidentStagedDrainOutcome::SignalBoundary {
+                        retirement_incident: false
+                    } | ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: false
+                    }
+                ));
+            }
             if kernel
                 .with_resident(&host, |process| {
                     process.inbox.signal_len() == 0
                         && process.resident_signal_fold_request().is_none()
                 })
                 .unwrap()
+                && !kernel.resident_has_staged_ingress(&host)
             {
                 break;
             }
             kernel.drain_native_process_signals(&host);
         }
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&host, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!kernel.resident_has_staged_ingress(&host));
         assert!(
             kernel
                 .with_resident(&host, |process| {
@@ -110273,7 +110323,9 @@ mod tests {
         #[cfg(feature = "beam")]
         assert!(matches!(
             kernel.drain_selected_resident_staging(&observer, None),
-            ResidentStagedDrainOutcome::Drained { .. }
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false
+            }
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
@@ -110285,6 +110337,14 @@ mod tests {
         ));
 
         assert!(kernel.drain_native_process_signals(&observer));
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&observer, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!kernel.resident_has_staged_ingress(&observer));
         assert_eq!(
             kernel
                 .with_resident(&observer, |observer| observer.inbox.message_len())
@@ -111168,6 +111228,14 @@ mod tests {
         #[cfg(not(feature = "beam"))]
         let drained = kernel
             .drain_native_selected_resident_staging(&observer, ResidentStagedDrainIntent::Service);
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            drained,
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            }
+        ));
+        #[cfg(not(feature = "beam"))]
         assert!(matches!(
             drained,
             ResidentStagedDrainOutcome::Drained {
@@ -111175,6 +111243,14 @@ mod tests {
             }
         ));
         assert!(kernel.drain_native_process_signals(&observer));
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&observer, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+        ));
+        assert!(!kernel.resident_has_staged_ingress(&observer));
         kernel
             .with_resident(&observer, |observer| {
                 assert!(
