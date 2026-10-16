@@ -863,10 +863,14 @@ running_bif_origins() ->
             reverse -> {lists, reverse, 2};
             length -> Caller
         end,
-        true = lists:all(fun({trace, P, Edge, MFA}) ->
+        Valid = lists:all(fun({trace, P, Edge, MFA}) ->
             P =:= Worker andalso (Edge =:= in orelse Edge =:= out)
                 andalso (MFA =:= Caller orelse MFA =:= Bif)
         end, Messages),
+        case Valid of
+            true -> ok;
+            false -> erlang:error({unexpected_running_bif_frames, Mode, Messages})
+        end,
         true = lists:any(fun({trace, _, out, MFA}) -> MFA =:= Bif;
                             (_) -> false end, Messages),
         true = lists:any(fun({trace, _, in, MFA}) -> MFA =:= Bif;
