@@ -5033,7 +5033,13 @@ mod tests {
             let old = hash.snapshot();
             assert!(old.fixed());
             assert_eq!(old.object_count(), 0);
-            assert_eq!(old.key_count(), 1, "actual deletion retains a fixed anchor");
+            // Logical key counts exclude deleted seats; inspect the retained
+            // physical bucket to prove this is an actual fixed anchor.
+            assert_eq!(old.key_count(), 0);
+            assert_eq!(old.statistics().kept_items, 1);
+            let anchor = old.query(0x71).unwrap();
+            assert_eq!(anchor.candidate_count(), 1);
+            assert_eq!(anchor.candidate(0).unwrap().unwrap().object_count, 0);
             let mut receipt = exit_request(&registry, &fixers[0]);
             ready(&registry, &mut receipt);
             let displaced = registry.commit_fixation(&mut receipt, time()).unwrap();
@@ -5041,11 +5047,14 @@ mod tests {
             assert_eq!(table.metadata.read().unwrap().fixation.total, 0);
             assert!(!hash.snapshot().fixed());
             assert_eq!(hash.snapshot().key_count(), 0);
+            assert_eq!(hash.snapshot().statistics().kept_items, 0);
+            assert_eq!(hash.snapshot().query(0x71).unwrap().candidate_count(), 0);
             assert_eq!(
-                old.key_count(),
+                old.statistics().kept_items,
                 1,
                 "accepted original source survives publication"
             );
+            assert_eq!(old.query(0x71).unwrap().candidate_count(), 1);
             assert!(
                 table.metadata.try_write().is_ok(),
                 "postlease retirement holds no metadata guard"
