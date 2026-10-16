@@ -988,9 +988,8 @@ impl AliasRegistry {
         let prepared_owner = self
             .try_prepare_process_owner(owner_key)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
-        // The total overwrite APIs can retain a priority marker after a
-        // channel target is removed. Credit follows that actual marker too,
-        // matching publication and removal of the new process target.
+        // Reserve credit for the exact marker which publication and removal
+        // observe, before the original reservation leaves this registry.
         if priority || self.priority_aliases.contains(&key) {
             self.reserve_priority_owner(owner_key)?;
         }
@@ -1674,6 +1673,8 @@ mod tests {
                         .contains(&aliases.alias_key(&alias).unwrap())
                 );
                 assert!(aliases.take_channel(&alias).is_some());
+                assert!(!aliases.is_priority(&alias));
+                assert!(aliases.priority_owners.is_empty());
             }
             let reservation = reserve_selected_process_alias_options(
                 &registry,
@@ -1700,6 +1701,7 @@ mod tests {
             assert!(!aliases.has_priority_aliases(&first));
             assert!(!aliases.has_priority_aliases(&second));
             assert!(aliases.priority_owners.is_empty());
+            assert!(aliases.is_empty());
         }
     }
 
