@@ -795,7 +795,7 @@ fn real_registered_inequality_preserves_scalar_and_compound_relations() {
     harness.load_fixture("fun_call_test").unwrap();
     for (left, right, equivalent_ne, exact_ne) in [
         (int(1), float(1.0), false, true),
-        (float(-0.0), float(0.0), false, false),
+        (float(-0.0), float(0.0), false, true),
         (atom("a"), atom("b"), true, true),
         (nil(), nil(), false, false),
         (list_of(&[int(1)]), list_of(&[float(1.0)]), false, true),
@@ -828,7 +828,11 @@ fn real_registered_inequality_preserves_scalar_and_compound_relations() {
                 )
                 .expect_ok();
             let result = dreamvm_etf::owned_to_etf(result).unwrap();
-            assert_eq!(result, atom(if expected { "true" } else { "false" }));
+            assert_eq!(
+                result,
+                atom(if expected { "true" } else { "false" }),
+                "{left:?} {function} {right:?}"
+            );
         }
     }
 }
