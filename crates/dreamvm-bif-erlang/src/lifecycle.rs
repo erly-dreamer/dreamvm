@@ -29,8 +29,8 @@
 //! ## set_cookie / get_cookie
 //!
 //! OTP's `erlang:set_cookie/{1,2}` and `erlang:get_cookie/{0,1}` delegate to
-//! `auth:set_cookie` and `auth:get_cookie`. DREAM has no running `auth`
-//! gen_server; instead these BIFs write and read a per-VM cookie store (a
+//! `auth:set_cookie` and `auth:get_cookie`. DREAM's selected BIFs instead
+//! write and read the per-VM cookie store used by its native transport (a
 //! `RwLock<CookieStore>` in a `OnceLock`).
 //!
 //! ## Cookie store design
@@ -1193,7 +1193,7 @@ pub fn apply_net_kernel_start_node_flags(
 
 /// Original on-demand distribution start refusal.
 ///
-/// A duplicate retains the PID of the existing distribution supervisor;
+/// A duplicate retains the PID of the existing native distribution child;
 /// other failures retain their original reason text.
 #[derive(Debug)]
 pub enum NetKernelStartError {
@@ -1298,7 +1298,7 @@ pub fn drain_net_kernel_start_requests(queue: &NetKernelStartQueue) -> Vec<NetKe
 // net_kernel:stop/0 -- on-demand distribution teardown
 // ---------------------------------------------------------------------------
 
-/// A pending `net_kernel:stop/0` request for the runtime owner.
+/// The original supervised child's transport-stop request.
 pub struct NetKernelStopReq {
     /// Completion of the full distribution-incarnation teardown.
     pub reply: tokio::sync::oneshot::Sender<Result<(), NetKernelStopError>>,
@@ -1309,6 +1309,15 @@ pub struct NetKernelStopReq {
 pub enum NetKernelStopError {
     /// No active dynamically started distribution owner remains.
     NotFound,
+}
+
+/// Why the original child's transport-stop request was not admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetKernelStopAdmissionError {
+    /// Final transport teardown has closed this request endpoint.
+    Closed,
+    /// Queue storage could not be allocated; no request was published.
+    Allocation,
 }
 
 /// Pending on-demand distribution stops owned by one VM.
@@ -1360,19 +1369,32 @@ impl Default for NetKernelStopQueue {
     }
 }
 
-/// Queue an on-demand distribution stop and return its completion receiver.
+/// Queue the original child's transport stop and return its completion.
+///
+/// Allocation refusal leaves the request unpublished and may be retried.
+/// A closed endpoint means the final transport owner has already retired.
+///
+/// # Errors
+/// Returns the distinct final closure or unaccepted allocation refusal.
 pub fn request_net_kernel_stop(
     queue: &NetKernelStopQueue,
-) -> Option<tokio::sync::oneshot::Receiver<Result<(), NetKernelStopError>>> {
+) -> Result<
+    tokio::sync::oneshot::Receiver<Result<(), NetKernelStopError>>,
+    NetKernelStopAdmissionError,
+> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
-    if let Ok(mut requests) = queue.requests.lock() {
-        let pending = requests.as_mut()?;
-        pending.try_reserve(1).ok()?;
-        pending.push(NetKernelStopReq { reply });
-        Some(receiver)
-    } else {
-        None
-    }
+    let mut requests = queue
+        .requests
+        .lock()
+        .map_err(|_| NetKernelStopAdmissionError::Closed)?;
+    let pending = requests
+        .as_mut()
+        .ok_or(NetKernelStopAdmissionError::Closed)?;
+    pending
+        .try_reserve(1)
+        .map_err(|_| NetKernelStopAdmissionError::Allocation)?;
+    pending.push(NetKernelStopReq { reply });
+    Ok(receiver)
 }
 
 /// Drain every stop request currently owned by this VM.
@@ -2073,3 +2095,22 @@ pub fn bif_get_cookie_1_selected<'call>(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod net_kernel_queue_tests {
+    use super::*;
+
+    #[test]
+    fn final_stop_close_settles_original_wait_and_refuses_late_admission() {
+        let queue = NetKernelStopQueue::new();
+        let mut original = request_net_kernel_stop(&queue).expect("accept original request");
+        assert_eq!(queue.len(), 1);
+        queue.close();
+        assert_eq!(original.try_recv(), Ok(Err(NetKernelStopError::NotFound)));
+        assert!(matches!(
+            request_net_kernel_stop(&queue),
+            Err(NetKernelStopAdmissionError::Closed)
+        ));
+        assert!(drain_net_kernel_stop_requests(&queue).is_empty());
+    }
+}

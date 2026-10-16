@@ -135,8 +135,11 @@ is fabricated by the queue. Final VM teardown closes startup admission and
 settles unstarted requests before joining producers. The same CLI owner
 settles each withdrawn acquisition inline before it can enter final teardown.
 The stop queue closes after final transport teardown, settling existing
-replies and rejecting late admission. Ordinary supervisor
-stop leaves it open for the next distribution incarnation.
+replies and rejecting late admission. Unaccepted stop allocation refusal is
+distinct from final closure; the original child retains its driver and retries
+without publishing an effect until the same queue admits it or final teardown
+closes it. Ordinary supervisor stop leaves it open for the next distribution
+incarnation.
 
 ## Purpose
 

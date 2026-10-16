@@ -437,11 +437,22 @@ impl NetKernelChildFactory {
         // The main child is deliberately outside this auxiliary-producer
         // fence. CLI can join the same completed fence while handling stop.
         lifecycle.stop().await;
-        if let Some(stopped) = dreamvm_bif_erlang::request_net_kernel_stop(&self.stop) {
-            // The scheduler may already be parked on the original
-            // supervisor's shutdown timer after the hosted-exit handshake.
-            self.sender.wake_scheduler();
-            let _ = stopped.await;
+        loop {
+            match dreamvm_bif_erlang::request_net_kernel_stop(&self.stop) {
+                Ok(stopped) => {
+                    // The scheduler may already be parked on the original
+                    // supervisor's shutdown timer after the hosted-exit handshake.
+                    self.sender.wake_scheduler();
+                    let _ = stopped.await;
+                    break;
+                }
+                Err(dreamvm_bif_erlang::NetKernelStopAdmissionError::Closed) => break,
+                Err(dreamvm_bif_erlang::NetKernelStopAdmissionError::Allocation) => {
+                    // Retain this original driver until transport retirement;
+                    // an unpublished request cannot authorize child completion.
+                    tokio::task::yield_now().await;
+                }
+            }
         }
     }
 }

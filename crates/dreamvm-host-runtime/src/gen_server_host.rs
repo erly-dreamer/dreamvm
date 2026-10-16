@@ -88,6 +88,7 @@ pub(crate) enum GenServerInboundEvent {
 }
 
 impl GenServerInbound {
+    #[cfg(feature = "beam")]
     pub(crate) fn cancellation(&self) -> tokio::sync::watch::Receiver<bool> {
         self.cancel_rx.clone()
     }
