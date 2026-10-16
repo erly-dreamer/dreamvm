@@ -190,6 +190,7 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
     let body_resumed = Arc::clone(&resumed);
     let target = node
         .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
             let controller = controller.await.expect("original controller admitted");
             let previous = context
                 .apply(
