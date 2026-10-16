@@ -2674,10 +2674,10 @@ mod call_document_tests {
                 }
             }
             // The public isolated ordinal projection retains the same values.
-            for index in 0..count {
+            for (index, value) in values.iter().enumerate() {
                 assert_eq!(
                     bounded.tuple_field(index).unwrap().integer_value(),
-                    Some(BigInt::from(values[index]))
+                    Some(BigInt::from(*value))
                 );
             }
             assert!(bounded.tuple_field(count).is_none());
