@@ -716,6 +716,15 @@ impl InputContinuation {
             // erl_bif_re.c ignores the encoded field entirely for unknown
             // versions, including its type and checksum.
             if header[12] != 1 {
+                let source = context.retain_tuple_element(self.arguments[0], 2)?;
+                let binary = matches!(
+                    context.etf_term_class(source)?,
+                    LexicalTermClass::Binary { .. }
+                );
+                context.release_root(source)?;
+                if !binary {
+                    self.failure = Some(WorkerFailure::Badarg);
+                }
                 self.import_validation = ImportValidation::Complete;
                 return Ok(true);
             }
