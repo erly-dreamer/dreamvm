@@ -862,6 +862,8 @@ running_bif_origins() ->
             member -> {lists, member, 2};
             reverse -> {lists, reverse, 2};
             dynamic_length -> {erlang, length, 3};
+            dynamic_length_error -> {erlang, length, 3};
+            dynamic_length_short -> Caller;
             length -> Caller
         end,
         Valid = lists:all(fun({trace, P, Edge, MFA}) ->
@@ -878,18 +880,35 @@ running_bif_origins() ->
                             (_) -> false end, Messages),
         Worker ! stop,
         Tracer ! stop
-    end, [member, reverse, length, dynamic_length]),
+    end, [member, reverse, length, dynamic_length, dynamic_length_error,
+          dynamic_length_short]),
     selected_running_bif_origins.
 
 running_bif_worker(Parent, Mode) ->
-    List = lists:seq(1, 3000000),
+    Proper = case Mode of
+        dynamic_length_short -> [one];
+        _ -> lists:seq(1, 3000000)
+    end,
+    List = case Mode of
+        dynamic_length_error -> lists:reverse(Proper, invalid_tail);
+        _ -> Proper
+    end,
     Parent ! {self(), ready},
     DynamicFunction = receive {go, Function} -> Function end,
     case Mode of
         member -> false = lists:member(absent, List);
         reverse -> [3000000 | _] = lists:reverse(List, []);
         length -> 3000000 = length(List);
-        dynamic_length -> 3000000 = erlang:apply(erlang, DynamicFunction, [List])
+        dynamic_length -> 3000000 = erlang:apply(erlang, DynamicFunction, [List]);
+        dynamic_length_short -> 1 = erlang:apply(erlang, DynamicFunction, [List]);
+        dynamic_length_error ->
+            try erlang:apply(erlang, DynamicFunction, [List]) of
+                _ -> erlang:error(expected_length_badarg)
+            catch
+                error:badarg:Stack ->
+                    [{erlang, length, [List], _} | _] = Stack,
+                    ok
+            end
     end,
     Parent ! {self(), done},
     receive stop -> ok end.
