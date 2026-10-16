@@ -87,13 +87,17 @@ records observable deviations. Runtime changes retain independent interpreter
 and OTP controls.
 
 Linked application Rust functions and normal/dirty Rustler callbacks execute
-through the selected runtime. The external linked consumer covers real wrapper
-activation, exceptions, resource identity, reload rejection, and VM isolation.
-Include those callbacks beside interpreted same-pid apply. The earlier certified
-[Rustler profile](../plans/rustler-compatibility.md) defines the compatibility
-target, not current runtime activation. Preserve exact VM, resource, callback,
-dirty-body, and generation contracts. Profile facts remain in the
-[shim ledger](../plans/rustler-shim-ledger.md).
+through the selected runtime. The unchanged ported-NIF source agrees with
+stock Rustler 0.37.4 across its value, resource-lifecycle and custom-tracer
+expressions. The external linked consumer also qualifies exact VM activation,
+retained generations, resource monitors, dirty-body completion after caller
+death, final-owner lifetime, and load-callback rollback with successful retry.
+Include those callbacks beside interpreted same-pid apply when changing shared
+runtime boundaries. The [shim ledger](../plans/rustler-shim-ledger.md) preserves
+the supported profile and permanent declines; its
+[source-version policy](../crates/dreamvm-rustler-shim.md#supported-source-version)
+requires a concrete consumer before an upstream upgrade. Ordinary application
+assembly and integrated release acceptance remain separate required checks.
 
 AOT remains an internal compiler and inspection capability. Its later
 execution and public packaging consume the shared native contracts; it is not

@@ -12,11 +12,18 @@ and independent VM activation. Local NIF markers execute their original BEAM
 fallback until that exact generation owns loaded resources. External calls
 select committed current code; local markers retain their own generation.
 
-The earlier broad certification remains historical evidence. The
-[compatibility plan](../plans/rustler-compatibility.md) owns remaining
-lifecycle qualification, and the
+The unchanged ported-NIF source and Elixir wrapper also execute the value,
+resource-lifecycle and custom-tracer oracle expressions on the assembled
+runtime, with complete output agreement against stock Rustler 0.37.4. Pinned
+host Mix compiles the example's BEAM modules; DREAM executes them and their
+linked callbacks. The linked consumer qualifies caller-death completion,
+retained-generation resource binaries, final-owner destruction, and failed
+load-callback rollback with successful retry. The
+[compatibility ledger](../plans/rustler-shim-ledger.md) records the supported
+source profile, and the
 [public native-function reference](../reference/rust-sdk/native-functions.md)
-describes the available callback surface.
+describes the reproducible assembly and comparison workflow. Changed runtime
+acceptance still requires fresh ordinary assembly and integrated checks.
 
 Rustler 0.37.4's call-scoped `Env` does not select owned BEAM calls.
 `ProcessBifContext::apply` and `apply_fun` belong to the separate DREAM-native

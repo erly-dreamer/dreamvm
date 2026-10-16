@@ -10,17 +10,26 @@ completion ledger and design sequence for the high-level Rustler 0.37.4 surface;
 the [crate scope](../crates/dreamvm-rustler-shim.md) remains the authority on
 what exists today. Public guidance must summarize current supported behavior
 without importing this audit history or advertising a design-gated row.
-The [focused maintainer plan](../plans/rustler-compatibility.md) summarizes the
-program order and completion gates without replacing this ledger.
+The current runtime executes the unchanged ported-NIF Rust source and Elixir
+wrapper against the same stock Rustler 0.37.4 oracle. Its value and codec,
+resource-lifecycle, and custom-tracer expressions agree in full stdout with
+the assembled DREAM executable. The example uses pinned host Mix for BEAM
+compilation; the resulting modules and linked callbacks execute on DREAM.
+The [public workflow](../reference/rust-sdk/native-functions.md#current-examples-and-evidence)
+keeps that compile-time and runtime distinction explicit.
 
-The completed rows preserve earlier source-surface certification. Current C1
-supports linked application Rustler loading and the qualified normal and dirty
-callback paths. Link-time declarations alone do not activate a module, and
-this consumer proof does not recertify every earlier row under the current
-executor. The focused plan owns broader current-runtime lifecycle and
-generation qualification and any upstream-version change. Read the current
-crate scope before treating an earlier passing row as evidence for the current
-executor.
+The external linked-Rustler consumer additionally qualifies actual module
+activation, current external versus retained local generations, independent
+VMs, resource monitors and final-owner cancellation. Its held resource-bearing
+dirty body runs once through caller death, discards the dead caller's result,
+and keeps the old-generation resource binary alive until its final owner
+retires. Load-callback veto and panic preserve already-performed sends while
+rolling back unpublished registration, leave the committed BEAM fallback
+usable, and permit a successful retry. Owning initialization and terminal
+controls cover refusal, cancellation and exact-VM capabilities. These are
+supported-profile contracts, not a promise of the raw C NIF ABI or a newer
+Rustler source version. Fresh ordinary assembly and integrated release checks
+remain required when accepting a changed runtime.
 
 The [source-version policy](../crates/dreamvm-rustler-shim.md#supported-source-version)
 retains 0.37.4. Common-source stock controls on 0.38 do not qualify its new

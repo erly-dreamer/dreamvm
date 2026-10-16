@@ -5,7 +5,7 @@ cost metadata. Automated cost policy remains conditional.
 
 The [BIF macro scope](../../crates/dreamvm-bif-macro.md) owns expansion and
 syntax. The [native-function guide](../../guides/native-functions.md)
-owns application activation, and [Rustler compatibility](../../plans/rustler-compatibility.md)
+owns application activation, and [Rustler compatibility](../../crates/dreamvm-rustler-shim.md)
 owns its compatible entrance. Declaration machinery alone does not make an
 application callback runnable.
 

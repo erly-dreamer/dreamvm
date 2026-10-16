@@ -86,8 +86,8 @@ support range when attributing failures.
   remaining failures and current-runtime changes before adding more packages.
 - Qualify Rustler suites with the restored application callback consumer and
   chosen source version. The current 0.37.4 package records an OTP 29 NIF-version
-  build failure. The [Rustler plan](rustler-compatibility.md) owns the upgrade
-  decision and activation; a symmetric build failure is not native-interop
+  build failure. The [Rustler source-version policy](../crates/dreamvm-rustler-shim.md#supported-source-version)
+  owns the upgrade decision; a symmetric build failure is not native-interop
   coverage.
 
 Keep the Ecto core mock-adapter suite outside this VM-focused corpus. A real

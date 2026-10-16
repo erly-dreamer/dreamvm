@@ -140,7 +140,7 @@ this consumer and replace the built-in helper with a linked application
 function. Process-aware owned MFA and fun callbacks use the same handoff and
 a one-shot Rust continuation.
 The [native-function guide](../guides/native-functions.md)
-and [Rustler plan](rustler-compatibility.md) own module activation, callback
+and [Rustler scope](../crates/dreamvm-rustler-shim.md) own module activation, callback
 custody, and source compatibility. This linked Rust path does not depend on
 broad generated BEAM execution.
 
