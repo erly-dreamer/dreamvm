@@ -754,6 +754,16 @@ impl InetDriverPort {
                 erly_symbols::Atom::known("closed"),
             ));
         };
+        crate::PreparedClassicBirth::linked_connected(
+            std::sync::Arc::clone(io),
+            context,
+            registry,
+            self.backing_soft_options(),
+            self.backing_active_mode(),
+        )
+    }
+
+    fn backing_soft_options(&self) -> crate::resource::SoftOpts {
         let mut soft = crate::resource::SoftOpts::default();
         soft.binary_mode = self.local_options.mode;
         soft.header = self.local_options.header;
@@ -763,16 +773,53 @@ impl InetDriverPort {
         soft.packet_size = self.local_options.packet_size;
         soft.exit_on_close = self.local_options.exit_on_close;
         soft.line_delimiter = self.local_options.line_delimiter;
-        crate::PreparedClassicBirth::linked_connected(
-            std::sync::Arc::clone(io),
-            context,
-            registry,
-            soft,
-            match self.local_options.active {
-                1 => dreamvm_resources::socket_delivery::ActiveMode::True,
-                2 => dreamvm_resources::socket_delivery::ActiveMode::Once,
-                _ => dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        soft
+    }
+
+    fn backing_active_mode(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
+        match self.local_options.active {
+            1 => dreamvm_resources::socket_delivery::ActiveMode::True,
+            2 => dreamvm_resources::socket_delivery::ActiveMode::Once,
+            _ => dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        }
+    }
+
+    fn register_original_descriptor(
+        &mut self,
+    ) -> Result<std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>, InetDriverBindError>
+    {
+        use std::sync::Arc;
+        let socket = self.socket.take().ok_or(InetDriverBindError::BadPort)?;
+        let io = match socket {
+            InetDriverSocket::Registered(io) => io,
+            InetDriverSocket::Plain(socket) => match tokio::io::unix::AsyncFd::try_new(socket) {
+                Ok(io) => Arc::new(io),
+                Err(error) => {
+                    let (socket, error) = error.into_parts();
+                    self.socket = Some(InetDriverSocket::Plain(socket));
+                    return Err(InetDriverBindError::Host(error));
+                }
             },
+        };
+        self.socket = Some(InetDriverSocket::Registered(Arc::clone(&io)));
+        Ok(io)
+    }
+
+    /// Prepare datagram backing after the original descriptor's bind succeeds.
+    /// Registration refusal restores the same original host socket.
+    #[doc(hidden)]
+    pub fn prepare_bound_datagram_backing(
+        &mut self,
+        context: crate::ClassicBirthContext,
+    ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
+        let io = self
+            .register_original_descriptor()
+            .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("einval")))?;
+        crate::PreparedClassicBirth::linked_datagram(
+            io,
+            context,
+            self.backing_soft_options(),
+            self.backing_active_mode(),
         )
     }
 
@@ -849,19 +896,7 @@ impl InetDriverPort {
         {
             return Err(InetDriverBindError::BadPort);
         }
-        let socket = self.socket.take().ok_or(InetDriverBindError::BadPort)?;
-        let io = match socket {
-            InetDriverSocket::Registered(io) => io,
-            InetDriverSocket::Plain(socket) => match tokio::io::unix::AsyncFd::try_new(socket) {
-                Ok(io) => Arc::new(io),
-                Err(error) => {
-                    let (socket, error) = error.into_parts();
-                    self.socket = Some(InetDriverSocket::Plain(socket));
-                    return Err(InetDriverBindError::Host(error));
-                }
-            },
-        };
-        self.socket = Some(InetDriverSocket::Registered(Arc::clone(&io)));
+        let io = self.register_original_descriptor()?;
         // Allocate the sole wait before the connect syscall. Its captured
         // allocation has no future, Port row, or process-term backpointer.
         let waiting_io = Arc::clone(&io);

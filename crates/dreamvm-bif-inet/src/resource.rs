@@ -19,7 +19,7 @@
 //! blocks a scheduler thread.
 
 use std::net::SocketAddr;
-use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -283,6 +283,29 @@ pub(crate) fn unix_addr_path(addr: &tokio::net::unix::SocketAddr) -> Vec<u8> {
     }
 }
 
+pub(crate) fn socket2_endpoint(address: socket2::SockAddr) -> Option<Endpoint> {
+    if let Some(address) = address.as_socket() {
+        return Some(Endpoint::Inet(address));
+    }
+    if !address.is_unix() {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(name) = address.as_abstract_namespace() {
+        let mut bytes = Vec::with_capacity(name.len() + 1);
+        bytes.push(0);
+        bytes.extend_from_slice(name);
+        return Some(Endpoint::Unix(bytes));
+    }
+    Some(Endpoint::Unix(
+        address
+            .as_pathname()
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .unwrap_or_default(),
+    ))
+}
+
 /// Build the kernel `sockaddr_un` for an address of the shape OTP's driver
 /// protocol carries, with no length policy of its own.
 ///
@@ -376,6 +399,7 @@ impl AsFd for ListenerKind {
 /// `inet_drv` descriptor; DREAM keeps the same single-registry shape.
 pub(crate) enum DatagramSocket {
     Inet(UdpSocket),
+    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(UnixDatagram),
     /// A classic `gen_sctp` descriptor.
     ///
@@ -521,21 +545,53 @@ impl AsFd for DatagramSocket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
             DatagramSocket::Inet(s) => s.as_fd(),
+            DatagramSocket::Registered(s) => s.get_ref().as_fd(),
             DatagramSocket::Unix(s) => s.as_fd(),
             DatagramSocket::Sctp(s) => s.socket().as_fd(),
         }
     }
 }
 
+impl std::os::fd::AsRawFd for DatagramSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.as_fd().as_raw_fd()
+    }
+}
+
 impl DatagramSocket {
-    /// The IP socket behind an inet datagram socket, or `None` for a
-    /// Unix-domain one. Callers use this to gate the IP-level socket options
-    /// (multicast membership/interface, `tos`, the `recvmsg` ancillary
-    /// controls) that have no `AF_UNIX` meaning.
-    pub(crate) fn as_inet(&self) -> Option<&UdpSocket> {
+    pub(crate) fn is_inet(&self) -> bool {
         match self {
-            DatagramSocket::Inet(s) => Some(s),
-            DatagramSocket::Unix(_) | DatagramSocket::Sctp(_) => None,
+            Self::Inet(_) => true,
+            Self::Registered(io) => io
+                .get_ref()
+                .local_addr()
+                .is_ok_and(|address| address.as_socket().is_some()),
+            Self::Unix(_) | Self::Sctp(_) => false,
+        }
+    }
+
+    pub(crate) async fn async_io<T>(
+        &self,
+        interest: tokio::io::Interest,
+        mut operation: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        match self {
+            Self::Inet(io) => io.async_io(interest, operation).await,
+            Self::Unix(io) => io.async_io(interest, operation).await,
+            Self::Registered(io) => io.async_io(interest, |_| operation()).await,
+            Self::Sctp(_) => Err(unsupported_for_sctp()),
+        }
+    }
+
+    pub(crate) async fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Inet(io) => io.send(bytes).await,
+            Self::Unix(io) => io.send(bytes).await,
+            Self::Registered(io) => {
+                io.async_io(tokio::io::Interest::WRITABLE, |io| io.send(bytes))
+                    .await
+            }
+            Self::Sctp(_) => Err(unsupported_for_sctp()),
         }
     }
 
@@ -544,6 +600,9 @@ impl DatagramSocket {
     pub(crate) fn local_endpoint(&self) -> Option<Endpoint> {
         match self {
             DatagramSocket::Inet(s) => s.local_addr().ok().map(Endpoint::Inet),
+            DatagramSocket::Registered(s) => {
+                s.get_ref().local_addr().ok().and_then(socket2_endpoint)
+            }
             DatagramSocket::Unix(s) => s
                 .local_addr()
                 .ok()
@@ -562,6 +621,9 @@ impl DatagramSocket {
     pub(crate) fn peer_endpoint(&self) -> Option<Endpoint> {
         match self {
             DatagramSocket::Inet(s) => s.peer_addr().ok().map(Endpoint::Inet),
+            DatagramSocket::Registered(s) => {
+                s.get_ref().peer_addr().ok().and_then(socket2_endpoint)
+            }
             DatagramSocket::Unix(s) => s
                 .peer_addr()
                 .ok()
@@ -580,6 +642,17 @@ impl DatagramSocket {
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             DatagramSocket::Inet(s) => s.recv(buf).await,
+            DatagramSocket::Registered(s) => {
+                s.async_io(tokio::io::Interest::READABLE, |socket| {
+                    nix::sys::socket::recv(
+                        socket.as_raw_fd(),
+                        buf,
+                        nix::sys::socket::MsgFlags::empty(),
+                    )
+                    .map_err(std::io::Error::from)
+                })
+                .await
+            }
             DatagramSocket::Unix(s) => s.recv(buf).await,
             // `gen_sctp` never takes the shared datagram receive path: an SCTP
             // message needs `recvmsg(2)` for its control data and notification
@@ -592,6 +665,43 @@ impl DatagramSocket {
     /// Receive one datagram and report its sender as an [`Endpoint`].
     pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
         match self {
+            DatagramSocket::Registered(s) => {
+                s.async_io(tokio::io::Interest::READABLE, |socket| {
+                    use nix::sys::socket::{SockaddrStorage, recvfrom};
+                    let (length, address) = recvfrom::<SockaddrStorage>(socket.as_raw_fd(), buf)
+                        .map_err(std::io::Error::from)?;
+                    let address = address.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "datagram omitted sender",
+                        )
+                    })?;
+                    let endpoint = if let Some(address) = address.as_sockaddr_in() {
+                        Endpoint::Inet(std::net::SocketAddr::from(*address))
+                    } else if let Some(address) = address.as_sockaddr_in6() {
+                        Endpoint::Inet(std::net::SocketAddr::from(*address))
+                    } else if let Some(address) = address.as_unix_addr() {
+                        use std::os::unix::ffi::OsStrExt;
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        if let Some(name) = address.as_abstract() {
+                            let mut bytes = Vec::with_capacity(name.len() + 1);
+                            bytes.push(0);
+                            bytes.extend_from_slice(name);
+                            return Ok((length, Endpoint::Unix(bytes)));
+                        }
+                        Endpoint::Unix(
+                            address
+                                .path()
+                                .map(|path| path.as_os_str().as_bytes().to_vec())
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+                    };
+                    Ok((length, endpoint))
+                })
+                .await
+            }
             DatagramSocket::Inet(s) => {
                 let (n, peer) = s.recv_from(buf).await?;
                 Ok((n, Endpoint::Inet(peer)))
@@ -610,6 +720,21 @@ impl DatagramSocket {
     pub(crate) async fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
         match (self, dest) {
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
+            (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
+                let address = socket2::SockAddr::from(*addr);
+                s.async_io(tokio::io::Interest::WRITABLE, |socket| {
+                    socket.send_to(data, &address)
+                })
+                .await
+            }
+            (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
+                let address = classic_unix_sockaddr(path)?;
+                s.async_io(tokio::io::Interest::WRITABLE, |socket| {
+                    rustix::net::sendto(socket, data, rustix::net::SendFlags::empty(), &address)
+                        .map_err(std::io::Error::from)
+                })
+                .await
+            }
             // Not `UnixDatagram::send_to`: its destination goes through `Path`,
             // which cannot express a Linux abstract address. The readiness
             // handshake is the same one tokio's own `send_to` runs.
@@ -631,6 +756,12 @@ impl DatagramSocket {
     pub(crate) async fn connect(&self, dest: &Endpoint) -> std::io::Result<()> {
         match (self, dest) {
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,
+            (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
+                s.get_ref().connect(&(*addr).into())
+            }
+            (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
+                rustix::net::connect(s.get_ref(), &classic_unix_sockaddr(path)?).map_err(Into::into)
+            }
             // `connect(2)` on a datagram socket only records the default peer,
             // so this stays synchronous; it goes through the shared address
             // builder so an abstract peer is expressible.
@@ -2266,30 +2397,12 @@ impl SocketState {
                 (OwnedReadHalf::Unix(r), OwnedWriteHalf::unix(w), peer, local)
             }
             AcceptedStream::Registered(stream) => {
-                let endpoint = |address: socket2::SockAddr| {
-                    if let Some(address) = address.as_socket() {
-                        return Some(Endpoint::Inet(address));
-                    }
-                    if !address.is_unix() {
-                        return None;
-                    }
-                    use std::os::unix::ffi::OsStrExt;
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    if let Some(name) = address.as_abstract_namespace() {
-                        let mut bytes = Vec::with_capacity(name.len() + 1);
-                        bytes.push(0);
-                        bytes.extend_from_slice(name);
-                        return Some(Endpoint::Unix(bytes));
-                    }
-                    Some(Endpoint::Unix(
-                        address
-                            .as_pathname()
-                            .map(|path| path.as_os_str().as_bytes().to_vec())
-                            .unwrap_or_default(),
-                    ))
-                };
-                let peer = stream.get_ref().peer_addr().ok().and_then(endpoint);
-                let local = stream.get_ref().local_addr().ok().and_then(endpoint);
+                let peer = stream.get_ref().peer_addr().ok().and_then(socket2_endpoint);
+                let local = stream
+                    .get_ref()
+                    .local_addr()
+                    .ok()
+                    .and_then(socket2_endpoint);
                 (
                     OwnedReadHalf::Registered(Arc::clone(&stream)),
                     OwnedWriteHalf(Some(WriteHalfKind::Registered(stream, Arc::clone(&closed)))),
