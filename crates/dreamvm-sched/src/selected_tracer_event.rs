@@ -27,6 +27,14 @@ pub(crate) struct SelectedTracerEventContext {
 }
 
 impl SelectedTracerEventContext {
+    pub(crate) fn bifs(&self) -> &BifTable {
+        &self.bifs
+    }
+
+    pub(crate) fn registries(&self) -> &dreamvm_bif_erlang::VmRegistries {
+        &self.registries
+    }
+
     pub(crate) fn new(environment: &crate::Environment) -> Self {
         let vm = environment
             .code_server

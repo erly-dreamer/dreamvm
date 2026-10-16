@@ -293,6 +293,9 @@ fn trace_event_pattern_matches_otp() {
 // Event-time controls use the same real escript surface as the original
 // readback law, but compare complete identity-free event payloads.
 const FILTER_PROBE: &str = r##"
+main(["receive_only"]) ->
+    io:format("RECV_FILTER=~0p~n", [filtered('receive')]),
+    halt(0);
 main(_) ->
     io:format("SESSION_SHAPE=~0p~n", [session_shape()]),
     io:format("SEND_FILTER=~0p~n", [filtered(send)]),
@@ -348,6 +351,51 @@ drain(P, Parent) ->
     after 0 -> []
     end.
 "##;
+
+#[test]
+fn receive_message_event_narrowing_matches_pinned_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
+    let script = executable_tempfile("trace-receive-narrowing", ".escript", source);
+    let run_checked = |command: &mut Command| {
+        let output = command
+            .output()
+            .expect("spawn bounded receive event control");
+        assert!(
+            output.status.success(),
+            "receive control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("trace event output is UTF-8")
+    };
+    let oracle = run_checked(
+        Command::new("timeout")
+            .arg("30")
+            .arg(otp_root.join("bin/escript"))
+            .arg(&script)
+            .arg("receive_only"),
+    );
+    assert_eq!(oracle, "RECV_FILTER=[{'receive',hit,tagged}]\n");
+    for schedulers in ["1", "2"] {
+        let dream = run_checked(
+            Command::new("timeout")
+                .arg("30")
+                .arg(dream_bin())
+                .arg("escript")
+                .arg(&script)
+                .arg("receive_only")
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+        );
+        assert_eq!(dream, oracle);
+    }
+}
 
 #[test]
 fn trace_message_event_narrowing_matches_pinned_otp() {

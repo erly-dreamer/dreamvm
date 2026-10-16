@@ -9038,6 +9038,21 @@ struct PendingSelectedReceiveTraceBatch {
     routes: Vec<Option<PendingSelectedReceiveTraceRoute>>,
     next_route: usize,
     port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+    filters: Option<PendingSelectedReceiveTraceFilters>,
+}
+
+#[cfg(feature = "beam")]
+struct PendingSelectedReceiveTraceFilterResult {
+    emit: bool,
+    result: Option<dreamvm_term::OwnedTerm>,
+}
+
+#[cfg(feature = "beam")]
+struct PendingSelectedReceiveTraceFilters {
+    next_route: usize,
+    timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
+    results: Vec<PendingSelectedReceiveTraceFilterResult>,
+    evaluation: Option<crate::selected_message_trace::PendingMessageTraceEvaluation>,
 }
 
 #[cfg(feature = "beam")]
@@ -9066,6 +9081,10 @@ impl PendingSelectedReceiveTraceBatch {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_batch))),
             &mut first,
         );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.filters))),
+            &mut first,
+        );
         first.map_or(Ok(()), Err)
     }
 }
@@ -9088,6 +9107,238 @@ enum SelectedReceiveTracePreparation {
     Fatal,
 }
 
+#[cfg(feature = "beam")]
+fn advance_selected_receive_trace_filters(
+    process: &mut dreamvm_process::Process,
+    heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &SchedulerTermLease,
+    atoms: &AtomTable,
+    context: &crate::selected_tracer_event::SelectedTracerEventContext,
+    filters: &mut PendingSelectedReceiveTraceFilters,
+    memory: impl FnOnce(
+        &mut dreamvm_process::Process,
+        &mut dreamvm_gc::ProcessTermScope<'_>,
+        crate::selected_message_trace::MessageTraceHeapBuild,
+    ) -> Result<
+        (dreamvm_gc::ProcessBuiltTerm, bool),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    >,
+) -> Result<(usize, bool), (dreamvm_interp::selected_trace_expression::Failure, usize)> {
+    use crate::selected_message_trace::{
+        MessageTraceHeapBuild, MessageTraceServiceStep as Step, PendingMessageTraceEvaluation,
+    };
+    use dreamvm_interp::selected_trace_expression::Failure;
+
+    let holder = process
+        .selected_receive_trace_holder()
+        .ok_or((Failure::Semantic, 0))?;
+    let Some(route) = holder.routes.get(filters.next_route) else {
+        return Ok((0, false));
+    };
+    let route = route.clone();
+    let Some(program) = route.program.as_ref() else {
+        filters
+            .results
+            .push(PendingSelectedReceiveTraceFilterResult {
+                emit: true,
+                result: None,
+            });
+        filters.next_route += 1;
+        return Ok((0, false));
+    };
+    if filters.evaluation.is_none() {
+        let program = program
+            .downcast_arc::<dreamvm_ets::SelectedTraceMatchProgram>()
+            .ok_or((Failure::Semantic, 0))?;
+        let message = holder
+            .message_source
+            .as_ref()
+            .ok_or((Failure::Semantic, 0))?
+            .clone();
+        let arguments = match crate::selected_message_trace::receive_arguments(
+            message,
+            holder.from.clone(),
+            lease,
+            atoms,
+        ) {
+            Ok(arguments) => arguments,
+            Err(Failure::Storage) => return Ok((1, true)),
+            Err(failure) => return Err((failure, 1)),
+        };
+        filters.evaluation = Some(PendingMessageTraceEvaluation::new(program, arguments));
+        return Ok((1, false));
+    }
+    let evaluation = filters
+        .evaluation
+        .as_mut()
+        .expect("one captured program retains progress");
+    match evaluation.service(
+        process,
+        heap,
+        lease,
+        atoms,
+        dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind::Receive,
+        &[],
+    )? {
+        Step::Pending {
+            work,
+            allocation_retry,
+        } => Ok((work, allocation_retry)),
+        Step::Import { index, source, .. } => {
+            let built = match memory(process, heap, MessageTraceHeapBuild::Argument(source)) {
+                Ok((built, false)) => built,
+                Err(
+                    dreamvm_interp::ResidentStatelessBifFailure::RootInventory
+                    | dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                ) => {
+                    return Ok((1, true));
+                }
+                _ => return Err((Failure::Resource, 1)),
+            };
+            evaluation
+                .primitive
+                .as_mut()
+                .ok_or((Failure::Semantic, 1))?
+                .install_argument(process, index, built)
+                .map_err(|failure| (failure, 1))?;
+            Ok((1, false))
+        }
+        Step::Invoke => {
+            let primitive = evaluation
+                .primitive
+                .as_mut()
+                .ok_or((Failure::Semantic, 0))?;
+            let mut calls = 0;
+            let outcome = {
+                let _caught = dreamvm_resources::CaughtDispatch::new();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    primitive.invoke_and_settle(
+                        process,
+                        heap,
+                        context.bifs(),
+                        &mut calls,
+                        |process, heap, plan, pins| {
+                            memory(process, heap, MessageTraceHeapBuild::Result { plan, pins })
+                        },
+                    )
+                }))
+            };
+            let work = calls.unsigned_abs() as usize;
+            match outcome {
+                Ok(Ok(())) => Ok((work, false)),
+                Ok(Err(_)) => Err((Failure::Resource, work)),
+                Err(payload) => {
+                    crate::host_attachment::retire_panic_contained(payload);
+                    Err((Failure::Resource, work))
+                }
+            }
+        }
+        Step::Ready {
+            outcome,
+            result,
+            work,
+        } => {
+            if outcome.return_trace
+                || outcome.exception_trace
+                || outcome.silent.is_some()
+                || !outcome.flag_actions.is_empty()
+                || outcome.result_slot.is_some_and(|slot| slot != 0)
+                || outcome.result_slot.is_some() != result.is_some()
+            {
+                return Err((Failure::Semantic, work));
+            }
+            // OTP checks this same session after its program, rather than
+            // suppressing the program from the earlier route snapshot.
+            let silent = context
+                .registries()
+                .trace
+                .read()
+                .unwrap()
+                .get(route.session_id)
+                .and_then(|session| session.selected_tracees.get(&process.pid))
+                .map_or(route.flags, |(flags, _, _)| *flags)
+                & dreamvm_trace::flags::TRACE_SILENT
+                != 0;
+            filters
+                .results
+                .push(PendingSelectedReceiveTraceFilterResult {
+                    emit: outcome.emit && !silent,
+                    result,
+                });
+            filters.next_route += 1;
+            if let Some(evaluation) = filters.evaluation.take()
+                && let Err(payload) = evaluation.retire()
+            {
+                crate::host_attachment::retire_panic_contained(payload);
+                return Err((Failure::Resource, work));
+            }
+            Ok((work, false))
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+fn service_selected_receive_filters_in_scope(
+    state: &ProcessState,
+    process: &mut dreamvm_process::Process,
+    heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &SchedulerTermLease,
+    context: &crate::selected_tracer_event::SelectedTracerEventContext,
+    filters: &mut PendingSelectedReceiveTraceFilters,
+    port_table: Option<&dreamvm_port::PortTable>,
+    scheduler_id: Option<u32>,
+    memory: impl FnOnce(
+        &mut dreamvm_process::Process,
+        &mut dreamvm_gc::ProcessTermScope<'_>,
+        crate::selected_message_trace::MessageTraceHeapBuild,
+    ) -> Result<
+        (dreamvm_gc::ProcessBuiltTerm, bool),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    >,
+) -> (SelectedReceiveTracePreparation, usize, bool) {
+    if process
+        .selected_receive_trace_holder()
+        .is_some_and(|holder| filters.next_route == holder.routes.len())
+    {
+        return (
+            prepare_selected_receive_trace_batch(
+                state,
+                process,
+                heap,
+                lease,
+                port_table,
+                scheduler_id,
+                Some(filters),
+            ),
+            0,
+            false,
+        );
+    }
+    let outcome = advance_selected_receive_trace_filters(
+        process,
+        heap,
+        lease,
+        state.atom_table(),
+        context,
+        filters,
+        memory,
+    );
+    let work = match &outcome {
+        Ok((work, _)) | Err((_, work)) => *work,
+    };
+    let spent = u64::try_from(work).unwrap_or(u64::MAX);
+    process.reductions = process.reductions.saturating_add(spent);
+    context.registries().runtime_metrics.add_reductions(spent);
+    match outcome {
+        Ok((_, allocation_retry)) => (
+            SelectedReceiveTracePreparation::Pending,
+            work,
+            allocation_retry,
+        ),
+        Err(_) => (SelectedReceiveTracePreparation::Fatal, work, false),
+    }
+}
+
 /// Prepare one visible event under its resident heap owner. This works for
 /// BEAM, taskless, and RustHost residents without lending a heap word beyond
 /// the scope or publishing a trace before the complete cohort is admitted.
@@ -9099,19 +9350,18 @@ fn prepare_selected_receive_trace_batch(
     term_lease: &SchedulerTermLease,
     port_table: Option<&dreamvm_port::PortTable>,
     scheduler_id: Option<u32>,
+    filtered: Option<&PendingSelectedReceiveTraceFilters>,
 ) -> SelectedReceiveTracePreparation {
     use dreamvm_trace::registry::SelectedTraceDestination;
 
     let Some(holder) = process.selected_receive_trace_holder() else {
         return SelectedReceiveTracePreparation::Pending;
     };
-    if holder.batch_prepared {
+    if holder.batch_prepared && filtered.is_none() {
         return SelectedReceiveTracePreparation::Pending;
     }
     if holder.routes.iter().any(|route| {
-        route.program.is_some()
-            || matches!(&route.destination, SelectedTraceDestination::Port(_))
-                && port_table.is_none()
+        matches!(&route.destination, SelectedTraceDestination::Port(_)) && port_table.is_none()
     }) {
         return SelectedReceiveTracePreparation::Pending;
     }
@@ -9149,9 +9399,54 @@ fn prepare_selected_receive_trace_batch(
     if routes.try_reserve_exact(holder.routes.len()).is_err() {
         return SelectedReceiveTracePreparation::Pending;
     }
-    for route in &holder.routes {
-        let timestamp =
-            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags));
+    if filtered.is_none() && holder.routes.iter().any(|route| route.program.is_some()) {
+        let mut timestamps = Vec::new();
+        let mut results = Vec::new();
+        if timestamps.try_reserve_exact(holder.routes.len()).is_err()
+            || results.try_reserve_exact(holder.routes.len()).is_err()
+        {
+            return SelectedReceiveTracePreparation::Pending;
+        }
+        for route in &holder.routes {
+            timestamps.push(dreamvm_trace::message::snapshot_timestamp(
+                dreamvm_trace::flags::ts_type(route.flags),
+            ));
+        }
+        let bookmark = holder.bookmark;
+        let mut holder = process
+            .take_selected_receive_trace_holder()
+            .expect("one captured receive holder remains installed");
+        holder.batch_prepared = true;
+        process.restore_selected_receive_trace_holder(holder);
+        return SelectedReceiveTracePreparation::Ready(PendingSelectedReceiveTraceBatch {
+            bookmark,
+            routes,
+            next_route: 0,
+            port_batch: None,
+            filters: Some(PendingSelectedReceiveTraceFilters {
+                next_route: 0,
+                timestamps,
+                results,
+                evaluation: None,
+            }),
+        });
+    }
+    if filtered.is_some_and(|filtered| filtered.results.len() != holder.routes.len()) {
+        return SelectedReceiveTracePreparation::Fatal;
+    }
+    for (index, route) in holder.routes.iter().enumerate() {
+        if filtered.is_some_and(|filtered| !filtered.results[index].emit) {
+            continue;
+        }
+        let timestamp = filtered.map_or_else(
+            || {
+                dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                    route.flags,
+                ))
+            },
+            |filtered| filtered.timestamps[index],
+        );
+        let result = filtered.and_then(|filtered| filtered.results[index].result.clone());
         let message = holder
             .message_source
             .as_ref()
@@ -9171,6 +9466,7 @@ fn prepare_selected_receive_trace_batch(
                         tracee.clone(),
                         timestamp,
                     )
+                    .with_match_spec_result(result.clone())
                     .into_selected_port_parts(),
                     route.flags,
                     scheduler_id,
@@ -9194,10 +9490,13 @@ fn prepare_selected_receive_trace_batch(
                     Ok(None) => continue,
                     Err(()) => return SelectedReceiveTracePreparation::Pending,
                 };
-                match delivery_route.prepare_receive_trace(
-                    message.clone(),
-                    tracee.clone(),
-                    timestamp,
+                match delivery_route.prepare_send_trace(
+                    dreamvm_process::ResidentSendTraceRecipe::receive(
+                        message.clone(),
+                        tracee.clone(),
+                        timestamp,
+                    )
+                    .with_match_spec_result(result.clone()),
                 ) {
                     Ok(delivery) => {
                         routes.push(Some(PendingSelectedReceiveTraceRoute::Process(delivery)))
@@ -9217,6 +9516,7 @@ fn prepare_selected_receive_trace_batch(
                             tracee.clone(),
                             timestamp,
                         )
+                        .with_match_spec_result(result.clone())
                         .into_selected_port_parts(),
                     ),
                 )));
@@ -9235,6 +9535,7 @@ fn prepare_selected_receive_trace_batch(
         routes,
         next_route: 0,
         port_batch: None,
+        filters: None,
     })
 }
 
@@ -65310,7 +65611,14 @@ impl ProcessKernel {
         let runtime = self.selected_tracer_runtime();
         let context = context.or_else(|| runtime.as_ref().map(|(context, _)| context.as_ref()));
         let scheduler_id = scheduler_id.or_else(|| runtime.as_ref().map(|(_, id)| *id));
-        if !self.pending_selected_receive_traces.contains_key(target) {
+        let filtering = self
+            .pending_selected_receive_traces
+            .get(target)
+            .is_some_and(|batch| batch.filters.is_some());
+        if filtering && context.is_none() {
+            return SelectedReceiveTraceService::Pending;
+        }
+        if !self.pending_selected_receive_traces.contains_key(target) || filtering {
             if !self
                 .with_resident(
                     target,
@@ -65318,108 +65626,258 @@ impl ProcessKernel {
                 )
                 .unwrap_or(false)
             {
-                return SelectedReceiveTraceService::None;
+                return self.advance_selected_receive_trace_batch(target, port_table, context);
             }
             if self.pending_selected_receive_traces.try_reserve(1).is_err() {
                 return SelectedReceiveTraceService::Pending;
             }
-            let prepared = match self.resident_execution_kind(target) {
-                Some(kind @ (ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)) => {
-                    let Ok((state, residents, _absence)) = self.split_resident_gc_owner(target)
-                    else {
-                        return SelectedReceiveTraceService::Pending;
-                    };
-                    let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
-                        return SelectedReceiveTraceService::Pending;
-                    };
-                    let term_lease = state.term_domain_lease();
-                    let prepared = match kind {
-                        ResidentExecutionKind::Beam => lease
-                            .with_active_beam(|scope| {
-                                let (_task, mut heap_scope, _store_roots, mut resident) =
-                                    scope.into_parts();
-                                prepare_selected_receive_trace_batch(
-                                    state,
-                                    resident.process_mut(),
-                                    &mut heap_scope,
-                                    term_lease,
-                                    port_table.as_deref(),
-                                    scheduler_id,
-                                )
-                            })
-                            .map_err(|_| ()),
-                        ResidentExecutionKind::Taskless => lease
-                            .with_taskless_gc_scope(|process, mut heap_scope, _store_roots| {
-                                prepare_selected_receive_trace_batch(
+            let mut captured = filtering.then(|| {
+                self.pending_selected_receive_traces
+                    .remove(target)
+                    .expect("the original filter batch remains installed")
+            });
+            let prepared = (|| -> Result<SelectedReceiveTracePreparation, ()> {
+                match self.resident_execution_kind(target) {
+                    Some(
+                        kind @ (ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless),
+                    ) => {
+                        let (state, residents, absence) =
+                            self.split_resident_gc_owner(target).map_err(|_| ())?;
+                        let mut lease = residents.lease_pid(target).map_err(|_| ())?.ok_or(())?;
+                        let term_lease = state.term_domain_lease();
+                        let prepared = match kind {
+                            ResidentExecutionKind::Beam => lease
+                                .with_active_beam(|scope| {
+                                    let (task, mut heap, mut store, mut resident) =
+                                        scope.into_parts();
+                                    let Some(filters) =
+                                        captured.as_mut().and_then(|batch| batch.filters.as_mut())
+                                    else {
+                                        return prepare_selected_receive_trace_batch(
+                                            state,
+                                            resident.process_mut(),
+                                            &mut heap,
+                                            term_lease,
+                                            port_table.as_deref(),
+                                            scheduler_id,
+                                            None,
+                                        );
+                                    };
+                                    let (prepared, work, _allocation_retry) =
+                                        service_selected_receive_filters_in_scope(
+                                            state,
+                                            resident.process_mut(),
+                                            &mut heap,
+                                            term_lease,
+                                            context.expect(
+                                                "the captured filter has its original runtime",
+                                            ),
+                                            filters,
+                                            port_table.as_deref(),
+                                            scheduler_id,
+                                            |process, heap, operation| {
+                                                let (x, y) =
+                                                    task.interp.suspended_execution_root_extents();
+                                                let plan = RootCountPlan::running(
+                                                    process,
+                                                    &task.interp,
+                                                    x,
+                                                    y,
+                                                    task.parked_apply_task(),
+                                                );
+                                                let mut task_roots = task.split_gc_roots();
+                                                let scope = RootScope::split_running(
+                                                    process,
+                                                    &mut task_roots,
+                                                    TaskNativeOwnerAuthority {
+                                                        absence: absence.reborrow(),
+                                                    },
+                                                    x,
+                                                    y,
+                                                    BeamResidentRootAuthorities {
+                                                        state: state.gc_root_authorities(),
+                                                        store: store.reborrow(),
+                                                    },
+                                                );
+                                                operation.install(
+                                                    heap,
+                                                    term_lease,
+                                                    state.atom_table(),
+                                                    RunningRootInventory::new(scope, plan),
+                                                )
+                                            },
+                                        );
+                                    task.interp
+                                        .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                                    prepared
+                                })
+                                .map_err(|_| ()),
+                            ResidentExecutionKind::Taskless => lease
+                                .with_taskless_gc_scope(|process, mut heap, store| {
+                                    let Some(filters) =
+                                        captured.as_mut().and_then(|batch| batch.filters.as_mut())
+                                    else {
+                                        return prepare_selected_receive_trace_batch(
+                                            state,
+                                            process,
+                                            &mut heap,
+                                            term_lease,
+                                            port_table.as_deref(),
+                                            scheduler_id,
+                                            None,
+                                        );
+                                    };
+                                    service_selected_receive_filters_in_scope(
+                                        state,
+                                        process,
+                                        &mut heap,
+                                        term_lease,
+                                        context
+                                            .expect("the captured filter has its original runtime"),
+                                        filters,
+                                        port_table.as_deref(),
+                                        scheduler_id,
+                                        |process, heap, operation| {
+                                            let plan = RootCountPlan::taskless(process);
+                                            let scope = RootScope::split_taskless(
+                                                process,
+                                                TasklessResidentRootAuthorities {
+                                                    state: state.gc_root_authorities(),
+                                                    store,
+                                                },
+                                                TasklessNativeOwnerAuthority {
+                                                    absence: absence.reborrow(),
+                                                },
+                                            );
+                                            operation.install(
+                                                heap,
+                                                term_lease,
+                                                state.atom_table(),
+                                                RunningRootInventory::new(scope, plan),
+                                            )
+                                        },
+                                    )
+                                    .0
+                                })
+                                .map_err(|_| ()),
+                            _ => unreachable!("the selected rooted receive kind was classified"),
+                        };
+                        // Work and storage retry both revisit this same original
+                        // service authority after releasing the lexical owner.
+                        if filtering
+                            && matches!(&prepared, Ok(SelectedReceiveTracePreparation::Pending))
+                        {
+                            lease.retain_immediate_general_service();
+                        }
+                        lease
+                            .restore_origin()
+                            .expect("one receive service restores its exact origin");
+                        prepared
+                    }
+                    Some(ResidentExecutionKind::RustHost) => {
+                        let (directory, key) =
+                            self.host_attachments.active_identity(target).ok_or(())?;
+                        let (state, residents, native_owner) = self
+                            .split_rust_host_gc_owner(
+                                target,
+                                directory,
+                                RustHostEffectPurpose::Live,
+                            )
+                            .map_err(|_| ())?;
+                        let mut lease = residents.lease_pid(target).map_err(|_| ())?.ok_or(())?;
+                        let term_lease = state.term_domain_lease();
+                        let prepared = lease
+                            .with_rust_host_gc_scope(key, |process, mut heap, store| {
+                                let Some(filters) =
+                                    captured.as_mut().and_then(|batch| batch.filters.as_mut())
+                                else {
+                                    return prepare_selected_receive_trace_batch(
+                                        state,
+                                        process,
+                                        &mut heap,
+                                        term_lease,
+                                        port_table.as_deref(),
+                                        scheduler_id,
+                                        None,
+                                    );
+                                };
+                                service_selected_receive_filters_in_scope(
                                     state,
                                     process,
-                                    &mut heap_scope,
+                                    &mut heap,
                                     term_lease,
+                                    context.expect("the captured filter has its original runtime"),
+                                    filters,
                                     port_table.as_deref(),
                                     scheduler_id,
+                                    |process, heap, operation| {
+                                        let plan = RootCountPlan::rust_host(process);
+                                        let scope = RootScope::split_rust_host(
+                                            process,
+                                            RustHostResidentRootAuthorities {
+                                                state: state.gc_root_authorities(),
+                                                store,
+                                            },
+                                            native_owner,
+                                        );
+                                        operation.install(
+                                            heap,
+                                            term_lease,
+                                            state.atom_table(),
+                                            RunningRootInventory::new(scope, plan),
+                                        )
+                                    },
                                 )
+                                .0
                             })
-                            .map_err(|_| ()),
-                        _ => unreachable!("the selected rooted receive kind was classified"),
-                    };
-                    lease
-                        .restore_origin()
-                        .expect("one receive service restores its exact resident origin");
-                    prepared
+                            .map_err(|_| ());
+                        if filtering
+                            && matches!(&prepared, Ok(SelectedReceiveTracePreparation::Pending))
+                        {
+                            lease.retain_immediate_general_service();
+                        }
+                        lease
+                            .restore_origin()
+                            .expect("one receive service restores its exact origin");
+                        prepared
+                    }
+                    _ => Err(()),
                 }
-                Some(ResidentExecutionKind::RustHost) => {
-                    let Some((directory, key)) = self.host_attachments.active_identity(target)
-                    else {
-                        return SelectedReceiveTraceService::Pending;
-                    };
-                    let Ok((state, residents, _native_owner)) = self.split_rust_host_gc_owner(
-                        target,
-                        directory,
-                        RustHostEffectPurpose::Live,
-                    ) else {
-                        return SelectedReceiveTraceService::Pending;
-                    };
-                    let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
-                        return SelectedReceiveTraceService::Pending;
-                    };
-                    let term_lease = state.term_domain_lease();
-                    let prepared = lease
-                        .with_rust_host_gc_scope(key, |process, mut heap_scope, _store_roots| {
-                            prepare_selected_receive_trace_batch(
-                                state,
-                                process,
-                                &mut heap_scope,
-                                term_lease,
-                                port_table.as_deref(),
-                                scheduler_id,
-                            )
-                        })
-                        .map_err(|_| ());
-                    lease
-                        .restore_origin()
-                        .expect("one receive service restores its exact resident origin");
-                    prepared
-                }
-                _ => return SelectedReceiveTraceService::Pending,
-            };
+            })();
             let batch = match prepared {
                 Ok(SelectedReceiveTracePreparation::Ready(batch)) => batch,
                 Ok(SelectedReceiveTracePreparation::Pending) | Err(_) => {
+                    if let Some(batch) = captured {
+                        assert!(
+                            self.pending_selected_receive_traces
+                                .insert(target.clone(), batch)
+                                .is_none()
+                        );
+                    }
                     return SelectedReceiveTraceService::Pending;
                 }
                 Ok(SelectedReceiveTracePreparation::Fatal) => {
-                    return SelectedReceiveTraceService::Fatal(
-                        contain_failed_resident_staged_front(Vec::new(), None),
-                    );
+                    let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                    if let Some(batch) = captured {
+                        fatal.preclose_panic = batch.retire().err();
+                    }
+                    return SelectedReceiveTraceService::Fatal(fatal);
                 }
             };
+            if let Some(original) = captured
+                && let Err(payload) = original.retire()
+            {
+                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                fatal.preclose_panic = Some(payload);
+                let _ = batch.retire();
+                return SelectedReceiveTraceService::Fatal(fatal);
+            }
             assert!(
                 self.pending_selected_receive_traces
                     .insert(target.clone(), batch)
                     .is_none()
             );
         }
-
         self.advance_selected_receive_trace_batch(target, port_table, context)
     }
 
@@ -65457,6 +65915,14 @@ impl ProcessKernel {
                 return SelectedReceiveTraceService::Fatal(fatal);
             }
             return SelectedReceiveTraceService::Completed;
+        }
+
+        if self
+            .pending_selected_receive_traces
+            .get(target)
+            .is_some_and(|batch| batch.filters.is_some())
+        {
+            return SelectedReceiveTraceService::Pending;
         }
 
         let batch = self
@@ -104679,6 +105145,7 @@ mod tests {
                     resident.process_mut(),
                     &mut heap_scope,
                     term_lease,
+                    None,
                     None,
                     None,
                 )

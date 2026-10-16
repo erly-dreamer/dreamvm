@@ -16,6 +16,8 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
     pub(crate) arguments: &'a [OwnedTerm],
     pub(crate) seed_arguments: &'a [(YieldingRootId, usize)],
     pub(crate) terminal: &'a mut Option<Result<OwnedTerm, ()>>,
+    pub(crate) observed_work: &'a mut usize,
+    pub(crate) allocation_retry: &'a mut bool,
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {
@@ -113,6 +115,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
             })
             .map_err(|_| Failure::Projection)?;
         let reductions = u32::try_from(step.reductions).unwrap_or(u32::MAX);
+        *self.observed_work = self.observed_work.saturating_add(step.reductions);
         let pending = || {
             Ok(YieldingSemanticStep::Pending {
                 reductions: reductions.max(1),
@@ -179,7 +182,9 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
             _ => return Err(Failure::BackendInvariant),
         };
         match reserve {
-            Ok(()) | Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+            Ok(()) => pending(),
+            Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                *self.allocation_retry = true;
                 pending()
             }
             Err(_) => Err(Failure::Projection),
