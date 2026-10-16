@@ -9,8 +9,9 @@
 - **Verdict:** `inconclusive`. Rejected because the target dynamic row did not
   show a net timing benefit. Its instruction count fell consistently, while
   child CPU and whole-command wall time rose. The small lexical-row improvement
-  was not clearly attributable to the candidate: that route can reach the same
-  helper, and its A/A control also trended lower.
+  does not establish attributable net benefit: lexical can also exercise the
+  candidate, and its small mixed-cycle improvement had same-direction A/A
+  drift.
 - **Evidence:** Measured 2026-10-16 against the original fresh-`Vec` path in
   matched ordinary `dreamvm` CLI release builds. Both peers came from the same
   clean source revision; the sole intended build difference was enabling the
@@ -21,7 +22,16 @@
   checks and six real-fixture functional executions passed before timing; the
   latter included fresh pinned OTP 29.0.5 references for both modes.
 
-  The fixed CLI consumer loaded the committed
+  The fixed CLI consumer is
+  `scripts/perf-rigs/selected_process_dictionary_fixed_work.escript`. Its exact
+  commands from the repository root, run against each frozen CLI peer, were:
+
+  ```text
+  dreamvm escript scripts/perf-rigs/selected_process_dictionary_fixed_work.escript dynamic
+  dreamvm escript scripts/perf-rigs/selected_process_dictionary_fixed_work.escript lexical
+  ```
+
+  The consumer loaded the committed
   `selected_process_dictionary` BEAM fixture and repeated 8,192 calls per row.
   Each call made 16 process-dictionary BIF calls (131,072 calls per row).
   `dynamic` used `run/0`, which sends those calls through `apply/3`; `lexical`
@@ -30,16 +40,17 @@
   measurement includes startup, escript compilation, fixture loading and
   lowering, checks, and shutdown.
 
-  Runs used the pinned OTP 29.0.5 environment, CPU 2 on a shared Linux
-  x86-64 Intel Core Ultra 9 285HX host, with two warmups followed by seven A/A
-  and seven interleaved A/B pairs. Dynamic uses the initial run and one matched
-  extension: 14 A/B pairs total. Both had the same 8,192 soft file limit. A
-  separate extension started with a 1,024 soft limit; it is retained as an
-  unmatched diagnostic and excluded from these results. Lexical has seven
-  A/B pairs. Values are paired median percentage changes for candidate B
-  against baseline A; `B lower` counts pairs where B was lower. Child CPU is
-  the workload's wait4 task-clock; wall is the measured whole-command workload
-  wall time.
+  Runs used Rust/Cargo 1.95.0 and pinned OTP 29.0.5 on a shared Linux x86-64
+  Intel Core Ultra 9 285HX host. They were pinned to CPU 2 with the powersave
+  governor, two warmups, seven A/A pairs, and seven interleaved A/B pairs.
+  The measured counters were user-mode `instructions:u` and `cycles:u`. Dynamic
+  uses the initial run and one matched extension: 14 A/B pairs total. Both had
+  the same 8,192 soft file limit. A separate extension started with a 1,024
+  soft limit; it is retained as an unmatched diagnostic and excluded from
+  these results. Lexical has seven A/B pairs. Values are paired median
+  percentage changes for candidate B against baseline A; `B lower` counts
+  pairs where B was lower. Child CPU is the workload's wait4 task-clock; wall
+  is the measured whole-command workload wall time.
 
   | Row | Child CPU | Instructions | Cycles | Whole-command wall |
   | --- | ---: | ---: | ---: | ---: |
