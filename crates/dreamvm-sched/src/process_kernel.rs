@@ -79865,18 +79865,20 @@ impl ProcessKernel {
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) -> Result<(), dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest> {
         let request = request.qualify()?;
-        let sender = match &self.host_op_router {
+        let operation = HostOp::SelectedPortHome(request);
+        let result = match &self.host_op_router {
             Some(router) => router
                 .senders
                 .get(home)
                 .expect("an original Live Port home has one installed ingress")
-                .clone(),
+                .send_recovering(operation),
             // A standalone kernel has only its own original table. The caller
             // binds its home through that table before preparing this source.
-            None => self.captured_host_op_sender(),
+            None => self
+                .captured_host_op_sender()
+                .send_recovering(operation),
         };
-        let operation = HostOp::SelectedPortHome(request);
-        match sender.send_recovering(operation) {
+        match result {
             Ok(()) => Ok(()),
             Err(rejected) => {
                 let HostOp::SelectedPortHome(request) = rejected.into_op() else {
