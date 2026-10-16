@@ -2208,7 +2208,7 @@ async fn inbound_cookie_resolver_reaches_tls_challenge() {
         let peers = Arc::clone(&peers);
         options.cookie_resolver = Some(Arc::new(move |peer| {
             peers.lock().unwrap().push(peer.clone());
-            selected.lock().unwrap().clone()
+            Ok(selected.lock().unwrap().clone())
         }));
         options
     })
