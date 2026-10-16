@@ -76,6 +76,13 @@ mailbox removal, and timeout entries mean the timeout branch actually ran.
 Setting `sensitive` freezes the existing history until sensitivity is disabled.
 This history does not represent the Rust body's stack.
 
+Enabling history in the current process takes effect at its next execution
+checkpoint. A first exported BEAM call can select its entry before that
+checkpoint and be absent from the history; light BIF calls, sends and receive
+scans reach the checkpoint before their recorded entry. Static apply and yield
+instructions do not add an outer MFA, while dynamically calling those exports
+records the actual named call.
+
 ## Read the native process view
 
 `dreamvm:native_info/0` enumerates native pids in pages:

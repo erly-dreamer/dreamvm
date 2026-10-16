@@ -7129,3 +7129,11 @@ trace publication, reduction charging and suspended-send ownership retain
 their existing authorities. Snapshot preparation still requires its original
 marker-only population before releasing queries; event variants do not weaken
 that admission proof.
+
+Saved-call self activation commits the original process ring before requesting
+its next execution checkpoint. Implementation recipe and allocation Service
+turns preserve the interpreter's cached route. A real light-BIF/send/receive
+checkpoint, selected BEAM entry, reduction or allocation yield, explicit yield,
+wait or trap park releases that deferral. The canonical call frame, paid native
+source and original trap future remain the execution owners; there is no
+second scheduling queue or saved-history continuation.

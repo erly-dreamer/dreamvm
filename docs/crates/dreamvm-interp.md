@@ -3685,9 +3685,20 @@ canceled timeout append no corresponding event. History changes add no
 reduction charge or alternate trace queue.
 
 Saved external-call history uses the common actual-target dispatch funnel for
-static imports, dynamic apply and external funs. Existing admitted stateless-BIF
-and module-info receipts qualify replay by original caller owner, instruction
-and site, so their continuation does not append another attempted MFA. Static
-apply and yield instructions retain their loader provenance; dynamically
-invoking their export remains an ordinary named call. Deferred self-enable
-activation still requires its original scheduling-boundary qualification.
+static imports, dynamic apply and external funs. The existing admitted named
+entry qualifies replay by caller owner, instruction, target MFA, arity and tail
+site even when tracing is idle. Trace-holder publication admits the same entry
+before expression evaluation or emission; a capacity retry before publication
+appends nothing. Static apply and yield instructions retain their loader
+provenance; dynamically invoking their export remains an ordinary named call.
+
+Self enable/disable retains the current recording cache through implementation
+Service turns. The original light-BIF, send and receive-scan checkpoints yield
+before their bodies; a selected BEAM call yields after its original entry and
+frame are installed. The old export route therefore omits that first MFA.
+Canonical heavy-BIF rows retain the old route until such a checkpoint. Budget,
+allocation, explicit yield, wait and actual trap parking release the deferral
+for ordinary execution entry. A same-owner, same-IP pre-body checkpoint retains
+the original opcode budget and moved native debit; completed frame transfers
+keep their original call charge. No paid source, caller attachment or resident
+word root is copied into a parallel recording owner.

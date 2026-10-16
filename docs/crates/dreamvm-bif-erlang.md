@@ -1030,9 +1030,12 @@ forms, `save_calls`, and `scheduler`. The body validates the complete flag and v
 selecting one rootless semantic effect. The scheduler constructs and publishes
 the exact prior value before committing that effect, so a bad option, bad
 value, allocation failure, destination rejection, or retry cannot expose a
-partial mutation. Changing `sensitive` always ends the slot immediately;
-changing `save_calls` does so only when recording changes between disabled and
-enabled, matching OTP's cached-dispatch-state boundary.
+partial mutation. Changing `sensitive` always ends the slot immediately.
+A `save_calls` disabled/enabled transition requests the next original execution
+checkpoint rather than treating implementation Service as schedule-in. Its
+cached recording route stays unchanged through heavy callbacks, then light
+BIF, send, receive or selected BEAM entry hands execution back to the scheduler,
+matching OTP's `process_flag_aux` and `bif.tab` dispatch distinction.
 
 `max_heap_size` maps require `size`, accept the OTP boolean options, and ignore
 unknown keys. `monitor_nodes` option maps instead reject unknown keys and

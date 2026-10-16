@@ -535,7 +535,9 @@ in `ProcessFlags`; `min_bin_vheap_size` changes the co-seated `ProcessHeap`;
 rootless canonical MFA identities or send, matched-receive and timeout events.
 The same depth and eviction rule applies to every entry. Original resident
 commit owners append events; sensitive execution freezes the existing history.
-No effect owns a term or a second lifecycle record.
+No effect owns a term or a second lifecycle record. Self activation preserves
+the interpreter's recording route until its original execution checkpoint;
+remote mutation remains ordered with the target's accepted signal prefix.
 
 The selected `system_flag/2` boundary carries a validated `SelectedSystemFlag`
 request without copying VM state into the process. Boxed CPU topology retains
