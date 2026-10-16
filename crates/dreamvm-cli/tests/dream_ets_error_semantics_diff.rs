@@ -132,6 +132,69 @@ give_away_case() ->
     io:format("give_away|~0p~n", [{SelfRefusal, InvalidRefusal, Given, Returned}]),
     true = ets:delete(Table).
 
+endpoint_values_case(Type) ->
+    Table = ets:new(ets_endpoint_values, [Type, public]),
+    try
+        Empty = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        A = {<<1, 2>>, #{nested => [a | tail]}},
+        B = {second, [x, y]},
+        true = ets:insert(Table, [{1.0, A}, {1.0, B}, {1.0, A}]),
+        Values = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        true = ets:delete_all_objects(Table),
+        Cleared = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        io:format("endpoint_values_~s|~0p~n", [Type, {Empty, Values, Cleared}])
+    after
+        ets:delete(Table)
+    end.
+
+endpoint_access_case(Access) ->
+    Parent = self(),
+    Table = ets:new(ets_endpoint_access, [ordered_set, Access]),
+    try
+        true = ets:insert(Table, [{1.0, first}, {3.0, last}]),
+        Owner = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        {Pid, Ref} = spawn_monitor(fun() ->
+            Parent ! {self(), outcome(fun() -> ets:first_lookup(Table) end),
+                      outcome(fun() -> ets:last_lookup(Table) end)}
+        end),
+        Other = receive {Pid, First, Last} -> {First, Last}
+                after 5000 -> error(no_endpoint_read) end,
+        receive {'DOWN', Ref, process, Pid, normal} -> ok
+        after 5000 -> error(no_endpoint_exit) end,
+        io:format("endpoint_access_~s|~0p~n", [Access, {Owner, Other}])
+    after
+        ets:delete(Table)
+    end.
+
+endpoint_fixed_case() ->
+    Table = ets:new(ets_endpoint_fixed, [set, public]),
+    try
+        true = ets:insert(Table, [{K, deleted} || K <- lists:seq(1, 16)]),
+        true = ets:safe_fixtable(Table, true),
+        lists:foreach(fun(K) -> true = ets:delete(Table, K) end, lists:seq(1, 16)),
+        true = ets:insert(Table, {42, <<0:1024>>}),
+        Live = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        true = ets:delete(Table, 42),
+        Empty = {ets:first_lookup(Table), ets:last_lookup(Table)},
+        io:format("endpoint_fixed|~0p~n", [{Live, Empty}])
+    after
+        ets:safe_fixtable(Table, false),
+        ets:delete(Table)
+    end.
+
+main(["endpoints"]) ->
+    lists:foreach(fun endpoint_values_case/1, [set, bag, duplicate_bag, ordered_set]),
+    lists:foreach(fun endpoint_access_case/1, [public, protected, private]),
+    endpoint_fixed_case(),
+    Invalid = [{outcome(fun() -> ets:first_lookup(T) end),
+                outcome(fun() -> ets:last_lookup(T) end)}
+               || T <- [ets_endpoint_missing, make_ref(), 17, []]],
+    io:format("endpoint_invalid|~0p~n", [Invalid]),
+    Stale = ets:new(ets_endpoint_stale, []),
+    true = ets:delete(Stale),
+    io:format("endpoint_stale|~0p~n", [{outcome(fun() -> ets:first_lookup(Stale) end),
+                                      outcome(fun() -> ets:last_lookup(Stale) end)}]),
+    halt(0);
 main(_) ->
     give_away_case(),
     info_case("integer", 123),
@@ -203,5 +266,30 @@ fn ets_bounded_error_semantics_match_otp() {
         &otp,
         &dream_out,
         "DREAM ETS error semantics diverged from pinned OTP",
+    );
+}
+
+#[test]
+fn ets_endpoint_lookup_values_and_access_match_otp() {
+    let Some(otp_root) = otp_root() else { return };
+    let script = support::executable_tempfile("ets-endpoint-lookups", ".escript", PROBE);
+    let otp_out = run_otp_escript(&otp_root, &script, &["endpoints"]);
+    let dream_out = run_dream_escript(&otp_root, &script, &["endpoints"]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+    assert_eq!(
+        otp.len(),
+        10,
+        "complete pinned endpoint controls: {otp_out}"
+    );
+    assert!(
+        otp.contains(&"endpoint_stale|{{error,badarg},{error,badarg}}".to_owned()),
+        "pinned stale table refusal: {otp_out}"
+    );
+    assert_result_lines_match(
+        &dream,
+        &otp,
+        &dream_out,
+        "DREAM ETS endpoint lookup values or access differ from pinned OTP",
     );
 }
