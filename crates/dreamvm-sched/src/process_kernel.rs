@@ -90691,6 +90691,8 @@ impl ProcessKernel {
                     && process.suspend_count() == 0
                     && process.has_suspension_timer_custody()
                     && !process.has_pending_suspension_timer_pause()
+                    && !process.inbox.has_pending_direct_kill()
+                    && !process.has_staged_arrival_high_priority_signal()
             })
             .unwrap_or(false);
         if !restore {
@@ -93271,12 +93273,13 @@ impl ProcessKernel {
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
         >,
     ) -> bool {
-        // Native-only owners have no interpreter system-task service. The
-        // common caller still supplies its service admission decision.
-        #[cfg(not(feature = "beam"))]
+        // Complete admitted final release before another arm can join the
+        // recipient cohort. Direct kill retains its original resource-free
+        // prefix drain; paused payloads then retire with that terminal.
         if !self.settle_suspension_timer_release(resident_pid) {
             return false;
         }
+        // Native-only owners have no interpreter system-task service.
         let _ = allow_selected_system_task_service;
         let Some(pid_key) = self.local_pid_key(resident_pid) else {
             return false;
@@ -94345,7 +94348,9 @@ impl ProcessKernel {
                             continue;
                         }
                         let held = self
-                            .with_resident(pid, |process| process.is_suspended())
+                            .with_resident(pid, |process| {
+                                process.is_suspended() || process.has_suspension_timer_custody()
+                            })
                             .unwrap_or(false);
                         let entry = if held {
                             dreamvm_process::ResidentBifTimer::Paused(
