@@ -12175,6 +12175,14 @@ fn stop_on_demand_dist(
         );
     }
 
+    if let Err(error) = distribution.runtime.fail_unpublished_dist_spawns(scheduler) {
+        fail_closed_on_demand_dist(
+            distribution,
+            handle,
+            format!("final unpublished distribution spawn cleanup failed: {error}"),
+        );
+    }
+
     let vm_regs = scheduler.vm_registries();
     if handle
         .block_on(tokio::time::timeout(

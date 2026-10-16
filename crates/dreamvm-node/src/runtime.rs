@@ -140,6 +140,22 @@ impl DistributionWorkerCoordinatorLease {
         Ok(op)
     }
 
+    fn take_spawn_requests(&self) -> Option<Vec<dreamvm_process::PendingDistSpawnRequest>> {
+        let mut queued = self
+            .0
+            .queued
+            .lock()
+            .expect("distribution worker queue poisoned");
+        let position = queued
+            .iter()
+            .position(|op| matches!(op, WorkerDistOp::SpawnRequests(_)))?;
+        let Some(WorkerDistOp::SpawnRequests(requests)) = queued.remove(position) else {
+            unreachable!("selected worker operation is a spawn batch");
+        };
+        self.0.queued_count.fetch_sub(1, Ordering::Release);
+        Some(requests)
+    }
+
     fn queued_count(&self) -> usize {
         self.0.queued_count.load(Ordering::Acquire)
     }
@@ -464,6 +480,47 @@ impl DistributionRuntime {
         Ok(self
             .flush_dynamic_worker_ops(primary, &coordinator, usize::MAX)
             .await)
+    }
+
+    /// Fail unpublished spawns after all dynamic workers acknowledge quiescence.
+    ///
+    /// This consumes only the finite original spawn cohort. Other worker output
+    /// keeps its FIFO position, and installed frames retain node-down ownership.
+    /// No scheduler slot, requester query, or wire frame advances here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a bound runtime receives a different primary or VM.
+    #[doc(hidden)]
+    pub fn fail_unpublished_dist_spawns(
+        &mut self,
+        primary: &mut Scheduler,
+    ) -> Result<(), DistributionWorkerDrainError> {
+        let coordinator = if let Some(binding) = &self.dynamic_workers {
+            if binding.primary_scheduler != primary.scheduler_id()
+                || !binding
+                    .vm_scope
+                    .same_vm(&primary.dynamic_distribution_vm_scope())
+            {
+                return Err(DistributionWorkerDrainError::ForeignPrimary);
+            }
+            Some(binding.coordinator.clone())
+        } else {
+            None
+        };
+        self.node.fail_unpublished_dist_spawns(primary);
+        let requests = primary.dist_outbox().take_spawn_requests();
+        DreamNode::fail_unpublished_dist_spawn_requests(requests, primary);
+        self.node.fail_unpublished_dist_spawns(primary);
+        if let Some(coordinator) = coordinator {
+            while let Some(requests) = coordinator.take_spawn_requests() {
+                // Extraction releases the original queue lock before publication
+                // or retirement of any owned request graph.
+                DreamNode::fail_unpublished_dist_spawn_requests(requests, primary);
+                self.node.fail_unpublished_dist_spawns(primary);
+            }
+        }
+        Ok(())
     }
 
     /// Whether final worker teardown still retains its original FIFO or head.

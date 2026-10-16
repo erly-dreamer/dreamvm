@@ -540,6 +540,10 @@ VM-wide fence. While waiting, the primary drains capacity for any retained
 final batch, runs a primary slot between drains, and performs the final
 unbounded worker drain. Once no ordinary slot can run, the primary performs
 one final old-incarnation network drive across every outbound operation class.
+It then finalizes unpublished distributed spawns from the node, primary and
+quiesced worker cohort before disconnect and reset. Exact-reference failure
+events reach the original scheduler homes; no new frame advances during this
+finalization, and installed frames retain connection-owned teardown.
 `net_kernel:stop/0` uses the original supervisor child shutdown. The native
 child fences its drive and pending connect-reply tasks before requesting
 transport retirement. The transport owner fans node-down through every

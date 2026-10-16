@@ -4293,6 +4293,156 @@ mod selected_tests {
     }
 
     #[tokio::test]
+    async fn stopped_unbound_spawns_settle_the_original_finite_cohort_once() {
+        use crate::DistributionRuntime;
+        use dreamvm_process::DistSpawnReplyState;
+        use erly_etf::Term;
+
+        let (scheduler, module) = selected_receive_scenario();
+        let mut schedulers = dreamvm_sched::SchedulerSet::build(scheduler, 2).into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("stop-source@identity.test").unwrap(),
+            "cookie",
+            primary.arc_atom_table(),
+            "127.0.0.1:9".parse().unwrap(),
+            primary.vm_identity_domain().clone(),
+            primary.port_id_generator(),
+        )
+        .unwrap();
+        node.complete_transport_activation_for_test().unwrap();
+        let peer = NodeName::parse("stop-peer@identity.test").unwrap();
+        let mut expected = Vec::new();
+        let mut requests = Vec::new();
+        for id in 0..4 {
+            let owner = if id == 3 { &mut sibling } else { &mut primary };
+            let requester = selected_waiting_receiver(owner, &module);
+            let request_ref = owner
+                .vm_identity_domain()
+                .mint_ref([910 + id, 0, 0])
+                .unwrap();
+            owner.test_with_resident_ops(|residents| {
+                residents.record_dist_spawn_reply_state(
+                    &requester,
+                    request_ref.clone(),
+                    DistSpawnReplyState {
+                        connection_epoch: None,
+                        peer_node: peer.clone(),
+                        reply_tag: OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                            "spawn_reply",
+                        )),
+                        no_smsg: false,
+                        no_emsg: false,
+                        link: false,
+                        monitor: false,
+                        monitor_tag: None,
+                    },
+                );
+            });
+            expected.push((
+                requester.clone(),
+                Term::Tuple(vec![
+                    Term::Atom("spawn_reply".into()),
+                    Term::Reference(request_ref.to_erly()),
+                    Term::Atom("error".into()),
+                    Term::Atom("noconnection".into()),
+                ]),
+            ));
+            requests.push(PendingDistSpawnRequest {
+                target_node: peer.clone(),
+                connection_epoch: None,
+                from: requester.clone(),
+                group_leader: requester,
+                module: erly_symbols::Atom::known("erlang"),
+                function: erly_symbols::Atom::known("self"),
+                arity: 0,
+                args: OwnedTerm::portable_nil(),
+                options: OwnedTerm::portable_nil(),
+                request_ref,
+            });
+        }
+        let worker_request = requests.pop().unwrap();
+        let primary_request = requests.pop().unwrap();
+        let suffix = requests.pop().unwrap();
+        let head = SelectedDistSpawnHead::new(requests.pop().unwrap());
+        node.selected_dist_spawn_head = Some(head);
+        node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(vec![suffix]));
+        // There is no peer whose disconnect could bail out a None-epoch reply.
+        assert!(node.nodes_connected().is_empty());
+        let mut runtime = DistributionRuntime::new(node, None);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+        primary.test_with_resident_ops(|residents| {
+            residents.queue_dist_spawn_request(primary_request)
+        });
+        runtime
+            .try_enqueue_worker_op_for_test(WorkerDistOp::Links(Vec::new()))
+            .unwrap_or_else(|_| panic!("first nonspawn batch"));
+        runtime
+            .try_enqueue_worker_op_for_test(WorkerDistOp::SpawnRequests(vec![worker_request]))
+            .unwrap_or_else(|_| panic!("original worker spawn"));
+        runtime
+            .try_enqueue_worker_op_for_test(WorkerDistOp::Unlinks(Vec::new()))
+            .unwrap_or_else(|_| panic!("last nonspawn batch"));
+
+        runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
+        runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
+        assert!(matches!(
+            runtime.try_take_worker_op_for_test(),
+            Some(WorkerDistOp::Links(_))
+        ));
+        assert!(matches!(
+            runtime.try_take_worker_op_for_test(),
+            Some(WorkerDistOp::Unlinks(_))
+        ));
+        assert!(runtime.try_take_worker_op_for_test().is_none());
+        assert!(primary.dist_outbox().take_spawn_requests().is_empty());
+        assert!(!runtime.node().selected_dist_spawn_pending());
+        // Match the real stop ordering: final events reach their original homes
+        // before each incarnation reset, without running a BEAM slot first.
+        primary.reset_distribution_incarnation();
+        sibling.reset_distribution_incarnation();
+        for (requester, _) in &expected {
+            let owner = if sibling.test_contains_resident(requester) {
+                &mut sibling
+            } else {
+                &mut primary
+            };
+            assert_eq!(
+                owner.test_with_resident(requester, |process| (
+                    process.inbox.message_len(),
+                    process.rare_opt().unwrap().dist_spawn_reply_state.len(),
+                )),
+                Some((1, 0))
+            );
+        }
+        let mut observed = Vec::new();
+        for _ in 0..256 {
+            for owner in [&mut primary, &mut sibling] {
+                match owner.run_one() {
+                    dreamvm_sched::RunResult::Exited(
+                        pid,
+                        dreamvm_sched::SchedulerExitReason::Normal,
+                        value,
+                    ) => {
+                        assert!(!observed.iter().any(|(original, _)| original == &pid));
+                        observed.push((pid, dreamvm_etf::owned_to_etf(value).unwrap()));
+                    }
+                    dreamvm_sched::RunResult::Exception(pid, failure) => {
+                        panic!("original requester {pid:?}: {failure:?}")
+                    }
+                    _ => {}
+                }
+            }
+            if observed.len() == expected.len() {
+                break;
+            }
+        }
+        assert_eq!(observed.len(), expected.len());
+        assert!(expected.iter().all(|entry| observed.contains(entry)));
+    }
+
+    #[tokio::test]
     async fn selected_native_fiber_send_failure_and_cancellation_conserve_original_ack() {
         use dreamvm_fiber::{
             DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion,

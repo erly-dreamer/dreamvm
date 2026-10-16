@@ -355,6 +355,16 @@ and fanned out every peer's node-down. It then consumes the lifecycle authority
 to reset the shared identity domain and returns the bridge to its inactive
 state for a later activation.
 
+After quiescence, the stop owner also fails the original unpublished spawn
+cohort before incarnation reset. The node head and suffix, primary outbox, and
+bounded worker coordinator publish their exact-reference `noconnection`
+events through the original scheduler ingress. Coordinator extraction releases
+its mutex before publication or owned graph retirement and leaves nonspawn
+operations in their original relative order. No requester query or wire frame
+advances during this finalization. Installed spawn frames remain owned by the
+existing connection node-down path. Incarnation reset applies the final events
+at each original scheduler home before clearing old reply state.
+
 A compensating activation rollback still cannot retract a live-node identity
 already published by an endpoint. An activation failure after publication, or
 a stop failure after listener admission closes, is therefore VM-fatal. A
