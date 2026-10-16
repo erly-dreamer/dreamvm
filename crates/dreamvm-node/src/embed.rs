@@ -179,9 +179,6 @@ impl BeamBootErrorNodeExt for dreamvm_host_runtime::BeamBootError {
 /// Why a configured named node could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum NamedNodeBootError {
-    /// Distribution must not use an empty authentication cookie.
-    #[error("named-node cookie must not be empty")]
-    EmptyCookie,
     /// The configured network tick time was zero.
     #[error("named-node net tick time must be at least 1 second, got {seconds}")]
     InvalidNetTicktime {
@@ -208,9 +205,6 @@ fn build_named_node(
     runtime: &tokio::runtime::Handle,
 ) -> Result<DistributionRuntime, NamedNodeBootError> {
     let canonical_name = config.name.clone();
-    if config.cookie.is_empty() {
-        return Err(NamedNodeBootError::EmptyCookie);
-    }
     let net_ticktime = (config.net_ticktime > 0)
         .then_some(config.net_ticktime)
         .ok_or(NamedNodeBootError::InvalidNetTicktime {

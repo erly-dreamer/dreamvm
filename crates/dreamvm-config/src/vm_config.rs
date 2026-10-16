@@ -36,9 +36,8 @@ use serde::Deserialize;
 /// | `auto_mint`       | Call `erly_cookie::ensure_default` to silently     |
 /// |                   | mint (or reuse) `~/.erlang.cookie`. The historical |
 /// |                   | default; zero operator friction.                   |
-/// | `warn_if_missing` | Log WARN and proceed with the empty-string cookie  |
-/// |                   | sentinel. Distribution will reject all connections |
-/// |                   | from peers that have a real cookie set.            |
+/// | `warn_if_missing` | Log WARN and use the empty authentication cookie.  |
+/// |                   | Only peers with the same cookie can connect.       |
 /// | `fail_if_missing` | Log ERROR and refuse to start. Suitable for        |
 /// |                   | production deployments where a missing cookie is   |
 /// |                   | an operator error, not a first-boot scenario.      |
@@ -50,7 +49,7 @@ pub enum CookieMode {
     /// Silently call `ensure_default` (mint or reuse the cookie file).
     #[default]
     AutoMint,
-    /// Warn and continue with an empty cookie (distribution will fail).
+    /// Warn and continue with the empty authentication cookie.
     WarnIfMissing,
     /// Error and refuse to start.
     FailIfMissing,
@@ -2012,7 +2011,15 @@ impl EnvOverrides {
         let node = env_text(&get, "DREAM_NODE")?
             .map(|value| substitute_env_vars(&value))
             .filter(|value| !value.is_empty());
-        let cookie = env_text(&get, "DREAM_COOKIE")?.or(env_text(&get, "ERL_COOKIE")?);
+        let cookie = ["DREAM_COOKIE", "ERL_COOKIE"]
+            .into_iter()
+            .find_map(|name| get(name).map(|value| (name, value)))
+            .map(|(name, value)| {
+                value
+                    .into_string()
+                    .map_err(|value| bad_env(name, &value.to_string_lossy(), "valid UTF-8 text"))
+            })
+            .transpose()?;
         let log_level = env_text(&get, "DREAM_LOG_LEVEL")?;
         if let Some(value) = &log_level
             && !is_log_level(value)

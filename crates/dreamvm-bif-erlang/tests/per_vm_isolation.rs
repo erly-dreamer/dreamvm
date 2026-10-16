@@ -34,23 +34,23 @@ fn cookie_store_isolates_per_vm() {
 
     // Install VM A's Arc and read through the slot-scoped path.
     set_current_vm(Arc::clone(&vm_a));
-    assert_eq!(get_default_cookie(), "alpha_cookie");
+    assert_eq!(get_default_cookie().as_deref(), Some("alpha_cookie"));
     clear_current_vm();
 
     // Install VM B's Arc and read through the slot-scoped path.
     set_current_vm(Arc::clone(&vm_b));
-    assert_eq!(get_default_cookie(), "beta_cookie");
+    assert_eq!(get_default_cookie().as_deref(), Some("beta_cookie"));
     clear_current_vm();
 
     // Direct read via the Arc also isolates.
     assert_eq!(
-        vm_a.cookies.read().unwrap().default_cookie,
-        "alpha_cookie",
+        vm_a.cookies.read().unwrap().default_cookie.as_deref(),
+        Some("alpha_cookie"),
         "VM A's cookie store retains its own value after switching"
     );
     assert_eq!(
-        vm_b.cookies.read().unwrap().default_cookie,
-        "beta_cookie",
+        vm_b.cookies.read().unwrap().default_cookie.as_deref(),
+        Some("beta_cookie"),
         "VM B's cookie store retains its own value after switching"
     );
 }

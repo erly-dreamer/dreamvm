@@ -49,10 +49,7 @@ impl DistCookieResolver for VmCookieResolver {
         if let Some(per_node) = store.per_node.get(peer_node.as_str()) {
             return Some(per_node.clone());
         }
-        if store.default_cookie.is_empty() {
-            return None;
-        }
-        Some(store.default_cookie.clone())
+        store.default_cookie.clone()
     }
 }
 
@@ -75,9 +72,24 @@ mod tests {
     }
 
     #[test]
+    fn explicit_empty_default_and_override_have_an_opinion() {
+        let vm = registries();
+        vm.cookies.write().unwrap().default_cookie = Some(String::new());
+        let resolver = VmCookieResolver::new(Arc::clone(&vm));
+        assert_eq!(resolver.cookie_for(&peer()), Some(String::new()));
+        let mut store = vm.cookies.write().unwrap();
+        store.default_cookie = Some("construction_override".to_owned());
+        store
+            .per_node
+            .insert(peer().as_str().to_owned(), String::new());
+        drop(store);
+        assert_eq!(resolver.cookie_for(&peer()), Some(String::new()));
+    }
+
+    #[test]
     fn default_cookie_applies_to_every_peer() {
         let vm = registries();
-        vm.cookies.write().unwrap().default_cookie = "shared".to_owned();
+        vm.cookies.write().unwrap().default_cookie = Some("shared".to_owned());
         let resolver = VmCookieResolver::new(vm);
         assert_eq!(resolver.cookie_for(&peer()), Some("shared".to_owned()));
     }
@@ -87,7 +99,7 @@ mod tests {
         let vm = registries();
         {
             let mut store = vm.cookies.write().unwrap();
-            store.default_cookie = "shared".to_owned();
+            store.default_cookie = Some("shared".to_owned());
             store
                 .per_node
                 .insert("peer@host".to_owned(), "private".to_owned());

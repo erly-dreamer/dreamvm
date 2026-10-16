@@ -1,5 +1,10 @@
 # dreamvm-bif-erlang
 
+The original VM cookie store distinguishes an unseeded default from an
+explicitly empty cookie atom. Live `get_cookie/0,1` and `set_cookie/1,2`
+preserve empty values; pre-distribution reads retain `nocookie`. Default and
+per-node values flow to outgoing handshakes without empty-string sentinels.
+
 Selected `erts_internal:process_flag/3` admits only the shared OTP
 `save_calls` operation. The self path uses the existing current-process
 settlement. Other local PIDs receive a typed ordered request, and the BIF

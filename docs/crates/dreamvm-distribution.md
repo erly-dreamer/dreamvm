@@ -35,6 +35,11 @@ order; every retained busy notification names that one exact VM-owned controller
 A foreign VM rebind is rejected before mutation, and failed controller admission
 leaves the original queue and connection binding unchanged.
 
+An outgoing cookie resolver's `None` defers to the construction cookie;
+`Some("")` is an explicit empty authentication value. Both directions use
+the existing digest handshake, including for empty cookies. Inbound runtime
+cookie changes remain a separate listener limitation.
+
 ## Responsibilities
 
 ### Connections and handshakes

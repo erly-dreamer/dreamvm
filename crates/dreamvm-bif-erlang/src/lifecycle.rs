@@ -46,12 +46,8 @@
 //! The cookie values are stored as `String`; BIFs round-trip them through
 //! the original VM atom registry and publish through the caller destination.
 //!
-//! ## Zero-length cookie
-//!
-//! An empty-string cookie is a security hazard for distributed nodes.
-//! `set_cookie/1` with an empty-string atom logs a warning.  The
-//! daemon's boot path also warns when no cookie is configured and
-//! `~/.erlang.cookie` is absent (see `dreamvm-cli::daemon_cmd`).
+//! The default is optional: `None` is unseeded, while `Some("")` retains
+//! Erlang's empty cookie atom. The atom `nocookie` is a separate value.
 //!
 //! ## Node-entry reads
 //!
@@ -118,14 +114,14 @@ use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 /// daemon retrieves the Arc via `Scheduler::vm_registries()`.
 pub fn seed_default_cookie(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, cookie: &str) {
     if let Ok(mut store) = vm.cookies.write() {
-        store.default_cookie = cookie.to_owned();
+        store.default_cookie = Some(cookie.to_owned());
     }
 }
 
 /// Read the current default cookie.
 ///
-/// Returns an empty string when the store has not been seeded.
-pub fn get_default_cookie() -> String {
+/// Returns `None` when the store has not been seeded.
+pub fn get_default_cookie() -> Option<String> {
     let vm = current_or_fallback();
     vm.cookies
         .read()
@@ -140,9 +136,11 @@ pub fn get_default_cookie() -> String {
 /// store of the `vm` handed in. Used by the on-demand `net_kernel:start`
 /// distribution bring-up, which runs on the boot-pump thread where the
 /// thread-current VM is not reliably the scheduler's, so it must read the
-/// scheduler's `Arc<VmRegistries>` directly. Returns an empty string when the
-/// store has not been seeded.
-pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>) -> String {
+/// scheduler's `Arc<VmRegistries>` directly. Returns `None` when the store has
+/// not been seeded.
+pub fn get_default_cookie_for(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+) -> Option<String> {
     vm.cookies
         .read()
         .map(|s| s.default_cookie.clone())
@@ -1824,9 +1822,6 @@ pub fn bif_set_cookie_1_selected<'call>(
         Ok(value) => value,
         Err(spec) => return call.raise(spec).expect("cookie allocation terminal"),
     };
-    if cookie_value.is_empty() {
-        tracing::warn!("erlang:set_cookie/1 called with an empty-string cookie");
-    }
     let vm = current_or_fallback();
     let Ok(mut store) = vm.cookies.write() else {
         return call
@@ -1842,7 +1837,7 @@ pub fn bif_set_cookie_1_selected<'call>(
                 .expect("prepared cookie result terminal");
         }
     };
-    store.default_cookie = cookie_value;
+    store.default_cookie = Some(cookie_value);
     drop(store);
     outcome
 }
@@ -1937,7 +1932,7 @@ pub fn bif_set_cookie_2_selected<'call>(
     };
     if local {
         store.per_node.remove(&node_value);
-        store.default_cookie = cookie_value;
+        store.default_cookie = Some(cookie_value);
     } else {
         store.per_node.insert(node_value, cookie_value);
     }
@@ -1980,11 +1975,9 @@ pub fn bif_get_cookie_0_selected<'call>(
     let cookie = if is_alive_override() {
         get_default_cookie()
     } else {
-        String::new()
+        None
     };
-    let atom = if cookie.is_empty() {
-        erly_symbols::Atom::known("nocookie")
-    } else {
+    let atom = if let Some(cookie) = cookie {
         match erly_symbols::Atom::from_utf8(cookie.as_bytes()) {
             Ok(atom) => atom,
             Err(_) => {
@@ -1993,6 +1986,8 @@ pub fn bif_get_cookie_0_selected<'call>(
                     .expect("an invalid cookie leaves the exception terminal available");
             }
         }
+    } else {
+        erly_symbols::Atom::known("nocookie")
     };
     call.return_built(args, &[], move |builder| {
         let result = builder.atom(atom)?;
@@ -2063,16 +2058,14 @@ pub fn bif_get_cookie_1_selected<'call>(
                         .per_node
                         .get(node.as_str())
                         .cloned()
-                        .unwrap_or_else(|| store.default_cookie.clone())
+                        .or_else(|| store.default_cookie.clone())
                 }
             })
             .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
-    let atom = if cookie.is_empty() {
-        erly_symbols::Atom::known("nocookie")
-    } else {
+    let atom = if let Some(cookie) = cookie {
         match erly_symbols::Atom::from_utf8(cookie.as_bytes()) {
             Ok(atom) => atom,
             Err(_) => {
@@ -2081,6 +2074,8 @@ pub fn bif_get_cookie_1_selected<'call>(
                     .expect("an invalid cookie leaves the exception terminal available");
             }
         }
+    } else {
+        erly_symbols::Atom::known("nocookie")
     };
     call.return_atom(args, atom).unwrap_or_else(|_| {
         call.raise(ExceptionSpec::SystemLimit)

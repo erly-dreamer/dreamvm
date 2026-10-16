@@ -2306,13 +2306,11 @@ impl DistClient {
     /// The cookie to present to `peer_node`: the resolver's answer when one is
     /// installed and has an opinion, else the construction cookie.
     fn cookie_for(&self, peer_node: &NodeName) -> std::borrow::Cow<'_, str> {
-        match self.cookie_resolver.as_ref().and_then(|r| {
-            let resolved = r.cookie_for(peer_node);
-            // An empty cookie is not a cookie; erly rejects it at handshake
-            // construction. Treat it as "no opinion" so a half-initialised
-            // store cannot make a working node undialable.
-            resolved.filter(|c| !c.is_empty())
-        }) {
+        match self
+            .cookie_resolver
+            .as_ref()
+            .and_then(|resolver| resolver.cookie_for(peer_node))
+        {
             Some(cookie) => std::borrow::Cow::Owned(cookie),
             None => std::borrow::Cow::Borrowed(self.cookie.as_str()),
         }

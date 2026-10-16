@@ -147,8 +147,9 @@ this coordinator crate to inspect those results.
 
 Application embedders use `VmConfig::named_node` after importing
 `VmConfigNodeExt`. `NamedNodeConfig::new` takes a validated `NodeName` and a
-cookie. Constructing the identity is the only fallible name boundary; startup
-rejects an empty cookie with a typed `NamedNodeBootError`. Its defaults are
+cookie. Constructing the identity is the only fallible name boundary. An
+explicit empty string is the empty cookie atom, with ordinary authenticated
+handshakes. Its defaults are
 visible distribution, an ephemeral listener, a 60-second tick time, and
 `EpmdStrategy::Auto` at `127.0.0.1:4369`.
 
@@ -223,8 +224,8 @@ work. This is a correctness backstop, not topology policy.
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
 typed boot-error path rather than a mix of constructor and startup errors.
-Empty cookies and unsupported tick times are rejected before the service opens
-a listener or installs `net_kernel`. Invalid text cannot enter the config until
+Unsupported tick times are rejected before the service opens a listener or
+installs `net_kernel`. Invalid text cannot enter the config until
 the caller successfully constructs a `NodeName`.
 
 The service factory constructs the coordinator directly in the scheduler's VM

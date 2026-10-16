@@ -54,17 +54,23 @@ const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
 /// exactly as OTP excludes them, so a per-node cookie beside our own does not
 /// silently cancel it.
 fn our_cookie(args: &VmArgs) -> Option<String> {
+    let no_cookie = || {
+        args.flags_named("-nocookie")
+            .next()
+            .map(|_| "nocookie".to_owned())
+    };
     let mut ours = args
         .flags_named("-setcookie")
         .filter(|flag| flag.args.len() <= 1);
-    let first = ours.next()?;
+    let Some(first) = ours.next() else {
+        return no_cookie();
+    };
     if ours.next().is_some() {
-        return None;
+        return no_cookie();
     }
-    // A bare `-setcookie` with no value is an arity-0 occurrence: collected,
-    // but never a cookie. `.filter(|s| !s.is_empty())` keeps DREAM's existing
-    // reading of an empty value as "unset" rather than as the `''` cookie.
-    first.args.first().cloned().filter(|s| !s.is_empty())
+    // A sole argument is an authentication atom even when empty. A bare
+    // occurrence falls back through init_no_setcookie, including -nocookie.
+    first.args.first().cloned().or_else(no_cookie)
 }
 
 impl CliOverrides {
@@ -903,6 +909,35 @@ mod tests {
     fn differing_duplicate_setcookie_also_cancels() {
         let args = parse("-setcookie first\n-setcookie second\n");
         assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+    }
+
+    #[test]
+    fn explicit_empty_cookie_is_not_an_absent_argument() {
+        let args = parse("-setcookie \"\"\n");
+        assert_eq!(
+            CliOverrides::from_vm_args(&args).cookie.as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn nocookie_is_a_distinct_fallback_atom() {
+        for text in [
+            "-nocookie\n",
+            "-nocookie\n-setcookie\n",
+            "-nocookie\n-setcookie first\n-setcookie second\n",
+        ] {
+            assert_eq!(
+                CliOverrides::from_vm_args(&parse(text)).cookie.as_deref(),
+                Some("nocookie")
+            );
+        }
+        assert_eq!(
+            CliOverrides::from_vm_args(&parse("-nocookie\n-setcookie \"\"\n"))
+                .cookie
+                .as_deref(),
+            Some("")
+        );
     }
 
     /// An arity-2 occurrence names ANOTHER node's cookie. OTP collects those

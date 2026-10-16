@@ -175,9 +175,6 @@ pub enum LocalClusterStartError {
     /// A cluster must have at least one VM.
     #[error("a local cluster requires at least one member")]
     NoMembers,
-    /// Distribution authentication does not admit an empty cookie.
-    #[error("a local cluster cookie must not be empty")]
-    EmptyCookie,
     /// Full-mesh membership is keyed by unique node names.
     #[error("duplicate local-cluster member {node:?}")]
     DuplicateNode {
@@ -407,8 +404,7 @@ impl LocalCluster {
     /// # Errors
     ///
     /// The configuration is validated first:
-    /// [`LocalClusterStartError::NoMembers`],
-    /// [`LocalClusterStartError::EmptyCookie`], and
+    /// [`LocalClusterStartError::NoMembers`] and
     /// [`LocalClusterStartError::DuplicateNode`] report a `config` that does
     /// not describe a mesh. Startup then reports
     /// [`LocalClusterStartError::TokioRuntime`] or
@@ -1215,9 +1211,6 @@ fn await_full_mesh(
 // Preserve the exact typed boot/source failure without allocating to report it.
 #[allow(clippy::result_large_err)]
 fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartError> {
-    if config.cookie.is_empty() {
-        return Err(LocalClusterStartError::EmptyCookie);
-    }
     if config.members.is_empty() {
         return Err(LocalClusterStartError::NoMembers);
     }

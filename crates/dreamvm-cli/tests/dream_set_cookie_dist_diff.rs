@@ -55,6 +55,95 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+mod support;
+
+const EMPTY_COOKIE_VALUE_EVAL: &str = concat!(
+    "Me=self(), Ref=make_ref(), put(empty_cookie_owner,Me), self()!{unread,Ref}, ",
+    "Before=case is_alive() of ",
+    "false -> erlang:get_cookie()=:=nocookie; ",
+    "true -> erlang:get_cookie()=:='' end, ",
+    "case is_alive() of false -> {ok,_}=net_kernel:start([empty_cookie_probe,shortnames]); ",
+    "true -> ok end, ",
+    "Launch=erlang:get_cookie()=:='', ",
+    "true=erlang:set_cookie(cookie_before_empty), true=erlang:set_cookie(''), ",
+    "Default=erlang:get_cookie()=:='', Local=erlang:get_cookie(node())=:='', ",
+    "true=erlang:set_cookie('other@nowhere',''), ",
+    "Peer=erlang:get_cookie('other@nowhere')=:='', ",
+    "Owner=(Me=:=self() andalso Me=:=get(empty_cookie_owner)), ",
+    "receive {unread,Ref} -> ok end, ",
+    "io:format(\"CK=~p~n\",[{Before,Launch,Default,Local,Peer,Owner}]), halt()."
+);
+
+#[test]
+fn explicit_empty_cookie_survives_inline_and_file_startup() {
+    let otp_root = mise_otp_root().expect("pinned OTP empty-cookie oracle");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private cookie EPMD");
+    for (engine, (binary, prefix)) in [
+        (otp_root.join("bin/erl"), &[][..]),
+        (dream_bin(), &["erl"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for named in [false, true] {
+            for file in [false, true] {
+                let directory = support::tempdir("empty-cookie-values");
+                let name = format!(
+                    "empty_cookie_{}_{}_{}_{}",
+                    std::process::id(),
+                    engine,
+                    u8::from(named),
+                    u8::from(file)
+                );
+                let expression = EMPTY_COOKIE_VALUE_EVAL.replace("empty_cookie_probe", &name);
+                let mut command = Command::new("timeout");
+                command
+                    .args(["--signal=KILL", "15s"])
+                    .arg(&binary)
+                    .args(prefix)
+                    .args(["+S", "2:2", "-noshell"]);
+                if named {
+                    command.args(["-sname", &name]);
+                }
+                if file {
+                    let path = directory.join("vm.args");
+                    std::fs::write(&path, "-setcookie \"\"\n")
+                        .expect("write original empty argument");
+                    command.arg("-args_file").arg(path);
+                } else {
+                    command.args(["-setcookie", ""]);
+                }
+                let output = command
+                    .args(["-eval", &expression])
+                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                    .env("DREAM_OTP_ROOT", &otp_root)
+                    .env("DREAM_LOG", "off")
+                    .env("RUST_LOG", "off")
+                    .env_remove("ERL_FLAGS")
+                    .env_remove("ERL_AFLAGS")
+                    .current_dir(&directory)
+                    .output()
+                    .expect("run original empty-cookie input");
+                assert!(
+                    output.status.success(),
+                    "{} named={named} file={file}: {:?}\nstdout={}\nstderr={}",
+                    binary.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    ck_lines(&String::from_utf8_lossy(&output.stdout)),
+                    ["{true,true,true,true,true,true}"],
+                    "{} named={named} file={file}",
+                    binary.display()
+                );
+            }
+        }
+    }
+}
+
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");

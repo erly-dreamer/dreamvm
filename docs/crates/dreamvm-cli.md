@@ -842,6 +842,11 @@ and `register_node/3` in `net_kernel`; the native on-demand custom path
 explicitly refuses transport rather than using an isolated apply caller or
 silently selecting the default registrar.
 
+Cookie resolution retains an explicit empty argument through named and
+on-demand startup. Only an unseeded VM default falls back to the cookie file.
+The literal `nocookie` atom is distinct from both absence and the empty atom;
+empty authentication does not bypass the handshake.
+
 Registrar selection and application startup consume the final merged
 environment, including file overrides and command-line kernel values.
 Both boot-script and synthetic application startup seed synchronization terms

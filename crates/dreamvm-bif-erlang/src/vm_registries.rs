@@ -417,8 +417,9 @@ impl SystemFlagState {
 #[derive(Default)]
 pub struct CookieStore {
     /// Default cookie returned by `erlang:get_cookie/0`; seeded by the
-    /// daemon at boot from `-setcookie` / `~/.erlang.cookie`.
-    pub default_cookie: String,
+    /// daemon at boot from `-setcookie` / `~/.erlang.cookie`. `None` is
+    /// unseeded; an explicitly empty cookie remains `Some("")`.
+    pub default_cookie: Option<String>,
     /// Per-node cookie overrides written by `erlang:set_cookie/2`.
     pub per_node: HashMap<String, String>,
 }
