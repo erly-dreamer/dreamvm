@@ -51,9 +51,10 @@ removed.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through selected provider and exact-generation module-load owners.
-Process-aware callbacks select an owned MFA child and restore the original
-caller before their one-shot Rust continuation. Roots, executing generations
-and independent cancellation retirement share the established handoff.
+Process-aware callbacks select an owned MFA child or an owned local or external
+fun child and restore the original caller before their one-shot Rust
+continuation. Roots, executing generations and independent cancellation
+retirement share the established handoff.
 `Node::with_process` reuses the Async admission and terminal owners to lend an
 exclusive real caller context to a borrowed external body. MFA, fun, registry
 and mailbox operations share its pid, dictionary and resource owner. The body
@@ -180,6 +181,14 @@ state required at real collecting, suspending, effect, and takeover boundaries.
 The interpreter remains an independent tier and oracle. AOT and JIT consume
 one compiler and statepoint contract. A broader product must not create a
 second parent, register bank, or reentry protocol.
+
+The current default-off owning feature runs a real native gen_server callback
+through a process-aware Rust helper and an owned same-pid BEAM child. The child
+receives and collects while retaining dictionary and unread-mail state, then
+resumes one Rust continuation before the original native callback returns. The
+prebuilt control qualifies that handoff; ordinary-factory cold reentry remains
+pending qualification. This does not establish broader generated execution or
+shipping acceptance.
 
 This work can overlap earlier recovery when it improves an existing consumer.
 Broader generation coverage follows measured need, not an opcode checklist.

@@ -92,12 +92,11 @@ not rejected optimizations or measured throughput claims.
 The [term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the verified per-message, instruction and BIF preparation costs and unused
 ownership protocols. They name concrete source mechanisms, implementation
-seams, workload controls and acceptance gates. Prioritize multiplicative graph
-work and unbounded fixed-ETS snapshot work through the existing
-[OTP performance gap plan](../plans/otp-performance-gap-closure.md). Coordinated
-module extraction, proof telemetry gating and deletion of unused attachment
-ownership remain separate coherent chunks. No timing gain is
-claimed before a matched measurement.
+seams, workload controls and acceptance gates. Prioritize multiplicative
+graph work through the existing
+[OTP performance gap plan](../plans/otp-performance-gap-closure.md). Proof
+telemetry gating and deletion of unused attachment ownership remain separate
+coherent chunks. No timing gain is claimed before a matched measurement.
 
 Current-runtime corpus qualification and remaining coverage are owned by the
 [conformance plan](../plans/conformance-corpus-breadth.md). The earlier

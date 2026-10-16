@@ -81,8 +81,9 @@ never falls back to plaintext.
 A sole arity-one `-setcookie` argument remains explicit even when empty.
 Duplicate arity-zero/one occurrences retain OTP's fallback behavior. In that
 fallback, `-nocookie` selects the literal `nocookie` cookie atom; it does not
-select the empty atom. File and environment cookie values retain the same
-absence-versus-empty distinction through ordinary precedence.
+select the empty atom. Cookie values from `dream.toml` and the environment
+retain the same absence-versus-empty distinction through ordinary precedence.
+An empty `~/.erlang.cookie` file remains invalid.
 
 ### Resource advisories
 
