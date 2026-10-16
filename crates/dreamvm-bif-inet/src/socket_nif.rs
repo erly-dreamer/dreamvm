@@ -74,8 +74,7 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 #[path = "socket_exit_perf.rs"]
 pub(crate) mod socket_exit_perf;
 
-#[path = "socket_descriptor.rs"]
-mod socket_descriptor;
+use crate::socket_descriptor;
 
 #[path = "socket_meta_selected.rs"]
 mod socket_meta_selected;

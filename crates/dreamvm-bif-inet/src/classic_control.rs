@@ -1,5 +1,6 @@
 //! Raw query preparation for the original canonical classic socket row.
 use crate::classic_port::{ClassicPortResource, ClassicResource};
+use std::os::fd::AsRawFd;
 
 #[derive(Debug)]
 pub(crate) enum ClassicControlFailure {
@@ -181,7 +182,7 @@ fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicCo
 // GETFD observes the same original socket owner, never a fresh fd duplicate.
 fn descriptor_fd(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicControlFailure> {
     use ClassicControlFailure as Error;
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
     let fd = match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
@@ -192,12 +193,7 @@ fn descriptor_fd(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicContr
             .ok()
             .flatten(),
         ClassicResource::Listener(listener) => listener
-            .with_value(|state| {
-                state
-                    .clone_inner()
-                    .kind()
-                    .map(|kind| kind.as_fd().as_raw_fd())
-            })
+            .with_value(|state| state.clone_inner().kind().map(|kind| kind.as_raw_fd()))
             .ok()
             .flatten(),
         ClassicResource::Datagram(socket) => socket
@@ -230,7 +226,11 @@ fn descriptor_type(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicCon
         ClassicResource::Connected(_) | ClassicResource::Listener(_) => socket2::Type::STREAM,
         ClassicResource::Datagram(socket) => socket
             .with_value(|state| {
-                socket2::SockRef::from(state.clone_inner().sock_handle.as_ref()).r#type()
+                crate::socket_descriptor::integer_option(
+                    state.clone_inner().sock_handle.as_raw_fd(),
+                    libc::SO_TYPE,
+                )
+                .map(socket2::Type::from)
             })
             .map_err(|_| Error::Driver("einval"))?
             .map_err(|_| Error::Driver("einval"))?,

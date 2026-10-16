@@ -154,6 +154,7 @@ pub(crate) mod socket_ioctl;
 // natively, without the C `erl_nif` ABI.
 mod inet_getopts;
 mod inet_getstat;
+mod socket_descriptor;
 mod socket_nif;
 
 /// Run the private owning socket exit component qualification workload.

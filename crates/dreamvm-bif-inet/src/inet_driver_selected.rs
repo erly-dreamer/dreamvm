@@ -837,7 +837,7 @@ impl InetDriverPort {
             crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
         })?;
         crate::PreparedClassicBirth::linked_connected(
-            io,
+            crate::resource::AcceptedStream::Registered(io),
             context,
             registry,
             self.backing_soft_options(),
@@ -903,7 +903,7 @@ impl InetDriverPort {
             .register_original_descriptor()
             .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("einval")))?;
         crate::PreparedClassicBirth::linked_datagram(
-            io,
+            crate::resource::DatagramSocket::Registered(io),
             context,
             self.backing_soft_options(),
             self.backing_active_mode(),
@@ -921,7 +921,7 @@ impl InetDriverPort {
             crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
         })?;
         crate::PreparedClassicBirth::linked_listener(
-            io,
+            crate::resource::ListenerKind::Registered(io),
             context,
             self.backing_soft_options(),
             self.backing_active_mode(),

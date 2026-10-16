@@ -334,7 +334,7 @@ impl Snapshot {
             .unwrap_or(ActiveMode::Passive);
         Self {
             active,
-            kernel: crate::resource::read_kernel_opts(&*inner.sock_handle),
+            kernel: inner.sock_handle.kernel_opts(),
             soft,
             datagram: true,
         }
@@ -412,7 +412,7 @@ impl Snapshot {
             .unwrap_or(ActiveMode::Passive);
         Self {
             active,
-            kernel: crate::resource::read_requested_kernel_opts(&*inner.sock_handle, mask),
+            kernel: inner.sock_handle.requested_kernel_opts(mask),
             soft,
             datagram: true,
         }
@@ -903,7 +903,10 @@ fn read_raw(
     let result = if let Some(socket) = crate::tcp::lookup_socket(resource) {
         socket
             .with_value(|socket| {
-                socket.inner().socket_fd.raw_getopt_buffer(level, name, bytes)
+                socket
+                    .inner()
+                    .socket_fd
+                    .raw_getopt_buffer(level, name, bytes)
             })
             .ok()
     } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
@@ -914,12 +917,10 @@ fn read_raw(
     } else if let Some(socket) = crate::udp::lookup_udp(resource) {
         socket
             .with_value(|socket| {
-                crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.inner().sock_handle,
-                    level,
-                    name,
-                    bytes,
-                )
+                socket
+                    .inner()
+                    .sock_handle
+                    .raw_getopt_buffer(level, name, bytes)
             })
             .ok()
     } else {
@@ -945,7 +946,10 @@ fn read_classic_raw(
     let result = match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
             .with_value(|socket| {
-                socket.inner().socket_fd.raw_getopt_buffer(level, name, bytes)
+                socket
+                    .inner()
+                    .socket_fd
+                    .raw_getopt_buffer(level, name, bytes)
             })
             .ok(),
         ClassicResource::Listener(listener) => listener
@@ -954,12 +958,10 @@ fn read_classic_raw(
             .flatten(),
         ClassicResource::Datagram(socket) => socket
             .with_value(|socket| {
-                crate::raw_sockopt::raw_getsockopt_buffer(
-                    &*socket.inner().sock_handle,
-                    level,
-                    name,
-                    bytes,
-                )
+                socket
+                    .inner()
+                    .sock_handle
+                    .raw_getopt_buffer(level, name, bytes)
             })
             .ok(),
     };

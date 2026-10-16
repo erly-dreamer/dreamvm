@@ -324,6 +324,15 @@ pub(crate) enum AcceptedStream {
 }
 
 impl AcceptedStream {
+    pub(crate) fn apply_priority(&self, priority: i32) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => {
+                crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(io.descriptor())
+            }
+            _ => socket_set_priority(self.owned_fd().expect("owned stream variant"), priority),
+        }
+    }
+
     fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
             Self::Tcp(s) => Some(s.as_fd()),
@@ -470,17 +479,61 @@ pub(crate) fn bound_unix_socket(
 /// A live listen socket, keyed by address family.
 #[derive(Clone)]
 pub(crate) enum ListenerKind {
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
     Tcp(Arc<TcpListener>),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(Arc<UnixListener>),
 }
 
-impl AsFd for ListenerKind {
-    fn as_fd(&self) -> BorrowedFd<'_> {
+impl ListenerKind {
+    pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
-            ListenerKind::Tcp(l) => l.as_fd(),
-            ListenerKind::Registered(l) => l.get_ref().as_fd(),
-            ListenerKind::Unix(l) => l.as_fd(),
+            Self::External(_) => None,
+            Self::Tcp(l) => Some(l.as_fd()),
+            Self::Registered(l) => Some(l.get_ref().as_fd()),
+            Self::Unix(l) => Some(l.as_fd()),
+        }
+    }
+    pub(crate) fn local_addr(&self) -> std::io::Result<socket2::SockAddr> {
+        match self {
+            Self::External(io) => io.descriptor().address(false),
+            _ => socket2::SockRef::from(&self.owned_fd().expect("owned listener variant"))
+                .local_addr(),
+        }
+    }
+    pub(crate) fn apply_option(
+        &self,
+        option: &crate::tcp::ConnectKernelOpt,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => option.apply_external(io.descriptor()),
+            _ => option.apply(self.owned_fd().expect("owned listener variant")),
+        }
+    }
+    #[cfg(any(test, not(feature = "getopts-requested-kernel")))]
+    fn kernel_opts(&self) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(
+                io.descriptor(),
+                #[cfg(feature = "getopts-requested-kernel")]
+                KernelOptMask(u32::MAX),
+            ),
+            _ => read_kernel_opts(self.owned_fd().expect("owned listener variant")),
+        }
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(io.descriptor(), mask),
+            _ => read_requested_kernel_opts(self.owned_fd().expect("owned listener variant"), mask),
+        }
+    }
+}
+impl AsRawFd for ListenerKind {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::External(io) => io.as_raw_fd(),
+            _ => self.owned_fd().expect("owned listener variant").as_raw_fd(),
         }
     }
 }
@@ -499,6 +552,7 @@ impl AsFd for ListenerKind {
 /// (`inet_udp` vs `local_udp`, selected by `inet:udp_module/1`) onto the *same*
 /// `inet_drv` descriptor; DREAM keeps the same single-registry shape.
 pub(crate) enum DatagramSocket {
+    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
     Inet(UdpSocket),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(UnixDatagram),
@@ -642,26 +696,67 @@ impl SctpDescriptor {
     }
 }
 
-impl AsFd for DatagramSocket {
-    fn as_fd(&self) -> BorrowedFd<'_> {
+impl std::os::fd::AsRawFd for DatagramSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
         match self {
-            DatagramSocket::Inet(s) => s.as_fd(),
-            DatagramSocket::Registered(s) => s.get_ref().as_fd(),
-            DatagramSocket::Unix(s) => s.as_fd(),
-            DatagramSocket::Sctp(s) => s.socket().as_fd(),
+            Self::External(io) => io.as_raw_fd(),
+            _ => self.owned_fd().expect("owned datagram variant").as_raw_fd(),
         }
     }
 }
 
-impl std::os::fd::AsRawFd for DatagramSocket {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.as_fd().as_raw_fd()
-    }
-}
-
 impl DatagramSocket {
+    pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
+        match self {
+            Self::External(_) => None,
+            Self::Inet(s) => Some(s.as_fd()),
+            Self::Registered(s) => Some(s.get_ref().as_fd()),
+            Self::Unix(s) => Some(s.as_fd()),
+            Self::Sctp(s) => Some(s.socket().as_fd()),
+        }
+    }
+    pub(crate) fn apply_option(
+        &self,
+        option: &crate::tcp::ConnectKernelOpt,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => option.apply_external(io.descriptor()),
+            _ => option.apply(self.owned_fd().expect("owned datagram variant")),
+        }
+    }
+    pub(crate) fn raw_getopt_buffer(
+        &self,
+        level: i32,
+        name: i32,
+        bytes: Vec<u8>,
+    ) -> std::io::Result<Vec<u8>> {
+        crate::raw_sockopt::raw_getsockopt_buffer_ordinal(self.as_raw_fd(), level, name, bytes)
+    }
+    #[cfg(any(test, not(feature = "getopts-requested-kernel")))]
+    pub(crate) fn kernel_opts(&self) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(
+                io.descriptor(),
+                #[cfg(feature = "getopts-requested-kernel")]
+                KernelOptMask(u32::MAX),
+            ),
+            _ => read_kernel_opts(self.owned_fd().expect("owned datagram variant")),
+        }
+    }
+    #[cfg(feature = "getopts-requested-kernel")]
+    pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
+        match self {
+            Self::External(io) => read_external_kernel_opts(io.descriptor(), mask),
+            _ => read_requested_kernel_opts(self.owned_fd().expect("owned datagram variant"), mask),
+        }
+    }
+
     pub(crate) fn is_inet(&self) -> bool {
         match self {
+            Self::External(io) => io
+                .descriptor()
+                .address(false)
+                .is_ok_and(|address| address.as_socket().is_some()),
             Self::Inet(_) => true,
             Self::Registered(io) => io
                 .get_ref()
@@ -677,6 +772,7 @@ impl DatagramSocket {
         mut operation: impl FnMut() -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         match self {
+            Self::External(io) => io.async_io(interest, operation).await,
             Self::Inet(io) => io.async_io(interest, operation).await,
             Self::Unix(io) => io.async_io(interest, operation).await,
             Self::Registered(io) => io.async_io(interest, |_| operation()).await,
@@ -686,6 +782,7 @@ impl DatagramSocket {
 
     pub(crate) async fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
+            Self::External(io) => std::future::poll_fn(|cx| io.poll_write(cx, bytes)).await,
             Self::Inet(io) => io.send(bytes).await,
             Self::Unix(io) => io.send(bytes).await,
             Self::Registered(io) => {
@@ -700,6 +797,11 @@ impl DatagramSocket {
     /// kernel read fails.
     pub(crate) fn local_endpoint(&self) -> Option<Endpoint> {
         match self {
+            DatagramSocket::External(s) => s
+                .descriptor()
+                .address(false)
+                .ok()
+                .and_then(socket2_endpoint),
             DatagramSocket::Inet(s) => s.local_addr().ok().map(Endpoint::Inet),
             DatagramSocket::Registered(s) => {
                 s.get_ref().local_addr().ok().and_then(socket2_endpoint)
@@ -721,6 +823,9 @@ impl DatagramSocket {
     /// (`getpeername` -> `ENOTCONN`).
     pub(crate) fn peer_endpoint(&self) -> Option<Endpoint> {
         match self {
+            DatagramSocket::External(s) => {
+                s.descriptor().address(true).ok().and_then(socket2_endpoint)
+            }
             DatagramSocket::Inet(s) => s.peer_addr().ok().map(Endpoint::Inet),
             DatagramSocket::Registered(s) => {
                 s.get_ref().peer_addr().ok().and_then(socket2_endpoint)
@@ -742,6 +847,7 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
@@ -766,46 +872,15 @@ impl DatagramSocket {
     /// Receive one datagram and report its sender as an [`Endpoint`].
     pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
         match self {
+            DatagramSocket::External(s) => {
+                s.async_io(tokio::io::Interest::READABLE, || {
+                    recv_datagram_ordinal(s.as_raw_fd(), buf)
+                })
+                .await
+            }
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
-                    use nix::sys::socket::{SockaddrStorage, recvfrom};
-                    let (length, address) = recvfrom::<SockaddrStorage>(socket.as_raw_fd(), buf)
-                        .map_err(std::io::Error::from)?;
-                    let address = match address {
-                        Some(address) => address,
-                        None if socket.local_addr().is_ok_and(|address| address.is_unix()) => {
-                            return Ok((length, Endpoint::Unix(Vec::new())));
-                        }
-                        None => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "datagram omitted sender",
-                            ));
-                        }
-                    };
-                    let endpoint = if let Some(address) = address.as_sockaddr_in() {
-                        Endpoint::Inet(std::net::SocketAddr::from(*address))
-                    } else if let Some(address) = address.as_sockaddr_in6() {
-                        Endpoint::Inet(std::net::SocketAddr::from(*address))
-                    } else if let Some(address) = address.as_unix_addr() {
-                        use std::os::unix::ffi::OsStrExt;
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        if let Some(name) = address.as_abstract() {
-                            let mut bytes = Vec::with_capacity(name.len() + 1);
-                            bytes.push(0);
-                            bytes.extend_from_slice(name);
-                            return Ok((length, Endpoint::Unix(bytes)));
-                        }
-                        Endpoint::Unix(
-                            address
-                                .path()
-                                .map(|path| path.as_os_str().as_bytes().to_vec())
-                                .unwrap_or_default(),
-                        )
-                    } else {
-                        return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
-                    };
-                    Ok((length, endpoint))
+                    recv_datagram_ordinal(socket.as_raw_fd(), buf)
                 })
                 .await
             }
@@ -826,6 +901,18 @@ impl DatagramSocket {
     /// `sendto(2)` with the wrong `sockaddr` family.
     pub(crate) async fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
         match (self, dest) {
+            (DatagramSocket::External(s), endpoint) => {
+                let address = match endpoint {
+                    Endpoint::Inet(address) => socket2::SockAddr::from(*address),
+                    Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
+                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
+                };
+                s.async_io(tokio::io::Interest::WRITABLE, || {
+                    crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
+                })
+                .await
+            }
+
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 let address = socket2::SockAddr::from(*addr);
@@ -862,6 +949,15 @@ impl DatagramSocket {
     /// address filter; there is no handshake).
     pub(crate) async fn connect(&self, dest: &Endpoint) -> std::io::Result<()> {
         match (self, dest) {
+            (DatagramSocket::External(s), endpoint) => {
+                let address = match endpoint {
+                    Endpoint::Inet(address) => socket2::SockAddr::from(*address),
+                    Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
+                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
+                };
+                s.descriptor().connect(&address)
+            }
+
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 s.get_ref().connect(&(*addr).into())
@@ -883,6 +979,49 @@ impl DatagramSocket {
 }
 
 /// The error a `gen_udp` data-path call gets when handed an SCTP descriptor.
+fn recv_datagram_ordinal(fd: i32, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
+    use nix::sys::socket::{SockaddrStorage, recvfrom};
+    let (length, address) = recvfrom::<SockaddrStorage>(fd, buf).map_err(std::io::Error::from)?;
+    let address = match address {
+        Some(address) => address,
+        None if crate::socket_descriptor::Nonowning(fd)
+            .address(false)
+            .is_ok_and(|address| address.is_unix()) =>
+        {
+            return Ok((length, Endpoint::Unix(Vec::new())));
+        }
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "datagram omitted sender",
+            ));
+        }
+    };
+    let endpoint = if let Some(address) = address.as_sockaddr_in() {
+        Endpoint::Inet(std::net::SocketAddr::from(*address))
+    } else if let Some(address) = address.as_sockaddr_in6() {
+        Endpoint::Inet(std::net::SocketAddr::from(*address))
+    } else if let Some(address) = address.as_unix_addr() {
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(name) = address.as_abstract() {
+            let mut bytes = Vec::with_capacity(name.len() + 1);
+            bytes.push(0);
+            bytes.extend_from_slice(name);
+            return Ok((length, Endpoint::Unix(bytes)));
+        }
+        Endpoint::Unix(
+            address
+                .path()
+                .map(|path| path.as_os_str().as_bytes().to_vec())
+                .unwrap_or_default(),
+        )
+    } else {
+        return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+    };
+    Ok((length, endpoint))
+}
+
 fn unsupported_for_sctp() -> std::io::Error {
     std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
 }
@@ -1200,14 +1339,14 @@ impl ListenerState {
     /// Read the same live descriptor used by accept and socket options.
     #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
-        self.inner.kind().map(|kind| read_kernel_opts(&kind))
+        self.inner.kind().map(|kind| kind.kernel_opts())
     }
 
     #[cfg(feature = "getopts-requested-kernel")]
     pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> Option<KernelOptSnapshot> {
         self.inner
             .kind()
-            .map(|kind| read_requested_kernel_opts(&kind, mask))
+            .map(|kind| kind.requested_kernel_opts(mask))
     }
 
     /// Read a raw option while retaining the exact current listener descriptor.
@@ -1217,9 +1356,9 @@ impl ListenerState {
         name: i32,
         bytes: Vec<u8>,
     ) -> Option<std::io::Result<Vec<u8>>> {
-        self.inner
-            .kind()
-            .map(|kind| crate::raw_sockopt::raw_getsockopt_buffer(&kind, level, name, bytes))
+        self.inner.kind().map(|kind| {
+            crate::raw_sockopt::raw_getsockopt_buffer_ordinal(kind.as_raw_fd(), level, name, bytes)
+        })
     }
 
     /// Clone the inner `ListenerCell` so the caller can drive accept or close
@@ -1284,6 +1423,16 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
     }
     let operation = async {
         match &kind {
+            ListenerKind::External(listener) => {
+                let socket = listener
+                    .async_io(tokio::io::Interest::READABLE, || {
+                        listener.descriptor().accept()
+                    })
+                    .await?;
+                let socket = socket2::Socket::from(socket);
+                tokio::io::unix::AsyncFd::new(socket)
+                    .map(|socket| AcceptedStream::Registered(Arc::new(socket)))
+            }
             ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
             ListenerKind::Registered(listener) => {
                 let (socket, _) = listener
@@ -2456,6 +2605,13 @@ impl SocketState {
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
+        let stream = match stream {
+            AcceptedStream::Registered(io) => {
+                return Self::from_registered(io, owner, io_accounting);
+            }
+            AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
+            stream => stream,
+        };
         // Cache addresses before splitting the stream. Both calls are sync
         // (getsockname / getpeername on the fd) and succeed on a connected
         // socket. On rare OS error, store None; the BIF will return {error, closed}.
@@ -5958,7 +6114,16 @@ fn read_external_kernel_opts(
         ttl: read!(Ttl, unsigned(libc::IPPROTO_IP, libc::IP_TTL)),
         recvtos: read!(Recvtos, boolean(libc::IPPROTO_IP, libc::IP_RECVTOS)),
         recvttl: read!(Recvttl, boolean(libc::IPPROTO_IP, libc::IP_RECVTTL)),
-        keepidle: read!(Keepidle, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)),
+        keepidle: read!(Keepidle, {
+            #[cfg(target_vendor = "apple")]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)
+            }
+        }),
         keepintvl: read!(Keepintvl, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)),
         keepcnt: read!(Keepcnt, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)),
         only_v6: read!(OnlyV6, boolean(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),

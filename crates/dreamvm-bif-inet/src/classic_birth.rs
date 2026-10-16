@@ -213,7 +213,7 @@ impl std::fmt::Debug for PreparedClassicBirth {
 
 impl PreparedClassicBirth {
     pub(crate) fn linked_connected(
-        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        io: crate::resource::AcceptedStream,
         context: ClassicBirthContext,
         registry: Arc<crate::tcp::TcpRegistry>,
         soft: crate::resource::SoftOpts,
@@ -229,7 +229,7 @@ impl PreparedClassicBirth {
     }
 
     pub(crate) fn linked_listener(
-        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        io: crate::resource::ListenerKind,
         context: ClassicBirthContext,
         soft: crate::resource::SoftOpts,
         active: dreamvm_resources::socket_delivery::ActiveMode,
@@ -244,7 +244,7 @@ impl PreparedClassicBirth {
     }
 
     pub(crate) fn linked_datagram(
-        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        io: crate::resource::DatagramSocket,
         context: ClassicBirthContext,
         soft: crate::resource::SoftOpts,
         active: dreamvm_resources::socket_delivery::ActiveMode,

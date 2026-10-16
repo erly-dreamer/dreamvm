@@ -453,7 +453,15 @@ fn apply_stream_multicast(
         let inner = socket
             .with_value(|state| state.clone_inner())
             .map_err(|_| einval)?;
-        return apply_multicast_fd(&*inner.socket_fd, option);
+        return match inner.socket_fd.as_ref() {
+            crate::resource::SocketDescriptor::External(io) => {
+                apply_multicast_external(io.descriptor(), option)
+            }
+            descriptor => apply_multicast_fd(
+                descriptor.owned_fd().expect("owned descriptor variant"),
+                option,
+            ),
+        };
     }
     let crate::classic_port::ClassicResource::Listener(listener) = original else {
         return Err(einval);
@@ -462,8 +470,100 @@ fn apply_stream_multicast(
         .with_value(|state| state.clone_inner())
         .map_err(|_| einval.clone())?;
     let fd = inner.kind().ok_or(einval)?;
-    apply_multicast_fd(&fd, option)
+    match fd {
+        crate::resource::ListenerKind::External(io) => {
+            apply_multicast_external(io.descriptor(), option)
+        }
+        fd => apply_multicast_fd(fd.owned_fd().expect("owned listener variant"), option),
+    }
 }
+pub(crate) fn apply_multicast_external(
+    fd: crate::socket_descriptor::Nonowning,
+    option: &crate::udp::SelectedUdpSetOpt,
+) -> Result<(), erly_symbols::Atom> {
+    use crate::udp::{SelectedUdpMembership as Membership, SelectedUdpSetOpt as Option};
+    let einval = erly_symbols::Atom::known("einval");
+    let write = |level, option, bytes: &[u8]| {
+        let _ = crate::raw_sockopt::raw_setsockopt_ordinal(fd.0, level, option, bytes);
+    };
+    match option {
+        Option::MulticastTtl(value) => {
+            write(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &[*value as u8])
+        }
+        Option::MulticastLoop(value) => write(
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_LOOP,
+            &[u8::from(*value)],
+        ),
+        Option::MulticastIf(encoded) => {
+            let address = fd.address(false).map_err(|_| einval.clone())?;
+            if address.is_ipv4() {
+                write(
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    &encoded.to_be_bytes(),
+                );
+            } else if address.is_ipv6() {
+                write(
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_MULTICAST_IF,
+                    &encoded.to_be().to_ne_bytes(),
+                );
+            } else {
+                return Err(einval);
+            }
+        }
+        Option::Membership { join, membership } => {
+            let address = fd.address(false).map_err(|_| einval.clone())?;
+            match membership {
+                Membership::V4 {
+                    group,
+                    interface,
+                    index,
+                } if address.is_ipv4() => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let mut bytes = [0; 12];
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let mut bytes = [0; 8];
+                    bytes[..4].copy_from_slice(&group.octets());
+                    bytes[4..8].copy_from_slice(&interface.octets());
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    bytes[8..].copy_from_slice(&(*index as i32).to_ne_bytes());
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    if *index != 0 {
+                        return Err(einval);
+                    }
+                    write(
+                        libc::IPPROTO_IP,
+                        if *join {
+                            libc::IP_ADD_MEMBERSHIP
+                        } else {
+                            libc::IP_DROP_MEMBERSHIP
+                        },
+                        &bytes,
+                    );
+                }
+                Membership::V6 { group, index } if address.is_ipv6() => {
+                    let mut bytes = [0; 20];
+                    bytes[..16].copy_from_slice(&group.octets());
+                    bytes[16..].copy_from_slice(&index.to_ne_bytes());
+                    write(
+                        libc::IPPROTO_IPV6,
+                        if *join {
+                            libc::IPV6_ADD_MEMBERSHIP
+                        } else {
+                            libc::IPV6_DROP_MEMBERSHIP
+                        },
+                        &bytes,
+                    );
+                }
+                _ => return Err(einval),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_multicast_fd(
     fd: impl std::os::fd::AsFd,
     option: &crate::udp::SelectedUdpSetOpt,

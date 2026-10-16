@@ -3840,7 +3840,7 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> UdpTr
         if inner.is_closed() {
             return UdpTrapReply::Error(atom_closed());
         }
-        let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
+        let _ = crate::raw_sockopt::disconnect_datagram_peer_ordinal(sock.as_raw_fd());
     }
     let mut outcome = None;
     for dest in dests {
@@ -3864,7 +3864,7 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> UdpTr
                     if inner.is_closed() {
                         return UdpTrapReply::Error(atom_closed());
                     }
-                    let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
+                    let _ = crate::raw_sockopt::disconnect_datagram_peer_ordinal(sock.as_raw_fd());
                 }
                 outcome = Some(Err(error));
             }
@@ -4064,7 +4064,7 @@ async fn udp_send_connected(inner: &UdpInner, data: Vec<u8>) -> Result<(), std::
     let sent = match sock.as_ref() {
         DatagramSocket::Inet(socket) => socket.send(&data).await?,
         DatagramSocket::Unix(socket) => socket.send(&data).await?,
-        DatagramSocket::Registered(_) => sock.send(&data).await?,
+        DatagramSocket::Registered(_) | DatagramSocket::External(_) => sock.send(&data).await?,
         DatagramSocket::Sctp(_) => {
             return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
@@ -4334,7 +4334,14 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
             if !inner.sock_handle.is_inet() {
                 return Err(atom_einval());
             }
-            let sock = socket2::SockRef::from(inner.sock_handle.as_ref());
+            if let DatagramSocket::External(io) = inner.sock_handle.as_ref() {
+                return crate::classic_setopts::apply_multicast_external(io.descriptor(), option);
+            }
+            let original_fd = inner
+                .sock_handle
+                .owned_fd()
+                .expect("owned datagram variant");
+            let sock = socket2::SockRef::from(&original_fd);
             match option {
                 SelectedUdpSetOpt::MulticastTtl(ttl) => {
                     // inet_drv leaves propagation disabled for multicast
@@ -4345,7 +4352,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                     let _ = sock.set_multicast_loop_v4(*on);
                 }
                 SelectedUdpSetOpt::MulticastIf(encoded) => {
-                    let sock_ref = socket2::SockRef::from(inner.sock_handle.as_ref());
+                    let sock_ref = socket2::SockRef::from(&original_fd);
                     if sock.local_addr().is_ok_and(|address| {
                         address.as_socket().is_some_and(|address| address.is_ipv6())
                     }) {
@@ -4379,7 +4386,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                                     libc::IP_DROP_MEMBERSHIP
                                 };
                                 let _ = crate::raw_sockopt::raw_setsockopt(
-                                    inner.sock_handle.as_ref(),
+                                    original_fd,
                                     libc::IPPROTO_IP,
                                     option,
                                     &request,
@@ -4424,7 +4431,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
             {
                 return Err(atom_einval());
             }
-            let applied = kernel.apply(&*inner.sock_handle);
+            let applied = inner.sock_handle.apply_option(kernel);
             if applied.is_err() && kernel.propagates_setopt_error() {
                 return Err(atom_einval());
             }
@@ -5001,13 +5008,13 @@ pub(crate) struct ClassicUdpBirthPlan {
 pub(crate) struct ClassicUdpBirthReady(PreparedSelectedUdpOpen);
 impl ClassicUdpBirthReady {
     pub(crate) fn from_linked(
-        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        io: DatagramSocket,
         context: crate::ClassicBirthContext,
         soft: crate::resource::SoftOpts,
         active: ActiveMode,
     ) -> Result<Self, crate::ClassicBirthFailure> {
         let state = UdpSocketState::with_mode(
-            DatagramSocket::Registered(io),
+            io,
             context.owner.clone(),
             soft.binary_mode != 0,
             context.accounting,
@@ -5419,7 +5426,9 @@ async fn run_classic_udp_payload(
         match socket.as_ref() {
             DatagramSocket::Inet(socket) => socket.send(command).await,
             DatagramSocket::Unix(socket) => socket.send(command).await,
-            DatagramSocket::Registered(_) => socket.send(command).await,
+            DatagramSocket::Registered(_) | DatagramSocket::External(_) => {
+                socket.send(command).await
+            }
             DatagramSocket::Sctp(_) => return Err(atom_einval()),
         }
     } else {
@@ -5440,6 +5449,7 @@ async fn send_classic_udp_controls(
     controls: [Option<ClassicUdpControl>; 2],
 ) -> std::io::Result<usize> {
     let fd = match socket {
+        DatagramSocket::External(socket) => socket.as_raw_fd(),
         DatagramSocket::Inet(socket) => socket.as_raw_fd(),
         DatagramSocket::Unix(socket) => socket.as_raw_fd(),
         DatagramSocket::Registered(socket) => socket.get_ref().as_raw_fd(),
@@ -5512,6 +5522,7 @@ async fn send_classic_udp_controls(
         .map_err(nix_io_error)
     };
     match socket {
+        DatagramSocket::External(socket) => socket.async_io(Interest::WRITABLE, send).await,
         DatagramSocket::Inet(socket) => socket.async_io(Interest::WRITABLE, send).await,
         DatagramSocket::Unix(socket) => socket.async_io(Interest::WRITABLE, send).await,
         DatagramSocket::Registered(socket) => socket.async_io(Interest::WRITABLE, |_| send()).await,

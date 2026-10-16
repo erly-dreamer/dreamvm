@@ -1146,7 +1146,10 @@ impl ConnectKernelOpt {
         )
     }
 
-    pub(crate) fn apply_external(&self, fd: crate::socket_descriptor::Nonowning) -> std::io::Result<()> {
+    pub(crate) fn apply_external(
+        &self,
+        fd: crate::socket_descriptor::Nonowning,
+    ) -> std::io::Result<()> {
         let (level, option, value) = match self {
             Self::NoDelay(v) => (libc::IPPROTO_TCP, libc::TCP_NODELAY, i32::from(*v)),
             Self::KeepAlive(v) => (libc::SOL_SOCKET, libc::SO_KEEPALIVE, i32::from(*v)),
@@ -1223,7 +1226,16 @@ impl ConnectKernelOpt {
             }
             Self::Ttl(v) => (libc::IPPROTO_IP, libc::IP_TTL, *v as i32),
             Self::Tclass(v) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, *v as i32),
-            Self::KeepIdle(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, *v as i32),
+            Self::KeepIdle(v) => {
+                #[cfg(target_vendor = "apple")]
+                {
+                    (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, *v as i32)
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, *v as i32)
+                }
+            }
             Self::KeepInterval(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, *v as i32),
             Self::KeepCount(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, *v as i32),
             Self::UserTimeout(v) => {
@@ -2088,7 +2100,7 @@ fn selected_tcp_accept_completion(
         Ok(stream) => stream,
         Err(error) => return SelectedTcpAcceptCompletion::Error(classic_error_atom(&error)),
     };
-    if meta.soft.priority_explicit && socket_set_priority(&stream, meta.soft.priority).is_err() {
+    if meta.soft.priority_explicit && stream.apply_priority(meta.soft.priority).is_err() {
         return SelectedTcpAcceptCompletion::Error(atom_einval());
     }
     let state = SocketState::new(stream, meta.owner.clone(), meta.accounting);
@@ -2131,24 +2143,17 @@ fn selected_tcp_accept_completion(
 }
 
 pub(crate) fn prepare_linked_listener(
-    io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+    io: ListenerKind,
     context: crate::ClassicBirthContext,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
     let local = io
-        .get_ref()
         .local_addr()
         .ok()
         .and_then(crate::resource::socket2_endpoint)
         .ok_or(crate::ClassicBirthFailure::Error(atom_einval()))?;
-    let state = ListenerState::new(
-        ListenerKind::Registered(io),
-        local,
-        context.owner.clone(),
-        soft,
-        context.accounting,
-    );
+    let state = ListenerState::new(io, local, context.owner.clone(), soft, context.accounting);
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,
@@ -2170,13 +2175,13 @@ pub(crate) fn prepare_linked_listener(
 }
 
 pub(crate) fn prepare_linked_connected(
-    io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+    io: AcceptedStream,
     context: crate::ClassicBirthContext,
     registry: Arc<TcpRegistry>,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
-    let state = SocketState::from_registered(io, context.owner.clone(), context.accounting);
+    let state = SocketState::new(io, context.owner.clone(), context.accounting);
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,
@@ -4787,7 +4792,7 @@ fn tcp_setopt_from_original(
                     .with_value(|state| state.clone_inner())
                     .map_err(|_| atom_einval())?;
                 let fd = cell.kind().ok_or(atom_einval())?;
-                let applied = kernel.apply(&fd);
+                let applied = fd.apply_option(kernel);
                 if applied.is_err() && kernel.propagates_setopt_error() {
                     return Err(atom_einval());
                 }

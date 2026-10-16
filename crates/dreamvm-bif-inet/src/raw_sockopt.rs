@@ -714,19 +714,19 @@ pub(crate) fn write_ipv4_filter_ordinal(fd: i32, payload: Option<&[u8]>) -> io::
 /// only its initialized `sa_family` prefix. `AsFd` keeps the descriptor open
 /// for the call, and `connect(2)` does not retain the pointer.
 pub fn disconnect_datagram_peer(fd: impl AsFd) -> io::Result<()> {
+    disconnect_datagram_peer_ordinal(fd.as_fd().as_raw_fd())
+}
+
+/// Disassociate the kernel-validated external ordinal without acquiring it.
+pub(crate) fn disconnect_datagram_peer_ordinal(fd: i32) -> io::Result<()> {
     // SAFETY: `sockaddr` is a plain C address container and its all-zero state
     // is the portable unspecified address. The family is set explicitly next.
     let mut address: libc::sockaddr = unsafe { std::mem::zeroed() };
     address.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
     let length = std::mem::offset_of!(libc::sockaddr, sa_data) as libc::socklen_t;
-    // SAFETY: the pointer, length, and descriptor satisfy the contract above.
-    let ret = unsafe {
-        libc::connect(
-            fd.as_fd().as_raw_fd(),
-            &address as *const libc::sockaddr,
-            length,
-        )
-    };
+    // SAFETY: the initialized address is readable for length bytes; the kernel
+    // validates fd and retains no pointer or Rust descriptor borrow.
+    let ret = unsafe { libc::connect(fd, &address as *const libc::sockaddr, length) };
     if ret == 0 {
         Ok(())
     } else {
