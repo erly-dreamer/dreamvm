@@ -52698,78 +52698,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
-        let identity = (left, right, purpose);
-        match wrapper.semantic_pair.identity {
-            None if wrapper.semantic_pair.semantics.is_clear()
-                && wrapper.semantic_pair.semantic_roots.is_empty() =>
-            {
-                wrapper.roots.validate(left)?;
-                wrapper.roots.validate(right)?;
-                wrapper.semantic_pair.identity = Some(identity);
-            }
-            Some(retained) if retained == identity => {}
-            _ => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
-        }
-        let left_word = wrapper.roots.word(left)?;
-        let right_word = wrapper.roots.word(right)?;
-        let purpose = match purpose {
-            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
-                PreparedLexicalSemanticPurpose::ExactEquality
-            }
-            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
-                PreparedLexicalSemanticPurpose::EquivalentEquality
-            }
-            dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
-                PreparedLexicalSemanticPurpose::ArithmeticOrder
-            }
-            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
-                PreparedLexicalSemanticPurpose::TotalOrder
-            }
-            dreamvm_error::YieldingSemanticPurpose::ExactHash => {
-                unreachable!("hash remains on its rooted operation path")
-            }
-        };
-        let progress = loan.advance_lexical_with_resident_root_bank(
+        wrapper.semantic_pair.advance_activated_comparison(
+            &mut wrapper.roots,
+            loan,
             lease,
-            wrapper.roots.wrapper_generation().get(),
-            &mut wrapper.semantic_pair.semantics,
-            [left_word, right_word],
-            &mut wrapper.semantic_pair.semantic_roots,
-            &capability,
+            left,
+            right,
             purpose,
-            PreparedLexicalSemanticOperandRef::Resident(left_word),
-            Some(0),
-            None,
-            PreparedLexicalSemanticOperandRef::Resident(right_word),
-            Some(1),
-            None,
             work_budget,
+            &capability,
             allow_root_reservation,
-        );
-        match progress {
-            Ok(step) => Ok(step),
-            Err(failure) => {
-                wrapper.semantic_pair.clear();
-                match failure {
-                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
-                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
-                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(_)
-                    | dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate(
-                        _,
-                    ) => Err(dreamvm_error::YieldingResumeFailure::Projection),
-                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
-                        _,
-                    ) => Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
-                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
-                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
-                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
-                        _,
-                    ) => Err(dreamvm_error::YieldingResumeFailure::RootInventory),
-                }
-            }
-        }
+        )
     }
 
     /// Reserve one yielding semantic-pair descendant-root placeholder.

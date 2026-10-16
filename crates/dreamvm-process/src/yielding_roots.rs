@@ -804,3 +804,169 @@ impl ResidentYieldingSemanticPairOwnerFlight {
         }
     }
 }
+
+impl ResidentYieldingSemanticPair {
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_activated_comparison(
+        &mut self,
+        roots: &mut ResidentYieldingRootSlab,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: usize,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankStep,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.advance_comparison(
+            roots,
+            loan,
+            lease,
+            left,
+            right,
+            purpose,
+            work_budget,
+            Some(capability),
+            allow_root_reservation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_resident_comparison(
+        &mut self,
+        roots: &mut ResidentYieldingRootSlab,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: usize,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankStep,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.advance_comparison(
+            roots,
+            loan,
+            lease,
+            left,
+            right,
+            purpose,
+            work_budget,
+            None,
+            allow_root_reservation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_comparison(
+        &mut self,
+        roots: &mut ResidentYieldingRootSlab,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: usize,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankStep,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        use dreamvm_term::{PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose};
+        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash
+            || work_budget == 0
+            || self.semantic_root_admission.is_some()
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let identity = (left, right, purpose);
+        match self.identity {
+            None if self.semantics.is_clear() && self.semantic_roots.is_empty() => {
+                roots.validate(left)?;
+                roots.validate(right)?;
+                self.identity = Some(identity);
+            }
+            Some(retained) if retained == identity => {}
+            _ => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+        }
+        let left_word = roots.word(left)?;
+        let right_word = roots.word(right)?;
+        let purpose = match purpose {
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
+                PreparedLexicalSemanticPurpose::ExactEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+                PreparedLexicalSemanticPurpose::EquivalentEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
+                PreparedLexicalSemanticPurpose::ArithmeticOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
+                PreparedLexicalSemanticPurpose::TotalOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::ExactHash => {
+                unreachable!("hash remains on its rooted operation path")
+            }
+        };
+        let progress = match capability {
+            Some(capability) => loan.advance_lexical_with_resident_root_bank(
+                lease,
+                roots.wrapper_generation().get(),
+                &mut self.semantics,
+                [left_word, right_word],
+                &mut self.semantic_roots,
+                capability,
+                purpose,
+                PreparedLexicalSemanticOperandRef::Resident(left_word),
+                Some(0),
+                None,
+                PreparedLexicalSemanticOperandRef::Resident(right_word),
+                Some(1),
+                None,
+                work_budget,
+                allow_root_reservation,
+            ),
+            None => loan.advance_resident_with_root_bank(
+                lease,
+                roots.wrapper_generation().get(),
+                &mut self.semantics,
+                [left_word, right_word],
+                &mut self.semantic_roots,
+                purpose,
+                work_budget,
+                allow_root_reservation,
+            ),
+        };
+        match progress {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                self.clear();
+                match failure {
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(_)
+                    | dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Projection),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::RootInventory),
+                }
+            }
+        }
+    }
+}

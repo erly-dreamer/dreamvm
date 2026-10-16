@@ -1254,10 +1254,15 @@ before projection. The interpreter uses this same slab; moving its implementatio
 does not change its root order, reuse, refusal or owner-transfer semantics.
 The same shared storage module retains the original semantic pair and its
 resident semantic-root cohort. Execution owners qualify its source IDs and
-preserve the existing workspace refresh and prepared transfer protocol. Its concrete owner flight retains the same identity, semantic roots,
+preserve the existing workspace refresh and prepared transfer protocol. Its
+concrete owner flight retains the same identity, semantic roots,
 admission and postcollection ordinals while the original foundation workspace
 moves through its preadmitted transfer and restoration storage. The interpreter
-custody implementation delegates to this same boundary.
+custody implementation delegates to this same boundary. The shared comparison
+method qualifies both source IDs against that same slab before advancing the
+original term loan. Interpreter callers retain their activated-module capability;
+resident message callers use their actual scheduler lease. Hash and other
+interpreter operations retain their existing owner methods.
 
 Selected arrival has one owner-side consumer. In a multi-scheduler VM, one
 lazy `ArrivalIngress` keeps the accepted batch, accepted and observed
