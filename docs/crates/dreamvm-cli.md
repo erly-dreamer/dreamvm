@@ -679,6 +679,19 @@ follows DREAM's private tool directory. This keeps nested language tools
 available without accidentally exposing the host's programs or user-level
 package caches.
 
+Before BEAM execution, CLI startup retains the selected OTP installation root
+with the original init script metadata. `code:root_dir/0`, `code:lib_dir/0`,
+and the init root argument keep that identity when code paths change. An
+embedded installation still names a virtual archive; this does not provide
+the physical runtime tree needed by `include_erts`.
+
+Custom-user selection follows `user_sup`'s ordered shell-control flags. Once
+the original kernel supervisor has completed startup, its `user_sup` owns the
+selected module's `start/0`; the CLI does not apply it again. Bare launches
+retain their fallback, and the explicitly deferred peer retains its original
+postboot apply. The real boot controls in `dream_boot_contracts_diff` compare
+root readback and the actual custom-user start log with pinned OTP.
+
 The `erl` compatibility launcher also accepts OTP's `-env NAME VALUE` form.
 Like `--beam-env-set`, it updates the VM-owned environment without mutating the
 host process environment; options after `-extra` remain application arguments.
