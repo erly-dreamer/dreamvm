@@ -205,6 +205,32 @@ main(_) ->
  prim_inet:close(S).
 "#;
 
+const DATAGRAM_CONNECT_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,Peer} = gen_udp:open(0,[binary,{active,false}]),
+    {ok,P} = inet:port(Peer),
+    {ok,S} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
+    {ok,SP} = prim_inet:bind(S,{127,0,0,1},0),
+    Fd = prim_inet:getfd(S),
+    [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),
+    Ref = R1*256+R0,
+    Result = prim_inet:connect(S,{127,0,0,1},P),
+    io:format("UDP_CONNECT=~0p~n",[Result]),
+    case Result of
+        ok ->
+            ok = gen_udp:send(Peer,{127,0,0,1},SP,<<"peer">>),
+            Received = receive
+                {inet_async,S,Ref,{ok,[_Family,_P1,_P0,_A,_B,_C,_D|<<"peer">>]}} -> exact
+                after 3000 -> missing
+            end,
+            io:format("UDP_CONNECTED=~0p~n",[{prim_inet:peername(S) =:= {ok,{{127,0,0,1},P}},
+                prim_inet:getfd(S) =:= Fd,Received}]);
+        _ -> ok
+    end,
+    prim_inet:close(S),gen_udp:close(Peer).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -334,4 +360,11 @@ fn linked_prim_inet_kernel_options_follow_open_and_error_prefix() {
         )
     );
     assert_eq!(verdict(&run_probe(KERNEL_OPTIONS_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_datagram_connect_preserves_accepted_receive() {
+    let stock = verdict(&run_probe(DATAGRAM_CONNECT_PROBE, false));
+    assert_eq!(stock, "UDP_CONNECT=ok\nUDP_CONNECTED={true,true,exact}");
+    assert_eq!(verdict(&run_probe(DATAGRAM_CONNECT_PROBE, true)), stock);
 }
