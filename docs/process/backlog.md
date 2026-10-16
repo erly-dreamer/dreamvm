@@ -104,6 +104,21 @@ Elixir external-fun/autoload repair is complete, and its named suites have
 completed, classified records. The outstanding recording details below remain
 inputs to that plan.
 
+### Share the inert-transfer cohort ceremony across recipes
+
+`dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,
+`DestCohortTransfer`, `DestCohortInverse` in `dest.rs`) repeats the
+`SelectedEncodeRecipeCohort*` ceremony in `dreamvm-nif/src/selected.rs`
+method for method: `prepare` via `try_reserve_exact(original.capacity())`,
+`withdraw` with the empty-and-capacity assert pair, and `prepare_restore` /
+`restore` refilling the original allocation. `dreamvm-term` hand-copies the
+same ceremony across further type pairs. Proposed shape: one small
+`InertTransfer` trait (an associated `Transfer` type with `into_transfer` /
+`restore`) and one generic cohort in `dreamvm-nif`, implemented by `Dest` and
+`SelectedEncodeRecipe`, so `DestTransfer` collapses into the trait impl. This
+is a cross-crate seam change, so land it with the `dreamvm-term` copies as one
+coherent chunk and check cohort allocation behavior is unchanged.
+
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure

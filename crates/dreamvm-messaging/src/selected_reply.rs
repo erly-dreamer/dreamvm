@@ -52,6 +52,17 @@ pub enum ReplyTarget {
     Alias(Ref),
 }
 
+impl ReplyTarget {
+    /// An aliased reply targets its alias reference, otherwise the caller pid.
+    fn select(alias: bool, reply_ref: Ref, from_pid: Pid) -> Self {
+        if alias {
+            Self::Alias(reply_ref)
+        } else {
+            Self::Pid(from_pid)
+        }
+    }
+}
+
 /// Why a process-home reply capability could not be used with a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyScopeError {
@@ -203,76 +214,32 @@ fn contain_panic_payload(payload: SelectedNodeReplyPanic) {
     }
 }
 
-/// One move-only, thread-safe semantic reply source for the Node HostOp lane.
+/// One move-only, thread-safe semantic source for the Node HostOp lane.
 ///
 /// It owns no term build plan. A resident scheduler invokes [`Self::prepare`]
-/// only after exact RustHost and destination admission. An off-VM reply retains
-/// it behind ordered ingress before preparation. A retry leaves the same source
-/// installed in this carrier.
-#[doc(hidden)]
-#[must_use = "a selected node reply source must be prepared or retired"]
-pub struct SelectedNodeReplySource {
-    source: Option<Box<dyn PrepareSelectedNodeReply>>,
-}
-
-impl SelectedNodeReplySource {
-    fn new<T: Encode + Send + 'static>(reply_tag: OwnedTerm, value: T) -> Self {
-        Self {
-            source: Some(Box::new(TypedSelectedNodeReply {
-                source: Some((reply_tag, value)),
-            })),
-        }
-    }
-
-    /// Attempt scheduler-local destination-plan construction once.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called after a previous attempt returned Ready or Fatal.
-    /// A Retry outcome retains the source for another attempt.
-    pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
-        self.prepare_in_optional_domain(None)
-    }
-
-    /// Prepare typed identities for the receiving VM without importing foreign roots.
-    #[doc(hidden)]
-    pub fn prepare_in(
-        &mut self,
-        identity_domain: &dreamvm_term::VmIdentityDomain,
-    ) -> SelectedNodeReplyPreparation {
-        self.prepare_in_optional_domain(Some(identity_domain))
-    }
-
-    fn prepare_in_optional_domain(
-        &mut self,
-        identity_domain: Option<&dreamvm_term::VmIdentityDomain>,
-    ) -> SelectedNodeReplyPreparation {
-        self.source
-            .as_mut()
-            .expect("a selected node reply source prepares at most once")
-            .prepare(identity_domain)
-    }
-
-    /// Retire the exact source while returning its first destructor incident.
-    pub fn retire_with_incident(mut self) -> Option<SelectedNodeReplyPanic> {
-        self.source.take().and_then(|source| source.retire())
-    }
-}
-
-/// One move-only semantic message source for the selected Node HostOp lane.
+/// only after exact RustHost and destination admission; storage pressure leaves
+/// the same source installed in this carrier for a retry. An off-VM send
+/// retains it behind ordered ingress before preparation.
 ///
-/// Unlike [`SelectedNodeReplySource`], this source carries no reply tag. It is
-/// used by installed resident hosts for ordinary typed sends. The scheduler
-/// prepares the destination-local plan after retaining the sender generation
-/// and exact destination preflight, and storage pressure leaves this source
-/// available for retry.
+/// A reply source carries the OTP reply tag beside its value
+/// ([`SelectedNodeReplySource`]); a message source, used by installed resident
+/// hosts for ordinary typed sends, carries only the value
+/// ([`SelectedNodeMessageSource`]).
 #[doc(hidden)]
-#[must_use = "a selected node message source must be prepared or retired"]
-pub struct SelectedNodeMessageSource {
+#[must_use = "a selected node source must be prepared or retired"]
+pub struct SelectedNodeSource {
     source: Option<Box<dyn PrepareSelectedNodeReply>>,
 }
 
-impl SelectedNodeMessageSource {
+/// A [`SelectedNodeSource`] built by sealing a reply, tag and value together.
+#[doc(hidden)]
+pub type SelectedNodeReplySource = SelectedNodeSource;
+
+/// A [`SelectedNodeSource`] built from a bare typed message.
+#[doc(hidden)]
+pub type SelectedNodeMessageSource = SelectedNodeSource;
+
+impl SelectedNodeSource {
     /// Erase one Send-safe typed message without constructing a DREAM term.
     #[doc(hidden)]
     pub fn new<T: Encode + Send + 'static>(value: T) -> Self {
@@ -283,6 +250,10 @@ impl SelectedNodeMessageSource {
         }
     }
 
+    fn with_reply_tag<T: Encode + Send + 'static>(reply_tag: OwnedTerm, value: T) -> Self {
+        Self::new((reply_tag, value))
+    }
+
     /// Attempt scheduler-local destination-plan construction once.
     ///
     /// # Panics
@@ -308,7 +279,7 @@ impl SelectedNodeMessageSource {
     ) -> SelectedNodeReplyPreparation {
         self.source
             .as_mut()
-            .expect("a selected node message source prepares at most once")
+            .expect("a selected node source prepares at most once")
             .prepare(identity_domain)
     }
 
@@ -318,36 +289,16 @@ impl SelectedNodeMessageSource {
     }
 }
 
-impl std::fmt::Debug for SelectedNodeMessageSource {
+impl std::fmt::Debug for SelectedNodeSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SelectedNodeMessageSource")
+            .debug_struct("SelectedNodeSource")
             .field("pending", &self.source.is_some())
             .finish()
     }
 }
 
-impl Drop for SelectedNodeMessageSource {
-    fn drop(&mut self) {
-        let Some(source) = self.source.take() else {
-            return;
-        };
-        if let Some(incident) = source.retire() {
-            contain_panic_payload(incident);
-        }
-    }
-}
-
-impl std::fmt::Debug for SelectedNodeReplySource {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SelectedNodeReplySource")
-            .field("pending", &self.source.is_some())
-            .finish()
-    }
-}
-
-impl Drop for SelectedNodeReplySource {
+impl Drop for SelectedNodeSource {
     fn drop(&mut self) {
         let Some(source) = self.source.take() else {
             return;
@@ -437,11 +388,7 @@ impl ReplyTo {
         if self.scope.is_some() {
             return Err(self);
         }
-        let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref)
-        } else {
-            ReplyTarget::Pid(self.from_pid)
-        };
+        let target = ReplyTarget::select(self.alias, self.reply_ref, self.from_pid);
         Ok((target, self.reply_tag))
     }
 
@@ -459,6 +406,11 @@ impl ReplyTo {
     pub(crate) fn bind_scope(mut self, scope: &ReplyScope) -> Self {
         self.scope = Some(scope.clone());
         self
+    }
+
+    /// An unscoped seal refuses a capability already bound to a VM.
+    fn unscoped_error(&self) -> Option<ReplyScopeError> {
+        self.scope.is_some().then_some(ReplyScopeError::ForeignVm)
     }
 
     fn scope_error(&self, scope: &ReplyScope) -> Option<ReplyScopeError> {
@@ -499,11 +451,11 @@ impl ReplyTo {
         self,
         value: T,
     ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
-        if self.scope.is_some() {
+        if let Some(error) = self.unscoped_error() {
             return Err(SelectedReplyFailure::Scope {
                 capability: self,
                 value,
-                error: ReplyScopeError::ForeignVm,
+                error,
             });
         }
         self.into_reply_parts(value)
@@ -515,19 +467,18 @@ impl ReplyTo {
         self,
         value: T,
     ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
-        if self.scope.is_some() {
+        if let Some(error) = self.unscoped_error() {
             return Err(SelectedNodeReplySourceFailure {
                 capability: self,
                 value,
-                error: ReplyScopeError::ForeignVm,
+                error,
             });
         }
-        let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref)
-        } else {
-            ReplyTarget::Pid(self.from_pid)
-        };
-        Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
+        let target = ReplyTarget::select(self.alias, self.reply_ref, self.from_pid);
+        Ok((
+            target,
+            SelectedNodeSource::with_reply_tag(self.reply_tag, value),
+        ))
     }
 
     /// Verify one VM scope and retain a thread-safe semantic reply source.
@@ -544,12 +495,11 @@ impl ReplyTo {
                 error,
             });
         }
-        let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref)
-        } else {
-            ReplyTarget::Pid(self.from_pid)
-        };
-        Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
+        let target = ReplyTarget::select(self.alias, self.reply_ref, self.from_pid);
+        Ok((
+            target,
+            SelectedNodeSource::with_reply_tag(self.reply_tag, value),
+        ))
     }
 
     #[allow(
@@ -560,11 +510,7 @@ impl ReplyTo {
         self,
         value: T,
     ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
-        let target = if self.alias {
-            ReplyTarget::Alias(self.reply_ref)
-        } else {
-            ReplyTarget::Pid(self.from_pid)
-        };
+        let target = ReplyTarget::select(self.alias, self.reply_ref, self.from_pid);
         match SelectedEncodeRecipe::try_from_owned((self.reply_tag, value)) {
             Ok(recipe) => Ok((target, recipe)),
             Err(failure) => Err(SelectedReplyFailure::Encode { target, failure }),
