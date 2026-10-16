@@ -79042,6 +79042,30 @@ impl ProcessKernel {
             dreamvm_process::SelectedProcessApplyContinuation,
         ),
     > {
+        match self.enter_process_apply_child(
+            pid,
+            task,
+            crate::task::ProcessApplyResume::Native(resume),
+        ) {
+            Ok(()) => Ok(()),
+            Err((error, crate::task::ProcessApplyResume::Native(resume))) => Err((error, resume)),
+            Err(_) => unreachable!("native entry retains native continuation"),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_process_apply_child(
+        &mut self,
+        pid: &DreamPid,
+        task: crate::Task<crate::LatencyPolicy>,
+        resume: crate::task::ProcessApplyResume,
+    ) -> Result<
+        (),
+        (
+            dreamvm_messaging::ProcessApplyError,
+            crate::task::ProcessApplyResume,
+        ),
+    > {
         use dreamvm_messaging::ProcessApplyError;
         let mut task_storage = Vec::new();
         let mut parent_storage = Vec::new();
@@ -79060,7 +79084,10 @@ impl ProcessKernel {
             && lease
                 .with_active_beam(|scope| {
                     let (caller, _, _, _) = scope.into_parts();
-                    caller.interp.has_parked_direct_process_bif_trap()
+                    match &resume {
+                        crate::task::ProcessApplyResume::Native(_) => caller.interp.has_parked_direct_process_bif_trap(),
+                        crate::task::ProcessApplyResume::DiagnosticQuery => caller.process_apply_parent.as_ref().is_some_and(|parent| matches!(parent[0].result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())),
+                    }
                 })
                 .unwrap_or(false);
         if !eligible {
@@ -79438,7 +79465,14 @@ impl ProcessKernel {
                     ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
                 }
             } else {
-                self.finish_process_callback_apply(pid, result, resume);
+                match resume {
+                    crate::task::ProcessApplyResume::Native(resume) => {
+                        self.finish_process_callback_apply(pid, result, resume)
+                    }
+                    crate::task::ProcessApplyResume::DiagnosticQuery => {
+                        self.finish_native_crash_query(pid, result)
+                    }
+                }
             }
         } else {
             let (task, result) = lease.leave_fiber_apply();

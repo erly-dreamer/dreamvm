@@ -8787,7 +8787,7 @@ impl<'store> RunLease<'store> {
         task: Task<crate::LatencyPolicy>,
         storage: Vec<Task<crate::LatencyPolicy>>,
         mut parent_storage: Vec<crate::task::ProcessApplyParent>,
-        resume: dreamvm_process::SelectedProcessApplyContinuation,
+        resume: crate::task::ProcessApplyResume,
     ) {
         assert!(!self.process().flags.is_fiber && self.process().pending_trap.is_none());
         assert_eq!(task.pid, self.process().pid);
@@ -8799,7 +8799,10 @@ impl<'store> RunLease<'store> {
         let ResidentExecution::Active(ActiveExecution::Beam(mut caller)) = prior else {
             unreachable!("a callback application retains its actual BEAM caller")
         };
-        assert!(caller.interp.has_parked_direct_process_bif_trap());
+        assert!(match &resume {
+            crate::task::ProcessApplyResume::Native(_) => caller.interp.has_parked_direct_process_bif_trap(),
+            crate::task::ProcessApplyResume::DiagnosticQuery => caller.process_apply_parent.as_ref().is_some_and(|parent| matches!(parent[0].result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())),
+        });
         let dictionary = caller.interp.take_process_dictionary_for_home();
         parent_storage.push(crate::task::ProcessApplyParent {
             home: crate::task::ProcessApplyHome::Callback {
@@ -8829,7 +8832,7 @@ impl<'store> RunLease<'store> {
     ) -> (
         Task<crate::LatencyPolicy>,
         dreamvm_messaging::ProcessApplyResult,
-        dreamvm_process::SelectedProcessApplyContinuation,
+        crate::task::ProcessApplyResume,
     ) {
         assert!(self.process().pending_trap.is_none());
         let ResidentExecution::Active(ActiveExecution::Beam(child)) =

@@ -4186,6 +4186,12 @@ impl OnLoadCoordinatorTerminalEffect {
     }
 }
 
+/// Restore either an ordinary native callback or the original terminal report.
+pub(crate) enum ProcessApplyResume {
+    Native(dreamvm_process::SelectedProcessApplyContinuation),
+    DiagnosticQuery,
+}
+
 /// Original execution home retained while an ordinary BEAM child runs.
 /// A fiber retains its actual boot task and original-thread trap future.
 #[expect(
@@ -4204,7 +4210,7 @@ pub(crate) enum ProcessApplyHome {
     },
     Callback {
         caller: crate::resident_store::BeamTaskOwner,
-        resume: Option<dreamvm_process::SelectedProcessApplyContinuation>,
+        resume: Option<ProcessApplyResume>,
     },
 }
 
@@ -4556,7 +4562,7 @@ impl<P: SchedulingPolicy> Task<P> {
                 Some(&mut **boot)
             }
             Some(ProcessApplyHome::Callback { caller, resume }) => {
-                let _: &Option<dreamvm_process::SelectedProcessApplyContinuation> = resume;
+                let _: &Option<ProcessApplyResume> = resume;
                 Some(&mut **caller)
             }
             Some(ProcessApplyHome::Rust {

@@ -179,6 +179,19 @@ pub(super) enum Query {
 }
 
 enum Awaiting {
+    RpcReady {
+        target: Pid,
+        purpose: Query,
+    },
+    RpcActive {
+        target: Pid,
+        purpose: Query,
+    },
+    RpcReturned {
+        target: Pid,
+        purpose: Query,
+        source: OwnedTerm,
+    },
     Reply {
         target: Pid,
         purpose: Query,
@@ -223,6 +236,8 @@ impl Drop for Neighbours {
     fn drop(&mut self) {
         if let Some(awaiting) = self.awaiting.take() {
             match awaiting {
+                Awaiting::RpcReady { .. } | Awaiting::RpcActive { .. } => {}
+                Awaiting::RpcReturned { source, .. } => retire(source),
                 Awaiting::Reply { wait, .. } => retire(wait),
                 Awaiting::Links(session) => retire(session),
                 Awaiting::TrapExit { session, .. } => retire(session),
@@ -392,8 +407,54 @@ impl Neighbours {
         })
     }
 
+    fn accept_source(&mut self, target: Pid, purpose: Query, source: OwnedTerm) -> Result<(), ()> {
+        match purpose {
+            Query::Links => self.awaiting = Some(Awaiting::Links(OwnedDecodeSession::new(source))),
+            Query::TrapExit => {
+                self.awaiting = Some(Awaiting::TrapExit {
+                    target,
+                    session: OwnedDecodeSession::new(source),
+                })
+            }
+            Query::Info => match select_values(source, INFO_KEYS.len()) {
+                Ok(values) => {
+                    self.current = Some(NeighbourInfo {
+                        pid: target,
+                        values,
+                        dictionary: Vec::new(),
+                        initial_call: None,
+                    })
+                }
+                Err(()) => self.refuse_query(purpose),
+            },
+            Query::Dictionary => {
+                let mut info = self.current.take().ok_or(())?;
+                let Ok(dictionary) = select_values(source, DICT_KEYS.len()) else {
+                    self.refuse_query(purpose);
+                    return Ok(());
+                };
+                let initial = dictionary[1].clone();
+                info.dictionary = dictionary;
+                self.awaiting = Some(Awaiting::InitialHeader {
+                    info,
+                    cursor: OwnedTermVisitCursor::new_for_diagnostic_observation(initial),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn advance_query(&mut self, awaiting: Awaiting) -> Result<Progress, ()> {
         match awaiting {
+            awaiting @ (Awaiting::RpcReady { .. } | Awaiting::RpcActive { .. }) => {
+                self.awaiting = Some(awaiting);
+                return Ok(Progress::Waiting);
+            }
+            Awaiting::RpcReturned {
+                target,
+                purpose,
+                source,
+            } => self.accept_source(target, purpose, source)?,
             Awaiting::Reply {
                 target,
                 purpose,
@@ -417,41 +478,7 @@ impl Neighbours {
                     return Ok(Progress::Advanced);
                 };
                 let source = source.into_owned().map_err(|_| ())?;
-                match purpose {
-                    Query::Links => {
-                        self.awaiting = Some(Awaiting::Links(OwnedDecodeSession::new(source)))
-                    }
-                    Query::TrapExit => {
-                        self.awaiting = Some(Awaiting::TrapExit {
-                            target,
-                            session: OwnedDecodeSession::new(source),
-                        })
-                    }
-                    Query::Info => match select_values(source, INFO_KEYS.len()) {
-                        Ok(values) => {
-                            self.current = Some(NeighbourInfo {
-                                pid: target,
-                                values,
-                                dictionary: Vec::new(),
-                                initial_call: None,
-                            })
-                        }
-                        Err(()) => self.refuse_query(purpose),
-                    },
-                    Query::Dictionary => {
-                        let mut info = self.current.take().ok_or(())?;
-                        let Ok(dictionary) = select_values(source, DICT_KEYS.len()) else {
-                            self.refuse_query(purpose);
-                            return Ok(Progress::Advanced);
-                        };
-                        let initial = dictionary[1].clone();
-                        info.dictionary = dictionary;
-                        self.awaiting = Some(Awaiting::InitialHeader {
-                            info,
-                            cursor: OwnedTermVisitCursor::new_for_diagnostic_observation(initial),
-                        });
-                    }
-                }
+                self.accept_source(target, purpose, source)?;
             }
             Awaiting::Links(session) => match decode(session) {
                 Read::Pending(session) => self.awaiting = Some(Awaiting::Links(session)),
@@ -660,9 +687,33 @@ impl crate::process_kernel::ProcessKernel {
             Ok(Progress::Advanced) => (false, true),
             Ok(Progress::Waiting) => (false, false),
             Ok(Progress::Query { target, purpose }) => {
-                match self.prepare_native_crash_query(pid, &target, purpose) {
-                    Some(wait) => pending.neighbours.accept_query(target, purpose, wait),
-                    None => pending.neighbours.refuse_query(purpose),
+                if target.local_parts(self.state().identity_domain()).is_none() {
+                    // proc_lib queries only connected visible nodes, through
+                    // ordinary RPC under the original dying process.
+                    let visible = self
+                        .state()
+                        .identity_domain()
+                        .snapshot_node_entries(|_| {})
+                        .ok()
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| {
+                                entry.node == target.node_atom()
+                                    && entry.connected.is_some_and(|connection| {
+                                        connection.visibility
+                                            == dreamvm_term::VmNodeVisibility::Visible
+                                    })
+                            })
+                        });
+                    if visible {
+                        pending.neighbours.awaiting = Some(Awaiting::RpcReady { target, purpose });
+                    } else {
+                        pending.neighbours.refuse_query(purpose);
+                    }
+                } else {
+                    match self.prepare_native_crash_query(pid, &target, purpose) {
+                        Some(wait) => pending.neighbours.accept_query(target, purpose, wait),
+                        None => pending.neighbours.refuse_query(purpose),
+                    }
                 }
                 (false, true)
             }
@@ -726,14 +777,87 @@ impl crate::process_kernel::ProcessKernel {
         }).unwrap_or(false)
     }
 
+    pub(super) fn take_native_crash_rpc(&mut self, pid: &Pid) -> Option<(Pid, Query)> {
+        self.with_beam_task_mut(pid, |task| {
+            let parent = task.process_apply_parent.as_mut()?;
+            let crate::task::ProcessApplySettlement::Terminal { completion, .. } =
+                parent[0].result.as_mut()?
+            else {
+                return None;
+            };
+            let report = completion.native_crash_report.as_mut()?;
+            let awaiting = report.neighbours.awaiting.take()?;
+            match awaiting {
+                Awaiting::RpcReady { target, purpose } => {
+                    report.neighbours.awaiting = Some(Awaiting::RpcActive {
+                        target: target.clone(),
+                        purpose,
+                    });
+                    Some((target, purpose))
+                }
+                other => {
+                    report.neighbours.awaiting = Some(other);
+                    None
+                }
+            }
+        })
+        .flatten()
+    }
+
+    pub(crate) fn finish_native_crash_query(
+        &mut self,
+        pid: &Pid,
+        result: dreamvm_messaging::ProcessApplyResult,
+    ) {
+        let mut result = Some(result);
+        self.with_beam_task_mut(pid, |task| {
+            let parent = task
+                .process_apply_parent
+                .as_mut()
+                .expect("original terminal report");
+            let crate::task::ProcessApplySettlement::Terminal { completion, .. } =
+                parent[0].result.as_mut().expect("original terminal")
+            else {
+                unreachable!("diagnostic restores original terminal");
+            };
+            let report = completion
+                .native_crash_report
+                .as_mut()
+                .expect("original report retains query");
+            let Some(Awaiting::RpcActive { target, purpose }) = report.neighbours.awaiting.take()
+            else {
+                unreachable!("one active diagnostic child");
+            };
+            match result.take().expect("one diagnostic result") {
+                Ok(source) => {
+                    report.neighbours.awaiting = Some(Awaiting::RpcReturned {
+                        target,
+                        purpose,
+                        source,
+                    })
+                }
+                Err(error) => {
+                    report.neighbours.refuse_query(purpose);
+                    result = Some(Err(error));
+                }
+            }
+        });
+        retire(result);
+        self.nominate_native_crash_report(pid);
+    }
+
+    fn nominate_native_crash_report(&mut self, pid: &Pid) {
+        self.nominate_pending_resident_service(pid, 0, dreamvm_timer::now_ms())
+            .expect("original terminal report retains Service membership");
+    }
+
     fn prepare_native_crash_query(
         &mut self,
         requester: &Pid,
         target: &Pid,
         query: Query,
     ) -> Option<ResidentIntrospectReplyWait> {
-        // Selected process-info has local/cross-home authority only. A live
-        // foreign neighbour is an explicit unsupported diagnostic boundary.
+        // Local queries retain ordinary target-owned introspection custody.
         target.local_parts(self.state().identity_domain())?;
         let request = match query {
             Query::Links => dreamvm_resources::IntrospectItems::OwnerLayer6(
@@ -780,6 +904,72 @@ impl crate::process_kernel::ProcessKernel {
         })
         .ok()?;
         Some(wait)
+    }
+}
+
+struct RpcArguments {
+    target: Pid,
+    query: Query,
+}
+
+impl dreamvm_nif::Encode for RpcArguments {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let item = match self.query {
+            Query::Links => context.atom(Atom::known("links"))?,
+            Query::TrapExit => context.atom(Atom::known("trap_exit"))?,
+            query => QueryKeys(query).encode_selected(context)?,
+        };
+        let target = self.target.encode_selected(context)?;
+        let nil = context.nil()?;
+        let args = context.cons(item, nil)?;
+        let args = context.cons(target, args)?;
+        let function = context.atom(Atom::known("process_info"))?;
+        let module = context.atom(Atom::known("erlang"))?;
+        let node = context.atom(self.target.node_atom())?;
+        let nil = context.nil()?;
+        let list = context.cons(args, nil)?;
+        let list = context.cons(function, list)?;
+        let list = context.cons(module, list)?;
+        context.cons(node, list)
+    }
+}
+
+impl super::Scheduler {
+    pub(super) fn start_native_crash_rpc(&mut self, pid: &Pid) -> bool {
+        let Some((target, query)) = self.kernel.take_native_crash_rpc(pid) else {
+            return false;
+        };
+        let task = self.prepare_same_pid_apply_task(
+            pid,
+            dreamvm_messaging::ProcessApplyTarget::Mfa {
+                module: Atom::known("rpc"),
+                function: Atom::known("call"),
+            },
+            dreamvm_node_substrate::ProcessApplyArguments::Encoded {
+                arity: 4,
+                source: dreamvm_nif::SelectedEncodeSource::from_owned(RpcArguments {
+                    target,
+                    query,
+                }),
+            },
+        );
+        match task {
+            Ok(task) => match self.kernel.enter_process_apply_child(
+                pid,
+                task,
+                crate::task::ProcessApplyResume::DiagnosticQuery,
+            ) {
+                Ok(()) => return true,
+                Err(error) => retire(error),
+            },
+            Err(error) => retire(error),
+        }
+        self.kernel
+            .finish_native_crash_query(pid, Err(dreamvm_messaging::ProcessApplyError::Resources));
+        false
     }
 }
 

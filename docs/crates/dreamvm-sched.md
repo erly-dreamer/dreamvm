@@ -6652,8 +6652,13 @@ diagnostic waits through the existing terminal restoration and source cleanup,
 preserving their original exit precedence.
 
 Neighbour queries use the local and cross-home selected introspection owner.
-Connected foreign neighbours require proc_lib's RPC path and are not collected
-by native crash diagnostics. This does not change ordinary BEAM proc_lib.
+For a connected visible foreign node, the original dying PID calls ordinary
+`rpc:call/4` through a private diagnostic purpose in its existing child-call
+owner. The original terminal and report remain parked with that caller; child
+return feeds the same report cursor without reinstalling a native callback
+trap or invoking a user continuation. Hidden and disconnected nodes are
+omitted as in proc_lib. RPC keeps its ordinary infinite default, while kill
+and VM close still retire the original ancestry without waiting for it.
 
 Ordinary binary matching joins the existing withdrawn-slot construction path.
 The kernel lends its original term scope and State term lease to the original

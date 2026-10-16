@@ -1131,6 +1131,9 @@ impl Scheduler {
             }
             let (complete, advanced) = self.kernel.advance_native_crash_report(pid);
             *trace_progress |= advanced;
+            if self.start_native_crash_rpc(pid) {
+                return true;
+            }
             if complete {
                 self.kernel.restore_process_apply_parent(pid);
             }
@@ -8555,7 +8558,7 @@ impl Scheduler {
     }
 
     /// Prepare the same original-heap entry for opaque Rust and Fiber homes.
-    fn prepare_same_pid_apply_task(
+    pub(super) fn prepare_same_pid_apply_task(
         &mut self,
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
