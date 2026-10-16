@@ -649,12 +649,21 @@ pub fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
 /// Lowercase-hex SHA-256 of `bytes` -- the manifest / lockfile provenance
 /// stamp.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
+    hex_digest(Sha256::digest(bytes))
+}
+
+/// Lowercase hex of a digest.
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+
+    let digest = digest.as_ref();
+    let mut output = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        // `write!` into the buffer; `push_str(&format!(..))` allocated a
+        // throwaway `String` per byte.
+        let _ = write!(output, "{byte:02x}");
     }
-    out
+    output
 }
 
 // ---------------------------------------------------------------------------
@@ -2949,18 +2958,24 @@ fn cargo_fetch_args(target: &str, locked: bool) -> Vec<&str> {
     args
 }
 
-#[cfg(test)]
-fn cargo_build_args(target: &str, locked: bool) -> Vec<&str> {
-    let mut args = vec!["build", "--release"];
+fn cargo_build_args<'a>(
+    target: &'a str,
+    locked: bool,
+    target_dir: &'a Path,
+) -> Vec<&'a std::ffi::OsStr> {
+    let mut args = vec![
+        std::ffi::OsStr::new("build"),
+        std::ffi::OsStr::new("--release"),
+    ];
     if locked {
-        args.push("--locked");
+        args.push(std::ffi::OsStr::new("--locked"));
     }
     args.extend([
-        "--target-dir",
-        "target",
-        "--target",
-        target,
-        "--message-format=json-render-diagnostics",
+        std::ffi::OsStr::new("--target-dir"),
+        target_dir.as_os_str(),
+        std::ffi::OsStr::new("--target"),
+        std::ffi::OsStr::new(target),
+        std::ffi::OsStr::new("--message-format=json-render-diagnostics"),
     ]);
     args
 }
@@ -2978,17 +2993,8 @@ fn run_cargo_build_in_target(
     use std::io::BufRead as _;
     use std::process::Stdio;
 
-    let mut command = std::process::Command::new("cargo");
-    command.arg("build").arg("--release");
-    if locked {
-        command.arg("--locked");
-    }
-    let mut child = command
-        .arg("--target-dir")
-        .arg(target_dir)
-        .arg("--target")
-        .arg(target)
-        .arg("--message-format=json-render-diagnostics")
+    let mut child = std::process::Command::new("cargo")
+        .args(cargo_build_args(target, locked, target_dir))
         .current_dir(dir)
         .stdout(Stdio::piped())
         .spawn()
@@ -3323,7 +3329,7 @@ mod tests {
             ["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
         );
         assert_eq!(
-            cargo_build_args("x86_64-unknown-linux-gnu", true),
+            cargo_build_args("x86_64-unknown-linux-gnu", true, Path::new("target")),
             [
                 "build",
                 "--release",

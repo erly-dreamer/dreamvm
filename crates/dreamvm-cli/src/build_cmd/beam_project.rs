@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     ApplicationSection, BeamProjectSection, BuildError, GleamProjectSection, MixProjectSection,
-    Rebar3ProjectSection, read_bounded_file,
+    Rebar3ProjectSection, hex_digest, read_bounded_file, sha256_hex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1388,10 +1388,6 @@ fn tool_object_path(cache_root: &Path, name: &str, digest: &str) -> PathBuf {
         .join(executable)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex_digest(Sha256::digest(bytes))
-}
-
 /// Digest a file without holding its contents in memory.
 ///
 /// The cached-tool verification path runs on every build that hits the cache
@@ -1402,19 +1398,6 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
     std::io::copy(&mut reader, &mut hasher)?;
     Ok(hex_digest(hasher.finalize()))
-}
-
-fn hex_digest(digest: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
-
-    let digest = digest.as_ref();
-    let mut output = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        // `write!` into the buffer; `push_str(&format!(..))` allocated a
-        // throwaway `String` per byte.
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }
 
 fn write_cached_executable(path: &Path, bytes: &[u8], source: &Path) -> std::io::Result<()> {

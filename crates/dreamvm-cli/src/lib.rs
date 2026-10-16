@@ -1370,24 +1370,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Internal executable-specific native-cost measurement subject.
+    /// Internal native-cost measurement subject; standalone measurement is
+    /// refused, so any former options are accepted and ignored.
     #[command(name = "__native-cost-subject", hide = true)]
     NativeCostSubject {
-        /// Exact JSON identity emitted by `inspect native-costs --json`.
-        #[arg(long)]
-        identity: String,
-        /// Exact semantic entry fingerprint emitted by the census.
-        #[arg(long)]
-        fingerprint: String,
-        /// Canonical ETF encoding of the complete BEAM argument list, as hex.
-        #[arg(long = "args-etf-hex")]
-        args_etf_hex: String,
-        /// Number of measured invocations after the fixed warmup.
-        #[arg(long)]
-        iterations: u64,
-        /// Run the target shim or the equal-arity raw-Term control.
-        #[arg(long, value_parser = ["target", "control"])]
-        mode: String,
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        _ignored: Vec<String>,
     },
     /// Load a .beam file (or resolve a module on the code path) and call an
     /// exported function.
@@ -1918,25 +1906,10 @@ fn run_with_bundle_inner(
 
     let cli = Cli::parse();
     match cli.command {
-        Command::NativeCostSubject {
-            identity,
-            fingerprint,
-            args_etf_hex,
-            iterations,
-            mode,
-        } => match native_costs::run_subject(
-            &identity,
-            &fingerprint,
-            &args_etf_hex,
-            iterations,
-            &mode,
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::from(EXIT_INTERNAL)
-            }
-        },
+        Command::NativeCostSubject { .. } => {
+            eprintln!("error: {}", native_costs::SUBJECT_REFUSAL);
+            ExitCode::from(EXIT_INTERNAL)
+        }
         Command::Run {
             beam_file,
             mfa,

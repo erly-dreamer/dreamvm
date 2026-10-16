@@ -177,18 +177,8 @@ pub(crate) fn write_report(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_subject(
-    _identity: &str,
-    _fingerprint: &str,
-    _args_etf_hex: &str,
-    _iterations: u64,
-    _mode: &str,
-) -> Result<(), String> {
-    Err(
-        "native-cost measurement subjects are unavailable in the selected lexical term composition"
-            .to_owned(),
-    )
-}
+pub(crate) const SUBJECT_REFUSAL: &str =
+    "native-cost measurement subjects are unavailable in the selected lexical term composition";
 
 fn collect_report() -> Result<Report, String> {
     let executable = executable_subject()?;
