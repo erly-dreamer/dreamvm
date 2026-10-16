@@ -502,8 +502,12 @@ producer fence but never terminates or awaits that already-closing child.
 Its reply releases the child watcher and original deferred close. Final halt
 also fences producers and closes the existing stop queue after transport
 teardown, settling admitted and late stop waits without a circular join.
-Initial named distribution retains its separate root host assembly and static
-stop classification.
+For an initial `-name` or `-sname` launch, the transport binds before BEAM
+boot. The actual `net_sup` child then claims that same runtime through the
+original startup queue. It retains static stop classification; a bare launch
+without an OTP supervisor keeps the existing root host. Public init name flags
+remain visible, so OTP resolver initialization follows the selected name mode.
+The child's same-PID `auth:sync_cookie/0` completes before startup readiness.
 
 The node name and creation enter the shared VM identity domain as one atomic
 snapshot. Publication and worker activation keep the same existing fatal

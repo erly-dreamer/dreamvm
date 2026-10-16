@@ -9968,14 +9968,14 @@ fn clear_deferred_remsh_noshell(scheduler: &mut Scheduler) {
 }
 
 /// Whether DREAM, rather than the booted `user_sup`, applies `<Mod>:start/0`
-/// for a custom `-user <Mod>` -- and therefore whether `configure_init_args`
+/// for a custom `-user <Mod>`, and therefore whether `configure_init_args`
 /// appends the boot-only `-nouser` that keeps `user_sup` off it.
 ///
-/// Only `peer` takes this route, because `peer:start/0` is the one custom user
-/// that BLOCKS on machinery DREAM has not started yet: a synchronous
-/// `gen_server:call(OriginProcess, {starting, node()})` over distribution,
-/// which DREAM binds long after the boot script. `spawn_custom_user_process_concurrent`
-/// runs it once the serve loop can carry that call, and
+/// Only `peer` takes this route. Its synchronous
+/// `gen_server:call(OriginProcess, {starting, node()})` needs the distribution
+/// serve loop to carry the request and reply. The configured transport is
+/// already bound during boot; `spawn_custom_user_process_concurrent` leaves
+/// that call runnable when the serve loop begins, and
 /// `start_custom_user_process` does it inline for a `standard_io` peer, which
 /// has no dist dependency.
 ///

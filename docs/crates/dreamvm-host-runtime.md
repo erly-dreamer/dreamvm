@@ -1246,10 +1246,10 @@ The CLI's restartable on-demand distribution owner retains one hidden
 messages, resolves pending connect replies as `false`, resolves pending
 ticktime replies without leaking reply authority, and waits through the
 supervised task watchers before the old distribution identity can be reset.
-Static hosts keep their existing process-owned lifetime and do not expose that
-owner seam.
+Configured transport binds before boot and is claimed by its actual supervised
+child. Bare static hosts retain their existing process-owned lifetime.
 
-The on-demand distribution child uses that same compiled-child admission.
+The distribution child uses that same compiled-child admission.
 The original `erl_distribution` and supervisor bytecode owns live kernel
 application environment validation, the `net_sup` process and startup errors.
 Only the concrete `gen_server:start_link({local, net_kernel}, net_kernel,
@@ -1257,9 +1257,10 @@ InitOpts, [])` child binding enters the native transport host. Its original
 child receipt owns registration, parent linkage and initialization readiness;
 transport acquisition must not create another root process or supervisor.
 Direct replies, auxiliary replies and parent-exit preparation use the admitted
-child's original generation-bound resident effects. The static host retains
-its original trusted lane. Queue publication wakes the original transport
-scheduler before the child waits for its startup or stop reply.
+child's original generation-bound resident effects. A configured child claims
+the already-bound runtime; runtime startup acquires it through the same request
+owner. Queue publication wakes the original transport scheduler before the
+child waits for its startup or stop reply.
 
 The compiled factory retains only the existing distribution queues, connection
 state, tick-time state and effect sender. It retains no whole-VM Arc and does
@@ -1267,6 +1268,28 @@ not depend on thread-current VM lookup from its Tokio factory task. Transport st
 stop remain on the existing distribution request queues. A stopped child
 first quiesces its original host producers, then joins transport retirement
 before its generation-bound terminal completion releases the supervisor.
+The factory retains the immutable command-line or runtime startup origin for
+`get_state().started`, separately from the fixed node-name type. Startup uses
+the child's original mailbox apply to synchronize auth before its ready reply.
+
+The actual `net_sup` auth child uses the existing typed asynchronous factory
+and gen-server driver. Its public atom-cookie requests and native cookie BIFs
+share one canonical cookie store with the transport resolver. Immutable
+factory initialization data records the selected launch cookie and peers;
+when that data is absent, each birth runs the original OTP initializer under
+the child PID and deletes its temporary ETS table before readiness. Each birth
+replaces the same mutable store. The exact process identity owns retirement,
+so failed initialization, cancellation and death clear only that generation,
+never a successor. Absent auth reads and new handshakes select `nocookie`.
+The child preserves OTP's trapped-exit policy. Restart repeats the original
+launch selection, including cookie-file loading and validation.
+
+These public atom-cookie and lifecycle controls do not qualify the complete
+private auth protocol. Recognized non-atom raw call payloads, legacy
+`badcookie` messages, and native calls racing initialization remain unfinished.
+The current legacy branch stops with `not_supported`; this is a remaining
+compatibility gap rather than a supported replacement policy.
+
 Custom registrar callbacks require their own original-caller qualification;
 supervising `start_link/0` alone does not qualify `register_node/3` execution.
 

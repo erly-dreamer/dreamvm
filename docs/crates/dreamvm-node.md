@@ -159,7 +159,10 @@ resolves the cookie for each incoming or outgoing handshake through an optional
 store, so `erlang:set_cookie/{1,2}` reaches the next handshake the way OTP's
 distribution driver calls `auth:get_cookie(Node)` per handshake. The
 resolver answers with the peer's override if one was set, then the VM-wide
-default, then defers to the construction cookie. Configure the resolver before
+default. A native-only runtime with neither value defers to the construction
+cookie. A retired supervised auth generation instead selects literal
+`nocookie`, matching the public auth query while its process is absent.
+Configure the resolver before
 listening or connecting. Each new listener retains that same live source;
 inbound selection uses the validated or assigned peer name immediately before
 the challenge and stays fixed for that handshake's reply and ack.

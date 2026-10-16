@@ -58,6 +58,13 @@ the empty cookie atom. Each handshake selects its cookie after identifying
 the peer and keeps it through authentication; established connections do not
 reauthenticate when the cookie changes.
 
+On a booted node, `auth:get_cookie/{0,1}` and `auth:set_cookie/{1,2}` use the
+same default and peer overrides as the `erlang` cookie BIFs. Public setters
+accept cookie atoms, including `''`. Restarting the supervised auth child
+reloads its original launch selection, so runtime changes are reset. While
+that child is absent, cookie queries and new handshakes select `nocookie`;
+existing authenticated connections remain established.
+
 The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
 TLS — not exposed to the internet with a strong cookie and nothing else.
