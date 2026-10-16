@@ -107949,6 +107949,12 @@ mod tests {
                     .unwrap()
                     .unwrap();
             }
+            if report_wait {
+                kernel
+                    .nominate_pending_resident_service(&pid, 0, 0)
+                    .unwrap();
+                assert!(kernel.resident_has_pending_service(&pid));
+            }
             kernel.host_attachments.reject_next_apply_restore_for_test();
             if uncaught && !force_immediate && !report_wait {
                 assert!(!kernel.restore_process_apply_parent(&pid));
@@ -108029,6 +108035,7 @@ mod tests {
             // Keep the query producer unresolved through complete physical
             // close. Neither its absence nor restore refusal may hold the
             // original host/capture retirement hostage to diagnostics.
+            assert_eq!(kernel.pending_resident_service_len(), 0);
             drop(report_ack);
         }
     }
