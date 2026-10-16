@@ -1216,14 +1216,10 @@ fn elapsed_ns_i64(elapsed: std::time::Duration) -> i64 {
 /// The installed VM monotonic nanoseconds, ignoring the virtual override.
 /// Outside a VM scope, read the standalone host epoch.
 ///
-/// Used to capture a stable `system_time - monotonic` offset that must not shift
-/// when a test VM freezes time: the wall-clock BIFs report `virtual monotonic +
-/// this offset`, so the offset itself is always a real-clock anchor.
-///
 /// # Panics
 /// Panics if an installed VM clock cannot be read after qualification.
 #[must_use]
-pub fn real_now_ns() -> i64 {
+fn real_now_ns() -> i64 {
     VM_CLOCK.with(|slot| match slot.borrow().as_ref() {
         Some(clock) => {
             clock
@@ -1403,17 +1399,14 @@ pub fn current_vm_clock() -> Option<Arc<VmClock>> {
 }
 
 /// Exchange the exact current VM owner at scheduler entry or restoration.
-#[doc(hidden)]
-pub fn exchange_current_vm_clock(clock: Option<Arc<VmClock>>) -> Option<Arc<VmClock>> {
+#[cfg(test)]
+pub(crate) fn exchange_current_vm_clock(clock: Option<Arc<VmClock>>) -> Option<Arc<VmClock>> {
     VM_CLOCK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), clock))
 }
 
 /// Borrow the current VM's published offset without a native clock read.
 /// Outside a VM scope there is no offset owner. Virtual time uses this same
 /// committed offset and never substitutes a second epoch.
-///
-/// # Panics
-/// Panics if an invariant failure under the clock's write guard poisoned it.
 #[doc(hidden)]
 pub fn current_vm_clock_offset() -> Option<i64> {
     VM_CLOCK.with(|slot| {
@@ -1428,9 +1421,6 @@ pub fn current_vm_clock_offset() -> Option<i64> {
 ///
 /// # Errors
 /// Returns the original clock read or representability rejection.
-///
-/// # Panics
-/// Panics if the installed clock's lock is poisoned.
 #[doc(hidden)]
 pub fn current_vm_clock_observation() -> Result<Option<ClockObservation>, ClockError> {
     VM_CLOCK.with(|slot| {

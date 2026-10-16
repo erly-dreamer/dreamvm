@@ -25,7 +25,7 @@ fn read_lock_peer_keeps_admission_exclusive_and_rejects_original_stale_proposal(
     assert!(clock.state.try_read().is_err());
     assert!(clock.state.try_write().is_err());
     drop(guard);
-    assert_eq!(clock.read_state().unwrap().generation, 0);
+    assert_eq!(clock.read_state().generation, 0);
     assert_eq!(
         clock.observe_at(host.monotonic).unwrap().offset_ns,
         100 * SECOND
@@ -47,7 +47,7 @@ fn read_lock_peer_keeps_admission_exclusive_and_rejects_original_stale_proposal(
     assert_eq!(rejected.update.state.host_anchor, expected.host_anchor);
     assert_eq!(rejected.update.state.offset, expected.offset);
     assert_eq!(rejected.update.state.next_check, expected.next_check);
-    assert_eq!(clock.read_state().unwrap().generation, 1);
+    assert_eq!(clock.read_state().generation, 1);
     assert_eq!(
         clock.observe_at(host.monotonic).unwrap().offset_ns,
         105 * SECOND
@@ -94,7 +94,7 @@ fn native_readers_allow_updates_and_finalization_without_losing_monotonic_values
                 ready.wait();
                 for index in 0..100 {
                     let start = Instant::now();
-                    clock.write_state().unwrap().next_check = 0;
+                    clock.write_state().next_check = 0;
                     let update = clock.prepare_update().unwrap().unwrap();
                     clock.admit(update).unwrap().commit();
                     if mode == TimeWarpMode::Single && index == 50 {
@@ -122,7 +122,7 @@ fn native_readers_allow_updates_and_finalization_without_losing_monotonic_values
             println!("mode={mode:?} writer_updates=100 max_writer_transaction={maximum:?}");
         });
         assert_eq!(
-            clock.read_state().unwrap().generation,
+            clock.read_state().generation,
             if mode == TimeWarpMode::Single {
                 101
             } else {
@@ -170,7 +170,7 @@ fn native_provider_admission_keeps_unused_wall_failures_out_of_reads() {
             1,
         )
         .unwrap();
-        let state = clock.write_state().unwrap();
+        let state = clock.write_state();
         let calls = RefCell::new(Vec::new());
         let mono = || {
             calls.borrow_mut().push("mono");
@@ -290,7 +290,7 @@ fn native_fixed_work() {
     }
     // Ordinary rows remain not due throughout fixed work; the due control
     // explicitly re-arms the owning correction boundary once per iteration.
-    clock.write_state().unwrap().next_check = i64::MAX;
+    clock.write_state().next_check = i64::MAX;
     let barrier = Arc::new(Barrier::new(readers));
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(readers);
@@ -334,7 +334,7 @@ fn native_fixed_work() {
                         assert!(black_box(clock.prepare_update().unwrap()).is_none());
                     }
                     if case == "due" {
-                        clock.write_state().unwrap().next_check = 0;
+                        clock.write_state().next_check = 0;
                         let update = clock.prepare_update().unwrap().expect("forced due check");
                         black_box(update.offset_change());
                         clock.admit(update).unwrap().commit();
@@ -531,7 +531,7 @@ fn scoped_offset_and_frozen_pair_follow_only_committed_publication() {
         }
         // The frozen value and committed offset are representable even when
         // native extrapolation would overflow; neither needs that host read.
-        clock.write_state().unwrap().host_anchor = i64::MIN;
+        clock.write_state().host_anchor = i64::MIN;
         assert!(matches!(clock.observe_at(SECOND), Err(ClockError::Range)));
         assert_eq!(
             crate::current_vm_clock_observation()

@@ -1,7 +1,7 @@
 //! VM-owned paired clock correction prerequisite. Observation never publishes
 //! an offset change; its original prepared update must first be admitted by
 //! the scheduler's time-offset monitor owner.
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const SECOND: i64 = 1_000_000_000;
 const SHORT: i64 = 15 * SECOND;
@@ -388,19 +388,12 @@ impl VmClock {
         self.mode
     }
     /// The currently published offset state, without finalizing it.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn offset_state(&self) -> TimeOffsetState {
         match self.mode {
             TimeWarpMode::No => TimeOffsetState::Final,
             TimeWarpMode::Multi => TimeOffsetState::Volatile,
             TimeWarpMode::Single => {
-                if self
-                    .read_state()
-                    .expect("VM clock lock is not poisoned")
-                    .preliminary
-                {
+                if self.read_state().preliminary {
                     TimeOffsetState::Preliminary
                 } else {
                     TimeOffsetState::Final
@@ -408,37 +401,32 @@ impl VmClock {
             }
         }
     }
-    fn read_state(&self) -> std::sync::LockResult<RwLockReadGuard<'_, State>> {
-        self.state.read()
+    // The only mutation is `ClockCommitGuard::commit`'s plain assignment, so a
+    // panic elsewhere in an admit window leaves `State` whole. Recover rather
+    // than turn one contained panic into a VM-wide clock failure.
+    fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
-    fn write_state(&self) -> std::sync::LockResult<RwLockWriteGuard<'_, State>> {
-        self.state.write()
+    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
     /// Read the published offset without sampling either native clock.
     /// A prepared or canceled proposal does not change this value.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     #[must_use]
     pub fn committed_offset_ns(&self) -> i64 {
-        self.read_state()
-            .expect("VM clock lock is not poisoned")
-            .offset
+        self.read_state().offset
     }
     /// Extrapolate the committed correction anchor without consuming updates.
     ///
     /// # Errors
     /// Returns a typed host, range, or qualification rejection without publication.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
-        let state = self.read_state().expect("VM clock lock is not poisoned");
+        let state = self.read_state();
         observation(&state, observation_host_monotonic()?)
     }
     #[cfg(test)]
     fn observe_at(&self, host: i64) -> Result<ClockObservation, ClockError> {
-        let state = self.read_state().expect("VM clock lock is not poisoned");
+        let state = self.read_state();
         observation(&state, host)
     }
     /// Host elapsed duration until the original committed correction check.
@@ -448,11 +436,8 @@ impl VmClock {
     ///
     /// # Errors
     /// Returns a host or arithmetic rejection without changing the clock.
-    ///
-    /// # Panics
-    /// Panics if the original clock lock is poisoned.
     pub fn time_until_update(&self) -> Result<std::time::Duration, ClockError> {
-        let state = self.read_state().expect("VM clock lock is not poisoned");
+        let state = self.read_state();
         let host = observation_host_monotonic()?;
         if host < state.host_anchor {
             return Err(ClockError::MonotonicBackwards);
@@ -469,11 +454,8 @@ impl VmClock {
     ///
     /// # Errors
     /// Returns a typed host, range, or qualification rejection without publication.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
-        let state = self.read_state().expect("VM clock lock is not poisoned");
+        let state = self.read_state();
         self.prepare_from_sources(&state, host_monotonic, host_system)
     }
     fn prepare_from_sources(
@@ -499,11 +481,8 @@ impl VmClock {
     ///
     /// # Errors
     /// Returns a typed host, range, or qualification rejection without publication.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
-        let state = self.read_state().expect("VM clock lock is not poisoned");
+        let state = self.read_state();
         self.prepare_from(&state, host_sample()?, true)?
             .ok_or(ClockError::Range)
     }
@@ -513,7 +492,7 @@ impl VmClock {
         host: HostSample,
         finalize: bool,
     ) -> Result<Option<ClockUpdate>, ClockError> {
-        let original = self.read_state().expect("VM clock lock is not poisoned");
+        let original = self.read_state();
         self.prepare_from(&original, host, finalize)
     }
     fn prepare_from(
@@ -663,9 +642,6 @@ impl VmClock {
     ///
     /// # Errors
     /// Returns the unchanged proposal on identity, generation, host or range rejection.
-    ///
-    /// # Panics
-    /// Panics if the original clock lock is poisoned.
     #[allow(
         clippy::result_large_err,
         reason = "refusal preserves the exact original proposal without allocation"
@@ -691,9 +667,6 @@ impl VmClock {
     ///
     /// # Errors
     /// Returns a typed host, range, or qualification rejection without publication.
-    ///
-    /// # Panics
-    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     #[allow(
         clippy::result_large_err,
         reason = "rejection returns the original scalar proposal without a new allocation"
@@ -711,7 +684,7 @@ impl VmClock {
         update: ClockUpdate,
         host: impl FnOnce() -> Result<i64, ClockError>,
     ) -> Result<ClockCommitGuard<'_>, ClockUpdateRejection> {
-        let state = self.write_state().expect("VM clock lock is not poisoned");
+        let state = self.write_state();
         if !std::sync::Arc::ptr_eq(&self.identity, &update.clock_identity)
             || state.generation != update.generation
         {
@@ -953,6 +926,25 @@ mod tests {
         assert_eq!(clock.observe_at(host.monotonic).unwrap(), before);
     }
     #[test]
+    fn a_panic_inside_the_admit_window_does_not_poison_later_readers() {
+        let clock = clock(TimeWarpMode::Multi);
+        let host = HostSample {
+            monotonic: 2 * SECOND,
+            system: 103 * SECOND,
+        };
+        let before = clock.observe_at(host.monotonic).unwrap();
+        let update = clock.prepare_at(host, false).unwrap().unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = clock
+                .admit_with_host(update, || Ok(host.monotonic))
+                .unwrap();
+            panic!("a bug between admit and commit");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(clock.observe_at(host.monotonic).unwrap(), before);
+        assert_eq!(clock.committed_offset_ns(), before.offset_ns);
+    }
+    #[test]
     fn drift_initialization_qualifies_frequency_and_excludes_wall_steps() {
         let mut window = DriftWindow::new(
             HostSample {
@@ -1073,7 +1065,7 @@ mod tests {
             second.commit(update).err().unwrap().reason,
             ClockError::StaleUpdate
         );
-        first.write_state().unwrap().generation = u64::MAX;
+        first.write_state().generation = u64::MAX;
         let update = first.prepare_at(host, false).unwrap().unwrap();
         let rejected = first.commit(update).err().unwrap();
         assert_eq!(rejected.reason, ClockError::GenerationExhausted);
