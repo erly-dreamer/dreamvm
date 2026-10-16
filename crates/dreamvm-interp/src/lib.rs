@@ -24043,18 +24043,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.finish_ets_insert_member(request, projection, tail)
     }
 
-    fn install_ets_hash_route(
-        &mut self,
-        table: Arc<ResidentEtsTable>,
-        route: ResidentEtsHashTableQueryRoute,
-    ) -> Result<(), ResidentEtsFailure> {
+    fn install_ets_hash_route(&mut self, hash: u64) -> Result<(), ResidentEtsFailure> {
         let holder = self
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if !matches!(holder.stage, ResidentEtsStage::Hash { .. }) {
+        let ResidentEtsStage::Hash { table } = &holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
-        }
+        };
+        let Some(hash_table) = table.hash() else {
+            return Err(ResidentEtsFailure::Table);
+        };
+        let route = holder
+            .insert_batch
+            .as_ref()
+            .map_or_else(
+                || hash_table.snapshot().query(hash),
+                |batch| batch.hash_query(hash),
+            )
+            .map_err(|_| ResidentEtsFailure::Table)?;
+        let table = Arc::clone(table);
         holder.stage = ResidentEtsStage::HashCandidates {
             table,
             route,
@@ -74612,40 +74620,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     self.process.fcalls = fcalls;
-                    // The Hash stage retains this table across pending/refused hash slices.
-                    let Some(ResidentEtsStage::Hash { table }) = self
-                        .process
-                        .resident_ets
-                        .as_ref()
-                        .map(|holder| &holder.stage)
-                    else {
-                        return Some(Err(InterpError::EtsSettlementFailed(
-                            ResidentEtsFailure::StaleRequest,
-                        )));
-                    };
-                    let table = Arc::clone(table);
-                    let Some(hash_table) = table.hash() else {
-                        return Some(Err(InterpError::EtsSettlementFailed(
-                            ResidentEtsFailure::Table,
-                        )));
-                    };
-                    let route = match self
-                        .process
-                        .resident_ets
-                        .as_ref()
-                        .and_then(|holder| holder.insert_batch.as_ref())
-                        .map_or_else(
-                            || hash_table.snapshot().query(hash),
-                            |batch| batch.hash_query(hash),
-                        ) {
-                        Ok(route) => route,
-                        Err(_) => {
-                            return Some(Err(InterpError::EtsSettlementFailed(
-                                ResidentEtsFailure::Table,
-                            )));
-                        }
-                    };
-                    if let Err(failure) = self.process.install_ets_hash_route(table, route) {
+                    if let Err(failure) = self.process.install_ets_hash_route(hash) {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
                 }
