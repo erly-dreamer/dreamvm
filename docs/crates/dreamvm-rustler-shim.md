@@ -55,6 +55,33 @@ The crate uses the canonical lexical call arena without a migration selector.
 It retains Rustler's `nif_version_2_15` default marker. Its dependencies use
 the same heap and ownership authority as runtime callers.
 
+## Supported source version
+
+The selected high-level source profile remains Rustler 0.37.4. The unchanged
+linked consumer also passes its common normal/dirty, resource and
+retained-generation controls on stock Rustler 0.38.0. Those shared APIs do not
+qualify 0.38's new surface or select a package upgrade.
+
+The [0.38 changelog](https://rustler.hexdocs.pm/changelog.html#0-38-0-2026-05-25)
+and [exact source](https://docs.rs/crate/rustler/0.38.0/source/src/) identify the
+concrete differences a future unchanged-source consumer must exercise:
+
+- `Term::size` adds NIF 2.18 selection and OTP 29 term-size semantics.
+- UTF-8 and existing-atom constructors depend on NIF-version selection.
+  Deprecated `try_from_bytes` and `try_from_str` change a missing atom from
+  `Ok(None)` to `Err(BadArg)`.
+- `NewBinary::from_iter` and binary Serde sequence decoding add construction
+  and conversion behavior.
+- Codegen removes the deprecated explicit function array in `init!`. New raw
+  resource-pointer access remains outside the high-level C-ABI boundary.
+
+An upgrade requires a concrete consumer, exact source comparison,
+unchanged-source stock/DREAM oracles, and resource/VM/generation assessment.
+Change the package identity, feature graph, generated entry, supported ledger
+rows, public guidance and corpus anchor together after that qualification.
+NIF-version build mismatches remain separate from DREAM runtime failures.
+Current-runtime qualification of 0.37.4 does not require selecting 0.38.
+
 ## Shape
 
 Two crates, one substrate:

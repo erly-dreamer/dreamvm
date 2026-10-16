@@ -22,6 +22,11 @@ generation qualification and any upstream-version change. Read the current
 crate scope before treating an earlier passing row as evidence for the current
 executor.
 
+The [source-version policy](../crates/dreamvm-rustler-shim.md#supported-source-version)
+retains 0.37.4. Common-source stock controls on 0.38 do not qualify its new
+APIs; a future upgrade must update the package, feature graph, generated entry,
+ledger, public guidance and corpus anchor through one qualified consumer.
+
 Rustler 0.37.4's `Env` has no owned BEAM-call selection API. DREAM-native
 process-aware callbacks expose `ProcessBifContext::apply` and `apply_fun`
 through their separate public contract. This ledger does not promise that
