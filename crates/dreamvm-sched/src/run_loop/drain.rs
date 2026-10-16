@@ -14859,11 +14859,9 @@ impl Scheduler {
                     Ok(plan) => plan,
                     Err(_) => break,
                 };
-                let owner = owner.clone();
-                let port = port.clone();
                 if self
                     .kernel
-                    .publish_selected_port_message(&owner, &port, plan)
+                    .publish_selected_port_message(owner, port, plan)
                     .is_err()
                 {
                     break;
