@@ -3720,6 +3720,25 @@ pub enum ResidentSignalFoldSnapshot {
     },
 }
 
+/// One timer in the original recipient's BIF timer cohort.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentBifTimer {
+    /// The sole payload remains in the reference's original home wheel.
+    Active,
+    /// First suspension moved the sole payload out of its original wheel.
+    Paused(dreamvm_timer::PausedTimer),
+}
+
+impl ResidentBifTimer {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Active => {}
+            Self::Paused(timer) => timer.assert_detached_root_contract(),
+        }
+    }
+}
+
 /// Closed refusal from selected suspension relationship admission.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3820,6 +3839,8 @@ type NativeDictionaryStorage = Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>;
 pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
+    /// Exact active refs or sole paused payloads owned by this recipient.
+    pub recipient_bif_timers: RefRegistryMap<ResidentBifTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     /// Process-local sequential-trace Lamport counter.
     ///
@@ -4111,6 +4132,7 @@ impl ProcessRareState {
     fn assert_gc_field_contract(&self) {
         let Self {
             timer_cancellations,
+            recipient_bif_timers,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -4179,6 +4201,8 @@ impl ProcessRareState {
 
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
+        let _: &RefRegistryMap<ResidentBifTimer> = recipient_bif_timers;
+        let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
         let _: &Option<NativeDictionaryStorage> = parked_process_dictionary;
         let _: fn(&crate::table::PreparedResidentTimerCancellation) =
             crate::table::PreparedResidentTimerCancellation::assert_detached_root_contract;
@@ -4298,6 +4322,7 @@ impl ProcessRareState {
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             timer_cancellations: None,
+            recipient_bif_timers: RefRegistryMap::new(identity_domain.clone()),
             parked_process_dictionary: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
@@ -9614,6 +9639,54 @@ impl Process {
         }
     }
 
+    /// Admit one exact recipient timer slot before any wheel publication.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_recipient_bif_timer(&mut self) -> Result<(), ()> {
+        if self.rare.is_none() {
+            self.rare =
+                Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
+        }
+        self.rare
+            .as_deref_mut()
+            .expect("admitted cold timer state")
+            .recipient_bif_timers
+            .try_reserve(1)
+            .map_err(|_| ())
+    }
+
+    /// Commit an admitted timer slot under the same original recipient.
+    #[doc(hidden)]
+    pub fn commit_recipient_bif_timer(&mut self, reference: DreamRef, timer: ResidentBifTimer) {
+        let entries = &mut self
+            .rare
+            .as_deref_mut()
+            .expect("prepared timer cohort")
+            .recipient_bif_timers;
+        assert!(
+            entries.entries.len() < entries.entries.capacity(),
+            "recipient timer capacity is preadmitted"
+        );
+        assert!(
+            entries.insert(reference, timer).is_none(),
+            "one exact active timer owns its cohort slot"
+        );
+    }
+
+    /// Retire only exact active membership after cancellation or committed expiry.
+    #[doc(hidden)]
+    pub fn retire_recipient_bif_timer(&mut self, reference: &DreamRef) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        if matches!(
+            rare.recipient_bif_timers.get(reference),
+            Some(ResidentBifTimer::Active)
+        ) {
+            let _ = rare.recipient_bif_timers.remove(reference);
+        }
+    }
+
     /// Total suspend count across all suspenders.
     ///
     /// Zero iff no process is currently suspending this one. The process is
@@ -10181,6 +10254,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 // root inventory and exact installed heap remain upper scheduler authorities.
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
+    recipient_bif_timers: RefRegistryMap<ResidentBifTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
@@ -10302,6 +10376,7 @@ impl ProcessRareStateBox {
         inverse.original = original;
         let ProcessRareState {
             timer_cancellations,
+            recipient_bif_timers,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10369,6 +10444,7 @@ impl ProcessRareStateBox {
         };
         ProcessRareOwnerFlight {
             timer_cancellations,
+            recipient_bif_timers,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10467,6 +10543,7 @@ impl ProcessRareOwnerFlight {
     fn into_prepared_owner_restore(self, inverse: ProcessRareOwnerInverse) -> ProcessRareStateBox {
         let Self {
             timer_cancellations,
+            recipient_bif_timers,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10538,6 +10615,7 @@ impl ProcessRareOwnerFlight {
         };
         original.push(ProcessRareState {
             timer_cancellations,
+            recipient_bif_timers,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,

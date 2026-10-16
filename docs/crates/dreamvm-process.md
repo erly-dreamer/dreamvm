@@ -583,6 +583,13 @@ publishes the prior value before changing the binding. Zero clears the binding
 without changing placement; a different home suspends user execution until
 complete handoff to that home.
 
+Direct-PID BIF timer admission is serialized by the recipient's original
+signal owner. Its cold state retains exact active references or move-only
+paused timers, without retaining another copy of a wheel payload. The original
+caller effect waits for that admission; target retirement selects an unreadable
+no-timer reference. Name timers remain fire-time resolved wheel entries. Active
+references preserve their original wheel home across resident movement.
+
 The selected `start_timer/{3,4}` and `send_after/{3,4}` effect retains a
 validated deadline, local destination identity, the lexical message argument
 index, and wrapped or bare delivery kind. The message

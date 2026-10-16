@@ -4195,6 +4195,31 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one detached timer arm to this exact recipient ingress.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_recipient_timer_arm(
+        self,
+        deadline: u64,
+        payload: OwnedTerm,
+        kind: dreamvm_timer::DeliveryKind,
+        ack: dreamvm_resources::SelectedTimerArmAck,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Admit one exact target-owned suspension request and its caller replies.
     #[doc(hidden)]
     #[allow(

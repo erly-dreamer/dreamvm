@@ -2387,6 +2387,81 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
     current_disposition: Cell<CurrentLeaseDisposition>,
 }
 
+// Both name timers and recipient-owned PID timers seal the same wrapper
+// before publication, retaining one detached message graph through refusal.
+#[cfg(feature = "beam")]
+fn build_selected_timer_payload(
+    state: &dreamvm_process::ProcessState,
+    timer_ref: &DreamRef,
+    payload: dreamvm_term::OwnedTerm,
+    kind: dreamvm_timer::DeliveryKind,
+) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure;
+    Ok(if kind == dreamvm_timer::DeliveryKind::Wrapped {
+        // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
+        // the timer. The detached source retains the exact application
+        // graph; this private same-VM build cannot move resident roots.
+        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+            erly_symbols::Atom::known("timeout"),
+            timer_ref.clone(),
+            payload,
+        )) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                for role in failure.owned_roles {
+                    if let Some(incident) = retire_selected_send_values(role) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                if let Some(incident) = retire_selected_send_values(failure.source.2) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        };
+        let (owned, plan) = recipe.into_parts();
+        let atoms = state.arc_atom_table();
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            state.term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok((payload, retirement_incident)) => {
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "start-timer-envelope",
+                );
+                payload
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                // This synchronous BIF terminal consumes precommit
+                // refusal; no timer or return reference is published.
+                for role in owned {
+                    if let Some(incident) = retire_selected_send_values(role) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                if let Some(incident) = retire_selected_send_values(plan) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident,
+            }) => {
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "start-timer-envelope",
+                );
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        }
+    } else {
+        payload
+    })
+}
+
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedProcessBifEffect {
     request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -41077,69 +41152,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-        let payload = if request.kind == dreamvm_timer::DeliveryKind::Wrapped {
-            // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
-            // the timer. Detachment above retains the exact application
-            // graph; this private same-VM build cannot move resident roots.
-            let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
-                erly_symbols::Atom::known("timeout"),
-                timer_ref.clone(),
-                payload,
-            )) {
-                Ok(recipe) => recipe,
-                Err(failure) => {
-                    for role in failure.owned_roles {
-                        if let Some(incident) = retire_selected_send_values(role) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                    if let Some(incident) = retire_selected_send_values(failure.source.2) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
-            };
-            let (owned, plan) = recipe.into_parts();
-            let atoms = self.context.state.arc_atom_table();
-            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                self.context.state.term_domain_lease(),
-                owned,
-                plan,
-                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            ) {
-                Ok((payload, retirement_incident)) => {
-                    report_running_resident_stateless_build_retirement(
-                        retirement_incident,
-                        "start-timer-envelope",
-                    );
-                    payload
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                    // This synchronous BIF terminal consumes precommit
-                    // refusal; no timer or return reference is published.
-                    for role in owned {
-                        if let Some(incident) = retire_selected_send_values(role) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                    if let Some(incident) = retire_selected_send_values(plan) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                    retirement_incident,
-                }) => {
-                    report_running_resident_stateless_build_retirement(
-                        retirement_incident,
-                        "start-timer-envelope",
-                    );
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
-            }
-        } else {
-            payload
-        };
+        let payload =
+            build_selected_timer_payload(&self.context.state, &timer_ref, payload, request.kind)?;
         let result_ref = timer_ref.clone();
         let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
@@ -55515,6 +55529,63 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             connect,
                         },
                     ),
+                })
+            }
+            dreamvm_process::SelectedProcessBifEffect::RecipientTimer { request, ack } => {
+                let dreamvm_timer::SelectedTimerDestination::Pid(target) = request.destination
+                else {
+                    ack.complete(dreamvm_resources::SelectedTimerArmResult::SystemLimit);
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                };
+                let route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let Some(route) = route else {
+                    // Request retirement returns the caller's no-timer default.
+                    drop(ack);
+                    return Ok(PreparedSelectedProcessBifEffect {
+                        request: None,
+                        failure_reply: None,
+                        pg_request: None,
+                        trace_delivered: None,
+                        relationship: None,
+                    });
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x_extent,
+                    y_extent,
+                    task.parked_apply_task(),
+                );
+                let payload = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            inventory.detach_direct_process_bif_argument(
+                                heap_scope,
+                                term_lease,
+                                call,
+                                request.message_argument,
+                            )
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let delivery = route
+                    .prepare_recipient_timer_arm(request.deadline, payload, request.kind, ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: Some(delivery),
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: None,
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::SystemTask {
@@ -93820,6 +93891,77 @@ impl ProcessKernel {
                     }) {
                         std::panic::resume_unwind(incident);
                     }
+                }
+
+                Signal::RecipientTimerArm {
+                    deadline,
+                    payload,
+                    kind,
+                    ack,
+                } => {
+                    use dreamvm_resources::SelectedTimerArmResult;
+                    let admitted = self.with_rescheduled_resident_mut(pid, |process| {
+                        if matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        ) {
+                            return Err(());
+                        }
+                        process.prepare_recipient_bif_timer()
+                    }) == Some(Ok(()));
+                    if !admitted || self.state.reserve_selected_timer_insertion().is_err() {
+                        ack.complete(SelectedTimerArmResult::SystemLimit);
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        continue;
+                    }
+                    let reference = self.state.reserve_selected_timer_ref();
+                    let payload = match build_selected_timer_payload(
+                        &self.state,
+                        &reference,
+                        payload,
+                        kind,
+                    ) {
+                        Ok(payload) => payload,
+                        Err(_) => {
+                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                            continue;
+                        }
+                    };
+                    if let Err((_reference, _destination, payload)) =
+                        self.state.commit_selected_timer(
+                            reference.clone(),
+                            deadline,
+                            dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                            payload,
+                            kind,
+                        )
+                    {
+                        ack.complete(SelectedTimerArmResult::SystemLimit);
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        continue;
+                    }
+                    let held = self
+                        .with_resident(pid, |process| process.is_suspended())
+                        .unwrap_or(false);
+                    let entry = if held {
+                        dreamvm_process::ResidentBifTimer::Paused(
+                            self.state
+                                .timers_mut()
+                                .take_selected_for_pause(&reference, pid, dreamvm_timer::now_ms())
+                                .expect("the exact recipient owns its newly committed timer"),
+                        )
+                    } else {
+                        dreamvm_process::ResidentBifTimer::Active
+                    };
+                    self.with_rescheduled_resident_mut(pid, |process| {
+                        process.commit_recipient_bif_timer(reference.clone(), entry)
+                    })
+                    .expect("the original timer recipient retains its admitted slot");
+                    ack.complete(SelectedTimerArmResult::Armed(reference));
                 }
 
                 Signal::ProcessSuspensionRequest {

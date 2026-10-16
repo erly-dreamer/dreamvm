@@ -3864,6 +3864,36 @@ fn selected_arm_timer<'call>(
             );
         }
     };
+    if matches!(&destination, SelectedTimerDestination::Pid(_)) {
+        let wait = match process.select_recipient_timer(
+            dreamvm_process::process_bif::SelectedStartTimerRequest {
+                deadline,
+                destination,
+                message_argument: 2,
+                kind,
+            },
+        ) {
+            Ok(wait) => wait,
+            Err(()) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        };
+        return dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+            use dreamvm_resources::SelectedTimerArmResult;
+            match wait.await {
+                SelectedTimerArmResult::Armed(reference) => dreamvm_error::TrapCompletion::Resume(
+                    dreamvm_error::resume::return_build(move |builder| {
+                        let value = builder.reference(reference)?;
+                        builder.select_result(value)
+                    }),
+                ),
+                SelectedTimerArmResult::SystemLimit => dreamvm_error::TrapCompletion::Resume(
+                    dreamvm_error::resume::raise_build(dreamvm_error::Class::Error, |builder| {
+                        let value = builder.atom(Atom::known("system_limit"))?;
+                        builder.select_result(value)
+                    }),
+                ),
+            }
+        }));
+    }
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => return selected_process_observation_install_failure(call, failure),

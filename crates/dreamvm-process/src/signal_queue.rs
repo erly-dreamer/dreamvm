@@ -487,6 +487,17 @@ pub enum Signal {
         fence: crate::process_bif::SelectedNativeInfoReplyFence,
     },
 
+    /// Direct-PID timer arm, serialized by this original recipient owner.
+    RecipientTimerArm {
+        /// Shared VM epoch deadline validated by the original caller.
+        deadline: u64,
+        /// Sole detached message, still unwrapped until the owner mints its ref.
+        payload: dreamvm_term::OwnedTerm,
+        /// Wrapped or bare message policy.
+        kind: dreamvm_timer::DeliveryKind,
+        /// Original caller's once-only source-free completion.
+        ack: dreamvm_resources::SelectedTimerArmAck,
+    },
     /// Ordered suspension control carrying only preadmitted caller replies.
     ProcessSuspensionRequest {
         /// Origin whose ordered request changes the suspension count.
@@ -759,6 +770,17 @@ impl Signal {
             | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
+            Self::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            } => {
+                let _: &u64 = deadline;
+                let _: &dreamvm_term::OwnedTerm = payload;
+                let _: &dreamvm_timer::DeliveryKind = kind;
+                let _: &dreamvm_resources::SelectedTimerArmAck = ack;
+            }
             Self::ProcessSuspensionRequest {
                 requester,
                 control,
@@ -884,6 +906,7 @@ impl Signal {
             | Self::NativeInfoRequest { .. }
             | Self::NativeInfoReply { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::RecipientTimerArm { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }
             | Self::SuspendTargetGone { .. }
@@ -962,6 +985,7 @@ impl Signal {
             | Self::NativeInfoRequest { .. }
             | Self::NativeInfoReply { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::RecipientTimerArm { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }
             | Self::SuspendTargetGone { .. }

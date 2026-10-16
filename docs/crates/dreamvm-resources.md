@@ -1149,3 +1149,9 @@ transport owners share its Arc. It contains no socket, scheduler, process
 word or heap reference. The supervised child itself is outside the auxiliary
 count: it first joins those producers, then awaits transport stop, and only
 then releases its existing generation-bound terminal completion.
+
+Recipient timer-arm acknowledgements carry only a canonical reference or a
+resource refusal. The original caller retains its no-timer default reference;
+request retirement completes that default rather than stranding its trap.
+Dropping the caller wait cannot retract an arm already accepted by the
+recipient owner. The channel retains no resident word, heap or task.

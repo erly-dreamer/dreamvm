@@ -8996,6 +8996,12 @@ enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    RecipientTimerArm {
+        deadline: u64,
+        payload: dreamvm_term::OwnedTerm,
+        kind: dreamvm_timer::DeliveryKind,
+        ack: dreamvm_resources::SelectedTimerArmAck,
+    },
     ProcessSuspensionRequest {
         requester: dreamvm_term::Pid,
         control: crate::signal_queue::ProcessSuspensionControl,
@@ -9090,6 +9096,17 @@ impl StagedSignalKind {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
 
+            Self::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            } => {
+                let _: &u64 = deadline;
+                let _: &dreamvm_term::OwnedTerm = payload;
+                let _: &dreamvm_timer::DeliveryKind = kind;
+                let _: &dreamvm_resources::SelectedTimerArmAck = ack;
+            }
             Self::ProcessSuspensionRequest {
                 requester,
                 control,
@@ -9201,6 +9218,17 @@ impl StagedSignal {
             StagedSignalKind::ProcessFlagRequest { save_calls, reply } => {
                 ResidentStagedSignal::Identity(Signal::ProcessFlagRequest { save_calls, reply })
             }
+            StagedSignalKind::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            } => ResidentStagedSignal::Identity(Signal::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            }),
             StagedSignalKind::ProcessSuspensionRequest {
                 requester,
                 control,
@@ -9336,6 +9364,17 @@ impl StagedSignal {
             Signal::ProcessFlagRequest { save_calls, reply } => {
                 StagedSignalKind::ProcessFlagRequest { save_calls, reply }
             }
+            Signal::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            } => StagedSignalKind::RecipientTimerArm {
+                deadline,
+                payload,
+                kind,
+                ack,
+            },
             Signal::ProcessSuspensionRequest {
                 requester,
                 control,

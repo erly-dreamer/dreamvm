@@ -2345,6 +2345,67 @@ fn settle_process_suspension(
     state.waker.take()
 }
 
+/// Recipient-owned timer arm outcome, without a process-heap result.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedTimerArmResult {
+    /// The recipient admitted the timer under this wheel-routable reference.
+    Armed(Ref),
+    /// Cohort, wheel or result preparation refused before timer publication.
+    SystemLimit,
+}
+
+/// Unique producer retained by the original recipient's timer-arm request.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTimerArmAck {
+    reply: tokio::sync::oneshot::Sender<SelectedTimerArmResult>,
+}
+
+impl SelectedTimerArmAck {
+    /// Pair an original arm request with its caller's no-timer default.
+    pub fn channel(default_ref: Ref) -> (Self, SelectedTimerArmWait) {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self { reply },
+            SelectedTimerArmWait {
+                receiver,
+                default_ref,
+            },
+        )
+    }
+
+    /// Publish one owner-selected result after timer and cohort commit.
+    pub fn complete(self, result: SelectedTimerArmResult) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// Original caller wait; dropping it never retracts an accepted timer arm.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTimerArmWait {
+    receiver: tokio::sync::oneshot::Receiver<SelectedTimerArmResult>,
+    default_ref: Ref,
+}
+
+impl std::future::Future for SelectedTimerArmWait {
+    type Output = SelectedTimerArmResult;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::pin::Pin::new(&mut self.receiver).poll(cx) {
+            std::task::Poll::Ready(Ok(result)) => std::task::Poll::Ready(result),
+            std::task::Poll::Ready(Err(_)) => {
+                std::task::Poll::Ready(SelectedTimerArmResult::Armed(self.default_ref.clone()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
 /// Unique producer for one ordered process-suspension answer.
 ///
 /// The request carrier cannot complete the caller directly. It must first be

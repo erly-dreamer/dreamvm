@@ -932,6 +932,11 @@ pub enum SelectedProcessBifEffect {
     /// Arm one wrapped one-shot timer after its message is detached from the
     /// still-rooted lexical argument and its reference terminal is built.
     StartTimer(SelectedStartTimerRequest),
+    /// Admit a direct-PID timer through the original recipient's signal owner.
+    RecipientTimer {
+        request: SelectedStartTimerRequest,
+        ack: dreamvm_resources::SelectedTimerArmAck,
+    },
     /// Resolve a wheel read or cancellation on this scheduler before building
     /// the synchronous return in the caller's exact destination.
     LocalTimerAccess {
@@ -2729,6 +2734,22 @@ impl<'resident> ProcessBifContext<'resident> {
         }
         self.effect = Some(SelectedProcessBifEffect::StartTimer(request));
         Ok(())
+    }
+
+    /// Retain a direct-PID timer request until the recipient owner commits it.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn select_recipient_timer(
+        &mut self,
+        request: SelectedStartTimerRequest,
+    ) -> Result<dreamvm_resources::SelectedTimerArmWait, ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        let (ack, wait) =
+            dreamvm_resources::SelectedTimerArmAck::channel(self.residents.mint_ref());
+        self.effect = Some(SelectedProcessBifEffect::RecipientTimer { request, ack });
+        Ok(wait)
     }
 
     /// Classify one timer reference without reading or mutating any wheel.
