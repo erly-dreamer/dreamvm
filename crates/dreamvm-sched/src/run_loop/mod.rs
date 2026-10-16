@@ -13423,7 +13423,7 @@ mod suspended_signal_service_tests {
         let requester = sched.test_admit_resident(SpawnOpts::default());
 
         let before = sched.env.vm_registries.gc_accounting.totals().0;
-        for (phase, ids) in [&[42, 43][..], &[44][..]].into_iter().enumerate() {
+        for (phase, ids) in [&[42_u8, 43][..], &[44_u8][..]].into_iter().enumerate() {
             for id in ids {
                 let route = sched
                     .kernel
@@ -13433,7 +13433,7 @@ mod suspended_signal_service_tests {
                     .expect("the parked target remains live");
                 let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
                     .expect("the request identifier role reserves");
-                roles.push(dreamvm_term::OwnedTerm::portable_small(*id).unwrap());
+                roles.push(dreamvm_term::OwnedTerm::portable_small(i64::from(*id)).unwrap());
                 let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
                     .expect("the exact request role is sealed");
                 let delivery = route
@@ -13495,7 +13495,7 @@ mod suspended_signal_service_tests {
                     dreamvm_etf::owned_to_etf(reply).unwrap(),
                     erly_etf::Term::Tuple(vec![
                         erly_etf::Term::Atom(Atom::known("garbage_collect")),
-                        erly_etf::Term::SmallInteger(*id as i64),
+                        erly_etf::Term::SmallInteger(*id),
                         erly_etf::Term::Atom(Atom::known("true")),
                     ])
                 );
