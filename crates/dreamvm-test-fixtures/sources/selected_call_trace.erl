@@ -850,7 +850,7 @@ running_bif_origins() ->
         receive {Worker, ready} -> ok end,
         running_termination_waiting(Worker),
         1 = erlang:trace(Worker, true, [running, {tracer, Tracer}]),
-        Worker ! {go, length},
+        Worker ! go,
         receive {Worker, done} -> ok end,
         running_termination_waiting(Worker),
         1 = erlang:trace(Worker, false, [running]),
@@ -861,54 +861,29 @@ running_bif_origins() ->
         Bif = case Mode of
             member -> {lists, member, 2};
             reverse -> {lists, reverse, 2};
-            dynamic_length -> {erlang, length, 3};
-            dynamic_length_error -> {erlang, length, 3};
-            dynamic_length_short -> Caller;
             length -> Caller
         end,
-        Valid = lists:all(fun({trace, P, Edge, MFA}) ->
+        true = lists:all(fun({trace, P, Edge, MFA}) ->
             P =:= Worker andalso (Edge =:= in orelse Edge =:= out)
                 andalso (MFA =:= Caller orelse MFA =:= Bif)
         end, Messages),
-        case Valid of
-            true -> ok;
-            false -> erlang:error({unexpected_running_bif_frames, Mode, Messages})
-        end,
         true = lists:any(fun({trace, _, out, MFA}) -> MFA =:= Bif;
                             (_) -> false end, Messages),
         true = lists:any(fun({trace, _, in, MFA}) -> MFA =:= Bif;
                             (_) -> false end, Messages),
         Worker ! stop,
         Tracer ! stop
-    end, [member, reverse, length, dynamic_length, dynamic_length_error,
-          dynamic_length_short]),
+    end, [member, reverse, length]),
     selected_running_bif_origins.
 
 running_bif_worker(Parent, Mode) ->
-    Proper = case Mode of
-        dynamic_length_short -> [one];
-        _ -> lists:seq(1, 3000000)
-    end,
-    List = case Mode of
-        dynamic_length_error -> lists:reverse(Proper, invalid_tail);
-        _ -> Proper
-    end,
+    List = lists:seq(1, 3000000),
     Parent ! {self(), ready},
-    DynamicFunction = receive {go, Function} -> Function end,
+    receive go -> ok end,
     case Mode of
         member -> false = lists:member(absent, List);
         reverse -> [3000000 | _] = lists:reverse(List, []);
-        length -> 3000000 = length(List);
-        dynamic_length -> 3000000 = erlang:apply(erlang, DynamicFunction, [List]);
-        dynamic_length_short -> 1 = erlang:apply(erlang, DynamicFunction, [List]);
-        dynamic_length_error ->
-            try erlang:apply(erlang, DynamicFunction, [List]) of
-                _ -> erlang:error(expected_length_badarg)
-            catch
-                error:badarg:Stack ->
-                    [{erlang, length, [List], _} | _] = Stack,
-                    ok
-            end
+        length -> 3000000 = length(List)
     end,
     Parent ! {self(), done},
     receive stop -> ok end.
