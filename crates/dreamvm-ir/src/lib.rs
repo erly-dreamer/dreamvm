@@ -79,6 +79,7 @@ mod execution;
 mod lower;
 mod relocatable;
 mod semantic;
+mod source_map;
 mod type_facts;
 
 pub use analysis::{FunctionInstructionRange, InstructionFlow};
@@ -106,6 +107,7 @@ pub use semantic::{
     ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
     StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
 };
+pub use source_map::{BreakpointLineTable, LineMap, ResolvedLocation};
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
     project_fact,
@@ -4791,179 +4793,6 @@ pub struct FunctionIr {
     pub arity: u32,
     /// The label that marks this function's entry point.
     pub entry: Label,
-}
-
-// ---------------------------------------------------------------------------
-// LineMap -- per-instruction source-location resolution
-// ---------------------------------------------------------------------------
-
-/// A resolved `{file, line}` source location for a lowered instruction.
-///
-/// The interpreter populates a stack frame's `Location` slot from this at
-/// exception-raise time, producing the `{M, F, A, [{file, File}, {line, Line}]}`
-/// stacktrace shape OTP emits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedLocation {
-    /// Source file name (e.g. `"lists.erl"`). Carried as the literal string
-    /// the `.beam`'s `Line` chunk resolved against the `CInf` `source` key /
-    /// the chunk's own file table. The interpreter renders this as a charlist
-    /// in the stacktrace term, matching OTP's `{file, "mod.erl"}` (the file
-    /// term OTP stores in the line table's fname literals).
-    pub file: String,
-    /// 1-based source line number.
-    pub line: u32,
-}
-
-/// Sparse source-location index: maps a lowered instruction offset to the
-/// `{file, line}` in effect at that offset.
-///
-/// BEAM emits a `line` opcode *before* the instructions it covers; that
-/// location stays in effect until the next `line` opcode. We record one
-/// entry per `line` instruction (its lowered IP plus the resolved location),
-/// sorted ascending by IP. [`Self::location_at_ip`] binary-searches for the
-/// largest entry whose IP is `<= ip`; that is the active location for any
-/// instruction between two `line` markers.
-///
-/// File names are interned into the map's private `files` table so frames
-/// sharing a module's source path do not each heap-allocate a copy; entries
-/// reference a file by index.
-///
-/// Empty when the module was compiled without a `Line` chunk (e.g. `+slim`),
-/// or hand-synthesised in a test. The interpreter then falls back to the
-/// DREAM-internal `[{ip, N}]` diagnostic (uncaught path) or `[]` (caught path
-/// matching OTP's no-line-info shape).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LineMap {
-    /// Interned file names; entries index into this vector.
-    files: Vec<String>,
-    /// `(instruction_offset, file_index, line)` triples, sorted ascending by
-    /// the first element. One per `line` instruction with a resolved location.
-    entries: Vec<(usize, u32, u32)>,
-}
-
-impl LineMap {
-    /// Returns `true` when no line information was recorded (module compiled
-    /// without a `Line` chunk, or hand-synthesised).
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Push one resolved location for the `line` instruction at `ip`.
-    ///
-    /// Callers must push in ascending `ip` order (the lowering pass walks
-    /// instructions in code order, which guarantees this). The file name is
-    /// interned: a repeat of the same path reuses the existing index.
-    pub fn push(&mut self, ip: usize, file: &str, line: u32) {
-        let file_idx = match self.files.iter().position(|f| f == file) {
-            Some(i) => i as u32,
-            None => {
-                self.files.push(file.to_string());
-                (self.files.len() - 1) as u32
-            }
-        };
-        self.entries.push((ip, file_idx, line));
-    }
-
-    /// Resolve the `{file, line}` in effect at instruction offset `ip`.
-    ///
-    /// Returns the location of the most-recent `line` marker at or before
-    /// `ip`. `None` when no `line` marker precedes `ip` (or the map is empty),
-    /// in which case the caller falls back to the no-location behaviour.
-    pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
-        let (file, line) = self.location_at_ip_borrowed(ip)?;
-        Some(ResolvedLocation {
-            file: file.to_owned(),
-            line,
-        })
-    }
-
-    /// Borrow the source file and line active at an instruction offset.
-    ///
-    /// This uses the same preceding-marker rule as [`Self::location_at_ip`]
-    /// without allocating. The borrow remains tied to this immutable map.
-    pub fn location_at_ip_borrowed(&self, ip: usize) -> Option<(&str, u32)> {
-        // partition_point gives the count of entries with offset <= ip; the
-        // last such entry is the active location. (entries is sorted by ip.)
-        let idx = self.entries.partition_point(|&(off, _, _)| off <= ip);
-        if idx == 0 {
-            return None;
-        }
-        let (_, file_idx, line) = self.entries[idx - 1];
-        Some((&self.files[file_idx as usize], line))
-    }
-
-    /// Whether any recorded location names source line `line`.
-    ///
-    /// This is the membership test OTP's line debugger makes before deciding
-    /// between its two "cannot set a breakpoint here" verdicts: a line the
-    /// module's location table never names is `{badkey, Line}`, while a line it
-    /// names but that carries no breakpoint site is `{unsupported, Line}`
-    /// (`erl_debugger.c::erl_debugger_breakpoint_3`, whose `found_at_least_once`
-    /// flag is set by `erts_find_next_code_for_line` walking exactly this
-    /// table).
-    pub fn contains_line(&self, line: u32) -> bool {
-        self.entries.iter().any(|&(_, _, l)| l == line)
-    }
-}
-
-/// Per-module line-breakpoint sites: the source lines at which
-/// `erl_debugger:breakpoint/3` can install a line breakpoint.
-///
-/// A module compiled with `erlc +beam_debug_info` carries a `debug_line Kind
-/// Location Index Live` marker at every point the line debugger may stop at.
-/// Only the `line` kind is a breakpoint site; the `entry` kind marks a function
-/// head and OTP deletes it at load (`erts/emulator/beam/emu/ops.tab`:
-/// `debug_line a==am_entry u u u => _`), which is why setting a breakpoint on a
-/// function-head line answers `{unsupported, Line}`. `cover:compile_beam/1`'s
-/// `executable_line` markers are coverage points, not breakpoint sites: they
-/// contribute a location-table entry but never appear here.
-///
-/// Empty for a module compiled without `+beam_debug_info`, for a
-/// hand-synthesised module, and for cover-instrumented code.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BreakpointLineTable {
-    /// `(index into [`DreamModule::functions`], source line)` in code order.
-    ///
-    /// A line may repeat: OTP keeps one instrumentation point per `debug_line`
-    /// marker and several markers can name the same line (its
-    /// `build_breakpoints_info_for_fun` folds them into one map key).
-    entries: Vec<(u32, u32)>,
-}
-
-impl BreakpointLineTable {
-    /// Whether the module carries no breakpoint sites at all.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Record a breakpoint site on source `line` inside function `function`.
-    ///
-    /// `function` indexes [`DreamModule::functions`]. Callers push in code
-    /// order.
-    pub fn push(&mut self, function: u32, line: u32) {
-        self.entries.push((function, line));
-    }
-
-    /// Every `(function index, line)` pair, in code order.
-    pub fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.entries.iter().copied()
-    }
-
-    /// Whether source `line` is a breakpoint site anywhere in the module.
-    pub fn contains_line(&self, line: u32) -> bool {
-        self.entries.iter().any(|&(_, l)| l == line)
-    }
-
-    /// Breakpoint-site lines inside the function at `function`, in code order.
-    ///
-    /// Lines may repeat; callers that build OTP's `#{Line => boolean()}` map
-    /// collapse them.
-    pub fn lines_for_function(&self, function: u32) -> impl Iterator<Item = u32> + '_ {
-        self.entries
-            .iter()
-            .filter(move |&&(f, _)| f == function)
-            .map(|&(_, l)| l)
-    }
 }
 
 // Re-export BifResolver from dreamvm-term so callers only need to import
