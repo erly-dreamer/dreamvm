@@ -6,7 +6,8 @@
 -export([load_and_run/2, load_and_run_traced/2, load_and_run_resource/2,
          load_and_run_killed/2, load_and_run_limited/2, load_and_run_reloaded/3,
          load_and_run_trace_takeover/2, load_and_run_reentry/2,
-         owned_reentry/0, reentry_child/0,
+         owned_reentry/0, reentry_child/0, prepare_reentry/2,
+         reentry_dictionary/0,
          run/1, start_link/0, repeat/2, load_and_repeat/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -204,16 +205,12 @@ init([]) ->
     {ok, 0}.
 
 handle_call({reenter, Observer, Payload}, _From, Count) ->
-    Original = self(),
-    Marker = make_ref(),
-    put(native_reentry_input, {Observer, Payload, Marker, Original}),
-    self() ! {reentry_unread, Marker},
+    {Original, Marker} = ?MODULE:prepare_reentry(Observer, Payload),
     {Original, Marker, Payload} = ?MODULE:owned_reentry(),
     Original = self(),
-    Marker = get(native_reentry_child),
+    {Marker, Previous} = ?MODULE:reentry_dictionary(),
     receive {reentry_unread, Marker} -> ok end,
     Next = linked_rustler_probe:increment(Count),
-    Previous = get(native_transaction_count),
     {reply, {self(), Previous, Next, Payload}, Next};
 handle_call({transact, Observer, Payload}, _From, Count) ->
     self() ! {transaction_probe, Payload},
@@ -247,3 +244,15 @@ reentry_child() ->
     true = erlang:garbage_collect(),
     undefined = put(native_reentry_child, Marker),
     {self(), Marker, Payload}.
+
+%% Keep reference-marker setup and dictionary inspection in ordinary helpers.
+%% The generated callback uses its existing opaque CallExt boundary for them.
+prepare_reentry(Observer, Payload) ->
+    Original = self(),
+    Marker = make_ref(),
+    put(native_reentry_input, {Observer, Payload, Marker, Original}),
+    self() ! {reentry_unread, Marker},
+    {Original, Marker}.
+
+reentry_dictionary() ->
+    {get(native_reentry_child), get(native_transaction_count)}.
