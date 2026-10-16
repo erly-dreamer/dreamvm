@@ -103381,6 +103381,244 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "prepared-send-trace-cursor")]
+    #[test]
+    fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
+        use crate::task::{
+            PendingResidentMaterialization as Purpose, PendingResidentOrdinarySendTrace as Trace,
+            PendingResidentSend, PendingResidentSendCompletion, PendingResidentSendPayload,
+        };
+
+        fn spawn_waiting(
+            scheduler: &mut crate::Scheduler,
+            module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        ) -> DreamPid {
+            let pid = scheduler.spawn_activated_module(
+                Arc::clone(module),
+                crate::EntryPoint {
+                    function: scheduler.atom_table().intern("receive_two").unwrap(),
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            );
+            for _ in 0..32 {
+                if matches!(
+                    scheduler.run_one(),
+                    crate::RunResult::Waiting(ref parked) if parked == &pid
+                ) {
+                    return pid;
+                }
+            }
+            panic!("the real fixture receiver reaches its waiting state");
+        }
+
+        fn settle(
+            scheduler: &mut crate::Scheduler,
+            vm: &dreamvm_bif_erlang::VmRegistries,
+            sender: &DreamPid,
+            pending: PendingResidentSend,
+        ) -> RustHostResidentSendSettlement {
+            scheduler.kernel.with_resident_owner(|context| {
+                ActiveBeamKernelResidentScope::settle_rust_host_selected_send_in(
+                    context,
+                    Some(&mut scheduler.io.port_table),
+                    Some(vm),
+                    sender,
+                    pending,
+                )
+            })
+        }
+
+        fn transfer_and_restore_under_owner_lease(
+            scheduler: &mut crate::Scheduler,
+            pid: &DreamPid,
+            pending: PendingResidentSend,
+        ) -> PendingResidentSend {
+            let term_lease = scheduler.kernel.state.term_domain_lease();
+            let mut lease = scheduler
+                .kernel
+                .residents
+                .lease_pid(pid)
+                .unwrap()
+                .expect("the original fixture task retains its resident");
+            let restored = lease
+                .with_active_beam(|scope| {
+                    let (task, mut heap_scope, _roots, _resident) = scope.into_parts();
+                    assert!(task.pending_resident_materialization.is_none());
+                    task.pending_resident_materialization.try_admit().unwrap();
+                    task.pending_resident_materialization
+                        .set(Some(Purpose::Send(pending)));
+
+                    let forward = task
+                        .pending_resident_materialization
+                        .prepare_owner_transfer_storage(&mut heap_scope, term_lease)
+                        .unwrap_or_else(|_| panic!("the admitted send has transfer storage"));
+                    let seat = task.pending_resident_materialization.withdraw();
+                    let (flight, inverse) = seat.into_prepared_owner_transfer(forward);
+                    let restore = flight
+                        .prepare_owner_restore_storage(&mut heap_scope, term_lease)
+                        .unwrap_or_else(|_| panic!("the prepared send has restore storage"));
+                    task.pending_resident_materialization =
+                        flight.into_prepared_owner_restore(restore);
+                    drop(inverse);
+
+                    match task.pending_resident_materialization.take() {
+                        Some(Purpose::Send(pending)) => pending,
+                        _ => panic!("the restored task retains the same prepared send"),
+                    }
+                })
+                .unwrap_or_else(|_| panic!("the fixture owner is a live BEAM task"));
+            lease
+                .restore_origin()
+                .expect("the exact owner membership is restored after the heap lease");
+            restored
+        }
+
+        fn cursor(pending: &PendingResidentSend) -> usize {
+            let PendingResidentSend::Prepared { ordinary, .. } = pending else {
+                panic!("the retry retains its prepared-send owner")
+            };
+            ordinary.next_to_advance()
+        }
+
+        fn flatten_bytes(trace: &Trace) -> Option<usize> {
+            let event = match trace {
+                Trace::Port(event) | Trace::PortBatched(event) => event,
+                Trace::PortBatch { event, .. } => event,
+                _ => return None,
+            };
+            event.flatten.as_ref().map(|flatten| flatten.output.len())
+        }
+
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let owner = spawn_waiting(&mut scheduler, &module);
+        let tracer = spawn_waiting(&mut scheduler, &module);
+        let port = scheduler
+            .io
+            .port_table
+            .register_ram_file(true, tracer.clone())
+            .unwrap();
+
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let message = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+                0x5a;
+                64 * 1024
+            ]))?;
+            builder.select_result(message)
+        })
+        .expect("the test message has a valid detached binary plan");
+        let (large_message, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            scheduler.kernel.state.term_domain_lease(),
+            plan,
+            |atom| scheduler.atom_table().intern(atom.as_str()),
+        )
+        .expect("the large trace message is owned by this VM");
+        assert!(!retirement_incident);
+
+        let first = dreamvm_process::ResidentSendTraceRecipe::new(
+            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("trace_message")),
+            owner.clone(),
+            dreamvm_process::ResidentSendTraceTarget::Pid(tracer.clone()),
+            dreamvm_process::ResidentSendTraceOperation::Send,
+            dreamvm_trace::message::TraceTimestampSnapshot::None,
+        );
+        let port_parts = dreamvm_process::ResidentSendTraceRecipe::new(
+            large_message,
+            owner.clone(),
+            dreamvm_process::ResidentSendTraceTarget::Pid(tracer.clone()),
+            dreamvm_process::ResidentSendTraceOperation::Send,
+            dreamvm_trace::message::TraceTimestampSnapshot::None,
+        )
+        .into_selected_port_parts();
+        let pending = PendingResidentSend::Prepared {
+            admission: None,
+            completion: PendingResidentSendCompletion::RustHost,
+            ordinary: vec![
+                Trace::Recipe {
+                    tracer: dreamvm_trace::registry::SelectedTraceDestination::Process(
+                        tracer.clone(),
+                    ),
+                    recipe: first,
+                    flags: 0,
+                },
+                Trace::Port(crate::task::PendingSelectedPortTrace::new(port, port_parts)),
+            ]
+            .into(),
+            seq_trace: None,
+            payload: PendingResidentSendPayload::Dropped,
+        };
+        let vm = scheduler.vm_registries();
+        let pending = match settle(&mut scheduler, &vm, &owner, pending) {
+            RustHostResidentSendSettlement::Retry(pending) => pending,
+            _ => panic!("the later large Port trace suspends the real send driver"),
+        };
+        assert_eq!(cursor(&pending), 1, "the process trace became Ready first");
+        let PendingResidentSend::Prepared { ordinary, .. } = &pending else {
+            unreachable!()
+        };
+        assert!(matches!(&ordinary[0], Trace::Ready(_)));
+        let Trace::Port(event) = &ordinary[1] else {
+            panic!("the large Port trace retains its unfinished source")
+        };
+        assert!(event.encoding.is_some(), "the Port encoder retains its cursor");
+        assert!(event.role(0).is_some(), "the original trace message stays rooted");
+
+        let mut pending =
+            transfer_and_restore_under_owner_lease(&mut scheduler, &owner, pending);
+        assert_eq!(cursor(&pending), 1, "owner transfer preserves the retry index");
+        let PendingResidentSend::Prepared { ordinary, .. } = &pending else {
+            unreachable!()
+        };
+        assert!(matches!(&ordinary[0], Trace::Ready(_)));
+        assert!(matches!(&ordinary[1], Trace::Port(event) if event.encoding.is_some()));
+
+        let mut retries = 0;
+        let mut largest_flattened_prefix = 0;
+        let mut suffix_reached_batch = false;
+        for _ in 0..32 {
+            let RustHostResidentSendSettlement::Retry(next) =
+                settle(&mut scheduler, &vm, &owner, pending)
+            else {
+                panic!("the prepared owner remains on the existing retry path");
+            };
+            retries += 1;
+            let PendingResidentSend::Prepared { ordinary, .. } = &next else {
+                unreachable!()
+            };
+            assert!(matches!(&ordinary[0], Trace::Ready(_)));
+            largest_flattened_prefix = largest_flattened_prefix.max(
+                ordinary
+                    .get(1)
+                    .and_then(flatten_bytes)
+                    .unwrap_or_default(),
+            );
+            if ordinary.next_to_advance() == 2 {
+                assert!(matches!(&ordinary[1], Trace::PortBatch { .. }));
+                suffix_reached_batch = true;
+                break;
+            }
+            assert_eq!(ordinary.next_to_advance(), 1);
+            pending = next;
+        }
+        assert!(suffix_reached_batch, "the retained suffix finishes its bounded encoding");
+        assert!(retries >= 4, "the large Port event spans bounded retry turns");
+        assert!(
+            largest_flattened_prefix > 4_096,
+            "the resumed Port source advances through multiple output slices"
+        );
+    }
+
     macro_rules! test_fiber_normal_completion {
         () => {{ selected_normal_completion() }};
     }
