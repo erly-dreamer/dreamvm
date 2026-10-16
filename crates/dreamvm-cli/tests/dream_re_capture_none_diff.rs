@@ -306,3 +306,64 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
          not match OTP-29.\nDREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );
 }
+
+// Compile a real module with the exported pattern in its literal pool. The
+// consumer runs on the other engine, so a private same-VM round trip cannot
+// substitute for the public re:compile/2 export and re:import/1 contract.
+const EXPORT_LITERAL_SRC: &str = r#"#!/usr/bin/env escript
+main([Output]) ->
+    {ok, Exported} = re:compile(<<"(abc)">>, [export,caseless]),
+    Import = {call,1,{remote,1,{atom,1,re},{atom,1,import}},
+              [erl_parse:abstract(Exported)]},
+    Run = {call,1,{remote,1,{atom,1,re},{atom,1,run}},
+           [erl_parse:abstract(<<"AbC">>),Import,
+            erl_parse:abstract([{capture,all,binary}])]},
+    Forms = [{attribute,1,module,regex_export_literal},
+             {attribute,1,export,[{run,0}]},
+             {function,1,run,0,[{clause,1,[],[],[Run]}]}],
+    {ok,regex_export_literal,Beam,[]} =
+        compile:forms(Forms,[binary,return_errors,return_warnings]),
+    ok = file:write_file(Output,Beam),
+    io:format("EXPORTED~n").
+"#;
+
+const IMPORT_LITERAL_SRC: &str = r#"#!/usr/bin/env escript
+main([Input]) ->
+    {ok,Beam} = file:read_file(Input),
+    {module,regex_export_literal} =
+        code:load_binary(regex_export_literal,Input,Beam),
+    io:format("LITERAL=~w~n",[regex_export_literal:run()]).
+"#;
+
+#[test]
+fn exported_regex_literals_load_on_the_other_engine() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("re-export-literal");
+    let producer = dir.join("export.escript");
+    let consumer = dir.join("import.escript");
+    std::fs::write(&producer, EXPORT_LITERAL_SRC).expect("write export producer");
+    std::fs::write(&consumer, IMPORT_LITERAL_SRC).expect("write literal consumer");
+    let expected = "LITERAL={match,[<<65,98,67>>,<<65,98,67>>]}\n";
+    for dream_producer in [false, true] {
+        let beam = dir.join(if dream_producer {
+            "dream.beam"
+        } else {
+            "otp.beam"
+        });
+        let arguments = [beam.to_str().expect("temporary BEAM path is UTF-8")];
+        let produced = if dream_producer {
+            run_dream_escript(&otp_root, &producer, &arguments)
+        } else {
+            run_otp_escript(&otp_root, &producer, &arguments)
+        };
+        assert_eq!(produced, "EXPORTED\n", "producer DREAM={dream_producer}");
+        let consumed = if dream_producer {
+            run_otp_escript(&otp_root, &consumer, &arguments)
+        } else {
+            run_dream_escript(&otp_root, &consumer, &arguments)
+        };
+        assert_eq!(consumed, expected, "producer DREAM={dream_producer}");
+    }
+}
