@@ -529,6 +529,7 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
                 })
             })
             .unwrap_or(false)
+            && sched.test_with_resident(&victim, |_| ()).is_none()
         {
             break;
         }
