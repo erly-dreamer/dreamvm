@@ -1,0 +1,636 @@
+//! Bounded neighbour collection retained by the original uncaught settlement.
+//!
+//! The dying caller remains addressable until collection finishes. All target
+//! data comes back through ordinary target-owned process-info requests. Forced
+//! close withdraws the same settlement and retires this source without waiting.
+
+use std::{
+    future::Future,
+    task::{Context, Poll, Waker},
+};
+
+use dreamvm_nif::{
+    ConvError, Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
+};
+use dreamvm_resources::{ResidentIntrospectReplyWait, ResidentIntrospectResult};
+use dreamvm_term::{OwnedTerm, OwnedTermRolePath, Pid};
+use erly_symbols::Atom;
+
+const WORK: usize = 128;
+const MAX_NEIGHBOURS: usize = 15;
+
+pub(crate) struct PendingNativeCrashReport {
+    pub(super) source: super::SelectedNativeCrashReportEncode,
+    pub(super) destination: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+    pub(super) neighbours: Neighbours,
+}
+
+impl PendingNativeCrashReport {
+    pub(super) fn new(
+        source: super::SelectedNativeCrashReportEncode,
+        destination: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+        links: Vec<Pid>,
+    ) -> Result<Self, ()> {
+        let neighbours = Neighbours::new(source.source.clone(), links)?;
+        Ok(Self {
+            source,
+            destination,
+            neighbours,
+        })
+    }
+}
+
+pub(super) const INFO_KEYS: [&str; 11] = [
+    "registered_name",
+    "initial_call",
+    "current_function",
+    "message_queue_len",
+    "links",
+    "trap_exit",
+    "status",
+    "heap_size",
+    "stack_size",
+    "reductions",
+    "current_stacktrace",
+];
+pub(super) const DICT_KEYS: [&str; 3] = ["$process_label", "$initial_call", "$ancestors"];
+
+pub(super) struct NeighbourInfo {
+    pub pid: Pid,
+    pub values: Vec<OwnedTerm>,
+    pub dictionary: Vec<OwnedTerm>,
+    pub initial_call: Option<(Atom, Atom, usize)>,
+}
+
+impl Drop for NeighbourInfo {
+    fn drop(&mut self) {
+        for value in self.values.drain(..).chain(self.dictionary.drain(..)) {
+            retire(value);
+        }
+    }
+}
+
+// Port links are real links but proc_lib:no_trap/1 excludes them.
+enum Link {
+    Process(Pid),
+    Port,
+}
+
+impl Decode for Link {
+    type State = (SelectedNodeId, bool);
+
+    fn begin_decode(
+        _: &SelectedTermDocument,
+        node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Ok((node, false))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget == 0 || state.1 {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        state.1 = true;
+        let value = match document.kind(state.0) {
+            Some(SelectedNodeKind::Pid(pid)) => Self::Process(pid.clone()),
+            Some(SelectedNodeKind::Port(_)) => Self::Port,
+            _ => {
+                return SelectedDecodeProgress::Failed {
+                    error: ConvError::wrong_type(
+                        "process or port link",
+                        document.kind_name(state.0),
+                    ),
+                    work_charged: 1,
+                };
+            }
+        };
+        SelectedDecodeProgress::Ready {
+            value,
+            work_charged: 1,
+        }
+    }
+}
+
+enum Walk {
+    // OTP evaluates no_trap over the complete links list before visit/2.
+    Filter {
+        links: Vec<Link>,
+        next: usize,
+        eligible: Vec<Pid>,
+    },
+    Visit {
+        pids: Vec<Pid>,
+        next: usize,
+    },
+    Adjacents(Pid),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Query {
+    Links,
+    TrapExit,
+    Info,
+    Dictionary,
+}
+
+enum Awaiting {
+    Reply {
+        target: Pid,
+        purpose: Query,
+        wait: ResidentIntrospectReplyWait,
+    },
+    Links(OwnedDecodeSession<(Atom, Vec<Link>)>),
+    TrapExit {
+        target: Pid,
+        session: OwnedDecodeSession<(Atom, bool)>,
+    },
+    InitialCall {
+        info: NeighbourInfo,
+        session: OwnedDecodeSession<(Atom, Atom, usize)>,
+    },
+}
+
+pub(super) enum Progress {
+    Advanced,
+    Waiting,
+    Query { target: Pid, purpose: Query },
+    Complete,
+}
+
+/// One original completion's bounded walk and target-owned reply custody.
+pub(super) struct Neighbours {
+    walk: Vec<Walk>,
+    // Insertion order is the reverse of proc_lib's final visited-list order.
+    visited: Vec<Pid>,
+    next_report: usize,
+    awaiting: Option<Awaiting>,
+    current: Option<NeighbourInfo>,
+    pub reports: Vec<NeighbourInfo>,
+}
+
+impl Drop for Neighbours {
+    fn drop(&mut self) {
+        retire(self.awaiting.take());
+        retire(self.current.take());
+        for report in self.reports.drain(..) {
+            retire(report);
+        }
+    }
+}
+
+impl Neighbours {
+    pub fn new(source: Pid, links: Vec<Pid>) -> Result<Self, ()> {
+        let mut walk = Vec::new();
+        walk.try_reserve(MAX_NEIGHBOURS * 2 + 1).map_err(|_| ())?;
+        let mut visited = Vec::new();
+        visited.try_reserve(MAX_NEIGHBOURS + 1).map_err(|_| ())?;
+        visited.push(source);
+        let mut root_links = Vec::new();
+        root_links.try_reserve(links.len()).map_err(|_| ())?;
+        root_links.extend(links.into_iter().map(Link::Process));
+        walk.push(Walk::Filter {
+            links: root_links,
+            next: 0,
+            eligible: Vec::new(),
+        });
+        let mut reports = Vec::new();
+        reports.try_reserve(MAX_NEIGHBOURS).map_err(|_| ())?;
+        Ok(Self {
+            walk,
+            visited,
+            next_report: 0,
+            awaiting: None,
+            current: None,
+            reports,
+        })
+    }
+
+    pub fn accept_query(&mut self, target: Pid, purpose: Query, wait: ResidentIntrospectReplyWait) {
+        assert!(self.awaiting.is_none());
+        self.awaiting = Some(Awaiting::Reply {
+            target,
+            purpose,
+            wait,
+        });
+    }
+
+    /// A refused or missing query has the same best-effort omission as proc_lib.
+    pub fn refuse_query(&mut self, purpose: Query) {
+        if matches!(purpose, Query::Info | Query::Dictionary) {
+            self.current = None;
+            self.next_report += 1;
+        }
+    }
+
+    pub fn advance(&mut self) -> Result<Progress, ()> {
+        if let Some(awaiting) = self.awaiting.take() {
+            return self.advance_query(awaiting);
+        }
+        if let Some(step) = self.walk.pop() {
+            match step {
+                Walk::Filter {
+                    links,
+                    mut next,
+                    mut eligible,
+                } => {
+                    if next == links.len() {
+                        self.walk.push(Walk::Visit {
+                            pids: eligible,
+                            next: 0,
+                        });
+                    } else {
+                        let target = match &links[next] {
+                            Link::Process(pid) => Some(pid.clone()),
+                            Link::Port => None,
+                        };
+                        next += 1;
+                        // Reserve before publishing a query whose successful
+                        // answer needs to append this exact candidate.
+                        eligible.try_reserve(1).map_err(|_| ())?;
+                        self.walk.push(Walk::Filter {
+                            links,
+                            next,
+                            eligible,
+                        });
+                        if let Some(target) = target {
+                            return Ok(Progress::Query {
+                                target,
+                                purpose: Query::TrapExit,
+                            });
+                        }
+                    }
+                }
+                Walk::Visit { pids, mut next } => {
+                    if self.visited.len() <= MAX_NEIGHBOURS && next < pids.len() {
+                        let pid = pids[next].clone();
+                        next += 1;
+                        // proc_lib visits the remaining siblings before the
+                        // selected process's adjacency list, not breadth first.
+                        if !self.visited.contains(&pid) {
+                            self.visited.push(pid.clone());
+                            self.walk.push(Walk::Adjacents(pid));
+                        }
+                        self.walk.push(Walk::Visit { pids, next });
+                    }
+                }
+                Walk::Adjacents(target) => {
+                    return Ok(Progress::Query {
+                        target,
+                        purpose: Query::Links,
+                    });
+                }
+            }
+            return Ok(Progress::Advanced);
+        }
+        if self.next_report == 0 {
+            self.next_report = 1;
+        }
+        if self.next_report >= self.visited.len() {
+            return Ok(Progress::Complete);
+        }
+        let target = self.visited[self.visited.len() - self.next_report].clone();
+        Ok(Progress::Query {
+            target,
+            purpose: if self.current.is_some() {
+                Query::Dictionary
+            } else {
+                Query::Info
+            },
+        })
+    }
+
+    fn advance_query(&mut self, awaiting: Awaiting) -> Result<Progress, ()> {
+        match awaiting {
+            Awaiting::Reply {
+                target,
+                purpose,
+                mut wait,
+            } => {
+                let result = match std::pin::Pin::new(&mut wait)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    Poll::Pending => {
+                        self.awaiting = Some(Awaiting::Reply {
+                            target,
+                            purpose,
+                            wait,
+                        });
+                        return Ok(Progress::Waiting);
+                    }
+                    Poll::Ready(result) => result,
+                };
+                let ResidentIntrospectResult::Term(source) = result else {
+                    self.refuse_query(purpose);
+                    return Ok(Progress::Advanced);
+                };
+                let source = source.into_owned().map_err(|_| ())?;
+                match purpose {
+                    Query::Links => {
+                        self.awaiting = Some(Awaiting::Links(OwnedDecodeSession::new(source)))
+                    }
+                    Query::TrapExit => {
+                        self.awaiting = Some(Awaiting::TrapExit {
+                            target,
+                            session: OwnedDecodeSession::new(source),
+                        })
+                    }
+                    Query::Info => match select_values(source, INFO_KEYS.len()) {
+                        Ok(values) => {
+                            self.current = Some(NeighbourInfo {
+                                pid: target,
+                                values,
+                                dictionary: Vec::new(),
+                                initial_call: None,
+                            })
+                        }
+                        Err(()) => self.refuse_query(purpose),
+                    },
+                    Query::Dictionary => {
+                        let mut info = self.current.take().ok_or(())?;
+                        let Ok(dictionary) = select_values(source, DICT_KEYS.len()) else {
+                            self.refuse_query(purpose);
+                            return Ok(Progress::Advanced);
+                        };
+                        let initial = dictionary[1].clone();
+                        info.dictionary = dictionary;
+                        self.awaiting = Some(Awaiting::InitialCall {
+                            info,
+                            session: OwnedDecodeSession::new(initial),
+                        });
+                    }
+                }
+            }
+            Awaiting::Links(session) => match decode(session) {
+                Read::Pending(session) => self.awaiting = Some(Awaiting::Links(session)),
+                Read::Done(Some((_, links))) => self.walk.push(Walk::Filter {
+                    links,
+                    next: 0,
+                    eligible: Vec::new(),
+                }),
+                Read::Done(None) => {}
+            },
+            Awaiting::TrapExit { target, session } => match decode(session) {
+                Read::Pending(session) => {
+                    self.awaiting = Some(Awaiting::TrapExit { target, session })
+                }
+                Read::Done(Some((_, false))) => {
+                    let Some(Walk::Filter { eligible, .. }) = self.walk.last_mut() else {
+                        return Err(());
+                    };
+                    eligible.push(target);
+                }
+                Read::Done(_) => {}
+            },
+            Awaiting::InitialCall { mut info, session } => match decode(session) {
+                Read::Pending(session) => {
+                    self.awaiting = Some(Awaiting::InitialCall { info, session })
+                }
+                Read::Done(initial) => {
+                    // Only dictionary metadata is rewritten to dummy arguments.
+                    // With no matching tuple proc_lib retains process_info's
+                    // original initial_call value, including integer arity.
+                    info.initial_call = initial;
+                    self.reports.push(info);
+                    self.next_report += 1;
+                }
+            },
+        }
+        Ok(Progress::Advanced)
+    }
+}
+
+enum Read<T: Decode> {
+    Pending(OwnedDecodeSession<T>),
+    Done(Option<T>),
+}
+
+fn decode<T: Decode>(session: OwnedDecodeSession<T>) -> Read<T> {
+    match session.resume(WORK) {
+        OwnedDecodeProgress::Ready { value, source, .. } => {
+            retire(source);
+            Read::Done(Some(value))
+        }
+        OwnedDecodeProgress::Failed { source, .. } => {
+            retire(source);
+            Read::Done(None)
+        }
+        OwnedDecodeProgress::Pending { session, .. } => Read::Pending(session),
+        OwnedDecodeProgress::NeedCapacity {
+            session,
+            request: OwnedDecodeCapacityRequest::CursorWork(required),
+            ..
+        } => match session.reserve_cursor_capacity(required) {
+            Ok(session) => Read::Pending(session),
+            Err(failure) => {
+                retire(failure.session);
+                Read::Done(None)
+            }
+        },
+        OwnedDecodeProgress::NeedCapacity { session, .. } => {
+            retire(session);
+            Read::Done(None)
+        }
+    }
+}
+
+fn select_values(source: OwnedTerm, count: usize) -> Result<Vec<OwnedTerm>, ()> {
+    let mut paths = Vec::new();
+    paths.try_reserve_exact(count).map_err(|_| ())?;
+    let mut list = OwnedTermRolePath::root();
+    for _ in 0..count {
+        paths.push(
+            list.cons_head()
+                .map_err(|_| ())?
+                .tuple_field(1)
+                .map_err(|_| ())?,
+        );
+        list = list.cons_tail().map_err(|_| ())?;
+    }
+    source
+        .select_same_backing_roles(paths.into_boxed_slice())
+        .map(|roles| roles.into_roles())
+        .map_err(|failure| {
+            retire(failure);
+        })
+}
+
+fn retire<T>(source: T) {
+    if let Some(incident) = crate::process_kernel::retire_selected_send_values(source) {
+        crate::host_attachment::retire_panic_contained(incident);
+    }
+}
+
+impl crate::process_kernel::ProcessKernel {
+    /// Advance only the report retained by this original terminal settlement.
+    pub(crate) fn advance_native_crash_report(&mut self, pid: &Pid) -> (bool, bool) {
+        let pending = self
+            .with_beam_task_mut(pid, |task| {
+                let parent = task.process_apply_parent.as_mut()?;
+                let crate::task::ProcessApplySettlement::Terminal { completion, .. } =
+                    parent[0].result.as_mut()?
+                else {
+                    return None;
+                };
+                completion.native_crash_report.take()
+            })
+            .flatten();
+        let Some(mut pending) = pending else {
+            return (true, false);
+        };
+        let (complete, advanced) = match pending.neighbours.advance() {
+            Ok(Progress::Complete) | Err(()) => (true, true),
+            Ok(Progress::Advanced) => (false, true),
+            Ok(Progress::Waiting) => (false, false),
+            Ok(Progress::Query { target, purpose }) => {
+                match self.prepare_native_crash_query(pid, &target, purpose) {
+                    Some(wait) => pending.neighbours.accept_query(target, purpose, wait),
+                    None => pending.neighbours.refuse_query(purpose),
+                }
+                (false, true)
+            }
+        };
+        if !complete {
+            self.with_beam_task_mut(pid, |task| {
+                let parent = task
+                    .process_apply_parent
+                    .as_mut()
+                    .expect("original reporting caller");
+                let Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) =
+                    parent[0].result.as_mut()
+                else {
+                    unreachable!("reporting retains its original terminal");
+                };
+                completion.native_crash_report = Some(pending);
+            })
+            .expect("the reporting task retains original residence");
+            return (false, advanced);
+        }
+        pending.source.neighbours = std::mem::take(&mut pending.neighbours.reports);
+        let report = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(pending.source) {
+            Ok(recipe) => self
+                .prepare_stopped_emulator_report_message(recipe)
+                .ok()
+                .map(|message| super::PendingEmulatorErrorReport {
+                    system_logger: pending.destination,
+                    message,
+                }),
+            Err(failure) => {
+                retire(failure);
+                None
+            }
+        };
+        self.with_beam_task_mut(pid, |task| {
+            let parent = task
+                .process_apply_parent
+                .as_mut()
+                .expect("original reporting caller");
+            let Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) =
+                parent[0].result.as_mut()
+            else {
+                unreachable!("reporting retains its original terminal");
+            };
+            let super::PostBeamSlotEffect::ApplyException {
+                emulator_report, ..
+            } = &mut completion.post_effect
+            else {
+                unreachable!("native crash report belongs to uncaught completion");
+            };
+            *emulator_report = report;
+        })
+        .expect("the completed report retains original residence");
+        (true, advanced)
+    }
+
+    pub(crate) fn native_crash_report_pending(&self, pid: &Pid) -> bool {
+        self.with_beam_task(pid, |task| {
+            task.process_apply_parent.as_ref().and_then(|parent| parent[0].result.as_ref())
+                .is_some_and(|result| matches!(result, crate::task::ProcessApplySettlement::Terminal { completion, .. } if completion.native_crash_report.is_some()))
+        }).unwrap_or(false)
+    }
+
+    fn prepare_native_crash_query(
+        &mut self,
+        requester: &Pid,
+        target: &Pid,
+        query: Query,
+    ) -> Option<ResidentIntrospectReplyWait> {
+        // Selected process-info has local/cross-home authority only. A live
+        // foreign neighbour is an explicit unsupported diagnostic boundary.
+        target.local_parts(self.state().identity_domain())?;
+        let request = match query {
+            Query::Links => dreamvm_resources::IntrospectItems::OwnerLayer6(
+                OwnedTerm::portable_atom(Atom::known("links")),
+            ),
+            Query::TrapExit => dreamvm_resources::IntrospectItems::OwnerLayer6(
+                OwnedTerm::portable_atom(Atom::known("trap_exit")),
+            ),
+            Query::Info | Query::Dictionary => {
+                let recipe =
+                    dreamvm_nif::SelectedEncodeRecipe::try_from_owned(QueryKeys(query)).ok()?;
+                let (owned, plan) = recipe.into_parts();
+                let source = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state().term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: Atom| self.state().atom_table().intern(atom.as_str()),
+                ) {
+                    Ok((source, _)) => source,
+                    Err(source) => {
+                        retire(source);
+                        return None;
+                    }
+                };
+                dreamvm_resources::IntrospectItems::KeyList(source)
+            }
+        };
+        let (ack, wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
+        let reply = self
+            .state()
+            .prepare_resident_delivery_route(requester)
+            .ok()??
+            .prepare_introspect_reply(ack)
+            .ok()?;
+        let target = self
+            .state()
+            .prepare_resident_delivery_route(target)
+            .ok()??;
+        let request = target
+            .prepare_introspect_request(request, reply, false)
+            .ok()?;
+        self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+        })
+        .ok()?;
+        Some(wait)
+    }
+}
+
+struct QueryKeys(Query);
+
+impl dreamvm_nif::Encode for QueryKeys {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let keys: &[&str] = if matches!(self.0, Query::Info) {
+            &INFO_KEYS
+        } else {
+            &DICT_KEYS
+        };
+        let mut list = context.nil()?;
+        for key in keys.iter().rev() {
+            let mut value = context.atom(Atom::known(key))?;
+            if matches!(self.0, Query::Dictionary) {
+                let dictionary = context.atom(Atom::known("dictionary"))?;
+                value = context.tuple(&[dictionary, value])?;
+            }
+            list = context.cons(value, list)?;
+        }
+        Ok(list)
+    }
+}

@@ -16,6 +16,7 @@ pub(crate) mod drain;
 pub(crate) mod exit_policy;
 pub(crate) mod helpers;
 pub(crate) mod module_load;
+mod native_crash_report;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1385,6 +1386,26 @@ struct SelectedNativeCrashReportEncode {
     reason: OwnedTerm,
     stacktrace: OwnedTerm,
     timestamp_us: i64,
+    neighbours: Vec<native_crash_report::NeighbourInfo>,
+}
+
+impl Drop for SelectedNativeCrashReportEncode {
+    fn drop(&mut self) {
+        for value in [
+            std::mem::replace(&mut self.ancestors, OwnedTerm::portable_nil()),
+            std::mem::replace(&mut self.reason, OwnedTerm::portable_nil()),
+            std::mem::replace(&mut self.stacktrace, OwnedTerm::portable_nil()),
+        ] {
+            if let Some(incident) = crate::process_kernel::retire_selected_send_values(value) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        for neighbour in self.neighbours.drain(..) {
+            if let Some(incident) = crate::process_kernel::retire_selected_send_values(neighbour) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
 }
 
 impl SelectedNativeCrashReportEncode {
@@ -1466,13 +1487,17 @@ impl SelectedNativeCrashReportEncode {
             reason,
             stacktrace,
             timestamp_us,
+            neighbours: Vec::new(),
         })
     }
 }
 
 impl Encode for SelectedNativeCrashReportEncode {
     fn selected_owned_role_count(&self) -> usize {
-        3
+        3 + self.neighbours.iter().map(|info| {
+            info.values.len() + 1 + usize::from(info.dictionary[2].as_portable_atom().is_none_or(|atom| atom.as_str() != "undefined"))
+                - usize::from(info.initial_call.is_some())
+        }).sum::<usize>()
     }
 
     fn encode_selected<'build>(
@@ -1511,9 +1536,47 @@ impl Encode for SelectedNativeCrashReportEncode {
             let pair = context.tuple(&[key, initial])?;
             info = context.cons(pair, info)?;
         }
-        // Native diagnostics collect the dying owner's core, not neighbour
-        // process snapshots. No resident authority survives this report recipe.
-        let reports = context.cons(nil, nil)?;
+        let mut neighbours = nil;
+        for neighbour in self.neighbours.iter().rev() {
+            let mut fields = nil;
+            for key in [
+                "pid", "registered_name", "process_label", "initial_call", "current_function",
+                "ancestors", "message_queue_len", "links", "trap_exit", "status", "heap_size",
+                "stack_size", "reductions", "current_stacktrace",
+            ].into_iter().rev() {
+                let value = match key {
+                    "pid" => context.pid(neighbour.pid.clone())?,
+                    "process_label" => context.owned_role(neighbour.dictionary[0].clone())?,
+                    "ancestors" => {
+                        let value = &neighbour.dictionary[2];
+                        if value.as_portable_atom().is_some_and(|atom| atom.as_str() == "undefined") { nil }
+                        else { context.owned_role(value.clone())? }
+                    }
+                    "initial_call" if neighbour.initial_call.is_some() => {
+                        let (module, function, arity) = neighbour.initial_call.as_ref().expect("selected initial call");
+                        let module = context.atom(module.clone())?;
+                        let function = context.atom(function.clone())?;
+                        let mut arguments = nil;
+                        for index in (1..=*arity).rev() {
+                            let argument = context.atom(erly_symbols::Atom::known(&format!("Argument__{index}")))?;
+                            arguments = context.cons(argument, arguments)?;
+                        }
+                        context.tuple(&[module, function, arguments])?
+                    }
+                    _ => {
+                        let index = native_crash_report::INFO_KEYS.iter().position(|candidate| *candidate == key).expect("fixed process-info field");
+                        context.owned_role(neighbour.values[index].clone())?
+                    }
+                };
+                let key = context.atom(erly_symbols::Atom::known(key))?;
+                let pair = context.tuple(&[key, value])?;
+                fields = context.cons(pair, fields)?;
+            }
+            let tag = context.atom(erly_symbols::Atom::known("neighbour"))?;
+            let info = context.tuple(&[tag, fields])?;
+            neighbours = context.cons(info, neighbours)?;
+        }
+        let reports = context.cons(neighbours, nil)?;
         let reports = context.cons(info, reports)?;
         let proc_lib = context.atom(erly_symbols::Atom::known("proc_lib"))?;
         let crash = context.atom(erly_symbols::Atom::known("crash"))?;
@@ -1650,6 +1713,7 @@ pub(crate) struct PendingActiveBeamCompletion {
     pid: DreamPid,
     outcome: PendingActiveBeamOutcome,
     post_effect: PostBeamSlotEffect,
+    pub(crate) native_crash_report: Option<native_crash_report::PendingNativeCrashReport>,
 }
 
 enum PendingActiveBeamOutcome {
@@ -1663,6 +1727,7 @@ impl PendingActiveBeamCompletion {
             pid,
             outcome: PendingActiveBeamOutcome::Returned(result),
             post_effect,
+            native_crash_report: None,
         }
     }
 
@@ -1675,6 +1740,7 @@ impl PendingActiveBeamCompletion {
             pid,
             outcome: PendingActiveBeamOutcome::Uncaught(exception),
             post_effect,
+            native_crash_report: None,
         }
     }
 
@@ -1738,6 +1804,7 @@ pub(crate) struct PendingActiveBeamCompletionFlight {
     pid: DreamPid,
     outcome: PendingActiveBeamOutcome,
     post_effect: PostBeamSlotEffectFlight,
+    native_crash_report: Option<native_crash_report::PendingNativeCrashReport>,
 }
 impl PendingActiveBeamCompletion {
     pub(crate) fn into_owner_transfer(self) -> PendingActiveBeamCompletionFlight {
@@ -1745,12 +1812,14 @@ impl PendingActiveBeamCompletion {
             pid,
             outcome,
             post_effect,
+            native_crash_report,
         } = self;
         let post_effect = post_effect.into_owner_transfer();
         PendingActiveBeamCompletionFlight {
             pid,
             outcome,
             post_effect,
+            native_crash_report,
         }
     }
 }
@@ -1760,12 +1829,14 @@ impl PendingActiveBeamCompletionFlight {
             pid,
             outcome,
             post_effect,
+            native_crash_report,
         } = self;
         let post_effect = post_effect.restore();
         PendingActiveBeamCompletion {
             pid,
             outcome,
             post_effect,
+            native_crash_report,
         }
     }
 }
@@ -2023,41 +2094,26 @@ impl BeamSlotDriver<'_> {
             .is_alive
             .load(std::sync::atomic::Ordering::Relaxed);
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
-        let emulator_report = if original_rust && !log_if_undelivered {
+        let native_crash_report = if original_rust && log_if_undelivered {
+            let source = SelectedNativeCrashReportEncode::snapshot(
+                active, task, heap_scope, class, value.clone(), stacktrace.clone(), timestamp_us,
+            );
+            source.and_then(|source| {
+                let mut links = Vec::new();
+                if let Some(rare) = active.process().rare_opt() {
+                    links.try_reserve_exact(rare.links.len()).map_err(|_| ())?;
+                    links.extend(rare.links.iter().filter(|pid| !rare.links_unlinking.contains_key(pid)).cloned());
+                    links.sort();
+                }
+                native_crash_report::PendingNativeCrashReport::new(source, system_logger.clone(), links)
+            }).ok()
+        } else { None };
+        let emulator_report = if original_rust {
             None
-        } else if original_rust {
-            SelectedNativeCrashReportEncode::snapshot(
-                active,
-                task,
-                heap_scope,
-                class,
-                value.clone(),
-                stacktrace.clone(),
-                timestamp_us,
-            )
-            .and_then(|source| {
-                let recipe = SelectedEncodeRecipe::try_from_owned(source).map_err(|failure| {
-                    let source = failure.source;
-                    for role in [source.ancestors, source.reason, source.stacktrace] {
-                        if let Some(incident) =
-                            crate::process_kernel::retire_selected_send_values(role)
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                })?;
-                PendingEmulatorErrorReport::from_recipe(active, system_logger, recipe)
-            })
-            .ok()
         } else {
             PendingEmulatorErrorReport::prepare(
-                active,
-                system_logger,
-                caught_reason.clone(),
-                distributed,
-                timestamp_us,
-            )
-            .ok()
+                active, system_logger, caught_reason.clone(), distributed, timestamp_us,
+            ).ok()
         };
         *post_effect = PostBeamSlotEffect::ApplyException {
             pid: pid.clone(),
@@ -2068,11 +2124,12 @@ impl BeamSlotDriver<'_> {
             log_if_undelivered,
             emulator_report,
         };
-        let completion = PendingActiveBeamCompletion::uncaught(
+        let mut completion = PendingActiveBeamCompletion::uncaught(
             pid.clone(),
             dreamvm_interp::OwnedUncaughtException::new(class, flags, value, stacktrace),
             std::mem::replace(post_effect, PostBeamSlotEffect::None),
         );
+        completion.native_crash_report = native_crash_report;
         // Native owners must receive their ordinary exit notification. Their
         // exact dictionary and original attachment return before that hook;
         // the suspended apply continuation never receives this settlement.
@@ -6306,6 +6363,14 @@ impl Scheduler {
                         ),
                     }
                     }
+                }
+                if task.process_apply_parent.as_ref().and_then(|parent| parent[0].result.as_ref())
+                    .is_some_and(|result| matches!(result, crate::task::ProcessApplySettlement::Terminal { completion, .. } if completion.native_crash_report.is_some()))
+                {
+                    // A late ordinary wake cannot re-enter the failed body.
+                    // Its original Service owns diagnostic query progress.
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    finish_slot!(RunResult::Waiting(erl_pid));
                 }
                 // The trace-flag and save-calls caches were synced in the entry
                 // exact resident borrow above, next to the Running transition and

@@ -18079,33 +18079,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &self,
         recipe: dreamvm_nif::SelectedEncodeRecipe,
     ) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
-        let (owned, plan) = recipe.into_parts();
-        let (payload, incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-            self.context.state.term_domain_lease(),
-            owned,
-            plan,
-            |atom: erly_symbols::Atom| self.context.state.atom_table().intern(atom.as_str()),
-        ) {
-            Ok(built) => built,
-            Err(source) => {
-                if let Some(incident) = retire_selected_send_values(source) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return Err(());
-            }
-        };
-        if incident {
-            tracing::error!(target: "dreamvm_sched::emulator_report", "report build contained an owner-retirement panic");
-        }
-        dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
-            payload,
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
-        )
-        .map_err(|payload| {
-            if let Some(incident) = retire_selected_send_values(payload) {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-        })
+        prepare_emulator_report_message(self.context.state, recipe)
     }
 
     pub(crate) fn schedule_resident_address(&self) -> crate::resident_store::ResidentAddress {
@@ -62605,6 +62579,40 @@ impl<'head> PreparedSelectedPortBirthHead<'head> {
     }
 }
 
+#[cfg(feature = "beam")]
+fn prepare_emulator_report_message(
+    state: &ProcessState,
+    recipe: dreamvm_nif::SelectedEncodeRecipe,
+) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
+    let (owned, plan) = recipe.into_parts();
+    let (payload, incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+        state.term_domain_lease(),
+        owned,
+        plan,
+        |atom: erly_symbols::Atom| state.atom_table().intern(atom.as_str()),
+    ) {
+        Ok(built) => built,
+        Err(source) => {
+            if let Some(incident) = retire_selected_send_values(source) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(());
+        }
+    };
+    if incident {
+        tracing::error!(target: "dreamvm_sched::emulator_report", "report build contained an owner-retirement panic");
+    }
+    dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+        payload,
+        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+    )
+    .map_err(|payload| {
+        if let Some(incident) = retire_selected_send_values(payload) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    })
+}
+
 /// Own resident lifecycle, scheduler-local services, and ordered host ingress.
 ///
 /// Scheduler adapters drive this kernel on its owning thread and retain exact
@@ -79259,6 +79267,13 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn prepare_stopped_emulator_report_message(
+        &self,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
+        prepare_emulator_report_message(self.state(), recipe)
+    }
+
     pub(crate) fn restore_process_apply_parent(&mut self, pid: &DreamPid) -> bool {
         let ready = self.residents.with_beam_task(pid, |task| {
             task.process_apply_parent
@@ -79296,6 +79311,11 @@ impl ProcessKernel {
                 Ok(Some(true))
             );
         if uncaught {
+            if !self.advance_native_crash_report(pid).0 {
+                self.nominate_pending_resident_service(pid, 0, dreamvm_timer::now_ms())
+                    .expect("the original diagnostic retains its Service seat");
+                return true;
+            }
             let Ok(Some(restored)) = self.restore_rust_apply_for_terminal(pid) else {
                 if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
                     lease.process_mut().status = ProcessStatus::Runnable;

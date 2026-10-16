@@ -1117,6 +1117,26 @@ impl Scheduler {
                 });
         }
 
+        if self.kernel.native_crash_report_pending(pid) {
+            // The original uncaught settlement is still alive for its target
+            // replies. Fold controls before advancing it, so kill/VM close
+            // can withdraw that same source without waiting for diagnostics.
+            match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Terminated => return true,
+            }
+            if !self.service_selected_parked_system_tasks(pid) {
+                return false;
+            }
+            let (complete, advanced) = self.kernel.advance_native_crash_report(pid);
+            *trace_progress |= advanced;
+            if complete {
+                self.kernel.restore_process_apply_parent(pid);
+            }
+            return complete;
+        }
+
         // A fiber remains trap-parked while it waits. Message, DOWN, and
         // timer producers use the ordinary wakeup queue, but waking a
         // fiber means publishing its trap for one readiness check, not

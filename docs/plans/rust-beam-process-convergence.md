@@ -169,7 +169,9 @@ its raw report class and normalized `nocatch` terminal through the same
 application owner and restart. A forced kill while a native callback is
 parked preserves the original `killed` terminal and suppresses proc_lib crash
 reporting and callback resumption, with pre-VM capture retirement and an
-actual supervisor replacement. Full neighbour snapshots and broader
+actual supervisor replacement. Native reports collect bounded local and
+cross-home neighbour snapshots through original target introspection while the
+dying caller remains addressable. Foreign-neighbour RPC collection and broader
 application lifecycle controls remain open.
 
 ### Caller-owned calls and registry resolution

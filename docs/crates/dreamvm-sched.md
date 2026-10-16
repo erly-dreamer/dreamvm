@@ -6619,7 +6619,25 @@ shutdown and two-field shutdown-tuple exclusions. A bounded diagnostic cursor
 visits only the root and first tuple tag, with fixed scratch and no Detail
 traversal. Suppressed native exits prepare no report. Generic BEAM retains its
 Error-or-Throw gate; signal/kill terminals retain their separate existing
-completion. Native reports do not collect neighbour process snapshots.
+completion.
+
+Native crash diagnostics retain their owned source with the original uncaught
+apply settlement before restoring its Rust attachment. The same resident's
+General Service advances target-owned introspection requests while its task and
+reply ingress remain live. The proc_lib traversal visits at most fifteen
+nontrapping linked processes, preserving its sibling-before-adjacency walk and
+visited-list report order. Each reported neighbour retains its canonical
+process-info values and selected diagnostic dictionary entries. Gone targets
+and refused snapshots are omitted under the existing best-effort policy.
+Completed encoding joins the original staged report and closing completion;
+there is no second reporting queue or snapshot registry. Late ordinary wakes
+cannot re-enter the failed body. Kill and VM shutdown bypass outstanding
+diagnostic waits through the existing terminal restoration and source cleanup,
+preserving their original exit precedence.
+
+Neighbour queries use the local and cross-home selected introspection owner.
+Connected foreign neighbours require proc_lib's RPC path and are not collected
+by native crash diagnostics. This does not change ordinary BEAM proc_lib.
 
 Ordinary binary matching joins the existing withdrawn-slot construction path.
 The kernel lends its original term scope and State term lease to the original
