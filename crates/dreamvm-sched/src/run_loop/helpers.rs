@@ -66,6 +66,10 @@ pub(super) struct SelectedSystemMonitorMfa {
 /// build plan, and the ordinary selected host-send drain retains it across
 /// destination capacity retries.
 pub(super) enum SelectedSystemMonitorEvent {
+    BusyPort {
+        process: DreamPid,
+        port: dreamvm_term::Port,
+    },
     LargeHeap {
         process: DreamPid,
         young_words: usize,
@@ -141,6 +145,10 @@ impl Encode for SelectedSystemMonitorEvent {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let monitor = context.atom(erly_symbols::Atom::known("monitor"))?;
         let (process, kind, properties) = match self {
+            Self::BusyPort { process, port } => {
+                let port = context.port(port.clone())?;
+                (process, "busy_port", port)
+            }
             Self::LargeHeap {
                 process,
                 young_words,

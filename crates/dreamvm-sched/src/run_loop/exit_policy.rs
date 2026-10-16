@@ -98,16 +98,44 @@ impl Scheduler {
                 suspends.freeze_front_recipients(recipients);
             }
             while let Some(monitor) = suspends.next_front_recipient() {
-                let plan = match dreamvm_port::prepare_selected_busy_port_plan(&suspended, &port) {
-                    Ok(plan) => plan,
-                    Err(_) => return,
+                let publication = if self.kernel.contains_resident(monitor) {
+                    let plan =
+                        match dreamvm_port::prepare_selected_busy_port_plan(&suspended, &port) {
+                            Ok(plan) => plan,
+                            Err(_) => return,
+                        };
+                    match self
+                        .kernel
+                        .publish_selected_message_build_plan(monitor, plan, true)
+                    {
+                        Ok(publication) => publication,
+                        Err(_) => return,
+                    }
+                } else if self.kernel.resident_is_alive_observed(monitor) {
+                    let event = super::helpers::SelectedSystemMonitorEvent::BusyPort {
+                        process: suspended.clone(),
+                        port: port.clone(),
+                    };
+                    if !super::helpers::queue_selected_system_monitor_event(
+                        self.kernel.system_monitor_sender(),
+                        monitor,
+                        event,
+                    ) {
+                        return;
+                    }
+                    None
+                } else {
+                    None
                 };
-                if self
-                    .kernel
-                    .publish_selected_system_message(monitor, plan)
-                    .is_err()
+                suspends.mark_front_recipient_delivered();
+                if publication
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.retirement_incident)
                 {
-                    return;
+                    tracing::error!(
+                        target: "dreamvm_sched::port_delivery",
+                        "busy-port monitor publication contained a destination retirement panic"
+                    );
                 }
                 suspends.mark_front_recipient_delivered();
             }
@@ -1498,16 +1526,28 @@ mod selected_port_owner_close_retry_tests {
         // deadlines until the named capacity refusal is actually consumed.
         for _ in 0..128 {
             scheduler.run_one();
-            if !scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test() {
+            if !scheduler
+                .io
+                .port_table
+                .monitor_down_reservation_failure_pending_for_test()
+            {
                 break;
             }
             clock.advance(std::time::Duration::from_millis(2));
         }
-        assert!(!scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test());
+        assert!(
+            !scheduler
+                .io
+                .port_table
+                .monitor_down_reservation_failure_pending_for_test()
+        );
         assert!(scheduler.test_contains_resident(&owner));
         assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
         assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
-        let first_due = scheduler.kernel.pending_owner_exit_retry_deadline().unwrap();
+        let first_due = scheduler
+            .kernel
+            .pending_owner_exit_retry_deadline()
+            .unwrap();
         let first_delay = scheduler.time_until_next_timer().unwrap();
         let first_delay_ms = u64::try_from(first_delay.as_millis()).unwrap();
         assert!(first_delay_ms > 0 && first_delay_ms < 512);
@@ -1515,26 +1555,44 @@ mod selected_port_owner_close_retry_tests {
         // The same original Home close remains refused and its receipt has not
         // settled. Another failure at that head must retain exponential backoff,
         // rather than treating an ordinary wait as endpoint progress.
-        scheduler.io.port_table.fail_next_monitor_down_reservation_for_test();
+        scheduler
+            .io
+            .port_table
+            .fail_next_monitor_down_reservation_for_test();
         clock.advance(first_delay);
         for _ in 0..64 {
             scheduler.run_one();
-            if !scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test() {
+            if !scheduler
+                .io
+                .port_table
+                .monitor_down_reservation_failure_pending_for_test()
+            {
                 break;
             }
         }
-        assert!(!scheduler.io.port_table.monitor_down_reservation_failure_pending_for_test());
+        assert!(
+            !scheduler
+                .io
+                .port_table
+                .monitor_down_reservation_failure_pending_for_test()
+        );
         assert!(scheduler.test_contains_resident(&owner));
         assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
         assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
-        assert_eq!(scheduler.kernel.pending_owner_exit_retry_deadline(),
-            Some(first_due + 2 * first_delay_ms));
+        assert_eq!(
+            scheduler.kernel.pending_owner_exit_retry_deadline(),
+            Some(first_due + 2 * first_delay_ms)
+        );
 
         // Release only the injected failure. The same retained terminal drives
         // its original Home/receipt and physical cleanup through run_one.
         for _ in 0..128 {
-            if !scheduler.test_contains_resident(&owner) { break; }
-            if let Some(delay) = scheduler.time_until_next_timer() { clock.advance(delay); }
+            if !scheduler.test_contains_resident(&owner) {
+                break;
+            }
+            if let Some(delay) = scheduler.time_until_next_timer() {
+                clock.advance(delay);
+            }
             scheduler.run_one();
         }
         assert!(!scheduler.test_contains_resident(&owner));
