@@ -53,7 +53,7 @@
 //! - `gen_sctp:open/0,1,2`, `close/1`, `listen/2`
 //! - `gen_sctp:connect/3,4,5`, `connect_init/3,4,5`
 //! - `gen_sctp:send/3,4`, `recv/1,2`
-//! - `gen_sctp:eof/2`, `abort/2`, `peeloff/2`
+//! - `gen_sctp:eof/2`, `abort/2`
 //! - `gen_sctp:controlling_process/2` (default composition), `error_string/1`
 //!
 //! `gen_sctp:connectx_init/3,4,5` is deliberately *not* hosted: it needs
@@ -175,7 +175,7 @@ fn build_sctp_message<'build>(
             crate::selected_build::tuple(builder, &[address, port, ancillary, data])
         }
         DecodedPayload::Event(event) if event.is_error() => {
-            let address = crate::udp::encode_port_peer_pub(&Endpoint::Inet(message.from));
+            let address = crate::udp::encode_udp_port_peer(&Endpoint::Inet(message.from));
             let address = crate::selected_build::charlist(builder, &address)?;
             let event = crate::selected_build::sctp_event(builder, event)?;
             crate::selected_build::tuple(builder, &[address, ancillary, event])
@@ -196,206 +196,6 @@ fn native_sctp_atom<'build>(
     builder.atom(erly_symbols::Atom::known(name))
 }
 
-fn native_sctp_list<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    values: &[NativeBuilt<'build>],
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut list = builder.nil()?;
-    for value in values.iter().rev() {
-        list = builder.cons(*value, list)?;
-    }
-    Ok(list)
-}
-
-fn native_sctp_charlist<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    bytes: &[u8],
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut list = builder.nil()?;
-    for byte in bytes.iter().rev() {
-        let head = builder.small(i64::from(*byte))?;
-        list = builder.cons(head, list)?;
-    }
-    Ok(list)
-}
-
-fn native_sctp_ip<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    ip: IpAddr,
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut fields = Vec::new();
-    fields
-        .try_reserve_exact(if ip.is_ipv4() { 4 } else { 8 })
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    match ip {
-        IpAddr::V4(address) => {
-            for octet in address.octets() {
-                fields.push(builder.small(i64::from(octet))?);
-            }
-        }
-        IpAddr::V6(address) => {
-            for segment in address.segments() {
-                fields.push(builder.small(i64::from(segment))?);
-            }
-        }
-    }
-    builder.tuple(&fields)
-}
-
-fn native_sctp_info<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    info: SctpSndRcvInfo,
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut flags = Vec::new();
-    flags
-        .try_reserve_exact(info.flags.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for flag in info.flags {
-        let name = match flag {
-            SctpMsgFlag::Unordered => "unordered",
-            SctpMsgFlag::AddrOver => "addr_over",
-            SctpMsgFlag::Abort => "abort",
-            SctpMsgFlag::Eof => "eof",
-        };
-        flags.push(native_sctp_atom(builder, name)?);
-    }
-    let tag = native_sctp_atom(builder, "sctp_sndrcvinfo")?;
-    let stream = builder.small(i64::from(info.stream))?;
-    let ssn = builder.small(i64::from(info.ssn))?;
-    let flags = native_sctp_list(builder, &flags)?;
-    let ppid = builder.small(i64::from(info.ppid))?;
-    let context = builder.small(i64::from(info.context))?;
-    let timetolive = builder.small(i64::from(info.timetolive))?;
-    let tsn = builder.small(i64::from(info.tsn))?;
-    let cumtsn = builder.small(i64::from(info.cumtsn))?;
-    let assoc_id = builder.small(i64::from(info.assoc_id))?;
-    builder.tuple(&[
-        tag, stream, ssn, flags, ppid, context, timetolive, tsn, cumtsn, assoc_id,
-    ])
-}
-
-fn native_sctp_event<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    event: SctpEvent,
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    match event {
-        SctpEvent::AssocChange {
-            state,
-            error,
-            outbound_streams,
-            inbound_streams,
-            assoc_id,
-        } => {
-            let tag = native_sctp_atom(builder, "sctp_assoc_change")?;
-            let state = native_sctp_atom(
-                builder,
-                match state {
-                    SctpAssocState::CommUp => "comm_up",
-                    SctpAssocState::CommLost => "comm_lost",
-                    SctpAssocState::Restart => "restart",
-                    SctpAssocState::ShutdownComp => "shutdown_comp",
-                    SctpAssocState::CantAssoc => "cant_assoc",
-                },
-            )?;
-            let error = builder.small(i64::from(error))?;
-            let outbound_streams = builder.small(i64::from(outbound_streams))?;
-            let inbound_streams = builder.small(i64::from(inbound_streams))?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            builder.tuple(&[
-                tag,
-                state,
-                error,
-                outbound_streams,
-                inbound_streams,
-                assoc_id,
-            ])
-        }
-        SctpEvent::PaddrChange {
-            addr,
-            state,
-            error,
-            assoc_id,
-        } => {
-            let tag = native_sctp_atom(builder, "sctp_paddr_change")?;
-            let address = match addr {
-                Some(address) => {
-                    let ip = native_sctp_ip(builder, address.ip())?;
-                    let port = builder.small(i64::from(address.port()))?;
-                    builder.tuple(&[ip, port])?
-                }
-                None => builder.nil()?,
-            };
-            let state = native_sctp_atom(
-                builder,
-                match state {
-                    SctpAddrState::Available => "addr_available",
-                    SctpAddrState::Unreachable => "addr_unreachable",
-                    SctpAddrState::Removed => "addr_removed",
-                    SctpAddrState::Added => "addr_added",
-                    SctpAddrState::MadePrim => "addr_made_prim",
-                    SctpAddrState::Confirmed => "addr_confirmed",
-                },
-            )?;
-            let error = builder.small(i64::from(error))?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            builder.tuple(&[tag, address, state, error, assoc_id])
-        }
-        SctpEvent::SendFailed {
-            data_sent,
-            error,
-            info,
-            assoc_id,
-            data,
-        } => {
-            let tag = native_sctp_atom(builder, "sctp_send_failed")?;
-            let data_sent = native_sctp_atom(builder, if data_sent { "true" } else { "false" })?;
-            let error = builder.small(i64::from(error))?;
-            let info = native_sctp_info(builder, info)?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            let data = builder.binary(data)?;
-            builder.tuple(&[tag, data_sent, error, info, assoc_id, data])
-        }
-        SctpEvent::RemoteError {
-            error,
-            assoc_id,
-            causes,
-        } => {
-            let tag = native_sctp_atom(builder, "sctp_remote_error")?;
-            let error = builder.small(i64::from(error))?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(causes.len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for cause in causes {
-                values.push(builder.small(i64::from(cause))?);
-            }
-            let causes = native_sctp_list(builder, &values)?;
-            builder.tuple(&[tag, error, assoc_id, causes])
-        }
-        SctpEvent::ShutdownEvent { assoc_id } => {
-            let tag = native_sctp_atom(builder, "sctp_shutdown_event")?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            builder.tuple(&[tag, assoc_id])
-        }
-        SctpEvent::AdaptationEvent {
-            adaptation_ind,
-            assoc_id,
-        } => {
-            let tag = native_sctp_atom(builder, "sctp_adaptation_event")?;
-            let adaptation_ind = builder.small(i64::from(adaptation_ind))?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            builder.tuple(&[tag, adaptation_ind, assoc_id])
-        }
-        SctpEvent::PdapiEvent { assoc_id } => {
-            let tag = native_sctp_atom(builder, "sctp_pdapi_event")?;
-            let reason = native_sctp_atom(builder, "partial_delivery_aborted")?;
-            let assoc_id = builder.small(i64::from(assoc_id))?;
-            builder.tuple(&[tag, reason, assoc_id])
-        }
-    }
-}
-
 fn native_sctp_message<'build>(
     message: DecodedMessage,
     list_mode: bool,
@@ -407,30 +207,30 @@ fn native_sctp_message<'build>(
         .try_reserve_exact(message.ancillary.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     for info in message.ancillary {
-        infos.push(native_sctp_info(builder, info)?);
+        infos.push(crate::selected_build::sctp_info(builder, info)?);
     }
-    let ancillary = native_sctp_list(builder, &infos)?;
+    let ancillary = crate::selected_build::list(builder, &infos)?;
     let inner = match message.payload {
         DecodedPayload::Data(data) => {
-            let address = native_sctp_ip(builder, message.from.ip())?;
+            let address = crate::selected_build::ip(builder, message.from.ip())?;
             let port = builder.small(i64::from(message.from.port()))?;
             let data = if list_mode {
-                native_sctp_charlist(builder, &data)?
+                crate::selected_build::charlist(builder, &data)?
             } else {
                 builder.binary(data)?
             };
             builder.tuple(&[address, port, ancillary, data])?
         }
         DecodedPayload::Event(event) if event.is_error() => {
-            let bytes = crate::udp::encode_port_peer_pub(&Endpoint::Inet(message.from));
-            let address = native_sctp_charlist(builder, &bytes)?;
-            let event = native_sctp_event(builder, event)?;
+            let bytes = crate::udp::encode_udp_port_peer(&Endpoint::Inet(message.from));
+            let address = crate::selected_build::charlist(builder, &bytes)?;
+            let event = crate::selected_build::sctp_event(builder, event)?;
             builder.tuple(&[address, ancillary, event])?
         }
         DecodedPayload::Event(event) => {
-            let address = native_sctp_ip(builder, message.from.ip())?;
+            let address = crate::selected_build::ip(builder, message.from.ip())?;
             let port = builder.small(i64::from(message.from.port()))?;
-            let event = native_sctp_event(builder, event)?;
+            let event = crate::selected_build::sctp_event(builder, event)?;
             builder.tuple(&[address, port, ancillary, event])?
         }
     };
@@ -482,7 +282,7 @@ fn build_sctp_native_connect(
                     "error"
                 },
             )?;
-            let event = native_sctp_event(builder, event)?;
+            let event = crate::selected_build::sctp_event(builder, event)?;
             builder.tuple(&[status, event])?
         }
         SctpTrapReply::Unexpected { message, list_mode } => {
@@ -530,7 +330,7 @@ impl SctpType {
 /// Shares the `gen_udp` registry, so this also filters out the UDP and
 /// Unix-domain datagram sockets that live there.
 pub(crate) fn lookup_sctp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
-    let res = crate::udp::lookup_udp_pub(rref)?;
+    let res = crate::udp::lookup_udp(rref)?;
     let is_sctp = res
         .with_value(|us| matches!(&*us.inner().sock_handle, DatagramSocket::Sctp(_)))
         .unwrap_or(false);
@@ -2985,8 +2785,8 @@ fn selected_sctp_type_error_terminal<'call>(
         let empty = builder.nil()?;
         let uint16 = native_sctp_atom(builder, "uint16")?;
         let uint32 = native_sctp_atom(builder, "uint32")?;
-        let uint16_default = native_sctp_list(builder, &[uint16, zero])?;
-        let uint32_default = native_sctp_list(builder, &[uint32, zero])?;
+        let uint16_default = crate::selected_build::list(builder, &[uint16, zero])?;
+        let uint32_default = crate::selected_build::list(builder, &[uint32, zero])?;
         let mut enum_pairs = Vec::new();
         enum_pairs
             .try_reserve_exact(4)
@@ -3003,13 +2803,13 @@ fn selected_sctp_type_error_terminal<'call>(
             let value = builder.small(value)?;
             enum_pairs.push(builder.tuple(&[name, value])?);
         }
-        let enum_pairs = native_sctp_list(builder, &enum_pairs)?;
+        let enum_pairs = crate::selected_build::list(builder, &enum_pairs)?;
         let bitenum = native_sctp_atom(builder, "bitenumlist")?;
         let bitenum_type = builder.tuple(&[bitenum, enum_pairs, uint16])?;
-        let flags_type = native_sctp_list(builder, &[bitenum_type, empty])?;
+        let flags_type = crate::selected_build::list(builder, &[bitenum_type, empty])?;
         let assoc = native_sctp_atom(builder, "sctp_assoc_id")?;
-        let assoc_default = native_sctp_list(builder, &[assoc, zero])?;
-        let assoc_type = native_sctp_list(builder, &[assoc_default])?;
+        let assoc_default = crate::selected_build::list(builder, &[assoc, zero])?;
+        let assoc_type = crate::selected_build::list(builder, &[assoc_default])?;
         let tag = native_sctp_atom(builder, "sctp_sndrcvinfo")?;
         let types = builder.tuple(&[
             tag,
@@ -3275,14 +3075,6 @@ pub fn bif_sctp_abort_2_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// gen_sctp:peeloff/2
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// gen_sctp:controlling_process/2
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // gen_sctp:error_string/1
 // ---------------------------------------------------------------------------
 
@@ -3380,7 +3172,3 @@ pub fn bif_sctp_error_string_1_selected<'call>(
             }),
     }
 }
-
-// ---------------------------------------------------------------------------
-// gen_sctp:connectx_init/3,4,5 -- the documented boundary
-// ---------------------------------------------------------------------------

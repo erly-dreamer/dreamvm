@@ -261,35 +261,6 @@ mod selected_source_tests {
     use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
     #[test]
-    fn selected_down_envelope_and_queue_have_no_legacy_carrier() {
-        let source = include_str!("monitor.rs");
-        let envelope = source
-            .split_once("pub struct InetMonitorDown")
-            .expect("selected monitor envelope")
-            .1
-            .split_once("pub struct InetMonitorRegistry")
-            .expect("registry after envelope")
-            .0;
-        assert!(envelope.contains("pub mref: Ref"));
-        assert!(envelope.contains("pub socket: ResourceRef"));
-        assert!(envelope.contains("pub reason: OwnedTerm"));
-        assert!(!envelope.contains("pub reason: Term"));
-        assert!(!envelope.contains("NativeMessageInbox"));
-
-        let queue = source
-            .split_once("pub(crate) fn socket_down_owned")
-            .expect("selected monitor queue")
-            .1
-            .split_once("fn remove_socket_monitors")
-            .expect("monitor removal helper")
-            .0;
-        assert!(queue.contains("reason: reason.clone()"));
-        assert!(queue.contains("state.pending_downs.push"));
-        assert!(!queue.contains("detach"));
-        assert!(!queue.contains("inbox.push"));
-    }
-
-    #[test]
     fn rejected_cancel_terminal_keeps_the_exact_monitor_for_close() {
         let registry = InetMonitorRegistry::new_in_domain(VmIdentityDomain::new());
         let delivery = SocketDeliveryRegistry::new(registry.identity_domain().clone());

@@ -2325,10 +2325,6 @@ pub fn bif_accept_2_selected<'call>(
 // be plain integers.
 
 // ---------------------------------------------------------------------------
-// inet_db:register_socket/2
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // gen_tcp:connect/3
 // ---------------------------------------------------------------------------
 
@@ -4038,15 +4034,6 @@ pub fn close_owned_sockets_for_owner_with_owned_reason(
     owner: &dreamvm_term::Pid,
     reason: &dreamvm_term::OwnedTerm,
 ) -> usize {
-    close_owned_sockets_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
-}
-
-fn close_owned_sockets_for_owner_with_retained_reason(
-    registry: &TcpRegistry,
-    monitor_registry: &crate::monitor::InetMonitorRegistry,
-    owner: &dreamvm_term::Pid,
-    reason: &RetainedSocketMonitorReason,
-) -> usize {
     let mut closed = 0usize;
 
     // Sockets: collect (key, inner-handle, delivery_id) for owner matches under
@@ -4130,10 +4117,6 @@ fn close_owned_sockets_for_owner_with_retained_reason(
 
     closed
 }
-
-// ---------------------------------------------------------------------------
-// gen_tcp:controlling_process/2
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // inet:setopts/2
@@ -5024,14 +5007,6 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
 }
 
 // ---------------------------------------------------------------------------
-// inet:getopts/2
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// inet:getstat/1,2
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // inet:peername/1
 // ---------------------------------------------------------------------------
 
@@ -5243,18 +5218,6 @@ pub fn bif_port_1_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// inet:sockname/1
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// inet:peernames/1
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// inet:socknames/1
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // inet:port/1
 // ---------------------------------------------------------------------------
 
@@ -5369,7 +5332,7 @@ fn is_live_socket_resource(rref: &dreamvm_term::ResourceRef) -> bool {
 pub(crate) fn notify_retained_socket_down(
     registry: &crate::monitor::InetMonitorRegistry,
     socket_key: usize,
-    reason: &RetainedSocketMonitorReason,
+    reason: &dreamvm_term::OwnedTerm,
 ) {
     registry.socket_down_owned(socket_key, reason);
 }
@@ -5402,15 +5365,3 @@ fn fresh_socket_monitor_identity(
         .mint_ref(words)
         .expect("socket monitor reference words satisfy OTP bounds")
 }
-
-// ---------------------------------------------------------------------------
-// Cross-crate socket-fd extraction (for prim_file:sendfile/8)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Address helpers
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------

@@ -66,9 +66,6 @@ mod tests {
             classic_error_name(&Error::new(ErrorKind::UnexpectedEof, "eof")),
             "closed"
         );
-        assert_eq!(
-            classic_error_name(&Error::new(ErrorKind::Other, "opaque")),
-            "closed"
-        );
+        assert_eq!(classic_error_name(&Error::other("opaque")), "closed");
     }
 }

@@ -211,24 +211,11 @@ pub use tcp::{
     snapshot_current_tcp_registry,
 };
 // Per-VM UDP registry installed by the scheduler.
+pub use udp::close_owned_udp_for_owner_with_owned_reason;
 pub use udp::{
     UdpRegistry, clear_current_udp_registry, set_current_udp_registry,
     snapshot_current_udp_registry,
 };
-// Hidden test support for exercising scheduler pinning against the real
-// listener registry.
-
-// Arm a `gen_tcp:connect` socket's default `{active, true}` reader on-slot.
-// Called by the scheduler right after a connect trap resumes (the connect trap
-// future runs off-slot and parks the mode for the scheduler to apply here).
-
-// Cross-crate socket-fd extraction for prim_file:sendfile/8.
-
-// Legacy controlling_process/2 flush leg: the pure shape-match predicate the
-// inverse-gated interpreter drives over the old owner's mailbox. The selected
-// default uses the scheduler-owned transaction instead.
-
-// UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner_with_owned_reason;
 
 // Default UDP flush predicate for gen_udp:controlling_process/2. The selected

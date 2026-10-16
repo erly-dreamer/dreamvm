@@ -722,8 +722,9 @@ delivery turned passive before it could publish that message.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
-`eof/2`, `abort/2`, `peeloff/2`, `close/1`, and `error_string/1` complete the
-shared surface. Pending association notifications use distinct waiter receipts,
+`eof/2`, `abort/2`, `close/1`, and `error_string/1` complete the shared
+surface. `peeloff/2` has no native body in this crate, and its observable has not been
+probed against the pinned OTP. Pending association notifications use distinct waiter receipts,
 so a cancelled or completed connect can retire only its own wait and concurrent
 connects cannot replace each other. Selected `error_string/1`
 classifies small and large integers without retaining a raw term, then builds
@@ -1624,6 +1625,25 @@ claims that the behavior is permanently out of scope.
   The same descriptor path supports connected
   IP and Unix-domain streams. These operations succeed in applicable
   configurations of standard OTP.
+
+## Default-off candidates
+
+Two private features carry unresolved ADR 0051 candidates, neither forwarded
+through the facade:
+
+- `getopts-requested-kernel` (requested-kernel option snapshots for
+  `inet:getopts`). Its source landed as the checkpoint commit "checkpoint
+  inactive requested kernel option snapshots"; the commit records semantic
+  tests and raw/all-field controls as the next qualification step.
+- `socket-exit-bench` (the `socket_exit` bench and `socket_exit_perf`). Its
+  source landed as "checkpoint owning socket exit component workload"; the
+  related lookup candidate is described in
+  `docs/perf/experiments/inet-socket-exit-associations-2026-10-15.md`.
+
+The repository holds no named experiment branch for either feature: only the
+checkpoint commits above, which sit on the integration history. Neither
+records a stop condition. Settle each by measurement and then keep or delete
+the feature, or file the branch and stop condition here.
 
 ## Unsafe code
 

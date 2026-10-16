@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 
+use dreamvm_bif_traits::{NativeBuild, NativeBuilt};
 use dreamvm_term::{
     BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, ResourceRef, TermBuilder,
 };
@@ -11,6 +12,137 @@ use crate::http_parser::{HttpParsed, HttpUri, HttpVersion};
 use dreamvm_resources::socket_delivery::{
     SctpAddrState, SctpAssocState, SctpEvent, SctpMsgFlag, SctpSndRcvInfo,
 };
+
+/// The construction operations the SCTP encoders need, shared by the
+/// resumed-trap [`TermBuilder`] and the immediate [`NativeBuild`] so each
+/// record and event is encoded once.
+pub(crate) trait TermSink<'build> {
+    type Value: Copy;
+    fn atom_named(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn nil(&mut self) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn cons(
+        &mut self,
+        head: Self::Value,
+        tail: Self::Value,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn tuple(&mut self, fields: &[Self::Value])
+    -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection>;
+}
+
+impl<'build> TermSink<'build> for TermBuilder<'build> {
+    type Value = BuiltTerm<'build>;
+    fn atom_named(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        self.atom(Atom::known(name))
+    }
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        TermBuilder::small(self, value)
+    }
+    fn nil(&mut self) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        TermBuilder::nil(self)
+    }
+    fn cons(
+        &mut self,
+        head: Self::Value,
+        tail: Self::Value,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        TermBuilder::cons(self, head, tail)
+    }
+    fn tuple(
+        &mut self,
+        fields: &[Self::Value],
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        TermBuilder::tuple(self, fields)
+    }
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        TermBuilder::binary(self, OwnedBinaryBytes::from_vec(bytes))
+    }
+}
+
+impl<'build> TermSink<'build> for NativeBuild<'_, 'build> {
+    type Value = NativeBuilt<'build>;
+    fn atom_named(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        self.atom(Atom::known(name))
+    }
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        NativeBuild::small(self, value)
+    }
+    fn nil(&mut self) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        NativeBuild::nil(self)
+    }
+    fn cons(
+        &mut self,
+        head: Self::Value,
+        tail: Self::Value,
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        NativeBuild::cons(self, head, tail)
+    }
+    fn tuple(
+        &mut self,
+        fields: &[Self::Value],
+    ) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        NativeBuild::tuple(self, fields)
+    }
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        NativeBuild::binary(self, bytes)
+    }
+}
+
+pub(crate) fn list<'build, B: TermSink<'build>>(
+    builder: &mut B,
+    fields: &[B::Value],
+) -> Result<B::Value, RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for field in fields.iter().rev().copied() {
+        tail = builder.cons(field, tail)?;
+    }
+    Ok(tail)
+}
+
+pub(crate) fn charlist<'build, B: TermSink<'build>>(
+    builder: &mut B,
+    bytes: &[u8],
+) -> Result<B::Value, RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for byte in bytes.iter().rev().copied() {
+        let head = builder.small(i64::from(byte))?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+pub(crate) fn ip<'build, B: TermSink<'build>>(
+    builder: &mut B,
+    address: IpAddr,
+) -> Result<B::Value, RegionSetTermBuildRejection> {
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    match address {
+        IpAddr::V4(address) => {
+            for octet in address.octets() {
+                fields.push(builder.small(i64::from(octet))?);
+            }
+        }
+        IpAddr::V6(address) => {
+            for segment in address.segments() {
+                fields.push(builder.small(i64::from(segment))?);
+            }
+        }
+    }
+    builder.tuple(&fields)
+}
 
 pub(crate) type BuildResult = Result<(), RegionSetTermBuildRejection>;
 
@@ -28,54 +160,11 @@ pub(crate) fn tuple<'build>(
     builder.tuple(fields)
 }
 
-pub(crate) fn list<'build>(
-    builder: &mut TermBuilder<'build>,
-    fields: &[BuiltTerm<'build>],
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let mut tail = builder.nil()?;
-    for field in fields.iter().rev().copied() {
-        tail = builder.cons(field, tail)?;
-    }
-    Ok(tail)
-}
-
-pub(crate) fn charlist<'build>(
-    builder: &mut TermBuilder<'build>,
-    bytes: &[u8],
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let mut tail = builder.nil()?;
-    for byte in bytes.iter().rev().copied() {
-        let head = builder.small(i64::from(byte))?;
-        tail = builder.cons(head, tail)?;
-    }
-    Ok(tail)
-}
-
 pub(crate) fn binary<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     builder.binary(OwnedBinaryBytes::from_vec(bytes))
-}
-
-pub(crate) fn ip<'build>(
-    builder: &mut TermBuilder<'build>,
-    address: IpAddr,
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let mut fields = Vec::with_capacity(if address.is_ipv4() { 4 } else { 8 });
-    match address {
-        IpAddr::V4(address) => {
-            for octet in address.octets() {
-                fields.push(builder.small(i64::from(octet))?);
-            }
-        }
-        IpAddr::V6(address) => {
-            for segment in address.segments() {
-                fields.push(builder.small(i64::from(segment))?);
-            }
-        }
-    }
-    tuple(builder, &fields)
 }
 
 pub(crate) fn ok<'build>(
@@ -264,23 +353,23 @@ pub(crate) fn http<'build>(
     }
 }
 
-pub(crate) fn sctp_info<'build>(
-    builder: &mut TermBuilder<'build>,
+pub(crate) fn sctp_info<'build, B: TermSink<'build>>(
+    builder: &mut B,
     info: SctpSndRcvInfo,
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let mut flags = Vec::with_capacity(info.flags.len());
+) -> Result<B::Value, RegionSetTermBuildRejection> {
+    let mut flags = Vec::new();
+    flags
+        .try_reserve_exact(info.flags.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     for flag in info.flags {
-        flags.push(atom(
-            builder,
-            match flag {
-                SctpMsgFlag::Unordered => "unordered",
-                SctpMsgFlag::AddrOver => "addr_over",
-                SctpMsgFlag::Abort => "abort",
-                SctpMsgFlag::Eof => "eof",
-            },
-        )?);
+        flags.push(builder.atom_named(match flag {
+            SctpMsgFlag::Unordered => "unordered",
+            SctpMsgFlag::AddrOver => "addr_over",
+            SctpMsgFlag::Abort => "abort",
+            SctpMsgFlag::Eof => "eof",
+        })?);
     }
-    let tag = atom(builder, "sctp_sndrcvinfo")?;
+    let tag = builder.atom_named("sctp_sndrcvinfo")?;
     let stream = builder.small(i64::from(info.stream))?;
     let ssn = builder.small(i64::from(info.ssn))?;
     let flags = list(builder, &flags)?;
@@ -290,18 +379,15 @@ pub(crate) fn sctp_info<'build>(
     let tsn = builder.small(i64::from(info.tsn))?;
     let cumtsn = builder.small(i64::from(info.cumtsn))?;
     let assoc_id = builder.small(i64::from(info.assoc_id))?;
-    tuple(
-        builder,
-        &[
-            tag, stream, ssn, flags, ppid, context, timetolive, tsn, cumtsn, assoc_id,
-        ],
-    )
+    builder.tuple(&[
+        tag, stream, ssn, flags, ppid, context, timetolive, tsn, cumtsn, assoc_id,
+    ])
 }
 
-pub(crate) fn sctp_event<'build>(
-    builder: &mut TermBuilder<'build>,
+pub(crate) fn sctp_event<'build, B: TermSink<'build>>(
+    builder: &mut B,
     event: SctpEvent,
-) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+) -> Result<B::Value, RegionSetTermBuildRejection> {
     match event {
         SctpEvent::AssocChange {
             state,
@@ -310,32 +396,26 @@ pub(crate) fn sctp_event<'build>(
             inbound_streams,
             assoc_id,
         } => {
-            let tag = atom(builder, "sctp_assoc_change")?;
-            let state = atom(
-                builder,
-                match state {
-                    SctpAssocState::CommUp => "comm_up",
-                    SctpAssocState::CommLost => "comm_lost",
-                    SctpAssocState::Restart => "restart",
-                    SctpAssocState::ShutdownComp => "shutdown_comp",
-                    SctpAssocState::CantAssoc => "cant_assoc",
-                },
-            )?;
+            let tag = builder.atom_named("sctp_assoc_change")?;
+            let state = builder.atom_named(match state {
+                SctpAssocState::CommUp => "comm_up",
+                SctpAssocState::CommLost => "comm_lost",
+                SctpAssocState::Restart => "restart",
+                SctpAssocState::ShutdownComp => "shutdown_comp",
+                SctpAssocState::CantAssoc => "cant_assoc",
+            })?;
             let error = builder.small(i64::from(error))?;
             let outbound_streams = builder.small(i64::from(outbound_streams))?;
             let inbound_streams = builder.small(i64::from(inbound_streams))?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            tuple(
-                builder,
-                &[
-                    tag,
-                    state,
-                    error,
-                    outbound_streams,
-                    inbound_streams,
-                    assoc_id,
-                ],
-            )
+            builder.tuple(&[
+                tag,
+                state,
+                error,
+                outbound_streams,
+                inbound_streams,
+                assoc_id,
+            ])
         }
         SctpEvent::PaddrChange {
             addr,
@@ -343,29 +423,26 @@ pub(crate) fn sctp_event<'build>(
             error,
             assoc_id,
         } => {
-            let tag = atom(builder, "sctp_paddr_change")?;
+            let tag = builder.atom_named("sctp_paddr_change")?;
             let address = match addr {
                 Some(address) => {
                     let ip = ip(builder, address.ip())?;
                     let port = builder.small(i64::from(address.port()))?;
-                    tuple(builder, &[ip, port])?
+                    builder.tuple(&[ip, port])?
                 }
                 None => builder.nil()?,
             };
-            let state = atom(
-                builder,
-                match state {
-                    SctpAddrState::Available => "addr_available",
-                    SctpAddrState::Unreachable => "addr_unreachable",
-                    SctpAddrState::Removed => "addr_removed",
-                    SctpAddrState::Added => "addr_added",
-                    SctpAddrState::MadePrim => "addr_made_prim",
-                    SctpAddrState::Confirmed => "addr_confirmed",
-                },
-            )?;
+            let state = builder.atom_named(match state {
+                SctpAddrState::Available => "addr_available",
+                SctpAddrState::Unreachable => "addr_unreachable",
+                SctpAddrState::Removed => "addr_removed",
+                SctpAddrState::Added => "addr_added",
+                SctpAddrState::MadePrim => "addr_made_prim",
+                SctpAddrState::Confirmed => "addr_confirmed",
+            })?;
             let error = builder.small(i64::from(error))?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            tuple(builder, &[tag, address, state, error, assoc_id])
+            builder.tuple(&[tag, address, state, error, assoc_id])
         }
         SctpEvent::SendFailed {
             data_sent,
@@ -374,48 +451,51 @@ pub(crate) fn sctp_event<'build>(
             assoc_id,
             data,
         } => {
-            let tag = atom(builder, "sctp_send_failed")?;
-            let data_sent = atom(builder, if data_sent { "true" } else { "false" })?;
+            let tag = builder.atom_named("sctp_send_failed")?;
+            let data_sent = builder.atom_named(if data_sent { "true" } else { "false" })?;
             let error = builder.small(i64::from(error))?;
             let info = sctp_info(builder, info)?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            let data = binary(builder, data)?;
-            tuple(builder, &[tag, data_sent, error, info, assoc_id, data])
+            let data = builder.binary(data)?;
+            builder.tuple(&[tag, data_sent, error, info, assoc_id, data])
         }
         SctpEvent::RemoteError {
             error,
             assoc_id,
             causes,
         } => {
-            let tag = atom(builder, "sctp_remote_error")?;
+            let tag = builder.atom_named("sctp_remote_error")?;
             let error = builder.small(i64::from(error))?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            let mut values = Vec::with_capacity(causes.len());
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(causes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             for cause in causes {
                 values.push(builder.small(i64::from(cause))?);
             }
             let causes = list(builder, &values)?;
-            tuple(builder, &[tag, error, assoc_id, causes])
+            builder.tuple(&[tag, error, assoc_id, causes])
         }
         SctpEvent::ShutdownEvent { assoc_id } => {
-            let tag = atom(builder, "sctp_shutdown_event")?;
+            let tag = builder.atom_named("sctp_shutdown_event")?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            tuple(builder, &[tag, assoc_id])
+            builder.tuple(&[tag, assoc_id])
         }
         SctpEvent::AdaptationEvent {
             adaptation_ind,
             assoc_id,
         } => {
-            let tag = atom(builder, "sctp_adaptation_event")?;
+            let tag = builder.atom_named("sctp_adaptation_event")?;
             let adaptation_ind = builder.small(i64::from(adaptation_ind))?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            tuple(builder, &[tag, adaptation_ind, assoc_id])
+            builder.tuple(&[tag, adaptation_ind, assoc_id])
         }
         SctpEvent::PdapiEvent { assoc_id } => {
-            let tag = atom(builder, "sctp_pdapi_event")?;
-            let reason = atom(builder, "partial_delivery_aborted")?;
+            let tag = builder.atom_named("sctp_pdapi_event")?;
+            let reason = builder.atom_named("partial_delivery_aborted")?;
             let assoc_id = builder.small(i64::from(assoc_id))?;
-            tuple(builder, &[tag, reason, assoc_id])
+            builder.tuple(&[tag, reason, assoc_id])
         }
     }
 }

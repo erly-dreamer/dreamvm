@@ -194,11 +194,9 @@ pub(crate) struct UdpInner {
     /// Local address captured at bind time, retained only as a fallback when
     /// the live descriptor cannot answer `getsockname(2)`.
     ///
-    /// Used by tests and the `inet:port/1` / `inet:sockname/1` dispatch paths
-    /// once UDP socket lookup is wired. Present in `UdpInner` rather than only
-    /// on `UdpSocketState` so the active-mode reader task can access it without
-    /// going through the resource table.
-    #[allow(dead_code)]
+    /// Present in `UdpInner` rather than only on `UdpSocketState` so the
+    /// active-mode reader task can access it without going through the
+    /// resource table.
     pub(crate) local_addr: Option<Endpoint>,
     /// Live `{mode, binary | list}` flag, shared with the active-mode reader
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
@@ -1488,7 +1486,7 @@ fn spawn_udp_reader(
 /// through to its `INET_AF_UNSPEC = 0` arm for.
 ///
 /// OTP: `erts/emulator/drivers/common/inet_drv.c` `inet_get_address`.
-fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
+pub(crate) fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
     dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || match peer {
         Endpoint::Inet(peer) => {
             let mut encoded = Vec::with_capacity(match peer {
@@ -2482,15 +2480,6 @@ pub fn close_owned_udp_for_owner_with_owned_reason(
     monitor_registry: &crate::monitor::InetMonitorRegistry,
     owner: &dreamvm_term::Pid,
     reason: &dreamvm_term::OwnedTerm,
-) -> usize {
-    close_owned_udp_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
-}
-
-fn close_owned_udp_for_owner_with_retained_reason(
-    registry: &UdpRegistry,
-    monitor_registry: &crate::monitor::InetMonitorRegistry,
-    owner: &dreamvm_term::Pid,
-    reason: &crate::tcp::RetainedSocketMonitorReason,
 ) -> usize {
     let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = registry
         .sockets
@@ -5003,24 +4992,6 @@ fn build_hostent_result(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Shared helpers for the SCTP host
-// ---------------------------------------------------------------------------
-//
-// `gen_sctp` sockets live in this registry (see `crate::sctp`), so the SCTP
-// module needs the same lookup, address parsing, and error rendering the UDP
-// bodies use. These thin re-exports keep the parsers themselves single-sourced.
-
-/// Registry lookup, for `crate::sctp::lookup_sctp`.
-pub(crate) fn lookup_udp_pub(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
-    lookup_udp(rref)
-}
-
-/// The driver's encoded peer prefix (family byte, port, address bytes).
-pub(crate) fn encode_port_peer_pub(peer: &Endpoint) -> Vec<u8> {
-    encode_udp_port_peer(peer)
-}
 
 pub(crate) struct ClassicUdpBirthPlan {
     port: u16,

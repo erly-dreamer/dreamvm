@@ -160,6 +160,20 @@ duplicate-helper cleanup:
   keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
   the model.
 
+### Share one soft-option store between `SocketState` and the active reader
+
+`SocketInner` in `dreamvm-bif-inet/src/resource.rs` carries seven mirrors of
+`SoftOpts` fields (`packet_mode`, `binary_mode`, `header`, `deliver_term`,
+`line_delimiter`, `packet_size`, `show_econnreset`) that every soft-option
+mutation must publish by hand in `update_soft_opts`, and three other setters
+seed by hand. Proposed shape: hold one `Arc<std::sync::Mutex<SoftOpts>>` in
+`SocketInner`, shared with `SocketState`, delete the mirror fields and the
+mirror half of `update_soft_opts`, and have `drain_active_frames` take the
+lock once per frame pass. Many resource tests assign `inner.packet_mode`
+directly and the reader loads `packet_size`/`line_delimiter` inside its frame
+loops, so land this with the `resource.rs` split and re-measure the active
+receive path.
+
 ### Share the inert-transfer cohort ceremony across recipes
 
 `dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,
