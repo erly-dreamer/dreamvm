@@ -478,7 +478,7 @@ mod foreign_crash_reports {
     };
     use dreamvm_term::OwnedTerm;
     use erly_etf::Term;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -501,7 +501,8 @@ mod foreign_crash_reports {
             context: &mut ServiceContext<'_>,
         ) -> TypedCallReply<OwnedTerm, Self> {
             assert_eq!(context.resource_owner().pid(), *context.self_pid());
-            let Term::Atom(request) = dreamvm_etf::owned_to_etf(request).unwrap() else {
+            let decoded = dreamvm_etf::owned_to_etf(request).unwrap();
+            let Term::Atom(request) = &decoded else {
                 panic!("the hosted report fixture sends an atom request");
             };
             let function = match request.as_str() {
@@ -657,7 +658,7 @@ mod foreign_crash_reports {
         let report = vm.node().eval_selected_sources_blocking(
             "convergence_hosted_application",
             "run_foreign_neighbours",
-            vec![OwnedTerm::portable_atom(
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(
                 Atom::from_utf8(peer_name.as_bytes()).unwrap(),
             )],
             Duration::from_secs(20),

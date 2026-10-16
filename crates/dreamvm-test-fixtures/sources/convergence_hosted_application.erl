@@ -117,6 +117,11 @@ run_foreign_neighbours(Peer) ->
 
 foreign_report_calls(Original, Peer, Count) ->
     receive
+        %% Setup cannot satisfy the dying caller report-query witness.
+        {trace, Original, call,
+         {rpc, call, [Peer, ?MODULE, await_neighbour_wait, [Target]]}}
+          when node(Target) =:= Peer ->
+            foreign_report_calls(Original, Peer, Count);
         {trace, Original, call,
          {rpc, call, [Peer, erlang, process_info, [Target, _Item]]}}
           when node(Target) =:= Peer ->
