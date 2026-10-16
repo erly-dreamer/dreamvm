@@ -412,7 +412,8 @@ impl ClassicPortResource {
     pub fn matches_linked_setup(&self, operation: u32) -> bool {
         matches!(
             (operation, &self.resource),
-            (0x03f1_a306, ClassicResource::Datagram(_))
+            (0x03f1_a303, ClassicResource::Connected(_))
+                | (0x03f1_a306, ClassicResource::Datagram(_))
                 | (0x03f1_a31b, ClassicResource::Listener(_))
         )
     }

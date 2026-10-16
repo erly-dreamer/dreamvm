@@ -25,7 +25,7 @@
 
 #[path = "inet_async.rs"]
 mod inet_async;
-pub use inet_async::PendingClassicAsyncIo;
+pub use inet_async::{PendingClassicAsyncIo, PreparedLinkedInetControl};
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

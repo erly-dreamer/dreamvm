@@ -70,6 +70,7 @@ pub struct InetDriverConnectRequest {
     address: socket2::SockAddr,
     generation: u64,
     timeout: Option<u32>,
+    state: InetDriverState,
 }
 
 /// The original nonblocking connect's terminal disposition.
@@ -102,6 +103,7 @@ pub struct InetDriverBindRequest {
     address: socket2::SockAddr,
     requested_port: u16,
     socket_generation: u64,
+    state: InetDriverState,
 }
 
 impl InetDriverBindRequest {
@@ -151,6 +153,7 @@ pub enum InetDriverBindEffectResult {
 pub struct InetDriverListenRequest {
     backlog: u16,
     socket_generation: u64,
+    state: InetDriverState,
 }
 
 impl InetDriverListenRequest {
@@ -604,6 +607,7 @@ impl InetDriverPort {
         Ok(InetDriverListenRequest {
             backlog: u16::from_be_bytes([data[0], data[1]]),
             socket_generation: self.socket_generation,
+            state: self.state,
         })
     }
 
@@ -618,7 +622,8 @@ impl InetDriverPort {
         let Some(socket) = self.socket.as_ref() else {
             return InetDriverListenEffectResult::Stale;
         };
-        if request.socket_generation != self.socket_generation
+        if request.state != self.state
+            || request.socket_generation != self.socket_generation
             || self.protocol != InetDriverProtocol::Tcp
         {
             return InetDriverListenEffectResult::Stale;
@@ -960,6 +965,7 @@ impl InetDriverPort {
         Ok(InetDriverConnectRequest {
             address,
             generation: self.socket_generation,
+            state: self.state,
             timeout: (timeout != u32::MAX).then_some(timeout),
         })
     }
@@ -975,6 +981,7 @@ impl InetDriverPort {
     ) -> Result<InetDriverConnectStart, InetDriverBindError> {
         use std::sync::Arc;
         if request.generation != self.socket_generation
+            || request.state != self.state
             || matches!(
                 self.state,
                 InetDriverState::Connecting | InetDriverState::Connected
@@ -1155,6 +1162,7 @@ impl InetDriverPort {
             address,
             requested_port,
             socket_generation: self.socket_generation,
+            state: self.state,
         })
     }
 
@@ -1172,7 +1180,7 @@ impl InetDriverPort {
         let Some(socket) = self.socket.as_ref() else {
             return InetDriverBindEffectResult::Stale;
         };
-        if request.socket_generation != self.socket_generation {
+        if request.state != self.state || request.socket_generation != self.socket_generation {
             return InetDriverBindEffectResult::Stale;
         }
         if let Err(error) = socket.bind(request.address()) {

@@ -5449,54 +5449,36 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(payload);
             }
         }
-        if operation == 0x03f1_a303 {
+        if matches!(operation, 0x03f1_a303 | 0x03f1_a32a | 0x03f1_a33c | 0x03f1_a306 | 0x03f1_a31b) {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
-            match self.io.port_table.prepare_linked_tcp_connect(
-                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
-            ) {
-                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
-                Ok(None) => {}
-                Err(Error::SystemLimit) => return Err(data),
-                Err(error) => return Ok((terminal(Err(error), false), None)),
-            }
-        }
-        if operation == 0x03f1_a32a || operation == 0x03f1_a33c {
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return Ok((terminal(Err(Error::Badarg), false), None));
+            let directory = self.kernel.state().pid_directory_handle();
+            let prepared = match operation {
+                0x03f1_a303 => self.io.port_table.prepare_linked_tcp_connect(port, caller, &data, directory, handle),
+                0x03f1_a32a | 0x03f1_a33c => self.io.port_table.prepare_linked_receive(port, caller, &data, directory, handle,
+                    if operation == 0x03f1_a32a { dreamvm_bif_inet::InetDriverProtocol::Tcp } else { dreamvm_bif_inet::InetDriverProtocol::Udp }),
+                0x03f1_a306 => self.io.port_table.prepare_linked_udp_bind(port, caller, &data, directory, handle),
+                _ => self.io.port_table.prepare_linked_tcp_listen(port, caller, &data, directory, handle),
             };
-            match self.io.port_table.prepare_linked_receive(
-                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
-                if operation == 0x03f1_a32a { dreamvm_bif_inet::InetDriverProtocol::Tcp } else { dreamvm_bif_inet::InetDriverProtocol::Udp },
-            ) {
-                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
-                Ok(None) => {}
-                Err(Error::SystemLimit) => return Err(data),
-                Err(error) => return Ok((terminal(Err(error), false), None)),
-            }
-        }
-        if operation == 0x03f1_a306 {
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return Ok((terminal(Err(Error::Badarg), false), None));
-            };
-            match self.io.port_table.prepare_linked_udp_bind(
-                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
-            ) {
-                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
-                Ok(None) => {}
-                Err(Error::SystemLimit) => return Err(data),
-                Err(error) => return Ok((terminal(Err(error), false), None)),
-            }
-        }
-        if operation == 0x03f1_a31b {
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return Ok((terminal(Err(Error::Badarg), false), None));
-            };
-            match self.io.port_table.prepare_linked_tcp_listen(
-                port, caller, &data, self.kernel.state().pid_directory_handle(), handle,
-            ) {
-                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
+            match prepared {
+                Ok(Some(mut prepared)) => {
+                    // Original activity may reenter. No table loan exists here.
+                    let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.activate())).err();
+                    let result = if incident.is_none() {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.execute(&mut self.io.port_table))) {
+                            Ok(Ok(())) => terminal(Ok(prepared.take_reply()), false),
+                            Ok(Err(error)) => terminal(Err(error), false),
+                            Err(payload) => {
+                                retain_incident(&mut incident, payload);
+                                ResultSource::IncidentOnly
+                            }
+                        }
+                    } else { ResultSource::IncidentOnly };
+                    // Host sources and the active token retire after the loan.
+                    if let Err(payload) = prepared.retire() { retain_incident(&mut incident, payload); }
+                    return Ok((result, incident));
+                }
                 Ok(None) => {},
                 Err(Error::SystemLimit) => return Err(data),
                 Err(error) => return Ok((terminal(Err(error), false), None)),
