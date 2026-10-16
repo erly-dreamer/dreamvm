@@ -6103,9 +6103,12 @@ mod tests {
         let registry = ResidentEtsRegistry::new(vm);
         let table = create_table(
             &registry,
-            atom("sparse_binary_scan"),
+            atom("ac_tab"),
             owner.clone(),
-            ResidentEtsCreateOptions::default(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let hash = table.hash().unwrap();
@@ -6156,7 +6159,10 @@ mod tests {
         assert!(
             matches!(
                 cursor.advance().unwrap(),
-                ResidentEtsBinaryInfoProgress::Pending { .. }
+                ResidentEtsBinaryInfoProgress::Pending {
+                    work_charged: 0,
+                    scan_work: 1
+                }
             ),
             "an empty logical table still has physical anchors to visit in later slices"
         );
@@ -6175,6 +6181,38 @@ mod tests {
             }
         }
         assert_eq!(scan_work, 33, "all anchors and final End are charged");
+        let mut missing = registry
+            .begin_ac_tab_host_query(
+                &table.owner(),
+                ResidentAcTabHostKey::Environment {
+                    application: atom("sparse_scan_app"),
+                    key: atom("missing"),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let mut masters = registry
+            .begin_ac_tab_application_masters(&table.owner())
+            .unwrap()
+            .unwrap();
+        for _ in 0..32 {
+            assert!(matches!(
+                missing.advance().unwrap(),
+                ResidentAcTabHostQueryStep::Pending
+            ));
+            assert!(matches!(
+                masters.advance().unwrap(),
+                ResidentAcTabApplicationMastersStep::Pending
+            ));
+        }
+        assert!(matches!(
+            missing.advance().unwrap(),
+            ResidentAcTabHostQueryStep::Missing
+        ));
+        assert!(matches!(
+            masters.advance().unwrap(),
+            ResidentAcTabApplicationMastersStep::End
+        ));
     }
 
     #[test]
