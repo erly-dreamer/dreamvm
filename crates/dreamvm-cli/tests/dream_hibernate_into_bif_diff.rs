@@ -30,14 +30,10 @@
 //! with that function's reason plus a crash report. `ets_SUITE:evil_rename`
 //! tears down its 30 000 fixers with exactly that call.
 //!
-//! ## Where DREAM still differs
-//!
-//! A native resume target is entered through a one-frame trampoline, so the
-//! resumed BIF has an interpreter caller frame that OTP's `beam_run_process`
-//! entry does not. The exit REASON matches; the stacktrace carries one extra
-//! frame. That is the same residual difference a `spawn(erlang, error, [_])`
-//! already has, and this test pins the reason exactly while asserting only the
-//! shape of the trace.
+//! Native process entries preserve the incoming normal-exit continuation.
+//! The complete exit reason and stacktrace must match OTP for spawn and
+//! hibernate. Loaded BEAM higher-order targets separately exercise callback
+//! yield, collection, normal return and exception unwind through that entry.
 
 mod support;
 
@@ -85,13 +81,59 @@ signal_probe(MFA, Signal, Tag) ->
     Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
     io:format("~s -> ~p~n", [Tag, classify(Reason)]).
 
-%% The exit REASON is the cross-VM invariant. The stacktrace beside it is not:
-%% OTP resumes with an empty stack, DREAM through a one-frame trampoline, so
-%% report only whether a trace was attached.
-classify(normal) -> normal;
-classify(killed) -> killed;
-classify({Reason, Trace}) when is_list(Trace) -> {Reason, trace};
-classify(Other) -> Other.
+%% Preserve the entire original terminal, including every stacktrace frame.
+classify(Reason) -> Reason.
+
+spawn_probe(MFA, Tag) ->
+    {M, F, A} = MFA,
+    {P, Mon} = spawn_monitor(M, F, A),
+    Reason = receive {'DOWN', Mon, process, P, R} -> R
+             after 5000 -> no_down end,
+    io:format("~s -> ~p~n", [Tag, Reason]).
+
+%% These are real loaded BEAM folds, not native higher-order registrations.
+%% Their callbacks yield and collect with a live accumulator, then either
+%% return through the next iteration or unwind with their original exception.
+fold_probe(Entry, Module, Mode, Tag) ->
+    Parent = self(),
+    Callback = fun({_Key, Value}, Acc) ->
+        erlang:yield(),
+        erlang:garbage_collect(),
+        Parent ! {callback, self(), {Value, Acc}},
+        case Mode of
+            normal -> Acc + 1;
+            error -> erlang:error(callback_boom)
+        end
+    end,
+    Rows = [{1,a}, {2,b}, {3,c}],
+    T = ets:new(entry_fold, [ordered_set, public]),
+    try
+        true = ets:insert(T, Rows),
+        Source = case Module of lists -> Rows; ets -> T end,
+        MFA = {Module, foldl, [Callback, 0, Source]},
+        {P, Mon} = case Entry of
+            spawn -> spawn_monitor(Module, foldl, [Callback, 0, Source]);
+            hibernate ->
+                Child = spawn(fun() -> dream_hibernate_bif_probe:park(Parent, MFA) end),
+                receive {parked, Child} -> ok after 5000 -> error(no_park) end,
+                Ref = monitor(process, Child),
+                Child ! wake,
+                {Child, Ref}
+        end,
+        Reason = receive {'DOWN', Mon, process, P, R} -> R
+                 after 5000 -> no_down end,
+        Observed = collect_callbacks(P, []),
+        Expected = case Mode of normal -> [{a,0},{b,1},{c,2}]; error -> [{a,0}] end,
+        Expected = Observed,
+        io:format("~s -> ~w~n", [Tag, {Reason, Observed}])
+    after
+        ets:delete(T)
+    end.
+
+collect_callbacks(P, Acc) ->
+    receive {callback, P, Value} -> collect_callbacks(P, [Value | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
 
 main() ->
     %% Load erlang.beam first: its `nif_error` stubs are what a module-table
@@ -99,9 +141,19 @@ main() ->
     {module, erlang} = code:ensure_loaded(erlang),
     probe({erlang, error, [dont_wake_me]}, "error_bif"),
     probe({erlang, self, []}, "self_bif"),
+    spawn_probe({erlang, error, [boom]}, "spawn_error_bif"),
+    spawn_probe({erlang, self, []}, "spawn_self_bif"),
     probe({lists, reverse, [[a,b,c]]}, "lists_reverse"),
     signal_probe({erlang, error, [dont_wake_me]}, kill, "kill_hibernated"),
     signal_probe({erlang, error, [dont_wake_me]}, shutdown, "shutdown_hibernated"),
+    fold_probe(spawn, lists, normal, "spawn_lists_fold"),
+    fold_probe(hibernate, lists, normal, "hibernate_lists_fold"),
+    fold_probe(spawn, ets, normal, "spawn_ets_fold"),
+    fold_probe(hibernate, ets, normal, "hibernate_ets_fold"),
+    fold_probe(spawn, lists, error, "spawn_lists_error"),
+    fold_probe(hibernate, lists, error, "hibernate_lists_error"),
+    fold_probe(spawn, ets, error, "spawn_ets_error"),
+    fold_probe(hibernate, ets, error, "hibernate_ets_error"),
     halt(0).
 "#;
 
@@ -167,12 +219,14 @@ fn dream_hibernates_into_a_bif_like_otp() {
 
     let expected = verdicts(&oracle);
     assert_eq!(
-        expected,
+        expected[..10],
         vec![
             "error_bif_status -> waiting",
-            "error_bif_exit -> {dont_wake_me,trace}",
+            "error_bif_exit -> {dont_wake_me,[]}",
             "self_bif_status -> waiting",
             "self_bif_exit -> normal",
+            "spawn_error_bif -> {boom,[]}",
+            "spawn_self_bif -> normal",
             "lists_reverse_status -> waiting",
             "lists_reverse_exit -> normal",
             "kill_hibernated -> killed",
