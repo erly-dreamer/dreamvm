@@ -2,7 +2,7 @@
 %%! -noshell +S 1
 %% Fixed-work real ETS counter consumer. The CLI run includes startup,
 %% escript compilation, table setup, the checked loop, and shutdown.
--define(ITERATIONS, 8192).
+-define(ITERATIONS, 65536).
 
 main([Mode]) when
     Mode =:= "small-positive";
