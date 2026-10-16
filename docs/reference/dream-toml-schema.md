@@ -95,7 +95,7 @@ backend or the process-global Rust subscriber.
 
 ### `[logging] ring_capacity`
 
-- **Type:** positive integer
+- **Type:** integer from `1` to `1048576`
 - **Default:** `1024`
 - **Required:** no
 - **CLI override:** none (deployment tuning value)

@@ -460,6 +460,11 @@ pub struct VmConfig {
     pub native: NativeConfig,
 }
 
+/// Largest accepted `[logging] ring_capacity`. The ring preallocates its
+/// capacity at boot, so an unbounded value would abort on allocation failure
+/// instead of reporting an operator typo.
+const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
+
 /// Logging knobs resolved from DREAM-native configuration sources.
 ///
 /// The CLI composition root also accepts `kernel.logger_level` from
@@ -1599,8 +1604,8 @@ pub enum ConfigError {
     /// `[logging] format` was neither `text` nor `json`.
     #[error("dream.toml [logging]: format must be \"text\" or \"json\", got {0:?}")]
     BadLogFormat(String),
-    /// `[logging] ring_capacity` was zero.
-    #[error("dream.toml [logging]: ring_capacity must be greater than zero")]
+    /// `[logging] ring_capacity` was zero or above 1048576.
+    #[error("dream.toml [logging]: ring_capacity must be an integer from 1 to 1048576")]
     BadRingCapacity,
     /// The log rotation policy was incomplete or contained a zero value.
     #[error(
@@ -1731,7 +1736,9 @@ impl DreamToml {
         {
             return Err(ConfigError::BadLogFormat(format.clone()));
         }
-        if parsed.logging.ring_capacity == Some(0) {
+        if let Some(capacity) = parsed.logging.ring_capacity
+            && !(1..=MAX_LOG_RING_CAPACITY).contains(&capacity)
+        {
             return Err(ConfigError::BadRingCapacity);
         }
         match (parsed.logging.max_no_bytes, parsed.logging.max_no_files) {
@@ -2863,6 +2870,16 @@ mod tests {
             DreamToml::parse("[logging]\nring_capacity = 0\n"),
             Err(ConfigError::BadRingCapacity)
         ));
+        assert!(matches!(
+            DreamToml::parse("[logging]\nring_capacity = 4000000000000000000\n"),
+            Err(ConfigError::BadRingCapacity)
+        ));
+        assert!(
+            DreamToml::parse(&format!(
+                "[logging]\nring_capacity = {MAX_LOG_RING_CAPACITY}\n"
+            ))
+            .is_ok()
+        );
         assert!(matches!(
             DreamToml::parse("[crashdump]\nformat = \"binary\"\n"),
             Err(ConfigError::BadCrashdumpFormat(value)) if value == "binary"
