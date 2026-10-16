@@ -38,6 +38,31 @@ pub struct ResidentEtsRegistry {
     directory_generation: RwLock<u64>,
 }
 
+/// Drop a removed table's anonymous identity and, if named, its public name.
+///
+/// Callers hold every directory write lock and have just removed `table` from
+/// the table index, so both entries must still map to exactly that table.
+#[allow(clippy::mutable_key_type)]
+fn remove_from_indexes(
+    table: &ResidentEtsTable,
+    references: &mut HashMap<Ref, TableId>,
+    names: &mut HashMap<Atom, TableId>,
+    operation: &str,
+) {
+    assert_eq!(
+        references.remove(table.tid.identity()),
+        Some(table.id()),
+        "{operation} removal clears the exact anonymous identity"
+    );
+    if table.options.named_table {
+        assert_eq!(
+            names.remove(&table.name()),
+            Some(table.id()),
+            "{operation} removal clears the exact public name"
+        );
+    }
+}
+
 impl ResidentEtsRegistry {
     /// Pinned OTP default `+e` table limit.
     pub const DEFAULT_MAX_TABLES: u32 = 8_192;
@@ -1995,10 +2020,7 @@ impl ResidentEtsRegistry {
         let table = tables
             .remove(&receipt.table.id())
             .expect("the exact checked table remains present under all directory locks");
-        references.remove(table.tid.identity());
-        if table.options.named_table {
-            names.remove(&table.name());
-        }
+        remove_from_indexes(&table, &mut references, &mut names, "delete");
         *generation = next_generation;
         Ok(table)
     }
@@ -2108,18 +2130,7 @@ impl ResidentEtsRegistry {
                 Arc::ptr_eq(&removed, &table),
                 "owner-exit removal returns its exact table"
             );
-            assert_eq!(
-                references.remove(table.tid.identity()),
-                Some(table.id()),
-                "owner-exit removal clears the exact anonymous identity"
-            );
-            if table.options.named_table {
-                assert_eq!(
-                    names.remove(&table.name()),
-                    Some(table.id()),
-                    "owner-exit removal clears the exact public name"
-                );
-            }
+            remove_from_indexes(&table, &mut references, &mut names, "owner-exit");
             retired.push(removed);
         }
         *generation = next_generation;
@@ -2181,18 +2192,7 @@ impl ResidentEtsRegistry {
                 let table = tables
                     .remove(&id)
                     .expect("the shutdown owner scan retains one indexed table");
-                assert_eq!(
-                    references.remove(table.tid.identity()),
-                    Some(table.id()),
-                    "shutdown removal clears the exact anonymous identity"
-                );
-                if table.options.named_table {
-                    assert_eq!(
-                        names.remove(&table.name()),
-                        Some(table.id()),
-                        "shutdown removal clears the exact public name"
-                    );
-                }
+                remove_from_indexes(&table, &mut references, &mut names, "shutdown");
                 *generation = next_generation;
                 table
             };
