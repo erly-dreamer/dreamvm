@@ -1108,8 +1108,8 @@ impl NetKernelStartOpts {
     ///
     /// `make_init_opts/1` reads `application:get_env(kernel, net_ticktime)`
     /// when the option is absent and falls back to 60 000 ms when that is unset
-    /// or not an integer. DREAM has no kernel `net_ticktime` application
-    /// variable, so the fallback is the only default.
+    /// or not an integer. Actual supervised starts use that wrapper's live
+    /// application environment value before submitting transport admission.
     pub const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
 
     /// OTP's default net tick intensity (`make_init_opts/1`).
@@ -1148,10 +1148,9 @@ pub struct NetKernelStartReq {
     pub generation: dreamvm_process::DirectoryGeneration,
     /// The original child producer fence, shared with the transport owner.
     pub lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
-    /// The reply channel: the drive loop sends the started `net_kernel`
-    /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
-    /// refusal on failure. A duplicate resolves to `{error, {already_started, Pid}}`;
-    /// other failures resolve to `{error, Reason}`.
+    /// The drive loop returns the exact admitted child on transport readiness,
+    /// or refusal. The loaded supervisor owns the separate public start reply
+    /// and its structured failure graph.
     pub reply: tokio::sync::oneshot::Sender<Result<Pid, NetKernelStartError>>,
 }
 
@@ -1198,7 +1197,7 @@ pub fn apply_net_kernel_start_node_flags(
 /// other failures retain their original reason text.
 #[derive(Debug)]
 pub enum NetKernelStartError {
-    /// Distribution is already owned by this exact supervisor.
+    /// Distribution is already owned by this exact native child.
     AlreadyStarted(Pid),
     /// The original startup failed with this reason.
     Failure(String),

@@ -27,6 +27,9 @@ use std::path::PathBuf;
 // Embedded fixture bytes (compile-time; O(1) access at runtime).
 // ---------------------------------------------------------------------------
 
+static ON_DEMAND_REGISTRAR_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/on_demand_registrar_probe.beam");
+
 static TIME_OFFSET_MONITOR_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/time_offset_monitor_oracle.beam");
 
@@ -2813,6 +2816,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "Elixir.PortedNif.Native" => SELECTED_CUSTOM_TRACER_NATIVE_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
+        "on_demand_registrar_probe" => ON_DEMAND_REGISTRAR_PROBE_BEAM,
         "time_offset_monitor_oracle" => TIME_OFFSET_MONITOR_ORACLE_BEAM,
         "selected_ceil_oracle" => SELECTED_CEIL_ORACLE_BEAM,
         "erts_internal_integer_oracle" => ERTS_INTERNAL_INTEGER_ORACLE_BEAM,
@@ -3409,6 +3413,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "telemetry_handler_fire_probe",
         "term_call_ext_effect_probe",
         "term_call_ext_effect_target",
+        "on_demand_registrar_probe",
         "time_offset_monitor_oracle",
         "timetrap_SUITE",
         "tpl_bare_local",

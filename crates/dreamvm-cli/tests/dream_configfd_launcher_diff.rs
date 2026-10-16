@@ -512,3 +512,71 @@ fn on_demand_native_child_preserves_original_traced_start_admission() {
         "TRACED_CHILD_ONCE",
     );
 }
+
+#[test]
+fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallback() {
+    let otp = mise_otp_erl().expect("pinned OTP registrar oracle");
+    let directory = support::tempdir("on-demand-registrar");
+    std::fs::write(
+        directory.join("on_demand_registrar_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_demand_registrar_probe"),
+    )
+    .unwrap();
+    let common = concat!(
+        "Me=self(),put(registrar_original,Me),self()!registrar_unread, ",
+        "ok=application:set_env(kernel,epmd_module,on_demand_registrar_probe), ",
+        "ok=application:set_env(kernel,registrar_observer,Me), ",
+    );
+    let reference = concat!(
+        "{ok,S}=net_kernel:start([kernel_custom_probe,shortnames]), ",
+        "S=whereis(net_sup),K=whereis(net_kernel),true=(S=/=K), ",
+        "receive {registrar_start,S,R} -> true=is_pid(R) end, ",
+        "receive {registrar_register,K} -> ok end, ",
+        "M=monitor(process,R),ok=net_kernel:stop(), ",
+        "receive {'DOWN',M,process,R,shutdown} -> ok end, ",
+    );
+    let native = concat!(
+        "{error,{{shutdown,{failed_to_start_child,net_kernel,{'EXIT',nodistribution}}},_}}",
+        "=net_kernel:start([kernel_custom_probe,shortnames]), ",
+        "receive {registrar_start,S,R} -> true=is_pid(S),true=is_pid(R), ",
+        "false=is_process_alive(S),false=is_process_alive(R) end, ",
+        "undefined=whereis(net_sup),undefined=whereis(net_kernel), ",
+        "receive {registrar_register,_} -> error(silent_custom_fallback) after 0 -> ok end, ",
+    );
+    let end = concat!(
+        "false=is_alive(),Me=self(),Me=get(registrar_original), ",
+        "receive registrar_unread -> ok end, ",
+        "receive {registrar_start,_,_} -> error(duplicate_registrar_start) after 0 -> ok end, ",
+        "io:format(\"REGISTRAR_OWNER_BOUNDARY~n\"),halt()."
+    );
+    for (binary, prefix, body) in [
+        (otp, &[][..], reference),
+        (dream_bin(), &["erl"][..], native),
+    ] {
+        let expression = format!("{common}{body}{end}");
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "20s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell", "-pa"])
+            .arg(&directory)
+            .args(["-eval", &expression])
+            .env("RUST_LOG", "off")
+            .env("DREAM_LOG", "off")
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{} failed: {:?}\n{text}",
+            binary.display(),
+            output.status
+        );
+        assert!(text.contains("REGISTRAR_OWNER_BOUNDARY"), "{text}");
+    }
+}

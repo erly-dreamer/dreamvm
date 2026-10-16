@@ -828,12 +828,13 @@ per bounded scheduler slot throughout synchronous boot, then handed to the
 ordinary serve loop. The stock OTP processes remain authoritative: the local
 `file_server_2` monitors and forwards to the master's remote file server, and
 the local `user` relay forwards I/O to the master's registered user process.
-Native on-demand `net_kernel:start/1,2` currently intercepts the request before
-OTP's `erl_distribution:init` consumes `kernel.epmd_module`. It therefore
-bypasses live registrar validation, and its string failure carrier cannot
-preserve the structured supervisor startup result. This is separate from
-initial named-startup selection. Closing it requires the original live
-environment and startup owner, rather than a frozen configuration check.
+On-demand startup uses the original `erl_distribution` and supervisor
+bytecode to consume current `kernel.epmd_module` and retain its structured
+startup result. Default transport acquisition belongs to their original
+native child. The real registrar fixture pins `start_link/0` in `net_sup`
+and `register_node/3` in `net_kernel`; the native on-demand custom path
+explicitly refuses transport rather than using an isolated apply caller or
+silently selecting the default registrar.
 
 Registrar selection and the native synchronization barrier consume the same
 final application-environment stream used to seed `ac_tab`. This includes

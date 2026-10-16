@@ -229,8 +229,9 @@ than silently falling back to DREAM's embedded daemon.
 starting or contacting EPMD, and keeps both arguments available through
 `init:get_arguments/0`. This is useful for code that only conditionally starts
 distribution. DREAM's native distribution still relies on EPMD, so a later
-`net_kernel:start` returns `{error, nodistribution}` and a statically named node
-fails with a clear alternative-carrier diagnostic.
+`net_kernel:start` reports a supervisor startup failure containing
+`nodistribution`, and a statically named node fails with a clear
+alternative-carrier diagnostic.
 
 Without `-no_epmd`, an unnamed `dreamvm erl` VM may start distribution later
 with `net_kernel:start/1,2`. This works with the scheduler count selected by
@@ -240,7 +241,9 @@ are ready. The same VM can stop that on-demand node and start a fresh
 distribution incarnation later:
 
 ```erlang
-{ok, _Pid} = net_kernel:start([worker, shortnames]),
+{ok, Supervisor} = net_kernel:start([worker, shortnames]),
+Supervisor = whereis(net_sup),
+true = is_pid(whereis(net_kernel)),
 true = is_alive(),
 ok = net_kernel:stop(),
 nonode@nohost = node(),
@@ -279,11 +282,18 @@ failure lifecycle. Malformed list elements also remain unsupported.
 `kernel.epmd_module` can select a registrar from a configuration file or
 command-line application environment. Its effective value must be an atom;
 specifying it together with the init argument `-epmd_module` is an error when
-named startup consumes it. An unnamed boot leaves these values inert. Native
-on-demand startup does not yet validate this environment or reproduce OTP's
-supervisor startup failures. Custom registrar selection also retains the
-early `-master` and initial `pg` startup callback restrictions unless
-`ERL_DIST_PORT` bypasses those callbacks.
+startup consumes it. An unnamed boot leaves these values inert until a later
+`net_kernel:start/1,2`. That call reads the current application environment,
+including `application:set_env` changes, and returns OTP's structured
+supervisor startup failure before native publication if validation fails.
+
+On-demand native transport supports the default `erl_epmd` registrar. A
+custom registrar starts under the actual distribution supervisor, but its
+transport child refuses startup with `nodistribution`; it does not fall back
+to default EPMD. Custom `register_node/3` callbacks need the original child
+execution context. Initial named custom selection also retains the early
+`-master` and initial `pg` callback restrictions unless `ERL_DIST_PORT`
+bypasses those callbacks.
 
 On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
 the operating system's `man` command. DREAM points `MANPATH` at the `man/`

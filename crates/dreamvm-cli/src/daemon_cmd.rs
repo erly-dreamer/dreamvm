@@ -12532,21 +12532,14 @@ fn on_demand_child_is_current(
     .is_ok_and(|effects| effects.generation() == request.generation)
 }
 
-/// Bring DREAM's own distribution up on-demand for a `net_kernel:start` request.
+/// Acquire transport for the original supervised native net-kernel child.
 ///
-/// Runs the daemon's exact bring-up sequence (`run_node`), minus the daemon-only
-/// concerns (seeds, TLS, sys.config): qualify the name, resolve a cookie, embed
-/// EPMD, build + bind the listener on an ephemeral port, activate the shared
-/// VM identity domain, seed the BIF-observable state in the daemon's order,
-/// install the
-/// `net_kernel` query host, and drain its registration so `whereis(net_kernel)`
-/// resolves. Returns the live `OnDemandDist` plus the `net_kernel` supervisor
-/// pid (the `{ok, Pid}` the trapped caller resolves with).
-///
-/// Locally minted identities retain their Internal provenance across this
-/// transition. Their canonical node and creation follow the domain snapshot
-/// committed by `DreamNode`; no value-based rewrite or PID-generator mutation
-/// is involved.
+/// The real OTP wrapper has validated the live environment and normalized its
+/// options. Acquire EPMD/listener resources before publishing native workers;
+/// the original child receives readiness and its supervisor owns the public
+/// return. No root process or replacement supervisor is installed here.
+/// Locally minted values retain their original identity domain through the
+/// committed node-name/creation snapshot.
 async fn bring_up_on_demand_dist(
     scheduler: &mut Scheduler,
     req: &dreamvm_bif_erlang::NetKernelStartReq,
@@ -12654,7 +12647,7 @@ async fn bring_up_on_demand_dist(
     }
 
     // During activation sibling schedulers drive bridge commands but no
-    // ordinary BEAM slots. Host installation is the final recoverable step.
+    // ordinary BEAM slots. Requalify the original child before publication.
     if let Some(workers) = dynamic_dist
         && let Err(error) = workers.begin_activation()
     {
@@ -12670,15 +12663,15 @@ async fn bring_up_on_demand_dist(
         runtime.finish_shutdown().await;
         return Err("nodistribution".to_owned());
     }
-    let supervisor_pid = req.child.clone();
+    let child_pid = req.child.clone();
     let net_kernel_lifecycle = req.lifecycle.clone();
     scheduler
         .net_ticktime_state()
         .publish_stable(req.opts.net_ticktime_ms);
 
-    // Host installation succeeded. The listener already committed the exact
-    // shared identity before it became accept-capable; publish the remaining
-    // BEAM-visible registries before applying the queued registration.
+    // The listener committed the exact shared identity before it became
+    // accept-capable. Publish the remaining BEAM-visible registries without
+    // replacing the original child registration.
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
@@ -12709,7 +12702,7 @@ async fn bring_up_on_demand_dist(
 
     daemon_note!(
         "dreamvm daemon: net_kernel:start brought up distribution \
-         (node={node_name}, longnames={}, supervisor {supervisor_pid:?})",
+         (node={node_name}, longnames={}, child {child_pid:?})",
         req.opts.longnames
     );
 
@@ -12717,11 +12710,11 @@ async fn bring_up_on_demand_dist(
         OnDemandDist {
             runtime,
             workers: dynamic_dist.cloned(),
-            net_kernel_pid: supervisor_pid.clone(),
+            net_kernel_pid: child_pid.clone(),
             net_kernel_lifecycle,
             listener_stopped: false,
         },
-        supervisor_pid,
+        child_pid,
     ))
 }
 

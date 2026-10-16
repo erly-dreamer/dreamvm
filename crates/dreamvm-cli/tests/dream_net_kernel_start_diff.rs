@@ -4,8 +4,8 @@
 //! `net_kernel:start([Name, shortnames])` must bring DREAM's own distribution
 //! listener up on-demand and return `{ok, Pid}`, with `node()` becoming
 //! `Name@<host>`, `is_alive()` becoming `true`, and `nodes()` staying `[]`
-//! (no second node), matching OTP 29. The interpreter traps the caller while
-//! the scheduler's drive loop brings up and serves distribution.
+//! (no second node), matching OTP 29. The loaded OTP supervisors admit the
+//! original native child, whose readiness joins the transport drive loop.
 //!
 //! ## Call sites covered
 //!
@@ -875,66 +875,54 @@ fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 8: net_kernel registration and the distributed identity become
-// observable together. Runnable observers must never see a registered host
-// while is_alive() still reports the dormant incarnation.
+// The public start return is the readiness boundary. OTP gen:init_it registers
+// the child before its init callback, so observers may see that name earlier.
+// Node/creation publication remains one canonical identity snapshot.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn net_kernel_registration_never_precedes_identity_publication() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
-        return;
-    };
-
+fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_otp() {
+    let otp_root = mise_otp_root().expect("pinned OTP startup oracle");
     let epmd_port = free_port();
-    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skip: could not start a private epmd ({e})");
-            return;
-        }
-    };
-
-    let dream_out = stdout_of(
-        Command::new(dream_bin())
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private EPMD");
+    let expression = concat!(
+        "Parent=self(), ",
+        "spawn(fun() -> {ok,S}=net_kernel:start([readystart,shortnames]), ",
+        "Parent!{started,S,whereis(net_kernel),node(),erlang:system_info(creation),is_alive()} end), ",
+        "receive {started,S,K,Name,Creation,true} -> ",
+        "S=whereis(net_sup),K=whereis(net_kernel),true=is_pid(K),true=(S=/=K), ",
+        "Name=node(),Name=node(S),Name=node(K),Creation=erlang:system_info(creation), ",
+        "ok end, ",
+        "ok=net_kernel:stop(),false=is_alive(), ",
+        "io:format(\"START_READY~n\"),halt()."
+    );
+    for (binary, prefix) in [
+        (otp_root.join("bin/erl"), &[][..]),
+        (dream_bin(), &["erl"][..]),
+    ] {
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "20s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell", "-eval", expression])
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
-            .args([
-                "erl",
-                "-noshell",
-                "+S",
-                "2:2",
-                "-eval",
-                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
-                 Parent=self(), \
-                 Observer=fun O() -> \
-                   case {whereis(net_kernel),is_alive()} of \
-                     {Pid,false} when is_pid(Pid) -> Parent ! registration_before_identity; \
-                     {_,true} -> Parent ! observation_complete; \
-                     _ -> receive after 1 -> O() end \
-                   end \
-                 end, \
-                 spawn(Observer), \
-                 {ok,_}=net_kernel:start([atomicstart,shortnames]), \
-                 Result=receive \
-                          registration_before_identity -> bad; \
-                          observation_complete -> ok \
-                        after 1000 -> observer_timeout \
-                        end, \
-                 io:format(\"ATOMIC=~p~n\",[{Result,is_alive(),node(),is_pid(whereis(net_kernel))}]), \
-                 halt(0).",
-            ])
-            .stderr(Stdio::null()),
-    );
-    let atomic = tagged_line(&dream_out, "ATOMIC=").unwrap_or_else(|| {
-        panic!("dynamic-start atomic-publication probe did not complete; got {dream_out:?}")
-    });
-    assert!(
-        atomic.starts_with("{ok,true,atomicstart@") && atomic.ends_with(",true}"),
-        "net_kernel registration must never be observable with the dormant identity; got {atomic:?}"
-    );
+            .env("DREAM_LOG", "off")
+            .output()
+            .expect("run actual start readiness");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{} failed: {:?}\n{text}",
+            binary.display(),
+            output.status
+        );
+        assert!(text.contains("START_READY"), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,4 +1309,51 @@ fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
     assert!(expected.contains("{expected_known,true}"), "{expected}");
     let actual = run(dream_bin());
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
+    let otp = mise_otp_root().expect("pinned OTP distribution oracle");
+    let port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp, port).expect("private EPMD");
+    let _peer = PeerGuard::start(&otp, port, "occupied_registrar", "rollback_cookie")
+        .expect("start the original registered peer");
+    let expression = concat!(
+        "Me=self(),put(registration_original,Me),self()!registration_unread, ",
+        "{error,{{shutdown,{failed_to_start_child,net_kernel,{'EXIT',nodistribution}}},_}}",
+        "=net_kernel:start([occupied_registrar,shortnames]), ",
+        "false=is_alive(),nonode@nohost=node(), ",
+        "undefined=whereis(net_sup),undefined=whereis(net_kernel), ",
+        "false=lists:keymember(net_sup_dynamic,1,supervisor:which_children(kernel_sup)), ",
+        "Me=self(),Me=get(registration_original),receive registration_unread -> ok end, ",
+        "{ok,S}=net_kernel:start([registrar_after_refusal,shortnames]), ",
+        "S=whereis(net_sup),K=whereis(net_kernel),true=is_pid(K),true=(S=/=K), ",
+        "ok=net_kernel:stop(),false=is_alive(), ",
+        "io:format(\"REGISTRATION_ROLLBACK~n\"),halt()."
+    );
+    for (binary, prefix) in [(otp.join("bin/erl"), &[][..]), (dream_bin(), &["erl"][..])] {
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "20s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell", "-setcookie", "rollback_cookie"])
+            .args(["-eval", expression])
+            .env("ERL_EPMD_PORT", port.to_string())
+            .env("RUST_LOG", "off")
+            .env("DREAM_LOG", "off")
+            .output()
+            .expect("run original registration refusal");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{} failed: {:?}\n{text}",
+            binary.display(),
+            output.status
+        );
+        assert!(text.contains("REGISTRATION_ROLLBACK"), "{text}");
+    }
 }
