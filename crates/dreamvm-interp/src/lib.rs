@@ -93896,7 +93896,7 @@ mod tests {
             Instruction::Return,
         ]);
         test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
-            .op_trim(&2, &module)
+            .op_trim(&2, module.module())
             .unwrap();
         assert_eq!(process.ip, 1);
         assert_eq!(process.y_top, 2);
