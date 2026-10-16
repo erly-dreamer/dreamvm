@@ -1201,6 +1201,10 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         "{remote_bif,{last_calls,['receive',{erlang,put,2},",
         "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
         "{remote_yield,{last_calls,['receive',",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
+        "{remote_apply,{last_calls,['receive',{erlang,yield,0},",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}},",
+        "{remote_fun,{last_calls,['receive',{erlang,yield,0},",
         "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}}]\n",
     );
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
@@ -1274,6 +1278,14 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         history(
             "remote_yield",
             vec![Value::atom("receive"), marker(), query()],
+        ),
+        history(
+            "remote_apply",
+            vec![Value::atom("receive"), mfa("yield", 0), marker(), query()],
+        ),
+        history(
+            "remote_fun",
+            vec![Value::atom("receive"), mfa("yield", 0), marker(), query()],
         ),
     ]);
     let mut scenario = Scenario::new();

@@ -433,7 +433,9 @@ save_calls_activation() ->
      {yield, save_calls_activation_case(yield)},
      {remote, save_calls_activation_case(remote)},
      {remote_bif, save_calls_activation_case(remote_bif)},
-     {remote_yield, save_calls_activation_case(remote_yield)}].
+     {remote_yield, save_calls_activation_case(remote_yield)},
+     {remote_apply, save_calls_activation_case(remote_apply)},
+     {remote_fun, save_calls_activation_case(remote_fun)}].
 
 save_calls_activation_case(Mode) ->
     Target = spawn(?MODULE, save_calls_activation_target, [self(), Mode]),
@@ -442,19 +444,23 @@ save_calls_activation_case(Mode) ->
         remote -> 0 = process_flag(Target, save_calls, 32);
         remote_bif -> 0 = process_flag(Target, save_calls, 32);
         remote_yield -> 0 = process_flag(Target, save_calls, 32);
+        remote_apply -> 0 = process_flag(Target, save_calls, 32);
+        remote_fun -> 0 = process_flag(Target, save_calls, 32);
         'receive' -> Target ! token;
         _ -> ok
     end,
-    Target ! start,
+    Target ! {start, {erlang, yield, []}, fun erlang:yield/0},
     receive {activation_result, Target, Result} -> Result end.
 
 save_calls_activation_target(Parent, Mode) ->
     Parent ! {activation_ready, self()},
-    receive start -> ok end,
+    receive {start, ApplyMfa, ApplyFun} -> ok end,
     case Mode of
         remote -> ok;
         remote_bif -> ok;
         remote_yield -> ok;
+        remote_apply -> ok;
+        remote_fun -> ok;
         _ -> 0 = process_flag(save_calls, 32)
     end,
     case Mode of
@@ -491,6 +497,13 @@ save_calls_activation_target(Parent, Mode) ->
             one = ?MODULE:save_calls_mark(one);
         remote_yield ->
             true = erlang:yield(),
+            one = ?MODULE:save_calls_mark(one);
+        remote_apply ->
+            {Module, Function, Arguments} = ApplyMfa,
+            true = apply(Module, Function, Arguments),
+            one = ?MODULE:save_calls_mark(one);
+        remote_fun ->
+            true = ApplyFun(),
             one = ?MODULE:save_calls_mark(one)
     end,
     Result = process_info(self(), last_calls),
