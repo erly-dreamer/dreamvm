@@ -15,6 +15,12 @@ compile_error!("DREAM execution words require a 64-bit pointer target");
 #[doc(hidden)]
 pub mod collection_allocation_observation;
 
+#[cfg(any(test, feature = "test-observability"))]
+mod binary_window_allocation_fault;
+#[cfg(any(test, feature = "test-observability"))]
+#[doc(hidden)]
+pub use binary_window_allocation_fault::with_binary_window_normalization_allocation_failure;
+
 mod arena;
 mod atom_index;
 /// Process-wide atom identities used by immediate atom terms.

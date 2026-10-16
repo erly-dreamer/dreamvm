@@ -27857,6 +27857,47 @@ fn scoped_binary_projection_preserves_leased_windows_and_inline_bounds() {
         })
         .unwrap();
 
+    // Both actual normalization paths refuse before the visitor. The source
+    // word, descriptor cursor and complete bytes remain readable after refusal.
+    for (word, expected) in [
+        (unaligned, vec![2, 4]),
+        (aligned_match_context, payload[3..5].to_vec()),
+    ] {
+        owner
+            .with_owner_term_ref(word, |binary| {
+                let source = binary.prepare_binary_match_source().unwrap().unwrap();
+                let before = (source.bit_position(), source.bit_end());
+                let bytes_before = binary.copy_aligned_bitstring_bytes().unwrap().unwrap();
+                let callbacks = Cell::new(0_usize);
+                let (rejected, hits) =
+                    crate::with_binary_window_normalization_allocation_failure(|| {
+                        binary.with_binary_window(1, 2, |_| callbacks.set(callbacks.get() + 1))
+                    });
+                assert!(matches!(
+                    rejected,
+                    Err(RegionSetTermProjectionRejection::Allocation)
+                ));
+                assert_eq!((hits, callbacks.get()), (1, 0));
+                let source = binary.prepare_binary_match_source().unwrap().unwrap();
+                assert_eq!((source.bit_position(), source.bit_end()), before);
+                assert_eq!(
+                    binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                    bytes_before
+                );
+                assert_eq!(
+                    binary
+                        .with_binary_window(1, 2, |bytes| {
+                            callbacks.set(callbacks.get() + 1);
+                            bytes.to_vec()
+                        })
+                        .unwrap(),
+                    Some(expected)
+                );
+                assert_eq!(callbacks.get(), 1);
+            })
+            .unwrap();
+    }
+
     for (word, expected) in [
         (empty, Vec::new()),
         (one, inline_one.to_vec()),

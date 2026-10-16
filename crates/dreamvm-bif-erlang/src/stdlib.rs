@@ -7613,6 +7613,37 @@ impl BitstringToListContinuation {
         )
         .expect("one bitstring-to-list slice is bounded");
         let start = self.remaining_bytes - take as u64;
+        #[cfg(feature = "bitstring-list-borrowed-window")]
+        if let Ok(window_start) = usize::try_from(start) {
+            let acc = self.acc;
+            if context.replace_root_from_binary_window(
+                self.source,
+                window_start,
+                take,
+                acc,
+                &[acc],
+                |bytes, builder, roots| {
+                    let retained = roots.get(0).expect(
+                        "the accumulator root is declared to replace_root_from_binary_window",
+                    );
+                    let mut list = builder.existing(retained)?;
+                    for &byte in bytes.iter().rev() {
+                        let value = builder.small(i64::from(byte))?;
+                        list = builder.cons(value, list)?;
+                    }
+                    builder.select_result(list)
+                },
+            )? {
+                self.remaining_bytes = start;
+                let reductions = BinaryToListContinuation::reductions_for(take);
+                if start == 0 {
+                    context.return_root(self.acc)?;
+                    return Ok(YieldingBifStep::Complete { reductions });
+                }
+                return Ok(YieldingBifStep::Yielded { reductions });
+            }
+        }
+        // A declined window keeps the original scalar bitstring projection.
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(take)

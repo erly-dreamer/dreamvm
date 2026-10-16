@@ -18245,9 +18245,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else if subtract_root_tests::targets_subtract(&destination) {
                 subtract_root_tests::resume_observing_roots(continuation.as_mut(), &mut destination)
             } else {
-                let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
-                let step = continuation.resume(&mut context);
-                (step, context.into_terminal())
+                #[cfg(feature = "test-observability")]
+                if bitstring_window_tests::targets_window(&destination) {
+                    bitstring_window_tests::resume_observing_refusal(
+                        continuation.as_mut(),
+                        &mut destination,
+                    )
+                } else {
+                    let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+                    let step = continuation.resume(&mut context);
+                    (step, context.into_terminal())
+                }
+                #[cfg(not(feature = "test-observability"))]
+                {
+                    let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+                    let step = continuation.resume(&mut context);
+                    (step, context.into_terminal())
+                }
             }
             #[cfg(not(test))]
             {
@@ -60030,6 +60044,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         len: usize,
         visitor: &mut dyn dreamvm_error::YieldingBinaryWindowVisitor,
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        bitstring_window_tests::observe_window(self, root, start, len);
         self.task.interp.visit_resident_yielding_binary_window(
             self.heap_scope,
             root,
@@ -60787,6 +60803,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         local_roots: &[dreamvm_error::YieldingRootId],
         target: dreamvm_error::YieldingBuildTarget,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        bitstring_window_tests::observe_plan(self, local_roots, target);
         #[cfg(all(test, feature = "beam"))]
         subtract_root_tests::before_plan(self, local_roots, target);
         #[cfg(test)]
@@ -113069,7 +113087,11 @@ mod getopts_snapshot_tests;
 #[path = "process_kernel/prim_buffer_write_tests.rs"]
 mod prim_buffer_write_tests;
 
-// The two component tests share the same existing destination refusal point.
+#[cfg(all(test, feature = "beam", feature = "test-observability"))]
+#[path = "process_kernel/bitstring_window_tests.rs"]
+mod bitstring_window_tests;
+
+// Component tests share the same existing destination refusal point.
 #[cfg(all(test, feature = "beam"))]
 mod yielding_plan_refusal {
     std::thread_local! {

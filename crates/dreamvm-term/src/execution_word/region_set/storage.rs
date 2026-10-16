@@ -3402,6 +3402,10 @@ impl ResidentBinaryMatchSource<'_> {
             .ok()
             .and_then(|len| len.checked_mul(8))
             .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+        #[cfg(any(test, feature = "test-observability"))]
+        if crate::binary_window_allocation_fault::refuse_normalization_reserve(len) {
+            return Err(RegionSetTermProjectionRejection::Allocation);
+        }
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(len)
@@ -14935,6 +14939,10 @@ impl<'owner> RegionSetTermRef<'owner> {
                         .ok()
                         .and_then(|len| len.checked_mul(8))
                         .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    #[cfg(any(test, feature = "test-observability"))]
+                    if crate::binary_window_allocation_fault::refuse_normalization_reserve(len) {
+                        return Err(RegionSetTermProjectionRejection::Allocation);
+                    }
                     let mut aligned = Vec::new();
                     aligned
                         .try_reserve_exact(len)
