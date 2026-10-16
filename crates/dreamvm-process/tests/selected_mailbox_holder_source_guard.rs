@@ -52,12 +52,15 @@ fn selected_signal_holder_remains_resident_and_recipe_driven() {
     }
 
     let signals = process_source("signal_queue.rs");
-    let signal = declaration_body(&signals, "pub enum Signal");
-    let signal_fields = signal
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("///"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let signal = rust_source::item(&signals, "pub enum Signal");
+    let timer_arm = rust_source::item(&signal, "RecipientTimerArm {");
+    // This detached timer payload precedes recipient wheel/cohort admission;
+    // it is neither a resident word nor a mailbox publication descriptor.
+    assert_eq!(
+        timer_arm.split_whitespace().collect::<String>(),
+        "RecipientTimerArm{deadline:u64,payload:dreamvm_term::OwnedTerm,kind:dreamvm_timer::DeliveryKind,ack:dreamvm_resources::SelectedTimerArmAck,}"
+    );
+    let signal_fields = signal.replacen(&timer_arm, "", 1);
     assert!(signal_fields.contains("ResidentSignalRoot"));
     assert!(!signal_fields.contains("OwnedTerm"));
     assert!(!signal_fields.contains("OwnedMessageEnvelope"));
