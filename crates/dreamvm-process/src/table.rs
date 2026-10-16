@@ -15496,11 +15496,8 @@ impl ProcessTable {
 
     /// Prepare and consume the exact next selected introspection signal.
     #[doc(hidden)]
-    pub fn admit_next_selected_introspect(
-        &mut self,
-        pid: &Pid,
-    ) -> crate::SelectedIntrospectSignalAdmission {
-        use crate::SelectedIntrospectSignalAdmission as Admission;
+    pub fn admit_next_selected_introspect(&mut self, pid: &Pid) -> crate::SelectedSignalAdmission {
+        use crate::SelectedSignalAdmission as Admission;
 
         let Some(process) = self.get(pid) else {
             return Admission::Exiting;

@@ -90,7 +90,8 @@ pub type TakeNativeMailboxMessageOwned<C> = for<'heap> fn(
     ResidentNativeMailboxTakeFailure,
 >;
 
-/// Result of preparing and committing the next selected introspection signal.
+/// Result of preparing and committing the next selected introspection or
+/// purge-CPC signal.
 ///
 /// The backend performs both pending-holder reservations while the boxed
 /// signal remains installed. `Accepted` therefore means the later take and
@@ -98,28 +99,15 @@ pub type TakeNativeMailboxMessageOwned<C> = for<'heap> fn(
 /// request's exact service boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
-pub enum SelectedIntrospectSignalAdmission {
+pub enum SelectedSignalAdmission {
     /// The next drainable signal has another semantic purpose.
     NotFront,
-    /// The request moved exactly once into its published pending holder.
+    /// The request moved exactly once, allocation-free, into its published
+    /// pending holder.
     Accepted,
     /// A fallible reservation rejected before the boxed source moved.
     Retry,
     /// Lifecycle exit already dominates and retains the request for cleanup.
-    Exiting,
-}
-
-/// Result of admitting one selected purge CPC while its signal remains boxed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum SelectedInternalSystemTaskAdmission {
-    /// The next drainable signal has another purpose.
-    NotFront,
-    /// The request moved allocation-free into its target-owned holder.
-    Accepted,
-    /// Holder reservation rejected while the exact signal remained installed.
-    Retry,
-    /// Target exit already dominates the request.
     Exiting,
 }
 
@@ -272,7 +260,7 @@ declare_resident_semantic_callbacks! {
 
         fn admit_next_selected_introspect(
             pid: &Pid
-        ) -> SelectedIntrospectSignalAdmission;
+        ) -> SelectedSignalAdmission;
         fn publish_pending_trap(pid: &Pid) -> bool;
         fn publish_process_liveness_reply(
             reply: crate::PreparedResidentSignalDelivery,
@@ -1074,7 +1062,7 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::cancel_queued_dist_spawn_request(self, requester, request_ref)
     }
 
-    fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedIntrospectSignalAdmission {
+    fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedSignalAdmission {
         ProcessTable::admit_next_selected_introspect(self, pid)
     }
 
@@ -5254,6 +5242,25 @@ impl PreparedResidentReceiveRemoval {
     }
 }
 
+/// OTP's arrival rule for a current sequential-trace token: stamp the
+/// receiver's counter generation, record the arriving serial as `lastcnt`,
+/// raise the clock to it, and hold the token.
+fn install_arrived_seq_trace_token(
+    held: &mut Option<crate::inbox::ResidentSeqTraceToken>,
+    rare: &mut crate::process::ProcessRareState,
+    token: crate::inbox::ResidentSeqTraceToken,
+) -> ResidentSeqTraceMetadata {
+    let metadata = ResidentSeqTraceMetadata::snapshot(&token);
+    let arriving_serial = metadata.arriving_serial();
+    rare.seq_trace_counter_generation = metadata.generation_stamp();
+    rare.seq_trace_lastcnt = arriving_serial;
+    if arriving_serial > rare.seq_trace_clock {
+        rare.seq_trace_clock = arriving_serial;
+    }
+    *held = Some(token);
+    metadata
+}
+
 fn commit_prepared_resident_receive_payload_from(
     process: &mut Process,
     prepared: PreparedResidentReceiveRemoval,
@@ -5286,20 +5293,13 @@ fn commit_prepared_resident_receive_payload_from(
             }
 
             assert!(live_token);
-            let metadata = ResidentSeqTraceMetadata::snapshot(&token);
-            let arriving_serial = metadata.arriving_serial();
             let rare = process.rare.get_or_insert_with(|| {
                 prepared_rare
                     .take()
                     .expect("a live receive token preallocates missing rare state")
                     .original
             });
-            rare.seq_trace_counter_generation = metadata.generation_stamp();
-            rare.seq_trace_lastcnt = arriving_serial;
-            if arriving_serial > rare.seq_trace_clock {
-                rare.seq_trace_clock = arriving_serial;
-            }
-            process.flags.seq_trace_token = Some(token);
+            install_arrived_seq_trace_token(&mut process.flags.seq_trace_token, rare, token);
         }
         ResidentInboxMsgToken::MonitorDown(_) => {
             unreachable!("the inbox commit unwraps monitor-DOWN metadata")
@@ -5337,18 +5337,11 @@ fn commit_selected_mailbox_await_token(
             }
 
             assert!(live_token);
-            let metadata = ResidentSeqTraceMetadata::snapshot(&token);
-            let arriving_serial = metadata.arriving_serial();
             let rare = process
                 .rare
                 .as_deref_mut()
                 .expect("one selected mailbox await retains its cold state");
-            rare.seq_trace_counter_generation = metadata.generation_stamp();
-            rare.seq_trace_lastcnt = arriving_serial;
-            if arriving_serial > rare.seq_trace_clock {
-                rare.seq_trace_clock = arriving_serial;
-            }
-            process.flags.seq_trace_token = Some(token);
+            install_arrived_seq_trace_token(&mut process.flags.seq_trace_token, rare, token);
         }
         ResidentInboxMsgToken::MonitorDown(_) => {
             unreachable!("monitor-DOWN metadata was unwrapped")
@@ -7131,18 +7124,15 @@ fn take_native_mailbox_message_owned_from(
                 }
                 ResidentInboxMsgToken::Token(token) => {
                     assert!(live_token);
-                    let metadata = ResidentSeqTraceMetadata::snapshot(&token);
-                    let arriving_serial = metadata.arriving_serial();
                     let rare = process
                         .rare
                         .as_deref_mut()
                         .expect("one native-mailbox slot preallocates receiver cold state");
-                    rare.seq_trace_counter_generation = metadata.generation_stamp();
-                    rare.seq_trace_lastcnt = arriving_serial;
-                    if arriving_serial > rare.seq_trace_clock {
-                        rare.seq_trace_clock = arriving_serial;
-                    }
-                    process.flags.seq_trace_token = Some(token);
+                    let metadata = install_arrived_seq_trace_token(
+                        &mut process.flags.seq_trace_token,
+                        rare,
+                        token,
+                    );
                     Some(crate::OwnedSeqTraceToken::new(
                         live_label.expect("one live token detaches its exact label"),
                         metadata,
@@ -7891,12 +7881,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.inbox_directory_installed()
     }
 
-    /// Seal one exact resident's ingress and fold every entry admitted first.
-    ///
-    /// This is the first mutation in the process exit semantic. A successful
-    /// result means no later sender can publish relationship or message work
-    /// behind the exit snapshot.
-    #[doc(hidden)]
     /// Take the next process signal, preferring an untrappable priority exit.
     pub fn take_next_signal(&mut self, pid: &Pid) -> Option<(Option<usize>, Signal)> {
         self.write_process(pid, |process| {
@@ -8356,10 +8340,7 @@ impl<'a> ResidentOps<'a> {
 
     /// Prepare both pending holders before taking the boxed request signal.
     #[doc(hidden)]
-    pub fn admit_next_selected_introspect(
-        &mut self,
-        pid: &Pid,
-    ) -> SelectedIntrospectSignalAdmission {
+    pub fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedSignalAdmission {
         self.backend.admit_next_selected_introspect(pid)
     }
 
@@ -8368,8 +8349,8 @@ impl<'a> ResidentOps<'a> {
     pub fn admit_next_selected_internal_system_task(
         &mut self,
         pid: &Pid,
-    ) -> SelectedInternalSystemTaskAdmission {
-        use SelectedInternalSystemTaskAdmission as Admission;
+    ) -> SelectedSignalAdmission {
+        use SelectedSignalAdmission as Admission;
         let classification = self.read_process(pid, |process| {
             let Some(process) = process else {
                 return Admission::Exiting;

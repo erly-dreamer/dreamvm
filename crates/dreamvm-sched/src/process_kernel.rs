@@ -6342,8 +6342,8 @@ impl ResidentCallbackContext<'_, '_> {
     fn admit_next_selected_introspect(
         context: &mut Self,
         pid: &DreamPid,
-    ) -> dreamvm_process::SelectedIntrospectSignalAdmission {
-        use dreamvm_process::SelectedIntrospectSignalAdmission as Admission;
+    ) -> dreamvm_process::SelectedSignalAdmission {
+        use dreamvm_process::SelectedSignalAdmission as Admission;
 
         let classification = context.read_process(pid, |process| {
             let Some(process) = process else {
@@ -93478,14 +93478,14 @@ impl ProcessKernel {
                 match self.with_resident_owner(|owner| {
                     ResidentCallbackContext::admit_next_selected_introspect(owner, pid)
                 }) {
-                    dreamvm_process::SelectedIntrospectSignalAdmission::Accepted => {
+                    dreamvm_process::SelectedSignalAdmission::Accepted => {
                         progressed = true;
                     }
-                    dreamvm_process::SelectedIntrospectSignalAdmission::NotFront => {
+                    dreamvm_process::SelectedSignalAdmission::NotFront => {
                         unreachable!("the resident request probe retains the boxed front")
                     }
-                    dreamvm_process::SelectedIntrospectSignalAdmission::Retry
-                    | dreamvm_process::SelectedIntrospectSignalAdmission::Exiting => {}
+                    dreamvm_process::SelectedSignalAdmission::Retry
+                    | dreamvm_process::SelectedSignalAdmission::Exiting => {}
                 }
                 break;
             }
@@ -93528,14 +93528,14 @@ impl ProcessKernel {
                         .restore_origin()
                         .expect("parked code-check admission restores its exact membership");
                     match admission {
-                        dreamvm_process::SelectedInternalSystemTaskAdmission::Accepted => {
+                        dreamvm_process::SelectedSignalAdmission::Accepted => {
                             progressed = true;
                         }
-                        dreamvm_process::SelectedInternalSystemTaskAdmission::NotFront => {
+                        dreamvm_process::SelectedSignalAdmission::NotFront => {
                             unreachable!("the internal system-task probe retains its boxed front")
                         }
-                        dreamvm_process::SelectedInternalSystemTaskAdmission::Retry
-                        | dreamvm_process::SelectedInternalSystemTaskAdmission::Exiting => {}
+                        dreamvm_process::SelectedSignalAdmission::Retry
+                        | dreamvm_process::SelectedSignalAdmission::Exiting => {}
                     }
                     break;
                 }

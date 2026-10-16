@@ -330,10 +330,8 @@ pub use resident_ops::ProcessTermContext;
 pub use resident_ops::ResidentWritableAppendFailure;
 
 #[doc(hidden)]
-pub use resident_ops::SelectedInternalSystemTaskAdmission;
-
 #[doc(hidden)]
-pub use resident_ops::SelectedIntrospectSignalAdmission;
+pub use resident_ops::SelectedSignalAdmission;
 
 pub use resident_ops::{
     AtomTable as ResidentAtomTableCallback, CurrentResident,
