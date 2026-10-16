@@ -4606,11 +4606,9 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     let SockState::Raw(raw) = std::mem::replace(&mut *state, SockState::Closed) else {
         unreachable!("selected connect inspected a raw stream descriptor")
     };
-    // Tokio conversion consumes its input even if reactor registration fails.
-    // A duplicate keeps the original socket description live for a retry.
-    let preserved = match raw.try_clone() {
-        Ok(preserved) => preserved,
-        Err(error) => {
+    let raw = match probe_reactor_registration(raw) {
+        Ok(raw) => raw,
+        Err((raw, error)) => {
             *state = SockState::Raw(raw);
             return selected_open_result(call, args, "error", io_reason(&error));
         }
@@ -4627,10 +4625,7 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     };
     let stream = match stream {
         Ok(stream) => stream,
-        Err(error) => {
-            *state = SockState::Raw(preserved);
-            return selected_open_result(call, args, "error", io_reason(&error));
-        }
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
     };
     if !in_progress {
         *state = make_stream_state(stream);
@@ -4705,32 +4700,44 @@ pub fn bif_ps_nif_connect_1_selected<'call>(
     selected_connect_finalize(call, args, &slot, &owner)
 }
 
+/// Register `socket` with the reactor without consuming it on failure.
+///
+/// Tokio's `from_std` conversions drop their input when registration fails,
+/// which closes the descriptor number the slot caches. A dup would carry a new
+/// number, so probe with `AsyncFd`, which hands the socket back, and convert
+/// only a descriptor the reactor has just accepted.
+fn probe_reactor_registration(
+    socket: socket2::Socket,
+) -> Result<socket2::Socket, (socket2::Socket, io::Error)> {
+    match tokio::io::unix::AsyncFd::try_new(socket) {
+        Ok(registered) => Ok(registered.into_inner()),
+        Err(error) => {
+            let (socket, error) = error.into_parts();
+            Err((socket, error))
+        }
+    }
+}
+
 /// Convert the raw descriptor in `state` into its reactor-backed state.
 ///
-/// Tokio conversions consume their input even when reactor registration
-/// fails. A duplicate keeps the original socket description live, so a failed
-/// conversion leaves the slot raw and the caller free to retry.
+/// A failed registration leaves the slot raw on the same descriptor number,
+/// so the caller may retry and the slot's cached number stays valid.
 fn convert_raw_state(
     state: &mut SockState,
     convert: impl FnOnce(socket2::Socket) -> io::Result<SockState>,
 ) -> io::Result<()> {
-    let SockState::Raw(raw) = state else {
-        unreachable!("conversion inspected a raw descriptor")
-    };
-    let preserved = raw.try_clone()?;
     let SockState::Raw(raw) = std::mem::replace(state, SockState::Closed) else {
         unreachable!("conversion inspected a raw descriptor")
     };
-    match convert(raw) {
-        Ok(converted) => {
-            *state = converted;
-            Ok(())
+    let raw = match probe_reactor_registration(raw) {
+        Ok(raw) => raw,
+        Err((raw, error)) => {
+            *state = SockState::Raw(raw);
+            return Err(error);
         }
-        Err(error) => {
-            *state = SockState::Raw(preserved);
-            Err(error)
-        }
-    }
+    };
+    *state = convert(raw)?;
+    Ok(())
 }
 
 fn register_raw_datagram(state: &mut SockState, domain: SockDomain) -> io::Result<()> {
@@ -13823,19 +13830,28 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-    #[test]
-    fn failed_reactor_conversion_leaves_the_raw_descriptor_for_a_retry() {
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    #[tokio::test]
+    async fn failed_reactor_conversion_keeps_the_same_descriptor_number_for_a_retry() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        // epoll refuses regular files, so registering this descriptor fails.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let socket = socket2::Socket::from(OwnedFd::from(file));
+        socket.set_nonblocking(true).unwrap();
+        let number = socket.as_raw_fd();
         let mut state = SockState::Raw(socket);
-        let error = convert_raw_state(&mut state, |_consumed| {
-            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        let error = convert_raw_state(&mut state, |socket| {
+            ModernDatagram::from_socket(SockDomain::Local, socket)
+                .map(|socket| SockState::Udp(Arc::new(socket)))
         })
         .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         let SockState::Raw(socket) = &state else {
             panic!("a failed conversion must not close the slot");
         };
-        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.as_raw_fd(),
+            number,
+            "cached descriptor numbers must stay valid"
+        );
     }
 }
