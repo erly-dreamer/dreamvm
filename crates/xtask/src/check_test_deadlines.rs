@@ -562,7 +562,8 @@ fn summed_budget(
     consts: &BTreeMap<String, Duration>,
     spawners: &BTreeMap<String, u64>,
 ) -> Duration {
-    let locals = declarations(body, "let", consts);
+    let code = without_string_literals(body);
+    let locals = declarations(&code, "let", consts);
     // A `const` declared inside the body is already in `consts`, which was read
     // from the whole file; this pass only removes the declaration so its
     // literal and its name are not both charged.
@@ -985,6 +986,59 @@ fn skip_trivia(text: &str, from: usize) -> usize {
     }
 }
 
+/// Blank Rust string literals on the Duration axis. The timeout-command
+/// axis reads the original text because its duration operand is a string.
+fn without_string_literals(text: &str) -> String {
+    let mut result = text.as_bytes().to_vec();
+    let mut at = 0;
+    while at < result.len() {
+        if result[at] == b'\'' && opens_a_char_literal(&text[at + 1..].char_indices()) {
+            at += 1;
+            while at < result.len() {
+                if result[at] == b'\\' {
+                    at = (at + 2).min(result.len());
+                } else if result[at] == b'\'' {
+                    at += 1;
+                    break;
+                } else {
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        if result[at] != b'"' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut prefix = start;
+        while prefix > 0 && result[prefix - 1] == b'#' {
+            prefix -= 1;
+        }
+        let raw = prefix > 0 && result[prefix - 1] == b'r';
+        let hashes = start - prefix;
+        at += 1;
+        while at < result.len() {
+            if !raw && result[at] == b'\\' {
+                at = (at + 2).min(result.len());
+                continue;
+            }
+            if result[at] == b'"'
+                && (!raw
+                    || result
+                        .get(at + 1..at + 1 + hashes)
+                        .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#')))
+            {
+                at += 1 + if raw { hashes } else { 0 };
+                break;
+            }
+            at += 1;
+        }
+        result[start..at].fill(b' ');
+    }
+    String::from_utf8(result).expect("blanking whole literals preserves UTF-8")
+}
+
 /// How many times `name` appears in `text` as a whole word.
 fn mentions(text: &str, name: &str) -> u64 {
     let bytes = text.as_bytes();
@@ -1342,6 +1396,20 @@ slow-timeout = { period = "60s", terminate-after = 6 }
     /// The default is what almost every test runs under, and an override that
     /// sets no cap must not be mistaken for one that does -- the
     /// `package(dreamvm-cli)` entry above sets only a test group.
+    #[test]
+    fn diagnostic_strings_do_not_spend_named_duration_budgets() {
+        let consts = BTreeMap::from([("WALL".to_owned(), Duration::from_secs(120))]);
+        let body = r###"run(WALL); run(WALL);
+            assert!(done, "bound {WALL:?}, \"WALL\"");
+            eprintln!(r##"raw "WALL" {WALL:?}"##);
+            let quote = '"';
+        "###;
+        assert_eq!(
+            summed_budget(body, &consts, &BTreeMap::new()),
+            Duration::from_secs(240)
+        );
+    }
+
     #[test]
     fn a_test_with_no_override_gets_the_profile_default() {
         let caps = NextestCaps::parse(CONFIG).expect("parse");

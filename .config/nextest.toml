@@ -374,3 +374,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.default.overrides]]
 filter = 'test(ca_load_runs_siblings_and_cached_get_returns_the_complete_graph)'
 slow-timeout = { period = "60s", terminate-after = 7 }
+
+# These paired close controls retain a 120s bound for each engine. Allow
+# both original leg deadlines to fire before the runner's aggregate cap.
+[[profile.default.overrides]]
+filter = 'test(closing_a_tcp_socket_ends_its_receives_like_otp) | test(closing_a_datagram_socket_ends_its_receives_like_otp)'
+slow-timeout = { period = "60s", terminate-after = 5 }

@@ -39,7 +39,8 @@ Layer + integrity gates (wired into `just gate`):
   registrations and `PROCESS_BIF_REGISTRY`; assert every
   `wants_process = true` BIF (declared with either the `#[bif(...)]`
   or the namespaced `#[dreamvm_bif_macro::bif(...)]` spelling) is
-  wired into `PROCESS_BIF_REGISTRY`; and flag interp-intercepted MFAs
+  wired into `PROCESS_BIF_REGISTRY`; inline `#[cfg(test)]` scopes and test
+  directories do not declare production registrations. Flag interp-intercepted MFAs
   that are also in the BIF table without an `// #[interp_override_ok]`
   acknowledgement.
 - `check-shim-callers`: report any direct `bif_*_shim` call outside

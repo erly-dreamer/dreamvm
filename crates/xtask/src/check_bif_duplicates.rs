@@ -220,16 +220,20 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
         let source = std::fs::read_to_string(file_path)
             .map_err(|e| format!("could not read {}: {e}", file_path.display()))?;
 
-        let selected = extract_selected_wants_process_bifs(&source).map_err(|error| {
-            format!(
-                "could not classify wants_process signatures in {}: {error}",
-                file_path.display()
-            )
-        })?;
+        let (production, selected) =
+            extract_production_wants_process_bifs(&source).map_err(|error| {
+                format!(
+                    "could not classify wants_process signatures in {}: {error}",
+                    file_path.display()
+                )
+            })?;
         let unlinked_pg = file_path
             .components()
             .any(|component| component.as_os_str() == "dreamvm-bif-pg");
         for (module, name, arity) in extract_wants_process_bifs(&source) {
+            if !production.contains(&module, &name, arity) {
+                continue;
+            }
             let selected_lexical = selected.contains(&module, &name, arity);
             // Default-off legacy bodies remain in source while the selected
             // provider replaces their runtime registration. Inspect active
@@ -425,11 +429,27 @@ fn extract_wants_process_bifs(source: &str) -> Vec<(String, String, u32)> {
 
 /// Extract the wants-process MFAs whose callback uses the exact selected
 /// lexical signature recognized by `dreamvm-bif-macro`.
+#[cfg(test)]
 fn extract_selected_wants_process_bifs(source: &str) -> Result<MfaSet, syn::Error> {
-    fn visit(items: &[syn::Item], selected: &mut MfaSet) {
+    extract_production_wants_process_bifs(source).map(|(_, selected)| selected)
+}
+
+fn extract_production_wants_process_bifs(source: &str) -> Result<(MfaSet, MfaSet), syn::Error> {
+    fn test_only(attributes: &[syn::Attribute]) -> bool {
+        attributes.iter().any(|attribute| {
+            attribute.path().is_ident("cfg")
+                && attribute
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
+        })
+    }
+    fn visit(items: &[syn::Item], production: &mut MfaSet, selected: &mut MfaSet) {
         for item in items {
             match item {
                 syn::Item::Fn(function) => {
+                    if test_only(&function.attrs) {
+                        continue;
+                    }
                     let Some(attribute) = function.attrs.iter().find(|attribute| {
                         attribute
                             .path()
@@ -443,18 +463,21 @@ fn extract_selected_wants_process_bifs(source: &str) -> Result<MfaSet, syn::Erro
                         continue;
                     };
                     let declaration = metadata.tokens.to_string();
-                    if !block_has_wants_process(&declaration)
-                        || !has_selected_process_signature(function)
-                    {
+                    if !block_has_wants_process(&declaration) {
                         continue;
                     }
                     if let Some((module, name, arity)) = parse_bif_mfa(&declaration) {
-                        selected.insert(module, name, arity);
+                        production.insert(module.clone(), name.clone(), arity);
+                        if has_selected_process_signature(function) {
+                            selected.insert(module, name, arity);
+                        }
                     }
                 }
                 syn::Item::Mod(module) => {
-                    if let Some((_, items)) = &module.content {
-                        visit(items, selected);
+                    if !test_only(&module.attrs)
+                        && let Some((_, items)) = &module.content
+                    {
+                        visit(items, production, selected);
                     }
                 }
                 _ => {}
@@ -463,9 +486,10 @@ fn extract_selected_wants_process_bifs(source: &str) -> Result<MfaSet, syn::Erro
     }
 
     let file = syn::parse_file(source)?;
+    let mut production = MfaSet::default();
     let mut selected = MfaSet::default();
-    visit(&file.items, &mut selected);
-    Ok(selected)
+    visit(&file.items, &mut production, &mut selected);
+    Ok((production, selected))
 }
 
 /// Match the proc macro's selected process-callback classification exactly.
@@ -1158,6 +1182,35 @@ pub fn bif_plain() {}
             bifs.is_empty(),
             "non-wants_process namespaced BIF must not be collected: {bifs:?}"
         );
+    }
+
+    #[test]
+    fn production_coverage_excludes_inline_test_scopes() {
+        let source = r#"
+#[bif(module = "example", name = "production", arity = 0, wants_process = true)]
+fn production(_caller: &Pid, _value: Term) -> NativeOutcome { unreachable!() }
+#[cfg(test)]
+mod fixtures {
+    #[bif(module = "example", name = "test_only", arity = 0, wants_process = true)]
+    fn test_only<'call>(_: &Pid, _: &mut NativeCall<'call>, _: BifArgs<'call>,
+        _: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> { unreachable!() }
+}
+#[cfg(test)]
+#[bif(module = "example", name = "test_function", arity = 0, wants_process = true)]
+fn test_function(_caller: &Pid, _value: Term) -> NativeOutcome { unreachable!() }
+"#;
+        let (production, selected) = extract_production_wants_process_bifs(source).unwrap();
+        assert!(production.contains("example", "production", 0));
+        assert!(!production.contains("example", "test_only", 0));
+        assert!(!production.contains("example", "test_function", 0));
+        assert!(!selected.contains("example", "test_only", 0));
+        assert!(!wants_process_declaration_is_covered(
+            &MfaSet::default(),
+            "example",
+            "production",
+            0,
+            false,
+        ));
     }
 
     #[test]
