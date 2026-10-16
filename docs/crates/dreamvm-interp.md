@@ -50,10 +50,11 @@ and postlease retirement. Endpoints need no anchor comparison; deleted fixed
 seats are skipped before selection. Read-access and table validation use the
 original point holder, without a second first/lookup observation.
 The same private public-point descriptors select ordinary calls and enumerate
-the native process-entry catalog, including exact overload arities. A direct
-spawn or hibernate target therefore re-enters the same selected operation rather
-than the loaded OTP stub. Existing physical entry and callback continuations
-remain unchanged.
+their canonical OTP BIF subset into the native process-entry catalog, including
+exact overload arities. A direct builtin spawn or hibernate target re-enters the
+same selected operation rather than the loaded OTP stub. Higher-level wrappers,
+including ETS folds, retain their original loaded BEAM entry and callback
+continuations. Registration policy for other native providers is unchanged.
 
 Native process-entry images retain ordinary tail dispatch and return custody.
 Their constructor-owned origin makes the current internal instruction coordinate

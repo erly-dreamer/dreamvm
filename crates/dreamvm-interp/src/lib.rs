@@ -877,7 +877,10 @@ pub fn iter_native_entry_intercept_mfas() -> impl Iterator<Item = (&'static str,
             SELECTED_PUBLIC_ETS_ENTRIES
                 .iter()
                 .flat_map(|&(function, arities, _)| {
-                    arities.iter().map(move |&arity| ("ets", function, arity))
+                    arities.iter().filter_map(move |&arity| {
+                        dreamvm_bif_erlang::canonical_bifs::is_canonical_bif("ets", function, arity)
+                            .then_some(("ets", function, arity))
+                    })
                 }),
         )
 }
@@ -899,7 +902,7 @@ mod native_entry_intercept_inventory_tests {
                 ("erlang", "!", 2),
             ]
         );
-        for (module, function, arity) in rows {
+        for &(module, function, arity) in &rows {
             assert!(
                 native_entry_intercept_kind(module, function, arity).is_some()
                     || module == "ets" && selected_public_ets_operation(function, arity).is_some()
@@ -909,11 +912,17 @@ mod native_entry_intercept_inventory_tests {
         assert!(selected_public_ets_operation("first_lookup", 0).is_none());
         assert!(selected_public_ets_operation("first_lookup", 2).is_none());
         assert!(selected_public_ets_operation("select", 4).is_none());
+        assert!(rows.contains(&("ets", "first_lookup", 1)));
+        assert!(rows.contains(&("ets", "last_lookup", 1)));
+        assert!(selected_public_ets_operation("foldl", 3).is_some());
+        assert!(!rows.contains(&("ets", "foldl", 3)));
+        assert!(!rows.contains(&("ets", "foldr", 3)));
     }
 }
 
 // One descriptor source for ordinary selected ETS dispatch and native
-// process-entry admission. No additional operation is implied by enumeration.
+// process-entry admission. Only canonical OTP BIFs enter the native catalog;
+// higher-level BEAM wrappers keep their original loaded entry generation.
 const SELECTED_PUBLIC_ETS_ENTRIES: &[(&str, &[u32], ResidentEtsOperation)] = &[
     ("new", &[2], ResidentEtsOperation::New),
     ("all", &[0], ResidentEtsOperation::All),
