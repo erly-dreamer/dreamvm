@@ -134,6 +134,13 @@ loaded OTP wrapper module. An invalid fun or wrong argument count includes the
 runtime's `dreamvm_native_apply:apply/2` entry frame in its exception stacktrace.
 Accepted tail calls discard that frame, even if the called function raises.
 
+A process started with `spawn(Module, Function, Arguments)` or resumed by
+`erlang:hibernate/3` has no BEAM caller above its entry function. A native BIF
+entry follows the same rule: `erlang:error(boom)` exits with `{boom, []}`,
+while an invalid `hd/1` call retains its genuine failing-BIF frame and argument
+list. Internal entry code does not add another caller frame. BEAM callbacks
+retain their own call frames through yields, collection, return and exceptions.
+
 After OTP bring-up, `erlang:fun_info(Fun, pid)` reports the VM's original init
 process for a local fun, even if another process created the fun. Its ETF
 encoding uses that same identity. Unregistering the `init` name does not change

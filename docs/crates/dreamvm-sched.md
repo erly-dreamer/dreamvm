@@ -90,7 +90,11 @@ The embedded `dreamvm_native_apply:apply/2,3` module supplies real coordinates
 and tail-calls ordinary apply authority without loading OTP erlang code.
 Public native MFAs select the existing VM-qualified entry catalog and ordinary
 dispatch rather than entering loaded OTP stubs. Loaded exported bytecode MFAs
-retain direct entry. Initial misses share ordinary
+retain direct entry. The original generated catalog marks only its internal
+process-entry coordinates as having no logical BEAM caller. Its activated image
+retains that origin through ordinary tail dispatch; code leases, actual return
+continuations and synthetic failing-BIF exception roles remain unchanged.
+Initial misses share ordinary
 error-handler selection and loader replay after same-pid admission; embedded
 boot policy still refuses automatic loading. Local fun generation and purge
 resolution remain in the ordinary callable owner. Fun-entry errors retain the
