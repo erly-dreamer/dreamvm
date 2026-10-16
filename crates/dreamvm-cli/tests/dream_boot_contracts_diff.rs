@@ -222,6 +222,45 @@ fn named_auth_reloads_original_cookie_file_on_restart() {
 }
 
 #[test]
+fn failed_auth_initialization_retires_original_cookie_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(otp) = otp_root() else { return };
+    let scratch = tempdir("boot-auth-failed-init");
+    for dream in [false, true] {
+        let home = scratch.join(if dream { "dream" } else { "stock" });
+        std::fs::create_dir(&home).unwrap();
+        let cookie_file = home.join(".erlang.cookie");
+        std::fs::write(&cookie_file, "original_cookie\n").unwrap();
+        std::fs::set_permissions(&cookie_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let expression = format!(
+            "original_cookie=erlang:get_cookie(),ok=file:write_file({:?},<<>>),ok=supervisor:terminate_child(net_sup,auth),R=supervisor:restart_child(net_sup,auth),Rejected=case R of {{error,_}}->true; _->false end,erlang:display({{auth_init_failure,Rejected,auth:get_cookie(),erlang:get_cookie()}}),halt().",
+            cookie_file.to_str().unwrap()
+        );
+        let name = format!("dream_boot_auth_failure_{}_{}", std::process::id(), dream);
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                &expression,
+            ])
+            .env("HOME", &home)
+            .env_remove("ERL_COOKIE")
+            .env("DREAM_OTP_ROOT", &otp));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let results: Vec<_> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{auth_init_failure,"))
+            .collect();
+        assert_eq!(results, ["{auth_init_failure,true,nocookie,nocookie}"]);
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");

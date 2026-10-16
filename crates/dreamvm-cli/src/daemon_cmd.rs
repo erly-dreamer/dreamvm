@@ -3827,10 +3827,8 @@ fn validate_beam_environment_assignments(assignments: &[String]) -> Result<(), D
 
 /// Resolve the cookie used by one statically named configured node.
 ///
-/// This is shared by the ordinary post-boot distribution start and the narrow
-/// `-master` pre-boot start. Both paths must authenticate with the same cookie
-/// because the boot-time file/user connection becomes the long-running
-/// distribution service.
+/// Configured transports bind before OTP boot and remain the same runtime
+/// through boot-time file/user connections and the ordinary serving loop.
 fn resolve_configured_cookie(config: &VmConfig) -> Result<String, DaemonError> {
     let cookie = match config.cookie.clone() {
         Some(explicit) => explicit,
@@ -3875,13 +3873,7 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
     scheduler.set_init_args(updated);
 }
 
-/// Start the configured native transport for a statically named node.
-///
-/// Ordinary named launches call this after the OTP boot, preserving their
-/// established ordering. A valid `-master` launch calls the same helper before
-/// the boot script because OTP's `file_server` and `user_sup` synchronously RPC
-/// to the master while `kernel` starts. The returned runtime is retained and
-/// reused by the normal sync/start/serve phases; no second transport is built.
+/// Install the VM-local pg host on its original scheduler and substrate wiring.
 fn install_selected_pg_runtime(
     scheduler: &Scheduler,
     node: &mut DreamNode,
@@ -4528,14 +4520,10 @@ async fn run_node(
         &tokio::runtime::Handle::current(),
     );
 
-    // OTP's `-master` boot is distribution-dependent before `kernel` can
-    // finish. `kernel:init/1` deliberately starts its master-mode file server
-    // after the distribution children, then both `file_server` and `user_sup`
-    // synchronously call `rpc:call(Master, erlang, whereis, ...)`. DREAM owns
-    // the transport natively (the `-name`/`-sname` trigger is withheld from
-    // OTP), so bring up that configured transport now and retain it through the
-    // ordinary post-boot serve path. Each synchronous boot-executor batch
-    // attaches the progress hook that services it before every scheduler slot.
+    // Configured native distribution exists before OTP's kernel boot. The
+    // original net_sup child claims that runtime through the selected start
+    // queue. Master-mode file/user relays and ordinary named startup share its
+    // progress hook and retain the same listener through the serving phase.
     let master_node = scheduler
         .init_args()
         .get("master")
@@ -7059,28 +7047,12 @@ fn configure_init_args(
     // Keep `-user peer` away from `user_sup` for the duration of the boot
     // script: DREAM applies `peer:start/0` itself, later.
     //
-    // OTP's `kernel_sup` orders its children `[..., InetDb | DistChildren] ++
-    // ... ++ [SigSrv | Peer] ++ [User, ...]` (`lib/kernel/src/kernel.erl`), so
-    // by the time `user_sup` runs, `erl_distribution` has already brought
-    // distribution up. DREAM owns distribution NATIVELY and binds it long after
-    // the boot script, which inverts that order. A `peer:start_link/1` child
-    // (`-user peer`) makes a synchronous `gen_server:call(OriginProcess,
-    // {starting, node()})` inside `peer:start/0`
-    // (`lib/stdlib/src/peer.erl::start_peer_channel_handler/0`), so applying it
-    // from `user_sup:start_user/3` during the boot script parks forever: no
-    // serve loop exists to dial the origin, flush the send, or deliver the
-    // reply, and `peer:start/0`'s `catch _:_ -> erlang:halt(1)` turns the
-    // timeout into a dead child.
-    //
-    // Suppressing it here restores OTP's *relative* order -- distribution
-    // before the user process -- with DREAM's native transport in place of
-    // `net_sup`: `spawn_custom_user_process_concurrent` runs the apply after
-    // the dist listener is bound and the sync_nodes barrier has passed, and
-    // `start_custom_user_process` does it inline on the non-distributed path.
-    //
-    // It also removes a double-start. With a boot script in play, `user_sup`
-    // and DREAM's own start EACH applied `peer:start/0`, and the second
-    // `register(user, RelayPid)` raises `badarg` into that same `halt(1)`.
+    // The configured listener already exists during boot, but peer's user
+    // process synchronously calls its origin while establishing its channel.
+    // Defer that one user process until the existing native serving owner can
+    // drive the complete origin request/reply exchange. Retain the explicit
+    // receipt so the postboot path starts it once instead of replaying the
+    // operator selector after user_sup has already consumed it.
     //
     // `-nouser` (not "drop the `user` entry") is the right suppressor because
     // `user_sup:check_flags/3` folds last-match-wins over
