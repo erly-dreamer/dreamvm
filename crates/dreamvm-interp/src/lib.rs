@@ -88384,6 +88384,12 @@ mod tests {
     #[cfg(feature = "catch-y-ceiling-cursor")]
     #[test]
     fn catch_y_ceiling_cursor_tracks_nonmonotonic_push_pop_and_clear() {
+        eprintln!(
+            "catch_y_ceiling_layout owner_entry_bytes={} continuation_entry_bytes={} continuation_vec_header_bytes={}",
+            std::mem::size_of::<ExecutionModuleCatchOwner>(),
+            std::mem::size_of::<ExecutionModuleCatchContinuation>(),
+            std::mem::size_of::<Vec<ExecutionModuleCatchContinuation>>(),
+        );
         let mut process = make_process();
         let word = |value: i64| {
             dreamvm_term::execution_word_proof()
@@ -88465,7 +88471,11 @@ mod tests {
             7
         );
         process.scrub_unrestorable_y_tail();
-        assert_eq!(process.y_stack.len(), 7, "popping the nonmonotonic depth-9 maximum exposes 7");
+        assert_eq!(
+            process.y_stack.len(),
+            7,
+            "popping the nonmonotonic depth-9 maximum exposes 7"
+        );
         assert_eq!(process.y_stack[6], word(6));
         process.pop_catch_frame();
         assert_eq!(
