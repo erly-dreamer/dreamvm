@@ -178,6 +178,21 @@ exercise(Tag,S,Recv,Send) ->
     io:format("RAW_~p_OWNER_CLOSE=~0p~n",[Tag,Closed]).
 "#;
 
+const TYPE_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+ {ok,L} = gen_tcp:listen(0,[binary,{active,false}]), {ok,P} = inet:port(L),
+ {ok,S} = prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
+ Fd = prim_inet:getfd(S), ok = prim_inet:connect(S,{127,0,0,1},P,3000),
+ {ok,A} = gen_tcp:accept(L,3000),
+ io:format("CONNECTED=~0p~n",[{prim_inet:gettype(S),prim_inet:getfd(S) =:= Fd}]),
+ prim_inet:close(S),gen_tcp:close(A),gen_tcp:close(L),
+ {ok,U} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
+ UFd = prim_inet:getfd(U), {ok,_} = prim_inet:bind(U,{127,0,0,1},0),
+ io:format("DATAGRAM=~0p~n",[{prim_inet:gettype(U),prim_inet:getfd(U) =:= UFd}]),
+ prim_inet:close(U).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -283,4 +298,11 @@ fn linked_prim_inet_listen_accept_retains_original_port() {
     let stock = verdict(&run_probe(LISTEN_PROBE, false));
     assert_eq!(stock, "LISTEN={true,{ok,<<\"listener\">>},true}");
     assert_eq!(verdict(&run_probe(LISTEN_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_type_and_descriptor_survive_backing_transition() {
+    let stock = verdict(&run_probe(TYPE_PROBE, false));
+    assert_eq!(stock, "CONNECTED={{ok,{inet,stream}},true}\nDATAGRAM={{ok,{inet,dgram}},true}");
+    assert_eq!(verdict(&run_probe(TYPE_PROBE, true)), stock);
 }
