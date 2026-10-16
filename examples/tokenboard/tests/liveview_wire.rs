@@ -101,7 +101,8 @@ async fn frame(
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(5));
-        let text = ws.read_frame(remaining).await.unwrap().text();
+        let received = ws.read_frame(remaining).await.unwrap();
+        let text = received.text();
         let value: Value = serde_json::from_str(&text).unwrap();
         if value[3] == event
             && match reference {
