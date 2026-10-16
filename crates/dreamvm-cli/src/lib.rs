@@ -3215,7 +3215,7 @@ mod unit_tests {
         match args.what {
             cluster_cmd::ClusterWhat::Ping(p)
             | cluster_cmd::ClusterWhat::Nodes(p)
-            | cluster_cmd::ClusterWhat::Status(p) => p.epmd_address,
+            | cluster_cmd::ClusterWhat::Status(p) => p.dial.epmd_address,
             other => panic!("expected probe subcommand, got {other:?}"),
         }
     }

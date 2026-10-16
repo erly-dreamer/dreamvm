@@ -8937,29 +8937,39 @@ fn host_locale_codeset_is_utf8() -> bool {
 /// finds no providers and the `config/runtime.exs` runtime config is never
 /// applied. Kernel synchronization settings remain original application
 /// environment values consumed by `kernel_config` under `kernel_sup`.
-fn env_seed_instructions(
-    env_tuples: &[EnvTuple],
-) -> Result<Vec<dreamvm_code_server::BootInstruction>, DaemonError> {
+/// The `ets:insert(ac_tab, {{env, App, Key}, Val})` boot instruction that seeds
+/// one application-environment entry.
+fn env_insert_instruction(
+    app_name: &str,
+    key_etf: &erly_etf::Term,
+    val_etf: &erly_etf::Term,
+) -> Result<dreamvm_code_server::BootInstruction, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction};
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
+    let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
+    let env_tuple = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
+        EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
+            DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
+        })?),
+        key_etf.clone(),
+    ]);
+    let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
+    Ok(BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"ets").expect("static atom"),
+        function: Atom::from_utf8(b"insert").expect("static atom"),
+        args: vec![ac_tab_atom, object],
+    }))
+}
+
+fn env_seed_instructions(
+    env_tuples: &[EnvTuple],
+) -> Result<Vec<dreamvm_code_server::BootInstruction>, DaemonError> {
     let mut out = Vec::new();
     for (app_name, key_etf, val_etf) in env_tuples {
-        let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
-        let env_tuple = EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
-            EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
-                DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
-            })?),
-            key_etf.clone(),
-        ]);
-        let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
-        out.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"ets").expect("static atom"),
-            function: Atom::from_utf8(b"insert").expect("static atom"),
-            args: vec![ac_tab_atom, object],
-        }));
+        out.push(env_insert_instruction(app_name, key_etf, val_etf)?);
     }
     if let Some(level) = logger_level_from_env_tuples(env_tuples) {
         out.push(logger_primary_level_instruction(level));
@@ -9359,10 +9369,8 @@ fn run_start_apps(
     // through to the legacy logger preamble; this preserves the unit-test
     // boot path (no real OTP install present) without flapping CI.
     let atoms = scheduler.arc_atom_table();
-    let prepend_kernel_process = if boot_script_ran {
-        // A real `.boot` script already started AC; do not double-start.
-        false
-    } else {
+    // A real `.boot` script already started AC; do not double-start.
+    if !boot_script_ran {
         match kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms) {
             Ok(keys) => {
                 let packed = pack_app_descriptor_etf("kernel", &keys, &atoms)
@@ -9373,7 +9381,6 @@ fn run_start_apps(
                     function: Atom::from_utf8(b"start").expect("static atom"),
                     args: vec![packed],
                 }));
-                true
             }
             Err(e) => {
                 tracing::info!(
@@ -9381,11 +9388,9 @@ fn run_start_apps(
                      kernelProcess(application_controller). Set `--vm-args` / \
                      `-pa $OTP/lib/kernel-VSN/ebin` to enable the OTP-AC boot."
                 );
-                false
             }
         }
-    };
-    let _ = prepend_kernel_process;
+    }
 
     // Env-seed Apply directives: emit one `{apply, {ets, insert, [ac_tab, Object]}}`
     // per tuple, placed AFTER the kernelProcess(application_controller) instruction.
@@ -9417,28 +9422,6 @@ fn run_start_apps(
     let is_kernel_distributed = |app_name: &str, key: &EtfTerm| {
         app_name == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed")
     };
-    let emit_env_insert = |instructions: &mut Vec<BootInstruction>,
-                           app_name: &str,
-                           key_etf: &EtfTerm,
-                           val_etf: &EtfTerm|
-     -> Result<(), DaemonError> {
-        let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
-        let env_tuple = EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
-            EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
-                DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
-            })?),
-            key_etf.clone(),
-        ]);
-        let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
-        instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"ets").expect("static atom"),
-            function: Atom::from_utf8(b"insert").expect("static atom"),
-            args: vec![ac_tab_atom, object],
-        }));
-        Ok(())
-    };
-
     let has_distributed = !boot_script_ran
         && env_tuples
             .iter()
@@ -9450,7 +9433,7 @@ fn run_start_apps(
         if has_distributed && is_kernel_distributed(app_name, key_etf) {
             continue;
         }
-        emit_env_insert(&mut instructions, app_name, key_etf, val_etf)?;
+        instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
     }
 
     // Logger preamble: depends on whether AC ran (above) -- when AC is in
@@ -9494,7 +9477,7 @@ fn run_start_apps(
     if has_distributed {
         for (app_name, key_etf, val_etf) in env_tuples {
             if is_kernel_distributed(app_name, key_etf) {
-                emit_env_insert(&mut instructions, app_name, key_etf, val_etf)?;
+                instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
             }
         }
         instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {

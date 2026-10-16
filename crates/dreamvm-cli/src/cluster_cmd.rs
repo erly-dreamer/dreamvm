@@ -93,17 +93,24 @@ pub struct RpcArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
-    /// The shared distribution cookie. Must match the peer's cookie.
-    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
-    pub cookie: String,
-    /// The EPMD address to resolve the peer's dist port through (`host:port`).
-    /// Defaults to `127.0.0.1:4369`. Set this when the peer uses a private or
-    /// embedded EPMD on another port.
-    #[arg(long = "epmd-address", value_name = "ADDR")]
-    pub epmd_address: Option<String>,
+    #[command(flatten)]
+    pub dial: DialArgs,
     /// Per-RPC timeout in milliseconds.
     #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
     pub timeout_ms: u64,
+}
+
+/// Distribution credentials and EPMD location shared by every probe.
+#[derive(Args, Debug)]
+pub struct DialArgs {
+    /// The shared distribution cookie. Must match the peer's cookie.
+    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
+    pub cookie: String,
+    /// The EPMD address to resolve the peer's distribution port through
+    /// (`host:port`). Defaults to `127.0.0.1:4369`. Set this when the peer uses
+    /// a private or embedded EPMD on another port.
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
 }
 
 /// Arguments for `cluster global-converge <n1> <n2>`.
@@ -123,13 +130,8 @@ pub struct GlobalConvergeArgs {
         default_value = "dream_gprobe@127.0.0.1"
     )]
     pub name: String,
-    /// The shared distribution cookie. Must match the peers' cookie.
-    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
-    pub cookie: String,
-    /// The EPMD address used to resolve the peers' distribution ports. Set this
-    /// when the peers use a private or embedded EPMD on another port.
-    #[arg(long = "epmd-address", value_name = "ADDR")]
-    pub epmd_address: Option<String>,
+    #[command(flatten)]
+    pub dial: DialArgs,
     /// Per-RPC timeout in milliseconds. `global:register_name/2` runs a
     /// cluster-wide `global:trans` lock may need more time than a simple RPC.
     #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
@@ -150,14 +152,8 @@ pub struct AppStatusArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
-    /// The shared distribution cookie. Must match the peer's cookie.
-    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
-    pub cookie: String,
-    /// The EPMD address to resolve the peer's dist port through (`host:port`).
-    /// Defaults to `127.0.0.1:4369`. Set this when the peer uses a private or
-    /// embedded EPMD on another port.
-    #[arg(long = "epmd-address", value_name = "ADDR")]
-    pub epmd_address: Option<String>,
+    #[command(flatten)]
+    pub dial: DialArgs,
 }
 
 /// Shared arguments for the connect-and-report probes.
@@ -173,13 +169,8 @@ pub struct ProbeArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
-    /// The shared distribution cookie. Must match the peer's cookie.
-    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
-    pub cookie: String,
-    /// The EPMD address used to resolve the peer's distribution port. Defaults
-    /// to `127.0.0.1:4369`; set it when the peer uses another port.
-    #[arg(long = "epmd-address", value_name = "ADDR")]
-    pub epmd_address: Option<String>,
+    #[command(flatten)]
+    pub dial: DialArgs,
 }
 
 /// Run `cluster`. Returns the process exit code.
@@ -232,7 +223,7 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
     // never shared with the daemon scheduler. No need to thread the canonical table.
     let atoms = Arc::new(AtomTable::default());
     let proc_table = ProcessTable::new(Arc::clone(&atoms));
-    let epmd_addr = parse_epmd_address(args.epmd_address.as_deref())?;
+    let epmd_addr = parse_epmd_address(args.dial.epmd_address.as_deref())?;
     let local_name = match NodeName::parse(&args.name) {
         Ok(name) => name,
         Err(e) => {
@@ -247,7 +238,7 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
             return Err(EXIT_USAGE);
         }
     };
-    let mut node = match DreamNode::with_epmd(local_name, &args.cookie, atoms, epmd_addr) {
+    let mut node = match DreamNode::with_epmd(local_name, &args.dial.cookie, atoms, epmd_addr) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("error: invalid prober node name {:?}: {e}", args.name);
@@ -474,8 +465,8 @@ async fn probe_rpc(args: RpcArgs) -> u8 {
     let mut client = match connect_rpc_client(
         &args.name,
         &args.node,
-        &args.cookie,
-        args.epmd_address.as_deref(),
+        &args.dial.cookie,
+        args.dial.epmd_address.as_deref(),
     )
     .await
     {
@@ -669,20 +660,21 @@ async fn probe_status(args: ProbeArgs) -> u8 {
     let dflags = DFlags::default();
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
 
-    let opts = match connect_options(args.epmd_address.as_deref()) {
+    let opts = match connect_options(args.dial.epmd_address.as_deref()) {
         Ok(opts) => opts,
         Err(code) => return code,
     };
 
     // --- Phase 2: connect via erly-erldist-tokio directly (bypassing DreamNode
     //     so we can drive the connection with the erly-rpc-tokio AsyncClient). ---
-    let conn = match erly_erldist_tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: could not connect to {}: {e}", args.peer);
-            return EXIT_EXCEPTION;
-        }
-    };
+    let conn =
+        match erly_erldist_tokio::connect(&identity, &peer_name, &args.dial.cookie, &opts).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: could not connect to {}: {e}", args.peer);
+                return EXIT_EXCEPTION;
+            }
+        };
 
     // After the handshake the connection carries the negotiated creation;
     // build the LocalCaller from it.
@@ -876,18 +868,19 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
 
     let dflags = DFlags::default();
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
-    let opts = match connect_options(args.epmd_address.as_deref()) {
+    let opts = match connect_options(args.dial.epmd_address.as_deref()) {
         Ok(opts) => opts,
         Err(code) => return code,
     };
 
-    let conn = match erly_erldist_tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: could not connect to {}: {e}", args.peer);
-            return EXIT_EXCEPTION;
-        }
-    };
+    let conn =
+        match erly_erldist_tokio::connect(&identity, &peer_name, &args.dial.cookie, &opts).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: could not connect to {}: {e}", args.peer);
+                return EXIT_EXCEPTION;
+            }
+        };
 
     let creation = conn.local_creation();
     let local_for_rpc = LocalCaller::try_from_raw(conn.local_node_name().clone(), creation)
@@ -980,7 +973,7 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
 /// OTP refs: `global:register_name/2`, `global:sync/0`, `global:whereis_name/1`,
 /// `global:registered_names/0` (`lib/kernel/src/global.erl`).
 async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
-    let epmd = args.epmd_address.as_deref();
+    let epmd = args.dial.epmd_address.as_deref();
     let name_atom = match Atom::from_utf8(args.global_name.as_bytes()) {
         Ok(a) => a,
         Err(e) => {
@@ -992,12 +985,12 @@ async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
     // Two RPC clients: one per node. `register_name` runs `global:trans`
     // (cluster-wide locking) which needs more headroom than the 5s default.
     let call_timeout = std::time::Duration::from_millis(args.timeout_ms);
-    let mut c1 = match connect_rpc_client(&args.name, &args.n1, &args.cookie, epmd).await {
+    let mut c1 = match connect_rpc_client(&args.name, &args.n1, &args.dial.cookie, epmd).await {
         Ok(c) => c,
         Err(code) => return code,
     };
     c1.set_rpc_timeout(call_timeout);
-    let mut c2 = match connect_rpc_client(&args.name, &args.n2, &args.cookie, epmd).await {
+    let mut c2 = match connect_rpc_client(&args.name, &args.n2, &args.dial.cookie, epmd).await {
         Ok(c) => c,
         Err(code) => {
             c1.shutdown().await;
@@ -1325,8 +1318,10 @@ mod tests {
             function: "run".to_owned(),
             args: Vec::new(),
             name: "dream_probe@127.0.0.1".to_owned(),
-            cookie: "cookie".to_owned(),
-            epmd_address: None,
+            dial: DialArgs {
+                cookie: "cookie".to_owned(),
+                epmd_address: None,
+            },
             timeout_ms: 1,
         };
 

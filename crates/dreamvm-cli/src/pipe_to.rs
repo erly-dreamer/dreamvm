@@ -697,18 +697,29 @@ enum SupervisorOutcome {
 /// no counterpart here. The program name, pid, and `ctime` stamp are the parts
 /// an operator reads, and they are reproduced.
 fn error_log_prefix() -> String {
-    let stamp = Command::new("date")
-        .arg("+%a %b %e %T %Y")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim_end()
-                .to_owned()
-        })
-        .unwrap_or_default();
+    let stamp = strftime_via_date("%a %b %e %T %Y", false).unwrap_or_default();
     format!("run_erl [{}] {stamp}", std::process::id())
+}
+
+/// Format the current time with `strftime`-style `format` by running
+/// `date(1)`, which keeps libc's time formatting without an `unsafe` binding.
+/// `gmt` renders `gmtime()`'s zero-offset `GMT` zone. `None` when `date`
+/// cannot run or fails.
+pub(crate) fn strftime_via_date(format: &str, gmt: bool) -> Option<String> {
+    let mut command = Command::new("date");
+    if gmt {
+        command.env("TZ", "GMT0");
+    }
+    let output = command.arg(format!("+{format}")).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // `date` appends a trailing newline that strftime does not.
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\n', '\r'])
+            .to_owned(),
+    )
 }
 
 fn report_ready(path: &Path, status: Result<(), String>) -> Result<(), String> {
@@ -950,22 +961,8 @@ fn parse_alive_minutes(name: &str, value: &str) -> Result<u64, String> {
 /// on the same host. The local branch is plain `localtime()`, which `date`
 /// already renders identically under the inherited `TZ`.
 fn format_alive_timestamp(config: &HeartbeatConfig) -> String {
-    let mut command = Command::new("date");
-    if config.in_utc {
-        command.env("TZ", "GMT0");
-    }
-    command.arg(format!("+{}", config.format));
-    match command.output() {
-        Ok(output) if output.status.success() => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            // `date` appends a trailing newline that strftime does not.
-            while text.ends_with('\n') || text.ends_with('\r') {
-                text.pop();
-            }
-            text
-        }
-        _ => ALIVE_FORMAT_FALLBACK.to_string(),
-    }
+    strftime_via_date(&config.format, config.in_utc)
+        .unwrap_or_else(|| ALIVE_FORMAT_FALLBACK.to_string())
 }
 
 struct RotatingLog {

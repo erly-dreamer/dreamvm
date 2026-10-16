@@ -468,17 +468,7 @@ fn read_exact_or_eof(buffer: &mut [u8]) -> std::io::Result<bool> {
 /// and a CRLF, on standard error.
 #[cfg(unix)]
 fn print_error(message: &str) {
-    let stamp = Command::new("date")
-        .arg("+%a %b %e %T %Y")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim_end()
-                .to_owned()
-        })
-        .unwrap_or_default();
+    let stamp = crate::pipe_to::strftime_via_date("%a %b %e %T %Y", false).unwrap_or_default();
     eprint!("heart: {stamp}: {message}\r\n");
 }
 
