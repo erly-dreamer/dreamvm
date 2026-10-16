@@ -197,7 +197,7 @@ fn actual_final_slot_retains_charged_incomplete_steps_until_full_result() {
         match scheduler.run_one() {
             crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
                 assert!(pid == caller || pid == owner);
-                assert!(!exits.contains(&pid));
+                assert!(!exits.contains(&pid), "original process exits once");
                 exits.push(pid);
                 assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), atom("ok"));
             }

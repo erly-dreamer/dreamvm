@@ -357,7 +357,7 @@ fn actual_subtract_roots_refuse_retry_collect_and_reuse_generations() {
                     }
                 },
                 crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
-                    assert!(!exited.contains(&pid));
+                    assert!(!exited.contains(&pid), "original process exits once");
                     exited.push(pid.clone());
                     let value = dreamvm_etf::owned_to_etf(value).unwrap();
                     if pid == caller {
