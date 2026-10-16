@@ -13,6 +13,10 @@
 //! Every fixture returns relations, counts and normalised shapes rather than
 //! pids, refs or stacktrace locations, so a DREAM/OTP comparison is a
 //! comparison of semantics rather than of representation.
+//!
+//! The in-process consumers use an application-only Vm without OTP bring-up.
+//! Local-fun creator rows assert that environment and the booted stock result
+//! separately. Full CLI and explicit-boot controls qualify the stable init PID.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

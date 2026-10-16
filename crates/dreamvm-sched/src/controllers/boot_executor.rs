@@ -1900,7 +1900,7 @@ mod tests {
         admit_boot_init_identity(&mut sched).expect("original boot caller admits its relay");
         let init = sched.vm_identity_domain().init_process_pid();
         assert!(sched.kernel.state().live_set_handle().contains(&init));
-        let erly_etf::Term::NewFun(encoded) = dreamvm_etf::owned_to_etf(original_fun).unwrap()
+        let erly_etf::Term::NewFun(ref encoded) = dreamvm_etf::owned_to_etf(original_fun).unwrap()
         else {
             panic!("the original detached value remains a local fun");
         };
