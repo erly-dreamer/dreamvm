@@ -58,6 +58,14 @@ impl TypedGenServer for Policy {
             "probe" => ("convergence_hosted_application", "probe"),
             "crash" => ("convergence_mixed_target", "nested_error_outer"),
             "crash_neighbours" => ("convergence_hosted_application", "crash_with_neighbour"),
+            "crash_cross_home_neighbours" => (
+                "convergence_hosted_application",
+                "crash_with_cross_home_neighbour",
+            ),
+            "crash_neighbour_chain" => (
+                "convergence_hosted_application",
+                "crash_with_neighbour_chain",
+            ),
             "uncaught_throw" => ("convergence_hosted_application", "throw_outer"),
             "forced_signal" => ("convergence_hosted_application", "signal_outer"),
             "abnormal_exit" | "normal_exit" | "shutdown_exit" | "shutdown_tuple_exit" => {
@@ -271,6 +279,16 @@ fn application_native_failure_reports_linked_waiting_neighbour() {
 }
 
 #[test]
+fn application_native_failure_reports_neighbour_on_another_home() {
+    application_report_probe("run_cross_home_neighbours", 3, 2, 0);
+}
+
+#[test]
+fn application_native_failure_bounds_and_orders_real_linked_neighbours() {
+    application_report_probe("run_neighbour_bound", 3, 2, 0);
+}
+
+#[test]
 fn application_native_exit_report_preserves_proc_lib_suppression() {
     application_report_probe("run_exit_reports", 4, 6, 4);
 }
@@ -343,9 +361,14 @@ fn application_report_probe(
             .find(|line| line.starts_with("HOSTED="))
             .unwrap()
     );
+    let topology = if function == "run_cross_home_neighbours" {
+        dreamvm_host_runtime::SchedulerTopology::new(2).expect("two physical homes")
+    } else {
+        dreamvm_host_runtime::SchedulerTopology::single()
+    };
     let vm = Vm::start_blocking(
         VmConfig::new()
-            .scheduler_topology(dreamvm_host_runtime::SchedulerTopology::single())
+            .scheduler_topology(topology)
             .library_dirs([otp.root().join("lib"), scratch.path().to_path_buf()])
             .start_application("convergence_hosted_application"),
     )

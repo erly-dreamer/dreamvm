@@ -10,7 +10,9 @@
          run_throw/0, throw_outer/0, nested_throw_bridge/0, throw_inner/0,
          run_forced_signal/0, signal_outer/0, nested_signal_bridge/0, signal_wait/0,
          init_uncaught_worker/0,
-         run_neighbours/0, crash_with_neighbour/0, neighbour_wait/1,
+         run_neighbours/0, run_cross_home_neighbours/0,
+         crash_with_neighbour/0, crash_with_cross_home_neighbour/0, neighbour_wait/1,
+         run_neighbour_bound/0, crash_with_neighbour_chain/0, chain_neighbour_wait/2,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
@@ -62,6 +64,8 @@ snapshot() ->
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
+handle_call(crash_cross_home_neighbours, _, _) -> crash_with_cross_home_neighbour();
+handle_call(crash_neighbour_chain, _, _) -> crash_with_neighbour_chain();
 handle_call(uncaught_throw, _, _) -> throw_inner();
 handle_call(forced_signal, _, _) -> signal_wait();
 handle_call(abnormal_exit, _, _) -> abnormal_exit();
@@ -82,8 +86,17 @@ run_throw() ->
     run_failure(uncaught_throw, throw, hosted_throw, ?MODULE, throw_inner).
 
 run_neighbours() ->
+    run_neighbours(crash_neighbours).
+
+run_cross_home_neighbours() ->
+    run_neighbours(crash_cross_home_neighbours).
+
+run_neighbour_bound() ->
+    run_neighbours(crash_neighbour_chain).
+
+run_neighbours(Request) ->
     true = register(hosted_neighbour_observer, self()),
-    Result = run_failure(crash_neighbours, error, nested_error,
+    Result = run_failure(Request, error, nested_error,
                          convergence_mixed_target, nested_error_inner),
     true = unregister(hosted_neighbour_observer),
     Result.
@@ -91,7 +104,18 @@ run_neighbours() ->
 crash_with_neighbour() ->
     Parent = self(),
     Neighbour = spawn_link(?MODULE, neighbour_wait, [Parent]),
-    receive {neighbour_ready, Neighbour} -> ok
+    crash_after_neighbour_ready(Neighbour, any).
+
+crash_with_cross_home_neighbour() ->
+    Home = erlang:system_info(scheduler_id),
+    _ = process_flag(scheduler, Home),
+    OtherHome = 3 - Home,
+    Neighbour = spawn_opt(?MODULE, neighbour_wait, [self()], [link, {scheduler, OtherHome}]),
+    crash_after_neighbour_ready(Neighbour, OtherHome).
+
+crash_after_neighbour_ready(Neighbour, ExpectedHome) ->
+    receive {neighbour_ready, Neighbour, ActualHome} ->
+        true = ExpectedHome =:= any orelse ActualHome =:= ExpectedHome
     after 5000 -> error(neighbour_not_ready)
     end,
     ok = await_signal_wait(Neighbour, erlang:monotonic_time(millisecond) + 5000),
@@ -102,8 +126,37 @@ neighbour_wait(Parent) ->
     put('$ancestors', [Parent]),
     put('$process_label', hosted_crash_neighbour),
     hosted_neighbour_observer ! {hosted_neighbour, self()},
-    Parent ! {neighbour_ready, self()},
+    Parent ! {neighbour_ready, self(), erlang:system_info(scheduler_id)},
     receive unexpected_neighbour_resume -> error(neighbour_resumed) end.
+
+%% A chain makes both the visited bound and reverse report order independent
+%% of unspecified sibling link ordering. The final linked worker is real but
+%% lies outside proc_lib's neighbour bound.
+crash_with_neighbour_chain() ->
+    First = spawn_link(?MODULE, chain_neighbour_wait, [self(), 1]),
+    receive {chain_ready, First, Chain} ->
+        hosted_neighbour_observer ! {hosted_neighbour_chain, Chain}
+    after 5000 -> error(neighbour_chain_not_ready)
+    end,
+    ok = await_signal_wait(First, erlang:monotonic_time(millisecond) + 5000),
+    convergence_mixed_target:nested_error_inner().
+
+chain_neighbour_wait(Parent, Depth) ->
+    put('$ancestors', [Parent]),
+    put('$initial_call', {?MODULE, chain_neighbour_wait, 2}),
+    put('$process_label', Depth),
+    Tail = case Depth of
+        16 -> [];
+        _ ->
+            Child = spawn_link(?MODULE, chain_neighbour_wait, [self(), Depth + 1]),
+            receive {chain_ready, Child, Rest} ->
+                ok = await_signal_wait(Child, erlang:monotonic_time(millisecond) + 5000),
+                Rest
+            after 5000 -> error(neighbour_chain_child_not_ready)
+            end
+    end,
+    Parent ! {chain_ready, self(), [{self(), Depth} | Tail]},
+    receive unexpected_neighbour_resume -> error(neighbour_chain_resumed) end.
 
 throw_outer() -> ?MODULE:nested_throw_bridge().
 nested_throw_bridge() -> throw_inner().
@@ -192,7 +245,11 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
     [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
     Neighbour = case Request of
-        crash_neighbours ->
+        crash_neighbour_chain ->
+            receive {hosted_neighbour_chain, Chain} -> {chain, Chain}
+            after 5000 -> error(missing_neighbour_chain)
+            end;
+        Request when Request =:= crash_neighbours; Request =:= crash_cross_home_neighbours ->
             receive {hosted_neighbour, N} -> N
             after 5000 -> error(missing_neighbour_identity)
             end;
@@ -238,6 +295,15 @@ await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, 
     end.
 
 valid_neighbours(undefined, _, _) -> true;
+valid_neighbours({chain, Chain}, _, Reports) ->
+    16 = length(Chain),
+    Expected = lists:reverse(lists:sublist(Chain, 15)),
+    Actual = lists:map(fun({neighbour, Info}) ->
+        {pid, Pid} = lists:keyfind(pid, 1, Info),
+        {process_label, Depth} = lists:keyfind(process_label, 1, Info),
+        {Pid, Depth}
+    end, Reports),
+    Expected =:= Actual;
 valid_neighbours(Neighbour, Parent, [{neighbour, Info}]) ->
     {pid, Neighbour} = lists:keyfind(pid, 1, Info),
     {registered_name, []} = lists:keyfind(registered_name, 1, Info),
