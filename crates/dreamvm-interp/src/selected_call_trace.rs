@@ -588,27 +588,33 @@ impl SourceRequest {
                             request: self.request.take().ok_or(Failure::Semantic)?,
                         });
                     }
+                    let operation = self.request.as_ref().ok_or(Failure::Semantic)?.operation();
                     let base = self.source.take().ok_or(Failure::Semantic)?;
-                    let source = left.resolved.take().unwrap_or_else(|| base.clone());
-                    self.pair = Some(
-                        if matches!(
-                            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-                            SelectedTraceSemanticOperation::Describe { .. }
-                        ) {
-                            OwnedTermExactCompareWorkspace::for_container_shape(
-                                source,
-                                std::mem::take(&mut left.steps),
-                            )
-                        } else {
-                            let right_source = match self.literal_source.as_ref() {
-                                Some(LiteralSource::Ready(literal)) => literal.clone(),
-                                None => right.resolved.take().unwrap_or(base),
-                                _ => return Err(Failure::Semantic),
-                            };
-                            if matches!(
-                                self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
-                                SelectedTraceSemanticOperation::MapLookup { .. }
-                            ) {
+                    if matches!(operation, SelectedTraceSemanticOperation::Describe { .. }) {
+                        let source = left.resolved.take().unwrap_or(base);
+                        self.pair = Some(OwnedTermExactCompareWorkspace::for_container_shape(
+                            source,
+                            std::mem::take(&mut left.steps),
+                        ));
+                    } else {
+                        let (source, right_source) = match self.literal_source.take() {
+                            Some(LiteralSource::Ready(right_source)) => {
+                                let source = left.resolved.take().unwrap_or(base);
+                                (source, right_source)
+                            }
+                            None => {
+                                let source = left.resolved.take().unwrap_or_else(|| base.clone());
+                                let right_source = right.resolved.take().unwrap_or(base);
+                                (source, right_source)
+                            }
+                            literal_source => {
+                                self.literal_source = literal_source;
+                                return Err(Failure::Semantic);
+                            }
+                        };
+                        self.pair = Some(
+                            if matches!(operation, SelectedTraceSemanticOperation::MapLookup { .. })
+                            {
                                 OwnedTermExactCompareWorkspace::for_map_lookup(
                                     source,
                                     right_source,
@@ -621,9 +627,9 @@ impl SourceRequest {
                                     std::mem::take(&mut left.steps),
                                     std::mem::take(&mut right.steps),
                                 )
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
                     Ok(())
                 };
                 match step {
@@ -788,6 +794,17 @@ mod tests {
         let program = loop {
             match compiler.resume(64).unwrap() {
                 Compile::Pending { .. } => {}
+                Compile::NeedSourceBuild { .. } => {
+                    let plan = compiler.take_source_build().unwrap();
+                    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        &lease,
+                        plan,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    )
+                    .unwrap();
+                    assert!(!incident);
+                    compiler.finish_source_build(source).unwrap();
+                }
                 Compile::NeedCapacity { required, .. } => {
                     compiler.reserve_capacity(required).unwrap()
                 }
