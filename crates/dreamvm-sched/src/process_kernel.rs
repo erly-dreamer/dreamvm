@@ -19591,6 +19591,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_sender: _,
             query_wake: _,
             tracer_scheduler_id: _,
+            tracer_runtime: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
@@ -19786,6 +19787,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_sender: _,
             query_wake: _,
             tracer_scheduler_id: _,
+            tracer_runtime: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
@@ -57901,6 +57903,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_sender: _,
             query_wake: _,
             tracer_scheduler_id: _,
+            tracer_runtime: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
