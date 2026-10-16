@@ -4385,6 +4385,27 @@ mod selected_tests {
             .try_enqueue_worker_op_for_test(WorkerDistOp::Unlinks(Vec::new()))
             .unwrap_or_else(|_| panic!("last nonspawn batch"));
 
+        for (requester, _) in &expected {
+            let owner = if sibling.test_contains_resident(requester) {
+                &mut sibling
+            } else {
+                &mut primary
+            };
+            assert_eq!(
+                owner.test_with_resident(requester, |process| {
+                    let replies = &process.rare_opt().unwrap().dist_spawn_reply_state;
+                    (
+                        process.inbox.message_len(),
+                        replies.len(),
+                        replies
+                            .values()
+                            .all(|reply| reply.connection_epoch.is_none()),
+                    )
+                }),
+                Some((0, 1, true))
+            );
+        }
+
         runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
         runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
         assert!(matches!(
@@ -4398,24 +4419,11 @@ mod selected_tests {
         assert!(runtime.try_take_worker_op_for_test().is_none());
         assert!(primary.dist_outbox().take_spawn_requests().is_empty());
         assert!(!runtime.node().selected_dist_spawn_pending());
-        // Match the real stop ordering: final events reach their original homes
-        // before each incarnation reset, without running a BEAM slot first.
+        // Reset services one ingress frontier, not the complete reply cohort.
+        // Unsettled original reply state and ingress survive it and must reach
+        // the actual BEAM receive as ordinary scheduler progress resumes.
         primary.reset_distribution_incarnation();
         sibling.reset_distribution_incarnation();
-        for (requester, _) in &expected {
-            let owner = if sibling.test_contains_resident(requester) {
-                &mut sibling
-            } else {
-                &mut primary
-            };
-            assert_eq!(
-                owner.test_with_resident(requester, |process| (
-                    process.inbox.message_len(),
-                    process.rare_opt().unwrap().dist_spawn_reply_state.len(),
-                )),
-                Some((1, 0))
-            );
-        }
         let mut observed = Vec::new();
         for _ in 0..256 {
             for owner in [&mut primary, &mut sibling] {
