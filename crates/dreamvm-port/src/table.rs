@@ -9632,18 +9632,22 @@ impl PortTable {
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0
             || !self.pending_port_deliveries.is_empty()
-            || {
-                if self.installed_classic_accepts == 0 {
-                    return false;
+            || self
+                .inet_drivers
+                .values()
+                .any(|(_, _, _, io)| io.as_ref().is_some_and(PendingClassicAsyncIo::is_nominated))
+            || self.classic_ports.values().any(|seat| match seat {
+                ClassicPortSeat::Pending { .. } => false,
+                ClassicPortSeat::Live { accepts, .. } => {
+                    accepts
+                        .io
+                        .as_ref()
+                        .is_some_and(PendingClassicAsyncIo::is_nominated)
+                        || accepts.operations.iter().any(|operation| {
+                            operation.is_nominated() || !operation.caller_is_live()
+                        })
                 }
-                self.classic_ports.values().any(|seat| match seat {
-                    ClassicPortSeat::Pending { .. } => false,
-                    ClassicPortSeat::Live { accepts, .. } => accepts
-                        .operations
-                        .iter()
-                        .any(|operation| operation.is_nominated() || !operation.caller_is_live()),
-                })
-            }
+            })
     }
 }
 

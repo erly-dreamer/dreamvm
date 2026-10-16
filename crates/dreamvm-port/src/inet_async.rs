@@ -38,6 +38,10 @@ pub struct PendingClassicAsyncIo {
 }
 
 impl PendingClassicAsyncIo {
+    pub(super) fn is_nominated(&self) -> bool {
+        self.future.is_none() || self.wake.nominated.load(Ordering::Acquire)
+    }
+
     /// Poll only the accepted host operation, never a caller continuation.
     pub fn poll_host(&mut self) -> Poll<()> {
         if self.future.is_none() {
@@ -439,9 +443,7 @@ impl PortTable {
     /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {
-        let ready = |operation: &PendingClassicAsyncIo| {
-            operation.future.is_none() || operation.wake.nominated.load(Ordering::Acquire)
-        };
+        let ready = PendingClassicAsyncIo::is_nominated;
         let count = self
             .inet_drivers
             .values()
@@ -553,6 +555,7 @@ impl PortTable {
             )
             .expect("prepared connected backing has original typed resource");
             let port = port.clone();
+            let next_reference = driver.async_reference();
             // Replace only the backing. Canonical Port membership, owner links,
             // monitors and opaque port data remain at their original identity.
             let old = self.inet_drivers.remove(&key).expect("same original row");
@@ -561,7 +564,10 @@ impl PortTable {
                 ClassicPortSeat::Live {
                     port,
                     resource,
-                    accepts: ClassicPortOperations::default(),
+                    accepts: ClassicPortOperations {
+                        next_reference,
+                        ..Default::default()
+                    },
                 },
             );
             drop(old);
