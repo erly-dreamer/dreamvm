@@ -824,7 +824,13 @@ mod tests {
         let progress = source.resume(
             &workspace,
             &mut SourceCache::default(),
-            ExpressionContext::for_message(&tracee, &[]),
+            ExpressionContext {
+                tracee: &tracee,
+                caller: &None,
+                dump: &[],
+                caller_line: &None,
+                stack_frames: &[],
+            },
             64,
         );
         assert!(
