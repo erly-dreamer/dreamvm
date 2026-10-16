@@ -231,7 +231,7 @@ impl DiagnosticDefinitionCapture {
         })
     }
 
-    fn finish(self) -> Result<FinishedDiagnosticCapture, JitError> {
+    pub(super) fn finish(self) -> Result<FinishedDiagnosticCapture, JitError> {
         #[cfg(feature = "test-observability")]
         let current_native = self
             .current_native
