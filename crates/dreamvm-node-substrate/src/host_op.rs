@@ -1215,6 +1215,14 @@ impl HostOpSender {
         self.send_recovering(op).map_err(|_| HostOpSendError)
     }
 
+    /// The resident effect lane for `subject`'s current directory generation.
+    fn lane(&self, subject: Pid) -> SubjectLane<'_> {
+        SubjectLane {
+            sender: self,
+            subject,
+        }
+    }
+
     fn send_recover(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
         // An admitted resident keeps its exact PID/generation capability while
         // cooperative shutdown drains. Its effects still pass the scheduler's
@@ -1330,28 +1338,7 @@ impl HostOpSender {
         dest: SendDest,
         source: SelectedHostSendSource,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            return Err(source);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            return Err(source);
-        };
-        let wrapped = HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::SendSource { dest, source },
-        };
-        self.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::SendSource { source, .. },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected host send lane returns its exact source")
-            };
-            source
-        })
+        self.lane(subject).selected_host_source(dest, source)
     }
 
     /// Queue one move-only native-timer payload for scheduler-local
@@ -1374,45 +1361,15 @@ impl HostOpSender {
         deferred: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        };
-        let wrapped_op = HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::ArmNativeTimerSource {
-                ref_,
-                destination,
-                after_ms,
-                source,
-                wrapped,
-                deferred,
-                ack,
-            },
-        };
-        self.send_recover(wrapped_op).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::ArmNativeTimerSource { source, ack, .. },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected native timer lane returns its exact source")
-            };
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::VmStopped));
-            }
-            source
-        })
+        self.lane(subject).native_timer_source(
+            ref_,
+            destination,
+            after_ms,
+            source,
+            wrapped,
+            deferred,
+            ack,
+        )
     }
 
     /// Queue one deferred timer commit for the subject's exact generation.
@@ -1425,19 +1382,7 @@ impl HostOpSender {
         subject: Pid,
         ref_: Ref,
     ) -> Result<(), HostOpSendError> {
-        let directory = self.pid_directory.as_ref().ok_or(HostOpSendError)?;
-        let generation = directory
-            .directory_generation(&subject)
-            .ok_or(HostOpSendError)?;
-        self.send_recover(HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::CommitNativeTimer { ref_ },
-        })
-        .map_err(|rejected| {
-            drop(rejected.into_op());
-            HostOpSendError
-        })
+        self.lane(subject).native_timer_commit(ref_)
     }
 
     /// Queue one generation-bound native timer read or cancellation.
@@ -1456,48 +1401,7 @@ impl HostOpSender {
         cancel: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), HostOpSendError> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(HostOpSendError);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(HostOpSendError);
-        };
-        let op = if cancel {
-            ResidentHostOp::CancelNativeTimer { ref_, ack }
-        } else {
-            ResidentHostOp::ReadNativeTimer {
-                ref_,
-                ack: ack.expect("a selected timer read owns one acknowledgement"),
-            }
-        };
-        self.send_recover(HostOp::Resident {
-            subject,
-            generation,
-            op,
-        })
-        .map_err(|rejected| {
-            let HostOp::Resident { op, .. } = rejected.into_op() else {
-                unreachable!("the selected timer access lane returns its resident wrapper")
-            };
-            match op {
-                ResidentHostOp::CancelNativeTimer { ack, .. } => {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::VmStopped));
-                    }
-                }
-                ResidentHostOp::ReadNativeTimer { ack, .. } => {
-                    ack.complete(Err(ProcessEffectError::VmStopped));
-                }
-                _ => unreachable!("the selected timer access lane returns its exact operation"),
-            }
-            HostOpSendError
-        })
+        self.lane(subject).native_timer_access(ref_, cancel, ack)
     }
 
     /// Queue one rootless native-process terminal for the subject's exact
@@ -1513,30 +1417,7 @@ impl HostOpSender {
         subject: Pid,
         source: SelectedNativeExitSource,
     ) -> Result<(), SelectedNativeExitSource> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            return Err(source);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            return Err(source);
-        };
-        let wrapped = HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::TerminateSelfSource {
-                envelope: SelectedNativeExitEnvelope(source),
-            },
-        };
-        self.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::TerminateSelfSource { envelope },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected native exit lane returns its exact source")
-            };
-            envelope.into_source()
-        })
+        self.lane(subject).native_exit_source(source)
     }
 
     /// Queue one move-only semantic reply for a registered native Rust host's
@@ -1594,37 +1475,7 @@ impl HostOpSender {
         source: SelectedHostSendSource,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        };
-        let wrapped = HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::ExitSource { to, source, ack },
-        };
-        self.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::ExitSource { source, ack, .. },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected host exit lane returns its exact source")
-            };
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::VmStopped));
-            }
-            source
-        })
+        self.lane(subject).exit_source(to, source, ack)
     }
 
     /// Queue one move-only hosted-exit source for the subject's exact current
@@ -1640,37 +1491,7 @@ impl HostOpSender {
         source: SelectedHostedExitSource,
         ack: Option<SelectedHostedExitAck>,
     ) -> Result<(), SelectedHostedExitSource> {
-        let Some(directory) = self.pid_directory.as_ref() else {
-            if let Some(ack) = &ack {
-                ack.complete(SelectedHostedExitBuildOutcome::Rejected);
-            }
-            return Err(source);
-        };
-        let Some(generation) = directory.directory_generation(&subject) else {
-            if let Some(ack) = &ack {
-                ack.complete(SelectedHostedExitBuildOutcome::Rejected);
-            }
-            return Err(source);
-        };
-        let wrapped = HostOp::Resident {
-            subject,
-            generation,
-            op: ResidentHostOp::BeginHostedExitSource { source, ack },
-        };
-        self.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::BeginHostedExitSource { source, ack },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected hosted-exit lane returns its exact source")
-            };
-            if let Some(ack) = ack {
-                ack.complete(SelectedHostedExitBuildOutcome::Rejected);
-            }
-            source
-        })
+        self.lane(subject).hosted_exit_source(source, ack)
     }
 }
 
@@ -3304,6 +3125,227 @@ pub struct ResidentHostEffects {
     directory: std::sync::Arc<PidDirectory>,
 }
 
+/// Why a generation-bound resident effect was not queued.
+///
+/// Both variants carry the exact operation (boxed, so the `Err` stays small) so its acknowledgement or source can
+/// be settled: a stale generation completes acknowledgements with
+/// `ProcessGone`, a closed scheduler lane with `VmStopped`.
+enum LaneRejection {
+    Stale(Box<ResidentHostOp>),
+    Closed(Box<ResidentHostOp>),
+}
+
+impl LaneRejection {
+    fn into_op(self) -> ResidentHostOp {
+        self.split().1
+    }
+
+    fn split(self) -> (ProcessEffectError, ResidentHostOp) {
+        match self {
+            Self::Stale(op) => (ProcessEffectError::ProcessGone, *op),
+            Self::Closed(op) => (ProcessEffectError::VmStopped, *op),
+        }
+    }
+}
+
+/// A sender of effects bound to one resident subject and generation.
+///
+/// [`HostOpSender`] binds per call to the subject's current directory
+/// generation ([`SubjectLane`]); [`ResidentHostEffects`] binds to the generation
+/// captured at admission. Only the binding differs. Wrapping a verb in its
+/// [`ResidentHostOp`] and settling the exact source or acknowledgement of a
+/// rejected one is written once, here.
+trait ResidentLane {
+    fn send_resident(&self, op: ResidentHostOp) -> Result<(), LaneRejection>;
+
+    fn selected_host_source(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        self.send_resident(ResidentHostOp::SendSource { dest, source })
+            .map_err(|rejected| {
+                let ResidentHostOp::SendSource { source, .. } = rejected.into_op() else {
+                    unreachable!("the selected host send lane returns its exact source")
+                };
+                source
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_timer_source(
+        &self,
+        ref_: Ref,
+        destination: SelectedNativeTimerDestination,
+        after_ms: u64,
+        source: SelectedHostSendSource,
+        wrapped: bool,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        self.send_resident(ResidentHostOp::ArmNativeTimerSource {
+            ref_,
+            destination,
+            after_ms,
+            source,
+            wrapped,
+            deferred,
+            ack,
+        })
+        .map_err(|rejected| {
+            let (error, op) = rejected.split();
+            let ResidentHostOp::ArmNativeTimerSource { source, ack, .. } = op else {
+                unreachable!("the selected native timer lane returns its exact source")
+            };
+            if let Some(ack) = ack {
+                ack.complete(Err(error));
+            }
+            source
+        })
+    }
+
+    fn native_timer_commit(&self, ref_: Ref) -> Result<(), HostOpSendError> {
+        self.send_resident(ResidentHostOp::CommitNativeTimer { ref_ })
+            .map_err(|rejected| {
+                drop(rejected.into_op());
+                HostOpSendError
+            })
+    }
+
+    fn native_timer_access(
+        &self,
+        ref_: Ref,
+        cancel: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), HostOpSendError> {
+        let op = if cancel {
+            ResidentHostOp::CancelNativeTimer { ref_, ack }
+        } else {
+            ResidentHostOp::ReadNativeTimer {
+                ref_,
+                ack: ack.expect("a selected timer read owns one acknowledgement"),
+            }
+        };
+        self.send_resident(op).map_err(|rejected| {
+            let (error, op) = rejected.split();
+            match op {
+                ResidentHostOp::CancelNativeTimer { ack, .. } => {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(error));
+                    }
+                }
+                ResidentHostOp::ReadNativeTimer { ack, .. } => ack.complete(Err(error)),
+                _ => unreachable!("the selected timer access lane returns its exact operation"),
+            }
+            HostOpSendError
+        })
+    }
+
+    fn native_exit_source(
+        &self,
+        source: SelectedNativeExitSource,
+    ) -> Result<(), SelectedNativeExitSource> {
+        self.send_resident(ResidentHostOp::TerminateSelfSource {
+            envelope: SelectedNativeExitEnvelope(source),
+        })
+        .map_err(|rejected| {
+            let ResidentHostOp::TerminateSelfSource { envelope } = rejected.into_op() else {
+                unreachable!("the selected native exit lane returns its exact source")
+            };
+            envelope.into_source()
+        })
+    }
+
+    fn exit_source(
+        &self,
+        to: Pid,
+        source: SelectedHostSendSource,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        self.send_resident(ResidentHostOp::ExitSource { to, source, ack })
+            .map_err(|rejected| {
+                let (error, op) = rejected.split();
+                let ResidentHostOp::ExitSource { source, ack, .. } = op else {
+                    unreachable!("the selected host exit lane returns its exact source")
+                };
+                if let Some(ack) = ack {
+                    ack.complete(Err(error));
+                }
+                source
+            })
+    }
+
+    fn hosted_exit_source(
+        &self,
+        source: SelectedHostedExitSource,
+        ack: Option<SelectedHostedExitAck>,
+    ) -> Result<(), SelectedHostedExitSource> {
+        self.send_resident(ResidentHostOp::BeginHostedExitSource { source, ack })
+            .map_err(|rejected| {
+                let ResidentHostOp::BeginHostedExitSource { source, ack } = rejected.into_op()
+                else {
+                    unreachable!("the selected hosted-exit lane returns its exact source")
+                };
+                if let Some(ack) = ack {
+                    ack.complete(SelectedHostedExitBuildOutcome::Rejected);
+                }
+                source
+            })
+    }
+}
+
+/// [`ResidentLane`] for a subject resolved against the live PID directory on
+/// every send.
+struct SubjectLane<'a> {
+    sender: &'a HostOpSender,
+    subject: Pid,
+}
+
+impl ResidentLane for SubjectLane<'_> {
+    fn send_resident(&self, op: ResidentHostOp) -> Result<(), LaneRejection> {
+        let Some(generation) = self
+            .sender
+            .pid_directory
+            .as_ref()
+            .and_then(|directory| directory.directory_generation(&self.subject))
+        else {
+            return Err(LaneRejection::Stale(Box::new(op)));
+        };
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.subject.clone(),
+                generation,
+                op,
+            })
+            .map_err(|rejected| {
+                let HostOp::Resident { op, .. } = rejected.into_op() else {
+                    unreachable!("the resident lane returns its exact wrapper")
+                };
+                LaneRejection::Closed(Box::new(op))
+            })
+    }
+}
+
+impl ResidentLane for ResidentHostEffects {
+    fn send_resident(&self, op: ResidentHostOp) -> Result<(), LaneRejection> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            return Err(LaneRejection::Stale(Box::new(op)));
+        }
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.pid.clone(),
+                generation: self.generation,
+                op,
+            })
+            .map_err(|rejected| {
+                let HostOp::Resident { op, .. } = rejected.into_op() else {
+                    unreachable!("the resident lane returns its exact wrapper")
+                };
+                LaneRejection::Closed(Box::new(op))
+            })
+    }
+}
+
 /// Exact resident operation rejected before scheduler publication.
 ///
 /// The boxed representation keeps generic recovery errors pointer-sized. A
@@ -3493,21 +3535,8 @@ impl ResidentHostEffects {
     /// Queue one move-only selected resident effect, returning it unchanged on
     /// a stale generation or closed scheduler lane.
     pub(crate) fn send_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
-        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            return Err(ResidentHostOpRejected(Some(Box::new(op))));
-        }
-        let wrapped = HostOp::Resident {
-            subject: self.pid.clone(),
-            generation: self.generation,
-            op,
-        };
-        self.sender.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident { op, .. } = rejected else {
-                unreachable!("the resident recovery lane returns its exact wrapper")
-            };
-            ResidentHostOpRejected(Some(Box::new(op)))
-        })
+        self.send_resident(op)
+            .map_err(|rejected| ResidentHostOpRejected(Some(Box::new(rejected.into_op()))))
     }
 
     /// Queue one selected semantic send, returning its exact source on stale
@@ -3522,14 +3551,7 @@ impl ResidentHostEffects {
         dest: SendDest,
         source: SelectedHostSendSource,
     ) -> Result<(), SelectedHostSendSource> {
-        self.send_recover(ResidentHostOp::SendSource { dest, source })
-            .map_err(|rejected| {
-                let rejected = rejected.into_op();
-                let ResidentHostOp::SendSource { source, .. } = rejected else {
-                    unreachable!("the selected resident send lane returns its exact source")
-                };
-                source
-            })
+        self.selected_host_source(dest, source)
     }
 
     /// Queue one selected native-timer payload under this resident's exact
@@ -3550,39 +3572,7 @@ impl ResidentHostEffects {
         deferred: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        }
-        let wrapped_op = HostOp::Resident {
-            subject: self.pid.clone(),
-            generation: self.generation,
-            op: ResidentHostOp::ArmNativeTimerSource {
-                ref_,
-                destination,
-                after_ms,
-                source,
-                wrapped,
-                deferred,
-                ack,
-            },
-        };
-        self.sender.send_recover(wrapped_op).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::ArmNativeTimerSource { source, ack, .. },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected resident timer lane returns its exact source")
-            };
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::VmStopped));
-            }
-            source
-        })
+        self.native_timer_source(ref_, destination, after_ms, source, wrapped, deferred, ack)
     }
 
     /// Queue one commit for a timer prepared by this exact resident.
@@ -3591,19 +3581,7 @@ impl ResidentHostEffects {
     /// Returns an error if the resident generation is no longer current or the
     /// effect channel rejects the commit.
     pub fn send_selected_native_timer_commit(&self, ref_: Ref) -> Result<(), HostOpSendError> {
-        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            return Err(HostOpSendError);
-        }
-        self.sender
-            .send_recover(HostOp::Resident {
-                subject: self.pid.clone(),
-                generation: self.generation,
-                op: ResidentHostOp::CommitNativeTimer { ref_ },
-            })
-            .map_err(|rejected| {
-                drop(rejected.into_op());
-                HostOpSendError
-            })
+        self.native_timer_commit(ref_)
     }
 
     /// Queue one read or cancellation for a timer owned by this resident.
@@ -3621,45 +3599,7 @@ impl ResidentHostEffects {
         cancel: bool,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), HostOpSendError> {
-        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(HostOpSendError);
-        }
-        let op = if cancel {
-            ResidentHostOp::CancelNativeTimer { ref_, ack }
-        } else {
-            ResidentHostOp::ReadNativeTimer {
-                ref_,
-                ack: ack.expect("a selected timer read owns one acknowledgement"),
-            }
-        };
-        self.sender
-            .send_recover(HostOp::Resident {
-                subject: self.pid.clone(),
-                generation: self.generation,
-                op,
-            })
-            .map_err(|rejected| {
-                let HostOp::Resident { op, .. } = rejected.into_op() else {
-                    unreachable!("the selected timer access lane returns its resident wrapper")
-                };
-                match op {
-                    ResidentHostOp::CancelNativeTimer { ack, .. } => {
-                        if let Some(ack) = ack {
-                            ack.complete(Err(ProcessEffectError::VmStopped));
-                        }
-                    }
-                    ResidentHostOp::ReadNativeTimer { ack, .. } => {
-                        ack.complete(Err(ProcessEffectError::VmStopped));
-                    }
-                    _ => {
-                        unreachable!("the selected timer access lane returns its exact operation")
-                    }
-                }
-                HostOpSendError
-            })
+        self.native_timer_access(ref_, cancel, ack)
     }
 
     /// Queue a send for this generation's deferred termination callback.
@@ -3721,16 +3661,7 @@ impl ResidentHostEffects {
         &self,
         source: SelectedNativeExitSource,
     ) -> Result<(), SelectedNativeExitSource> {
-        self.send_recover(ResidentHostOp::TerminateSelfSource {
-            envelope: SelectedNativeExitEnvelope(source),
-        })
-        .map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let ResidentHostOp::TerminateSelfSource { envelope } = rejected else {
-                unreachable!("the selected native exit lane returns its exact source")
-            };
-            envelope.into_source()
-        })
+        self.native_exit_source(source)
     }
 
     /// Queue one selected direct-exit reason, returning its exact source on
@@ -3747,31 +3678,7 @@ impl ResidentHostEffects {
         source: SelectedHostSendSource,
         ack: Option<ProcessEffectAck>,
     ) -> Result<(), SelectedHostSendSource> {
-        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::ProcessGone));
-            }
-            return Err(source);
-        }
-        let wrapped = HostOp::Resident {
-            subject: self.pid.clone(),
-            generation: self.generation,
-            op: ResidentHostOp::ExitSource { to, source, ack },
-        };
-        self.sender.send_recover(wrapped).map_err(|rejected| {
-            let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::ExitSource { source, ack, .. },
-                ..
-            } = rejected
-            else {
-                unreachable!("the selected resident exit lane returns its exact source")
-            };
-            if let Some(ack) = ack {
-                ack.complete(Err(ProcessEffectError::VmStopped));
-            }
-            source
-        })
+        self.exit_source(to, source, ack)
     }
 
     /// Queue one selected hosted-exit source, returning it on rejection.
@@ -3785,17 +3692,7 @@ impl ResidentHostEffects {
         source: SelectedHostedExitSource,
         ack: Option<SelectedHostedExitAck>,
     ) -> Result<(), SelectedHostedExitSource> {
-        self.send_recover(ResidentHostOp::BeginHostedExitSource { source, ack })
-            .map_err(|rejected| {
-                let rejected = rejected.into_op();
-                let ResidentHostOp::BeginHostedExitSource { source, ack } = rejected else {
-                    unreachable!("the selected resident exit lane returns its exact source")
-                };
-                if let Some(ack) = ack {
-                    ack.complete(SelectedHostedExitBuildOutcome::Rejected);
-                }
-                source
-            })
+        self.hosted_exit_source(source, ack)
     }
 
     pub(crate) fn send_substrate_op(&self, op: HostOp) -> Result<(), HostOpSendError> {

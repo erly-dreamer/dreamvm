@@ -779,6 +779,43 @@ impl DreamSubstrateTx {
         )
     }
 
+    /// Where a gen_call reply goes. A local alias must route through the alias
+    /// registry (`SendDest::LocalAliasRef`) so a late reply is dropped; a remote
+    /// alias or a plain pid tag goes straight to its pid.
+    fn gen_call_reply_dest(&self, envelope: &GenCallEnvelope) -> SendDest {
+        match &envelope.tag {
+            GenCallTag::Alias { alias_ref, .. } => {
+                self.alias_dest(self.import_source_erased_ref(alias_ref.clone()))
+            }
+            GenCallTag::Mref(_) => match self.classify_local_pid(&envelope.from_pid) {
+                Some(pid) => SendDest::LocalPid(pid),
+                None => SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
+            },
+        }
+    }
+
+    /// Where a captured reply capability sends its answer; see
+    /// [`Self::gen_call_reply_dest`] for the alias-locality rule.
+    fn reply_target_dest(&self, target: dreamvm_messaging::runtime::ReplyTarget) -> SendDest {
+        match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid)
+                if pid.local_parts(&self.identity_domain).is_some() =>
+            {
+                SendDest::LocalPid(pid)
+            }
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => self.alias_dest(alias_ref),
+        }
+    }
+
+    fn alias_dest(&self, alias_ref: DreamRef) -> SendDest {
+        if alias_ref.local_parts(&self.identity_domain).is_some() {
+            SendDest::LocalAliasRef { alias_ref }
+        } else {
+            SendDest::AliasRef { alias_ref }
+        }
+    }
+
     fn mint_host_pid(&self) -> Result<DreamPid, SubstrateError> {
         let number = self.pid_gen.next();
         self.identity_domain
@@ -862,20 +899,7 @@ impl DreamSubstrateTx {
         envelope: &GenCallEnvelope,
         reply: T,
     ) -> Result<(), SelectedHostSendSource> {
-        let dest = match &envelope.tag {
-            GenCallTag::Alias { alias_ref, .. } => {
-                let alias_ref = self.import_source_erased_ref(alias_ref.clone());
-                if alias_ref.local_parts(&self.identity_domain).is_some() {
-                    SendDest::LocalAliasRef { alias_ref }
-                } else {
-                    SendDest::AliasRef { alias_ref }
-                }
-            }
-            GenCallTag::Mref(_) => match self.classify_local_pid(&envelope.from_pid) {
-                Some(pid) => SendDest::LocalPid(pid),
-                None => SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
-            },
-        };
+        let dest = self.gen_call_reply_dest(envelope);
         let source = SelectedHostSendSource::from_typed(reply);
         self.tx.send_host_source(self.send_from(), dest, source)
     }
@@ -907,22 +931,7 @@ impl DreamSubstrateTx {
         let reply_tag = dreamvm_etf::owned_to_etf(reply_tag)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
         let message = EtfTerm::Tuple(vec![reply_tag, reply]);
-        let dest = match target {
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid)
-                if pid.local_parts(&self.identity_domain).is_some() =>
-            {
-                SendDest::LocalPid(pid)
-            }
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
-            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref)
-                if alias_ref.local_parts(&self.identity_domain).is_some() =>
-            {
-                SendDest::LocalAliasRef { alias_ref }
-            }
-            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
-                SendDest::AliasRef { alias_ref }
-            }
-        };
+        let dest = self.reply_target_dest(target);
         self.push_selected_send(dest, &message)
     }
 
@@ -951,22 +960,7 @@ impl DreamSubstrateTx {
         let reply_tag = dreamvm_etf::owned_to_etf(reply_tag)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
         let message = EtfTerm::Tuple(vec![reply_tag, reply]);
-        let dest = match target {
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid)
-                if pid.local_parts(&self.identity_domain).is_some() =>
-            {
-                SendDest::LocalPid(pid)
-            }
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
-            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref)
-                if alias_ref.local_parts(&self.identity_domain).is_some() =>
-            {
-                SendDest::LocalAliasRef { alias_ref }
-            }
-            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
-                SendDest::AliasRef { alias_ref }
-            }
-        };
+        let dest = self.reply_target_dest(target);
         let source = SelectedHostSendSource::from_etf(&message, &self.identity_domain)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
         let result = match &self.tx {
@@ -1435,20 +1429,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                 GenCallTag::Alias { reply_tag, .. } => reply_tag.clone(),
             };
             let message = EtfTerm::Tuple(vec![tag, reply]);
-            let dest = match &envelope.tag {
-                GenCallTag::Alias { alias_ref, .. } => {
-                    let alias_ref = self.import_source_erased_ref(alias_ref.clone());
-                    if alias_ref.local_parts(&self.identity_domain).is_some() {
-                        SendDest::LocalAliasRef { alias_ref }
-                    } else {
-                        SendDest::AliasRef { alias_ref }
-                    }
-                }
-                GenCallTag::Mref(_) => match self.classify_local_pid(&envelope.from_pid) {
-                    Some(pid) => SendDest::LocalPid(pid),
-                    None => SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
-                },
-            };
+            let dest = self.gen_call_reply_dest(envelope);
             self.push_selected_send(dest, &message)
         }
     }
