@@ -65128,6 +65128,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             true,
             include_global,
             tail_call,
+            false,
         )
     }
 
@@ -65429,6 +65430,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         supports_exception_trace: bool,
         include_global: bool,
         tail_call: bool,
+        record_saved_entry: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
             if !matches!(holder.purpose, SelectedCallTracePurpose::Entry)
@@ -65466,6 +65468,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
             if routes.is_empty() {
                 if !dreamvm_bif_erlang::trace::any_call_profile_active() {
+                    if record_saved_entry {
+                        self.record_saved_call_entry(&module, &name, arity);
+                    }
                     return Ok(None);
                 }
                 self.process.call_stack.try_reserve(1).map_err(|_| {
@@ -65509,6 +65514,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
+                if record_saved_entry {
+                    self.record_saved_call_entry(&module, &name, arity);
+                }
                 return Ok((!mark.profile_returns.is_empty()).then_some(mark));
             }
             // Every admission retains original Args once. A body or another
@@ -65567,6 +65575,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get()
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
+            let saved_entry = record_saved_entry.then(|| (module.clone(), name.clone()));
             self.process.selected_call_trace = Some(SelectedCallTraceEvaluationOwner::publish(
                 slot,
                 SelectedCallTraceEvaluationHolder {
@@ -65607,6 +65616,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     primitive: None,
                 },
             ));
+            // The original trace holder now owns this attempt. Re-entry after
+            // source settlement or emission must not append its MFA again.
+            if let Some((module, name)) = saved_entry {
+                self.record_saved_call_entry(&module, &name, arity);
+            }
         }
 
         loop {
@@ -65852,6 +65866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         function: &Atom,
         arity: u32,
         tail_call: bool,
+        record_saved_entry: bool,
     ) -> Result<(), InterpError> {
         if let Some(holder) = self.process.resident_ets.as_ref()
             && matches!(
@@ -65910,6 +65925,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(());
         }
         if self.selected_call_trace_is_idle() {
+            if record_saved_entry {
+                self.record_saved_call_entry(module, function, arity);
+            }
             return Ok(());
         }
         if self.process.selected_call_trace.is_none()
@@ -65919,6 +65937,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|ctx| ctx.resident_ops.export_lookup())
                 .is_some_and(|exports| exports.is_exported(module, function, arity))
         {
+            if record_saved_entry {
+                self.record_saved_call_entry(module, function, arity);
+            }
             return Ok(());
         }
         // Meta breakpoints are independent of this process's ordinary call flags.
@@ -65937,6 +65958,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             true,
             true,
             tail_call,
+            record_saved_entry,
         )?;
         let generation = self
             .process
@@ -77118,6 +77140,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn replays_saved_call_entry(
         &self,
+        module: &Atom,
+        function: &Atom,
         site: DispatchSite,
         arity: u32,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
@@ -77129,25 +77153,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
-        self.process
-            .resident_stateless_bif
-            .as_ref()
-            .is_some_and(|holder| {
-                holder.resume_ip == self.process.ip
-                    && holder.site == resident_site
-                    && holder.tail == site.is_tail()
-                    && holder.arguments.len() == arity as usize
-                    && holder.owner.same_dispatch_owner(caller)
+        let stateless_replay = self
+            .bif_table
+            .resolve_bif(module, function, arity)
+            .and_then(|bif| {
+                let target = if let Ok(Some(operation)) = self.selected_pdict_target(bif) {
+                    ResidentBifTarget::ProcessDictionary { bif, operation }
+                } else if let Some(index) = self.bif_table.process_bif_index(bif) {
+                    ResidentBifTarget::InlineProcessBif(
+                        dreamvm_process::ProcessBifIndex::from_validated_slot(index),
+                    )
+                } else {
+                    ResidentBifTarget::Stateless(bif)
+                };
+                self.process
+                    .validate_resident_stateless_bif_replay(
+                        target,
+                        resident_site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        site.is_tail(),
+                        caller,
+                        arity as usize,
+                    )
+                    .ok()
             })
-            || self
-                .process
-                .resident_module_info
-                .as_ref()
-                .is_some_and(|holder| {
-                    holder.resume_ip == self.process.ip
-                        && holder.site == site.into()
-                        && holder.owner.same_dispatch_owner(caller)
-                })
+            .is_some();
+        stateless_replay
+            || (module.as_str() == "erlang"
+                && function.as_str() == "get_module_info"
+                && matches!(arity, 1 | 2)
+                && self
+                    .process
+                    .resident_module_info
+                    .as_ref()
+                    .is_some_and(|holder| {
+                        holder.ready
+                            && holder.resume_ip == self.process.ip
+                            && holder.site == site.into()
+                            && holder.owner.same_dispatch_owner(caller)
+                    }))
+    }
+
+    fn record_saved_call_entry(&mut self, module: &Atom, function: &Atom, arity: u32) {
+        if self.process.save_calls_depth.is_some()
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            ctx.resident_ops.record_saved_call(
+                &self.process.pid,
+                dreamvm_process::SavedCallEvent::Mfa(module.clone(), function.clone(), arity),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -77176,17 +77232,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .resolve_bif(module, function, arity)
                 .and_then(|bif| self.bif_table.saved_call_dispatch(bif))
                 == Some(dreamvm_bif_erlang::SavedCallDispatch::YieldInstruction);
-        if self.process.save_calls_depth.is_some()
+        let record_saved_entry = self.process.save_calls_depth.is_some()
             && !is_apply_instruction
             && !is_yield_instruction
-            && !self.replays_saved_call_entry(site, arity, original_lender)
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            ctx.resident_ops.record_saved_call(
-                &self.process.pid,
-                dreamvm_process::SavedCallEvent::Mfa(module.clone(), function.clone(), arity),
-            );
-        }
+            && !self.replays_saved_call_entry(module, function, site, arity, original_lender);
         let MfaDispatchHints {
             static_bif: static_bif_hint,
             process_bif: process_bif_hint,
@@ -77231,6 +77280,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 process_bif_hint,
             )
         {
+            // Autoload transfers the unresolved attempt to its existing code
+            // owner instead of entering the named trace preflight below.
+            if record_saved_entry {
+                self.record_saved_call_entry(module, function, arity);
+            }
             return Handled(self.signal_autoload(
                 trace_label,
                 target_module,
@@ -77253,8 +77307,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // entry competing with that target's same-IP trace continuation.
         // Dynamic invocation of an apply export keeps its ordinary entry.
         if !is_apply_instruction
-            && let Err(error) =
-                self.selected_named_call_trace_preflight(module, function, dest_arity, is_tail)
+            && let Err(error) = self.selected_named_call_trace_preflight(
+                module,
+                function,
+                dest_arity,
+                is_tail,
+                record_saved_entry,
+            )
         {
             return Handled(Err(error));
         }
