@@ -362,9 +362,9 @@ events through the original scheduler ingress. Coordinator extraction releases
 its mutex before publication or owned graph retirement and leaves nonspawn
 operations in their original relative order. No requester query or wire frame
 advances during this finalization. Installed spawn frames remain owned by the
-existing connection node-down path. Incarnation reset services the original ingress without clearing resident
-spawn reply state. Remaining failure events reach their original homes through
-ordinary scheduler progress after reset.
+existing connection node-down path. Incarnation reset services the original
+ingress without clearing resident spawn reply state. Remaining failure events
+reach their original homes through ordinary scheduler progress after reset.
 
 A compensating activation rollback still cannot retract a live-node identity
 already published by an endpoint. An activation failure after publication, or
