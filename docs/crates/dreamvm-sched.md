@@ -1805,8 +1805,8 @@ only the process snapshot left the reader to re-derive which of those tests
 expired.
 
 A pending timer deadline is a scheduled wake, not a stall, and is not charged
-against the drained-queue liveness budget; a `receive ... after infinity` leaves
-no deadline and still reaches the quiescent wedge.
+against the drained-queue liveness budget. An infinite receive with no other
+canonical external wake still reaches its original wedge.
 
 Two of those tests are capability latches rather than evidence of in-flight
 work: host ingress (`external_ingress_active` is set once and never cleared
@@ -1820,8 +1820,9 @@ local interpreted process waiting with a live node-monitor subscription keeps
 that original wait active. Owner-exit retries and service backoff are not
 process timers and cannot exempt themselves.
 
-The boot controller retains at most one PID as a lookup address. Each poll
-revalidates the original interpreter Task, Waiting status and subscription;
+The boot controller retains at most one PID as a lookup address. When used,
+that PID is revalidated against its original interpreter Task, Waiting status
+and subscription;
 native service subscriptions alone do not qualify. Real scheduler-slot
 progress clears that address with the existing idle streak. Witness loss
 clears it before cold rediscovery through the original resident observer, so a
