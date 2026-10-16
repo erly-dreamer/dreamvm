@@ -39,6 +39,7 @@ pub(crate) fn query(
         Some(11) => stats(resource, data),
         Some(12) => hostname(data),
         Some(4 | 5) => name(resource, command == Some(4)),
+        Some(14) => descriptor_fd(resource),
         Some(15) => descriptor_type(resource),
         _ => return Ok(None),
     };
@@ -174,6 +175,44 @@ fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicCo
             reply.extend_from_slice(&path);
         }
     }
+    Ok(reply)
+}
+
+// GETFD observes the same original socket owner, never a fresh fd duplicate.
+fn descriptor_fd(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicControlFailure> {
+    use ClassicControlFailure as Error;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::sync::atomic::Ordering;
+    let fd = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
+            .with_value(|state| {
+                let inner = state.inner();
+                (!inner.closed.load(Ordering::Acquire)).then(|| inner.socket_fd.as_raw_fd())
+            })
+            .ok()
+            .flatten(),
+        ClassicResource::Listener(listener) => listener
+            .with_value(|state| {
+                state
+                    .clone_inner()
+                    .kind()
+                    .map(|kind| kind.as_fd().as_raw_fd())
+            })
+            .ok()
+            .flatten(),
+        ClassicResource::Datagram(socket) => socket
+            .with_value(|state| {
+                let inner = state.inner();
+                (!inner.is_closed()).then(|| inner.sock_handle.as_raw_fd())
+            })
+            .ok()
+            .flatten(),
+    }
+    .ok_or(Error::Driver("einval"))?;
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(5).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    reply.extend_from_slice(&fd.to_be_bytes());
     Ok(reply)
 }
 

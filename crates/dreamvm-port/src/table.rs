@@ -7833,6 +7833,7 @@ impl PortTable {
         const INET_REQ_NAME: u32 = 5;
         const INET_REQ_SETOPTS: u32 = 7;
         const INET_REQ_GETOPTS: u32 = 8;
+        const INET_REQ_GETFD: u32 = 14;
         const INET_REQ_GETTYPE: u32 = 15;
         const INET_REQ_GETSTATUS: u32 = 16;
 
@@ -7866,6 +7867,15 @@ impl PortTable {
                     effect: PreparedInetPortControlEffect::None,
                     profile_activity: None,
                 }))
+            }
+            Some(INET_REQ_GETFD) => {
+                let fd_reply = driver.local_fd_reply();
+                let reply: &[u8] = fd_reply.as_ref().map_or(b"\0einval", |reply| reply.as_slice());
+                let mut owned = Vec::new();
+                owned.try_reserve_exact(reply.len()).map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                owned.extend_from_slice(reply);
+                Ok(Some(PreparedInetPortControl { reply: owned,
+                    effect: PreparedInetPortControlEffect::None, profile_activity: None }))
             }
             Some(INET_REQ_GETTYPE) => {
                 let type_reply = driver.local_type_reply();

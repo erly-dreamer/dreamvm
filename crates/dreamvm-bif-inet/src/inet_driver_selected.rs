@@ -616,6 +616,17 @@ impl InetDriverPort {
         Some(reply)
     }
 
+    /// Read the original opened descriptor for GETFD, without duplicating it.
+    /// The request payload is ignored; an unopened descriptor has no fd.
+    #[must_use]
+    pub fn local_fd_reply(&self) -> Option<[u8; 5]> {
+        use std::os::fd::AsRawFd;
+        let socket = self.socket.as_ref()?;
+        let mut reply = [1, 0, 0, 0, 0];
+        reply[1..].copy_from_slice(&(**socket).as_raw_fd().to_be_bytes());
+        Some(reply)
+    }
+
     /// Read OTP's current four-byte descriptor state for GETSTATUS.
     ///
     /// OPEN sets `INET_F_OPEN` (1), and successful LISTEN sets
