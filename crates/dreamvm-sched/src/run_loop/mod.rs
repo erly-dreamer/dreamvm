@@ -9021,7 +9021,7 @@ impl Scheduler {
                             call,
                             invocation,
                             effect,
-                            Arc::clone(slot.code_service),
+                            slot.code_service,
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::SchedulerOnline {

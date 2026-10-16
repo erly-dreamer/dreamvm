@@ -1907,17 +1907,17 @@ impl Scheduler {
             let Some(observed) = self.kernel.pending_resident_service_due(now) else {
                 break;
             };
-            let pid = observed.pid().clone();
+            let pid = observed.pid();
             if observed.retry.kind
                 == crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
                 && self
                     .kernel
-                    .with_resident(&pid, |process| {
+                    .with_resident(pid, |process| {
                         process.selected_mailbox_await_status().is_some()
                     })
                     .unwrap_or(false)
             {
-                let (next_attempt, delay) = match self.service_selected_mailbox_await(&pid) {
+                let (next_attempt, delay) = match self.service_selected_mailbox_await(pid) {
                     SelectedMailboxAwaitServiceOutcome::Complete => {
                         let _ = self.kernel.complete_pending_resident_service(&observed);
                         continue;
@@ -1952,17 +1952,17 @@ impl Scheduler {
                 == crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
                 && self
                     .kernel
-                    .with_resident(&pid, dreamvm_process::Process::has_staged_arrival)
+                    .with_resident(pid, dreamvm_process::Process::has_staged_arrival)
                     .unwrap_or(false);
             if matches!(
                 observed.retry.kind,
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
             ) && !receive_arrival_pending
-                && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
-                    || self.kernel.resident_has_staged_system_task_request(&pid))
+                && !(self.kernel.resident_has_staged_high_priority_signal(pid)
+                    || self.kernel.resident_has_staged_system_task_request(pid))
             {
-                if self.wake_lexical_semantic_service(&pid) {
+                if self.wake_lexical_semantic_service(pid) {
                     let _ = self.kernel.complete_pending_resident_service(&observed);
                     continue;
                 }
@@ -1985,7 +1985,7 @@ impl Scheduler {
             let mut completed = match self
                 .kernel
                 .drain_selected_resident_staging_with_tracer_context(
-                    &pid,
+                    pid,
                     Some(&mut self.io.port_table),
                     &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
                     self.id.0,
@@ -1995,7 +1995,7 @@ impl Scheduler {
                 | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
                 crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
                     let _ = self.kernel.complete_pending_resident_service(&observed);
-                    self.kernel.finish_resident_staged_fatal(&pid, fatal);
+                    self.kernel.finish_resident_staged_fatal(pid, fatal);
                     continue;
                 }
                 crate::process_kernel::ResidentStagedDrainOutcome::Drained {
@@ -2009,12 +2009,12 @@ impl Scheduler {
                     }
                     if self
                         .kernel
-                        .with_resident(&pid, |process| {
+                        .with_resident(pid, |process| {
                             process.selected_mailbox_await_status().is_some()
                         })
                         .unwrap_or(false)
                     {
-                        match self.service_selected_mailbox_await(&pid) {
+                        match self.service_selected_mailbox_await(pid) {
                             SelectedMailboxAwaitServiceOutcome::Complete => true,
                             SelectedMailboxAwaitServiceOutcome::Retry => false,
                             SelectedMailboxAwaitServiceOutcome::Progress => {
@@ -2035,7 +2035,7 @@ impl Scheduler {
                             }
                         }
                     } else {
-                        self.finish_drained_resident_signal_wakeup(&pid, true, &mut trace_progress)
+                        self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
                 }
                 crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
@@ -2049,12 +2049,12 @@ impl Scheduler {
                     }
                     if self
                         .kernel
-                        .with_resident(&pid, |process| {
+                        .with_resident(pid, |process| {
                             process.selected_mailbox_await_status().is_some()
                         })
                         .unwrap_or(false)
                     {
-                        match self.service_selected_mailbox_await(&pid) {
+                        match self.service_selected_mailbox_await(pid) {
                             SelectedMailboxAwaitServiceOutcome::Complete => true,
                             SelectedMailboxAwaitServiceOutcome::Retry => false,
                             SelectedMailboxAwaitServiceOutcome::Progress => {
@@ -2075,14 +2075,14 @@ impl Scheduler {
                             }
                         }
                     } else {
-                        self.finish_drained_resident_signal_wakeup(&pid, true, &mut trace_progress)
+                        self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
                 }
             };
 
             if completed
                 && matches!(
-                    self.kernel.resident_execution_kind(&pid),
+                    self.kernel.resident_execution_kind(pid),
                     Some(crate::resident_store::ResidentExecutionKind::RustHost)
                 )
             {
@@ -2090,7 +2090,7 @@ impl Scheduler {
                 let ledger = &mut self.drive_ledger;
                 let (progressed, fatal_exits, retry) = self
                     .kernel
-                    .drive_rust_host_with(&pid, |kind, messages, elapsed| {
+                    .drive_rust_host_with(pid, |kind, messages, elapsed| {
                         ledger.record_driver(kind, messages, elapsed)
                     });
                 ledger.record_pass(started.elapsed());

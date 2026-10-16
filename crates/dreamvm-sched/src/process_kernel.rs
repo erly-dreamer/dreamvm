@@ -35011,7 +35011,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::Point => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let scalar_atom = match request.operation() {
                     Operation::Put | Operation::PutNew => atom_table.intern("ok"),
                     Operation::Erase => atom_table.intern("false"),
@@ -36275,7 +36275,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::CommitDeleteTable => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let true_atom = match atom_table.intern("true") {
                     Ok(atom) => atom,
                     Err(_) => return RunningResidentMaterialization::Retry(request),
@@ -36502,7 +36502,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::CommitGiveAway => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let true_atom = match atom_table.intern("true") {
                     Ok(atom) => atom,
                     Err(_) => return RunningResidentMaterialization::Retry(request),
@@ -36529,7 +36529,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::CommitInsert => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let true_atom = match atom_table.intern("true") {
                     Ok(atom) => atom,
                     Err(_) => return RunningResidentMaterialization::Retry(request),
@@ -36556,7 +36556,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::CommitDelete => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let true_atom = match atom_table.intern("true") {
                     Ok(atom) => atom,
                     Err(_) => return RunningResidentMaterialization::Retry(request),
@@ -36620,7 +36620,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::Boolean(value) => {
-                let atom_table = self.context.state.arc_atom_table();
+                let atom_table = self.context.state.atom_table();
                 let name = if value { "true" } else { "false" };
                 let result_atom = match atom_table.intern(name) {
                     Ok(atom) => atom,
@@ -38123,7 +38123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let atom = self
             .context
             .state
-            .arc_atom_table()
+            .atom_table()
             .intern(reason)
             .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
         finish_running_selected_port_atom(task, heap_scope, pending_request, &atom)
@@ -39422,7 +39422,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let badarg = self
                             .context
                             .state
-                            .arc_atom_table()
+                            .atom_table()
                             .intern("badarg")
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         let word = heap_scope
@@ -39480,12 +39480,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_interp::ResidentBifTarget::Stateless(bif) => table
                         .selected_nonreplayable_fixed_return_atom(bif)
                         .map(|atom| {
-                            let index =
-                                self.context
-                                    .state
-                                    .arc_atom_table()
-                                    .intern(atom.as_str())
-                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            let index = self
+                                .context
+                                .state
+                                .atom_table()
+                                .intern(atom.as_str())
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             let word = heap_scope
                                 .atom(&index)
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -40526,7 +40526,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let value = self
                     .context
                     .state
-                    .arc_atom_table()
+                    .atom_table()
                     .intern(value.as_str())
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 (
@@ -43635,7 +43635,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let atom = if let Some(error) = start.error {
                 let reason = error.atom();
-                match self.context.state.arc_atom_table().intern(reason.as_str()) {
+                match self.context.state.atom_table().intern(reason.as_str()) {
                     Ok(atom) => Some(atom),
                     Err(_) => return RunningResidentMaterialization::Retry(pending),
                 }
@@ -48105,7 +48105,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         invocation: dreamvm_interp::ResidentStatelessBifInvocation,
         effect: Option<dreamvm_process::SelectedProcessBifEffect>,
-        code_service: dreamvm_interp::CodeServiceHandle,
+        code_service: &dreamvm_interp::CodeServiceHandle,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         match (invocation, effect) {
@@ -48123,7 +48123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     port_table,
                     call,
                     query,
-                    code_service,
+                    Arc::clone(code_service),
                 ),
             (invocation, effect) => self.settle_running_direct_process_bif(
                 task,
@@ -48633,7 +48633,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let multi = self
                     .context
                     .state
-                    .arc_atom_table()
+                    .atom_table()
                     .intern(if persistent { "true" } else { "false" })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 Some(task.interp.prepare_direct_demonitor_flush(&call, multi)?)
@@ -48827,7 +48827,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let atom = self
                             .context
                             .state
-                            .arc_atom_table()
+                            .atom_table()
                             .intern(atom.as_str())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         PreparedDirectTerminal::ReturnAtom(atom)
@@ -49320,7 +49320,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_selected_send_completion(
                         original,
                         &terms,
-                        &self.context.state.arc_atom_table(),
+                        self.context.state.atom_table(),
                     )
                     .map_err(|_| Failure::StaleRequest)?;
                 if outcome.accepted {
@@ -49360,7 +49360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let atom = self
                     .context
                     .state
-                    .arc_atom_table()
+                    .atom_table()
                     .intern("true")
                     .map_err(|_| Failure::TerminalInstall)?;
                 let word = task
@@ -49497,7 +49497,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.prepare_selected_send_completion(
                     original,
                     &terms,
-                    &self.context.state.arc_atom_table(),
+                    self.context.state.atom_table(),
                 )
             };
             match result {
@@ -49629,7 +49629,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut missing_link_exit = None;
         let outcome = (|| -> Result<(Terminal, bool), Failure> {
             let request = pending.request.as_ref().ok_or(Failure::StaleRequest)?;
-            let atom_table = self.context.state.arc_atom_table();
+            let atom_table = self.context.state.atom_table();
             let fixed_atom = |task: &mut crate::Task<crate::LatencyPolicy>,
                               scope: &mut dreamvm_gc::ProcessTermScope<'_>,
                               atom: &erly_symbols::Atom| {
@@ -57137,7 +57137,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let system_limit = self
             .context
             .state
-            .arc_atom_table()
+            .atom_table()
             .intern("system_limit")
             .ok()
             .and_then(|atom| heap_scope.atom(&atom).ok());
