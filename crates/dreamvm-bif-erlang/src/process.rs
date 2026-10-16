@@ -3917,6 +3917,9 @@ fn selected_arm_timer<'call>(
 /// reference identifies the timer for `read_timer` and `cancel_timer`.
 /// `Msg` remains rooted until the scheduler gives its detached payload to
 /// the timer wheel. Names are resolved when the timer fires.
+/// Explicit suspension pauses timers addressed directly to the recipient.
+/// Their old references then answer `false` to read or cancel; wrapped timeout
+/// messages retain the original public reference after final resume.
 #[bif(
     module = "erlang",
     name = "start_timer",

@@ -2885,11 +2885,15 @@ the final unrestricted tag in its canonical retained reply until delivery.
 The `suspending` process-info item reports active and pending counts from the
 caller's canonical holds. This adds no movement or placement decision.
 
-Timed receive suspension is not covered yet. OTP pauses the process receive
-timer and restores its remaining duration after the last suspend monitor is
-released. DREAM's current absolute deadline continues while the process is
-held, so the scheduler must not treat plain parked-receive coverage as proof
-of receive-timer suspension parity.
+The original suspension fold pauses the process receive deadline and direct
+PID recipient BIF timers before acknowledging the first hold. Final nested
+resume or suspender exit restores their remaining duration through the same
+resident owner. A moved recipient retains exact old-wheel pause receipts;
+closed reply channels alone never prove retirement. Name-addressed BIF timers
+continue through their original fire-time name lookup. The real suspension
+differential separately covers remaining receive duration, BIF reference
+invalidation, under-hold creation, moved recipients and suspender exit, while
+its original parked roots, system-task, signal-order and kill law is retained.
 
 Selected `remove_message` settlement is a same-IP scheduler service while its
 task-private scalar candidate barrier is active. The first attempt validates

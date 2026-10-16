@@ -1816,11 +1816,15 @@ contract. These carriers commit with the same prepared terminal cleanup.
 Paused payloads retire with the original off-loan process body, outside the
 cohort mutex. No cohort destructor sends controls or runs cleanup callbacks.
 
-Receive timers remain an ADDRESS gap. OTP pauses the process timer and BIF
-timers for each active suspend monitor, then restores their saved remaining
-duration when that monitor is released. The current owner keeps the receive
-timer's absolute deadline running under `Suspended`, so this scope claims
-plain parked-receive parity only.
+The first explicit suspension pauses the original receive deadline and the
+recipient's direct-PID BIF timers. Nested holds retain their saved remaining
+duration until the last hold is released, including suspender exit. Fired or
+canceled entries cannot become paused timers. A receive keeps its original
+after-clause coordinate; rearm installs its new internal reference without
+reviving an already selected timeout. Paused BIF timers retain their sole
+payload and public wrapped reference, while their old wheel references no
+longer answer read or cancel. Name-addressed timers retain fire-time lookup
+and do not join the recipient cohort.
 
 Suspension holds execution, not signal admission or signal law. The owner
 keeps accepting the full signal stream for a `Suspended` resident: exits,
