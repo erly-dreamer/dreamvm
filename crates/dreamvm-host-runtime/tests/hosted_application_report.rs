@@ -57,6 +57,7 @@ impl TypedGenServer for Policy {
         let (module, function) = match request.as_str() {
             "probe" => ("convergence_hosted_application", "probe"),
             "crash" => ("convergence_mixed_target", "nested_error_outer"),
+            "crash_neighbours" => ("convergence_hosted_application", "crash_with_neighbour"),
             "uncaught_throw" => ("convergence_hosted_application", "throw_outer"),
             "forced_signal" => ("convergence_hosted_application", "signal_outer"),
             "abnormal_exit" | "normal_exit" | "shutdown_exit" | "shutdown_tuple_exit" => {
@@ -265,6 +266,11 @@ fn application_uncaught_throw_reports_raw_class_and_normalizes_original_terminal
 }
 
 #[test]
+fn application_native_failure_reports_linked_waiting_neighbour() {
+    application_report_probe("run_neighbours", 3, 2, 0);
+}
+
+#[test]
 fn application_native_exit_report_preserves_proc_lib_suppression() {
     application_report_probe("run_exit_reports", 4, 6, 4);
 }
@@ -352,7 +358,7 @@ fn application_report_probe(
             Vec::new(),
             Duration::from_secs(20),
         )
-        .expect("actual application probe completes with its diagnostic observation");
+        .unwrap_or_else(|error| panic!("actual application diagnostic observation: {error}"));
     let result = dreamvm_etf::owned_to_etf(result).unwrap();
     assert_eq!(CALLBACK_DROPS.load(Ordering::SeqCst), callback_drops);
     assert_eq!(SIGNAL_RESUMES.load(Ordering::SeqCst), 0);

@@ -10,6 +10,7 @@
          run_throw/0, throw_outer/0, nested_throw_bridge/0, throw_inner/0,
          run_forced_signal/0, signal_outer/0, nested_signal_bridge/0, signal_wait/0,
          init_uncaught_worker/0,
+         run_neighbours/0, crash_with_neighbour/0, neighbour_wait/1,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
@@ -60,6 +61,7 @@ snapshot() ->
 
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
+handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
 handle_call(uncaught_throw, _, _) -> throw_inner();
 handle_call(forced_signal, _, _) -> signal_wait();
 handle_call(abnormal_exit, _, _) -> abnormal_exit();
@@ -78,6 +80,30 @@ run() ->
 
 run_throw() ->
     run_failure(uncaught_throw, throw, hosted_throw, ?MODULE, throw_inner).
+
+run_neighbours() ->
+    true = register(hosted_neighbour_observer, self()),
+    Result = run_failure(crash_neighbours, error, nested_error,
+                         convergence_mixed_target, nested_error_inner),
+    true = unregister(hosted_neighbour_observer),
+    Result.
+
+crash_with_neighbour() ->
+    Parent = self(),
+    Neighbour = spawn_link(?MODULE, neighbour_wait, [Parent]),
+    receive {neighbour_ready, Neighbour} -> ok
+    after 5000 -> error(neighbour_not_ready)
+    end,
+    ok = await_signal_wait(Neighbour, erlang:monotonic_time(millisecond) + 5000),
+    convergence_mixed_target:nested_error_inner().
+
+neighbour_wait(Parent) ->
+    put('$initial_call', {?MODULE, neighbour_wait, 1}),
+    put('$ancestors', [Parent]),
+    put('$process_label', hosted_crash_neighbour),
+    hosted_neighbour_observer ! {hosted_neighbour, self()},
+    Parent ! {neighbour_ready, self()},
+    receive unexpected_neighbour_resume -> error(neighbour_resumed) end.
 
 throw_outer() -> ?MODULE:nested_throw_bridge().
 nested_throw_bridge() -> throw_inner().
@@ -165,7 +191,14 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     {ExitReason, Stacktrace = [_ | _]} = Reason,
     ExitReason = case Class of error -> RawReason; throw -> {nocatch, RawReason} end,
     [{InnerModule, InnerFunction, _, _} | _] = Stacktrace,
-    Report = await_report(Old, GL, Ancestors, Initial, Class, RawReason, Stacktrace, [],
+    Neighbour = case Request of
+        crash_neighbours ->
+            receive {hosted_neighbour, N} -> N
+            after 5000 -> error(missing_neighbour_identity)
+            end;
+        _ -> undefined
+    end,
+    Report = await_report(Old, GL, Ancestors, Initial, Class, RawReason, Stacktrace, Neighbour, [],
                           erlang:monotonic_time(millisecond) + 5000),
     New = await_replacement(Old, erlang:monotonic_time(millisecond) + 5000),
     {New, {New, GL, Ancestors, Initial}} = gen_server:call(New, probe),
@@ -182,26 +215,48 @@ valid_initial({?MODULE, init, 1}) -> true;
 valid_initial({?MODULE, init_uncaught_worker, 0}) -> true;
 valid_initial(_) -> false.
 
-await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Seen, Deadline) ->
+await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, Seen, Deadline) ->
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
         {hosted_report, #{meta := #{pid := Pid, gl := GL},
                           msg := {report, #{label := {proc_lib, crash},
-                                            report := [Info, _]}}}} ->
+                                            report := [Info, Neighbours]}}}} ->
             {pid, Pid} = lists:keyfind(pid, 1, Info),
             {ancestors, Ancestors} = lists:keyfind(ancestors, 1, Info),
             {M, F, Arity} = Initial,
             {initial_call, {M, F, DummyArguments}} = lists:keyfind(initial_call, 1, Info),
             Arity = length(DummyArguments),
             {error_info, {Class, Reason, Stacktrace}} = lists:keyfind(error_info, 1, Info),
+            true = valid_neighbours(Neighbour, Pid, Neighbours),
             true;
         {hosted_report, #{meta := #{pid := Pid}, msg := Message}} ->
-            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, [report_label(Message) | Seen], Deadline);
+            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour, [report_label(Message) | Seen], Deadline);
         {hosted_report, #{msg := Message}} ->
-            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace,
+            await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Neighbour,
                          [{other_process, report_label(Message)} | Seen], Deadline)
     after Remaining -> {missing_structured_report, lists:reverse(Seen)}
     end.
+
+valid_neighbours(undefined, _, _) -> true;
+valid_neighbours(Neighbour, Parent, [{neighbour, Info}]) ->
+    {pid, Neighbour} = lists:keyfind(pid, 1, Info),
+    {registered_name, []} = lists:keyfind(registered_name, 1, Info),
+    {process_label, hosted_crash_neighbour} = lists:keyfind(process_label, 1, Info),
+    {initial_call, {?MODULE, neighbour_wait, [_]}} = lists:keyfind(initial_call, 1, Info),
+    {current_function, {?MODULE, neighbour_wait, 1}} = lists:keyfind(current_function, 1, Info),
+    {ancestors, [Parent]} = lists:keyfind(ancestors, 1, Info),
+    {message_queue_len, 0} = lists:keyfind(message_queue_len, 1, Info),
+    {links, [Parent]} = lists:keyfind(links, 1, Info),
+    {trap_exit, false} = lists:keyfind(trap_exit, 1, Info),
+    {status, waiting} = lists:keyfind(status, 1, Info),
+    lists:foreach(fun(Key) ->
+        {Key, Value} = lists:keyfind(Key, 1, Info),
+        true = is_integer(Value) andalso Value >= 0
+    end, [heap_size, stack_size, reductions]),
+    {current_stacktrace, [{?MODULE, neighbour_wait, 1, _} | _]} =
+        lists:keyfind(current_stacktrace, 1, Info),
+    true;
+valid_neighbours(_, _, _) -> false.
 
 report_label({report, #{label := Label}}) -> Label;
 report_label({_, _}) -> formatted;
