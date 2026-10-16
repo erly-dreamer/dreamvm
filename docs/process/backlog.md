@@ -219,8 +219,6 @@ receive path.
   (the guard accessor already did). The 2-symbol link anchor against crypto's
   44-symbol list is a linker question: confirm with a build which shape keeps
   the inventory submissions, then converge the BIF crates.
-- **`dreamvm-bif-file`.** `selected.rs` is a catch-all (about 3,700 lines)
-  whose header names only its smallest quarter; split it by operation family.
 
 ### Share the inert-transfer cohort ceremony across recipes
 

@@ -1,4 +1,5 @@
-//! Process-owned `prim_file` positioned-I/O continuations.
+//! Process-owned `prim_file` path-family continuations: directory listing, working
+//! directory, path mutation, metadata, name conversion, and loader file reads.
 
 use std::path::PathBuf;
 

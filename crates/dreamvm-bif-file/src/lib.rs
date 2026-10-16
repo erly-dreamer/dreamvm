@@ -85,13 +85,12 @@ mod handle_selected;
 mod handles;
 mod ipread_selected;
 mod open_selected;
-#[path = "ops_selected.rs"]
 mod ops;
 mod path_collector;
+mod path_selected;
 mod positioned_selected;
 mod pread_pwrite;
 mod reply;
-mod selected;
 mod trap;
 
 pub use handles::{SelectedSendfileSourceFailure, duplicate_selected_sendfile_resource};
@@ -122,34 +121,34 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         handle_info_selected::read_handle_info_selected_shim as *const (),
         ipread_selected::ipread_selected_shim as *const (),
         handle_selected::prim_file_get_handle_selected_shim as *const (),
-        selected::prim_file_set_cwd_selected_shim as *const (),
-        selected::prim_file_delete_selected_shim as *const (),
-        selected::prim_file_make_dir_selected_shim as *const (),
-        selected::prim_file_del_dir_selected_shim as *const (),
-        selected::prim_file_rename_selected_shim as *const (),
-        selected::prim_file_make_link_selected_shim as *const (),
-        selected::prim_file_make_symlink_selected_shim as *const (),
-        selected::prim_file_altname_selected_shim as *const (),
-        selected::prim_file_read_link_selected_shim as *const (),
-        selected::prim_file_read_link_all_selected_shim as *const (),
-        selected::prim_file_read_file_selected_shim as *const (),
-        selected::erl_prim_loader_read_file_selected_shim as *const (),
-        selected::erl_prim_loader_list_dir_selected_shim as *const (),
-        selected::erl_prim_loader_read_file_info_selected_shim as *const (),
-        selected::prim_file_read_file_info1_selected_shim as *const (),
-        selected::prim_file_read_link_info1_selected_shim as *const (),
-        selected::prim_file_read_file_info2_selected_shim as *const (),
-        selected::prim_file_read_link_info2_selected_shim as *const (),
+        path_selected::prim_file_set_cwd_selected_shim as *const (),
+        path_selected::prim_file_delete_selected_shim as *const (),
+        path_selected::prim_file_make_dir_selected_shim as *const (),
+        path_selected::prim_file_del_dir_selected_shim as *const (),
+        path_selected::prim_file_rename_selected_shim as *const (),
+        path_selected::prim_file_make_link_selected_shim as *const (),
+        path_selected::prim_file_make_symlink_selected_shim as *const (),
+        path_selected::prim_file_altname_selected_shim as *const (),
+        path_selected::prim_file_read_link_selected_shim as *const (),
+        path_selected::prim_file_read_link_all_selected_shim as *const (),
+        path_selected::prim_file_read_file_selected_shim as *const (),
+        path_selected::erl_prim_loader_read_file_selected_shim as *const (),
+        path_selected::erl_prim_loader_list_dir_selected_shim as *const (),
+        path_selected::erl_prim_loader_read_file_info_selected_shim as *const (),
+        path_selected::prim_file_read_file_info1_selected_shim as *const (),
+        path_selected::prim_file_read_link_info1_selected_shim as *const (),
+        path_selected::prim_file_read_file_info2_selected_shim as *const (),
+        path_selected::prim_file_read_link_info2_selected_shim as *const (),
     ];
     let count = core::hint::black_box(providers).len();
     #[cfg(unix)]
     {
         let unix_providers = [
-            selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
-            selected::prim_file_internal_name2native_selected_shim as *const (),
-            selected::prim_file_set_owner_nif_selected_shim as *const (),
-            selected::prim_file_set_permissions_nif_selected_shim as *const (),
-            selected::prim_file_set_time_nif_selected_shim as *const (),
+            path_selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
+            path_selected::prim_file_internal_name2native_selected_shim as *const (),
+            path_selected::prim_file_set_owner_nif_selected_shim as *const (),
+            path_selected::prim_file_set_permissions_nif_selected_shim as *const (),
+            path_selected::prim_file_set_time_nif_selected_shim as *const (),
         ];
         count + core::hint::black_box(unix_providers).len()
     }
