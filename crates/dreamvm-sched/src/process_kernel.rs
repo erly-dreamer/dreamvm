@@ -110391,6 +110391,16 @@ mod tests {
 
         resident
             .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                let before = [&send, &receive].map(|request| {
+                    let bank = process.selected_message_trace_roots_mut(request).unwrap();
+                    let source = YieldingRootId::from_resident_parts(
+                        bank.generation,
+                        0,
+                        core::num::NonZeroU64::MIN,
+                    );
+                    dreamvm_term::execution_word_proof()
+                        .execution_bits(bank.yielding.as_ref().unwrap().word(source).unwrap())
+                });
                 let min_heap_size = process.flags.min_heap_size;
                 let plan = RootCountPlan::taskless(process);
                 let scope = RootScope::split_taskless(
@@ -110424,8 +110434,19 @@ mod tests {
                     .unwrap();
                 drop(retained);
                 assert!(!commit.retirement_incident);
-                for request in [&send, &receive] {
+                for (request, before) in [&send, &receive].into_iter().zip(before) {
                     let bank = process.selected_message_trace_roots_mut(request).unwrap();
+                    let source = YieldingRootId::from_resident_parts(
+                        bank.generation,
+                        0,
+                        core::num::NonZeroU64::MIN,
+                    );
+                    let after = dreamvm_term::execution_word_proof()
+                        .execution_bits(bank.yielding.as_ref().unwrap().word(source).unwrap());
+                    assert_ne!(
+                        before, after,
+                        "full collection relocates each live pair source"
+                    );
                     let mut finished = false;
                     for _ in 0..128 {
                         if advance(bank, &mut heap_scope, state.term_domain_lease()) {
