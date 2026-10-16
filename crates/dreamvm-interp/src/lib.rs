@@ -477,6 +477,8 @@ pub struct InitArgs {
     /// The CLI resolves this before BEAM code runs so the BIF dispatch path
     /// never performs a synchronous filesystem query on a scheduler thread.
     script_name: Option<String>,
+    /// Installation selected before boot, independent of later code-path edits.
+    installation_root: Option<String>,
     /// Actual boot header identity; absent before a boot script is loaded.
     script_id: Option<Arc<(String, String)>>,
     /// Select the interactive Erlang shell path documented in
@@ -551,6 +553,7 @@ impl InitArgs {
             ordered_flags,
             plain_arguments: Vec::new(),
             script_name: None,
+            installation_root: None,
             script_id: None,
             interactive_shell: false,
             node_name_mode: None,
@@ -576,6 +579,20 @@ impl InitArgs {
     pub fn with_script_name(mut self, script_name: impl Into<String>) -> Self {
         self.script_name = Some(script_name.into());
         self
+    }
+
+    /// Attach the installation root selected by the runtime launcher.
+    ///
+    /// Resolve this before BEAM execution. Code-path and working-directory
+    /// changes must not change `code:root_dir/0` or the `init` root argument.
+    pub fn with_installation_root(mut self, root: impl Into<String>) -> Self {
+        self.installation_root = Some(root.into());
+        self
+    }
+
+    /// Return the installation root prepared during runtime startup.
+    pub fn installation_root(&self) -> Option<&str> {
+        self.installation_root.as_deref()
     }
 
     /// Return the concrete `.boot` path prepared during runtime startup.
@@ -16819,7 +16836,10 @@ fn resolve_init_get_argument_answer(
 
     match flag_name {
         "root" => {
-            return root.map_or(InitGetArgumentAnswer::Error, one_value);
+            return init_args
+                .and_then(InitArgs::installation_root)
+                .or(root)
+                .map_or(InitGetArgumentAnswer::Error, one_value);
         }
         "mode" => {
             return init_args
@@ -18041,7 +18061,8 @@ fn embedded_virtual_file_info(
 
 /// Resolve the DREAM installation root directory for `code:root_dir/0`.
 ///
-/// Resolution order:
+/// Launcher-seeded installation metadata takes precedence and stays fixed for
+/// the VM lifetime. Hosts without that metadata use the following fallback:
 ///   1. `$DREAM_ROOT` environment variable -- set by the installer or deployment
 ///      tooling, gives the exact root without heuristics.
 ///   2. `$DREAM_OTP_ROOT` environment variable -- the OTP install root the
@@ -18062,7 +18083,13 @@ fn embedded_virtual_file_info(
 ///   4. Current working directory -- last resort; avoids a crash when neither
 ///      env var is set nor the code path has an OTP-layout entry. This happens
 ///      with `cargo run` and ad-hoc test invocations.
-fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> String {
+fn resolve_dream_root(
+    code_path: Option<&dreamvm_code_server::CodePath>,
+    init_args: Option<&InitArgs>,
+) -> String {
+    if let Some(root) = init_args.and_then(InitArgs::installation_root) {
+        return root.to_owned();
+    }
     // Priority 1: explicit DREAM root override.
     if let Ok(root) = std::env::var("DREAM_ROOT")
         && !root.is_empty()
@@ -67076,7 +67103,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let answer = match func_name {
                 "root_dir" | "lib_dir" => {
                     let path = code_path.read().ok()?;
-                    let root = resolve_dream_root(Some(&path));
+                    let root = resolve_dream_root(Some(&path), ctx.init_args.as_deref());
                     let directory = if func_name == "lib_dir" {
                         std::path::PathBuf::from(root)
                             .join("lib")
@@ -69061,7 +69088,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         })
                         .as_deref()
                         .and_then(derive_otp_root_from_code_path);
-                    init_get_arguments_entries(root.as_deref(), ctx.init_args.as_deref())
+                    init_get_arguments_entries(
+                        ctx.init_args
+                            .as_deref()
+                            .and_then(InitArgs::installation_root)
+                            .or(root.as_deref()),
+                        ctx.init_args.as_deref(),
+                    )
                 };
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 let site = if is_tail {
@@ -69979,10 +70012,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path.clone();
         let root = {
-            let path_guard = path_arc
-                .as_deref()
-                .map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-            resolve_dream_root(path_guard.as_deref())
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            resolve_dream_root(path_guard.as_deref(), ctx.init_args.as_deref())
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
             let caller = ctx.resident_ops.current_pid()?.clone();

@@ -7181,6 +7181,19 @@ fn seed_init_script_name(
         DaemonError::load(format!("cannot resolve boot working directory: {error}"))
     })?;
     let otp = resolve_otp_source(args, bundle)?;
+    let installation_root = std::env::var("DREAM_ROOT")
+        .ok()
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match &otp {
+            OtpSource::OnDisk(root) => root.clone(),
+            OtpSource::Embedded(_) => PathBuf::from(dreamvm_code_server::EMBEDDED_OTP_ROOT),
+        });
+    let installation_root = if installation_root.is_absolute() {
+        installation_root
+    } else {
+        boot_cwd.join(installation_root)
+    };
     let requested = args.boot.as_deref().unwrap_or_else(|| Path::new("start"));
     let script_name = if requested.is_file() {
         requested.to_path_buf()
@@ -7207,7 +7220,8 @@ fn seed_init_script_name(
     let updated = current
         .as_ref()
         .clone()
-        .with_script_name(script_name.to_string_lossy().into_owned());
+        .with_script_name(script_name.to_string_lossy().into_owned())
+        .with_installation_root(installation_root.to_string_lossy().into_owned());
     scheduler.set_init_args(updated);
     Ok(())
 }
