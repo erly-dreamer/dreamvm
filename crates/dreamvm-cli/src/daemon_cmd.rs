@@ -4345,6 +4345,12 @@ async fn run_node(
         may_own_native_dist,
         config.node.as_ref().map(|_| config.node_name_mode),
     )?;
+    // Install explicit launch configuration before auth or any boot callback.
+    // Later sync_cookie promotion and runtime writes must never be reset by a
+    // postboot replay of this seed.
+    if let Some(cookie) = config.cookie.as_deref() {
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&scheduler.vm_registries(), cookie);
+    }
     seed_init_script_name(&mut scheduler, &args, &bundle)?;
     let dynamic_remsh =
         config.node.is_none() && matches!(deferred_remsh, Some(DeferredRemoteShell::Erlang(_)));
@@ -4745,24 +4751,6 @@ async fn run_node(
     // bound, and `run_until_signal` services the parked connect on its next
     // iteration. (Mirrors the `-user` deferral landed for default-dist
     // `peer:start_link` boot-concurrency.)
-    // Seed the configured cookie (`-setcookie` / `ERL_COOKIE` / `dream.toml`)
-    // into the cookie store now, BEFORE the shim runs, so an on-demand
-    // `net_kernel:start` from a boot-eval expression authenticates with it --
-    // matching OTP, which remembers `-setcookie` and applies it when
-    // `net_kernel:start` brings distribution up. This does NOT change
-    // `erlang:get_cookie/0`, which still returns `nocookie` until `is_alive`
-    // flips (it is gated on `is_alive_override`), so a pre-dist node is
-    // unchanged. Only when explicitly configured; absent, the on-demand bring-up
-    // falls back to `~/.erlang.cookie` (then a minted default), matching a
-    // cookieless node. Idempotent with the daemon's own cookie seed on the
-    // distributed path (same value).
-    if let Some(explicit_cookie) = config.cookie.as_deref() {
-        dreamvm_bif_erlang::lifecycle::seed_default_cookie(
-            &scheduler.vm_registries(),
-            explicit_cookie,
-        );
-    }
-
     // .erlang startup file: OTP's default boot script evaluates
     // `{apply, {c, erlangrc, []}}` during `do_boot`, BEFORE `init:start_em/1`
     // runs the `-s`/`-eval`/`-run` MFAs. Mirror that ordering here -- dispatch
@@ -7108,6 +7096,30 @@ fn configure_init_args(
     let deferred_custom_user = defers_custom_user_start(custom_user);
     if deferred_custom_user {
         pairs.push(("-nouser".to_owned(), Vec::new()));
+    }
+
+    // OTP auth:init_setcookie cancels every repeated per-node occurrence.
+    // Admit these original launch flags once, before any auth child runs;
+    // supervised restarts retain the canonical store rather than reseeding it.
+    let mut peer_cookies = std::collections::BTreeMap::new();
+    for (name, values) in &pairs {
+        if name == "-setcookie"
+            && let [node, cookie] = values.as_slice()
+        {
+            peer_cookies
+                .entry(node.clone())
+                .and_modify(|cookie| *cookie = None)
+                .or_insert_with(|| Some(cookie.clone()));
+        }
+    }
+    {
+        let registries = scheduler.vm_registries();
+        let mut cookies = registries.cookies.write().expect("cookie store poisoned");
+        for (node, cookie) in peer_cookies {
+            if let Some(cookie) = cookie {
+                cookies.per_node.entry(node).or_insert(cookie);
+            }
+        }
     }
 
     let config_descriptors = args

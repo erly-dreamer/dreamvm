@@ -119,6 +119,44 @@ fn named_auth_and_bif_queries_share_cookie_updates() {
 }
 
 #[test]
+fn named_auth_commits_original_cookie_seed_and_sync() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_boot_cookie_seed_{}@127.0.0.1", std::process::id());
+    let expression = "A=erlang:get_cookie(),B=auth:get_cookie(),C=auth:get_cookie('empty@host'),D=auth:get_cookie('duplicate@host'),true=auth:set_cookie(next_default),E=gen_server:call(auth,{get_cookie,node()}),erlang:display({A,B,C,D,E}),halt().";
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-name",
+                &name,
+                "-setcookie",
+                "boot_cookie",
+                "-setcookie",
+                &name,
+                "promoted_cookie",
+                "-setcookie",
+                "empty@host",
+                "",
+                "-setcookie",
+                "duplicate@host",
+                "first",
+                "-setcookie",
+                "duplicate@host",
+                "second",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{promoted_cookie,promoted_cookie,'',promoted_cookie,next_default}"
+        );
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");
