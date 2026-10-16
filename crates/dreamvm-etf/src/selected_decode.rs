@@ -839,7 +839,13 @@ impl DirectRecipeDecoder {
                 }
                 (count, self.read_identity_node()?, self.tiny_creation(tag)?)
             }
-            direct_tag::REFERENCE => (1, self.read_identity_node()?, self.tiny_creation(tag)?),
+            // REFERENCE_EXT is the one layout that carries its id before the creation.
+            direct_tag::REFERENCE => {
+                let node = self.read_identity_node()?;
+                let id = self.read_u32()?;
+                let creation = self.tiny_creation(tag)?;
+                return self.finish_legacy_ref(tag, node, creation, vec![id]);
+            }
             _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
         };
         let mut ids = Vec::new();
@@ -848,6 +854,16 @@ impl DirectRecipeDecoder {
         for _ in 0..count {
             ids.push(self.read_u32()?);
         }
+        self.finish_legacy_ref(tag, node, creation, ids)
+    }
+
+    fn finish_legacy_ref(
+        &self,
+        tag: u8,
+        node: DirectIdentityNode,
+        creation: u32,
+        ids: Vec<u32>,
+    ) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
         if matches!(tag, direct_tag::NEW_REFERENCE | direct_tag::REFERENCE)
             && ids.first().is_some_and(|word| *word >= 1 << 18)
         {
@@ -3535,6 +3551,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn decoded_reference(bytes: &[u8], domain: &VmIdentityDomain) -> dreamvm_term::Ref {
+        let decoded = drive_decode(
+            SelectedEtfDecodeSession::new(
+                Box::from(bytes),
+                SelectedEtfDecodeOptions::new(false, false),
+                domain.clone(),
+                limits(),
+            ),
+            domain,
+        );
+        let (recipe, _) = decoded.into_parts();
+        match &recipe.ops[..] {
+            [BuildOp::Reference(reference)] => reference.clone(),
+            ops => panic!("expected one reference op, got {ops:?}"),
+        }
+    }
+
+    /// Bytes from `binary_to_term(<<131,101,100,0,2,110,110,0,0,0,5,0>>)` on the
+    /// pinned OTP, which yields the id 5; `REFERENCE_EXT` is `Node | ID | Creation`.
+    #[test]
+    fn legacy_reference_ext_reads_id_before_creation() {
+        let domain = VmIdentityDomain::new();
+        let legacy = decoded_reference(
+            &[131, 101, 100, 0, 2, b'n', b'n', 0, 0, 0, 5, 0],
+            &domain,
+        );
+        let modern = decoded_reference(
+            &[131, 114, 0, 1, 100, 0, 2, b'n', b'n', 0, 0, 0, 0, 5],
+            &domain,
+        );
+        assert_eq!(legacy, modern);
+    }
+
+    /// An id of 1024 or more used to trip the 18-bit check after the swapped read.
+    #[test]
+    fn legacy_reference_ext_accepts_ids_above_one_byte() {
+        let domain = VmIdentityDomain::new();
+        let legacy = decoded_reference(
+            &[131, 101, 100, 0, 2, b'n', b'n', 0, 0, 0x12, 0x34, 0],
+            &domain,
+        );
+        let modern = decoded_reference(
+            &[131, 114, 0, 1, 100, 0, 2, b'n', b'n', 0, 0, 0, 0x12, 0x34],
+            &domain,
+        );
+        assert_eq!(legacy, modern);
     }
 
     #[test]
