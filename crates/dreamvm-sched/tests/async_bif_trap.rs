@@ -374,16 +374,23 @@ fn monitor_down_does_not_wake_trap_parked_process() {
         .mint_ref([42, 0, 0])
         .expect("VM reference");
     scheduler
-        .test_with_resident_ops(|ops| ops.monitor(&receiver, &victim, reference))
+        .test_with_resident_ops(|ops| ops.monitor(&receiver, &victim, reference.clone()))
         .expect("register monitor");
     scheduler.terminate_process(&victim, ExitReason::SystemLimit);
     assert_parked(&mut scheduler, &receiver);
-    assert!(
-        scheduler
-            .test_with_resident(&receiver, |p| !p.inbox.signal_is_empty())
-            .unwrap_or(false),
-        "DOWN survives in signal queue"
+    let down = take_message(&mut scheduler, &receiver).expect("DOWN remains queued during I/O");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(down).expect("project original DOWN"),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("DOWN")),
+            Term::Reference(reference.to_erly()),
+            Term::Atom(Atom::known("process")),
+            Term::Pid(victim.to_erly()),
+            Term::Atom(Atom::known("system_limit")),
+        ])
     );
+    assert!(take_message(&mut scheduler, &receiver).is_none());
+    assert_parked(&mut scheduler, &receiver);
     client.write_all(b"afterdown").expect("send real data");
     assert_ok_bytes(
         drive_until_exit(&mut scheduler, &receiver, 200),

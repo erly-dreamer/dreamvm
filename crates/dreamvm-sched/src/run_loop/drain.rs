@@ -1505,8 +1505,8 @@ impl Scheduler {
                     return !may_service_selected_tasks
                         || self.service_selected_parked_system_tasks(pid);
                 }
-                // With no interrupting exit, ordinary signals
-                // and trapped linked exits are observed after I/O resumes.
+                // With no interrupting exit, the I/O continuation stays parked
+                // even when General Service has converted signals to messages.
             }
             ProcessStatus::Hibernated => {
                 if self

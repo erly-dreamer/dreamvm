@@ -240,7 +240,7 @@ fn queue_fatal_exit(sched: &Scheduler, from: &Pid, target: &Pid, reason: &str) {
 }
 
 /// Raise the port exit through the ordinary selected erlang:exit/2 body.
-fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) {
+fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) -> dreamvm_term::Port {
     let port = scheduler
         .port_table_mut()
         .register_ram_file(true, owner.clone())
@@ -261,7 +261,7 @@ fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) {
             RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
                 if pid == caller =>
             {
-                return;
+                return port;
             }
             RunResult::Exception(pid, error) if pid == caller => {
                 let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
@@ -496,8 +496,18 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
 /// acknowledgement through the ordinary drain.
 #[test]
 fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
-    let (mut sched, victim, _watcher) = park_a_victim(false);
+    let (mut sched, victim, watcher) = park_a_victim(false);
     let unlinker = quiet_peer(&mut sched);
+
+    // Retain the exact origin of the pending handshake. The target has already
+    // removed its half, so its later exit cannot clear this state via a link.
+    sched.test_with_resident_mut_preserving_membership(&unlinker, |process| {
+        process.rare_mut().links.insert(victim.clone());
+        process
+            .rare_mut()
+            .links_unlinking
+            .insert(victim.clone(), 4242);
+    });
 
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
         process.push_signal(Signal::Unlink {
@@ -505,7 +515,7 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
             id: 4242,
         });
     });
-    queue_fatal_exit(&sched, &_watcher, &victim, "die");
+    queue_fatal_exit(&sched, &watcher, &victim, "die");
     sched.wake_for_signal(victim.clone());
 
     for _ in 0..400 {
@@ -514,28 +524,26 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
         }
         if sched
             .test_with_resident(&unlinker, |process| {
-                process
-                    .inbox
-                    .signal_iter()
-                    .any(|signal| matches!(signal, Signal::UnlinkAck { id: 4242, .. }))
+                !process.rare_opt().is_some_and(|rare| {
+                    rare.links.contains(&victim) || rare.links_unlinking.contains_key(&victim)
+                })
             })
             .unwrap_or(false)
         {
             break;
         }
     }
-    assert!(
-        sched
-            .test_with_resident(&unlinker, |process| {
-                process
-                    .inbox
-                    .signal_iter()
-                    .any(|signal| matches!(signal, Signal::UnlinkAck { id: 4242, .. }))
-            })
-            .expect("the unlinker is still alive"),
-        "the unlink acknowledgement must still be sent: destroying the request leaves the \
-         unlinker's `links_unlinking` entry pending forever"
-    );
+    sched
+        .test_with_resident(&unlinker, |process| {
+            let rare = process
+                .rare_opt()
+                .expect("the unlinker owns its original handshake");
+            assert!(!rare.links.contains(&victim));
+            assert!(!rare.links_unlinking.contains_key(&victim));
+        })
+        .expect("the unlinker is still alive");
+    assert!(sched.test_with_resident(&victim, |_| ()).is_none());
+    assert!(!drive_and_watch(&mut sched, &watcher));
 }
 
 /// THE PORT ARM: an abnormal `Signal::PortExit` to a NON-trapping owner is
@@ -644,8 +652,8 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
 
 /// The boundary the fix must not cross: a port exit whose owner TRAPS exits is
 /// not fatal, so it is not an interrupt at all. The owner stays parked on its
-/// operation, exactly as a trapped linked process exit does, and the port exit
-/// waits its turn in the queue.
+/// operation, exactly as a trapped linked process exit does. Owner service may
+/// convert the port exit into its mailbox message without resuming the body.
 #[test]
 fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -654,28 +662,33 @@ fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
         .expect("port settlement runtime");
     let _runtime = runtime.enter();
     let (mut sched, victim, watcher) = park_a_victim(true);
-    exit_owned_port(&mut sched, &victim);
+    let port = exit_owned_port(&mut sched, &victim);
 
     assert!(
         !drive_and_watch(&mut sched, &watcher),
-        "a trapping owner keeps its in-flight operation: the port exit becomes an \
-         `{{'EXIT', Port, badsig}}` message when the operation completes"
+        "a trapping owner keeps its in-flight operation after the port exit"
     );
     assert_eq!(
         sched.test_with_resident(&victim, |process| process.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "a trapped port exit must not interrupt the parked operation"
     );
-    assert!(
-        sched
-            .test_with_resident(&victim, |process| {
-                process
-                    .inbox
-                    .signal_iter()
-                    .any(|signal| matches!(signal, Signal::PortExit { .. }))
-            })
-            .expect("the trapping owner survives"),
-        "the port exit stays queued behind the in-flight operation"
+    let message = (0..400)
+        .find_map(|_| take_observed_message(&mut sched, &victim))
+        .expect("the original port EXIT remains queued during I/O");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).expect("project original port EXIT"),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::known("EXIT")),
+            erly_etf::Term::Port(port.to_erly()),
+            erly_etf::Term::Atom(Atom::known("badsig")),
+        ])
+    );
+    assert!(take_observed_message(&mut sched, &victim).is_none());
+    assert_eq!(
+        sched.test_with_resident(&victim, |process| process.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "observing the queued EXIT does not resume its native operation"
     );
 }
 
