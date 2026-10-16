@@ -405,19 +405,20 @@ main(_) ->
     {ok,P} = inet:port(L),
     {ok,C} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
     {ok,S} = gen_tcp:accept(L, 3000),
-    exercise(tcp, S, fun(T) -> gen_tcp:recv(S, 0, T) end,
+    exercise(tcp, S, fun(O) -> gen_tcp:controlling_process(S, O) end, fun(T) -> gen_tcp:recv(S, 0, T) end,
              fun(B) -> gen_tcp:send(C, B) end),
     gen_tcp:close(S), gen_tcp:close(C), gen_tcp:close(L),
     U = udp(),
     {ok,UP} = inet:port(U),
     {ok,UC} = gen_udp:open(0, [binary,{active,false}]),
-    exercise(udp, U, fun(T) ->
+    exercise(udp, U, fun(O) -> gen_udp:controlling_process(U, O) end, fun(T) ->
         case gen_udp:recv(U, 0, T) of
             {ok,{_,_,B}} -> {ok,B};
             E -> E
         end
     end, fun(B) -> gen_udp:send(UC, {127,0,0,1}, UP, B) end),
     gen_udp:close(U), gen_udp:close(UC),
+    sctp_slot(),
     halt(0).
 udp() ->
     {ok,S} = gen_udp:open(0, [binary,{active,false}]), S.
@@ -427,7 +428,7 @@ parked(P, N) ->
         {status,waiting} -> ok;
         _ -> timer:sleep(1), parked(P, N-1)
     end.
-exercise(Tag, _S, Recv, Send) ->
+exercise(Tag, _S, Transfer, Recv, Send) ->
     Parent = self(),
     First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
     parked(First, 1000),
@@ -437,7 +438,39 @@ exercise(Tag, _S, Recv, Send) ->
     Timeout = Recv(0),
     ok = Send(<<"next">>),
     Reuse = Recv(3000),
-    io:format("~p_slot -> ~0p~n", [Tag,{Busy,Original,Timeout,Reuse}]).
+    io:format("~p_slot -> ~0p~n", [Tag,{Busy,Original,Timeout,Reuse}]),
+    Dead = spawn(fun() -> Recv(infinity) end),
+    parked(Dead, 1000),
+    DeadRef = monitor(process, Dead),
+    exit(Dead, kill),
+    receive {'DOWN',DeadRef,process,Dead,killed} -> ok after 3000 -> error(no_down) end,
+    OrphanBusy = Recv(100),
+    ok = Send(<<"orphan">>),
+    timer:sleep(100),
+    Discarded = Recv(100),
+    io:format("~p_orphan -> ~0p~n", [Tag,{OrphanBusy,Discarded}]),
+    Owner = spawn(fun() -> receive stop -> ok end end),
+    OwnerRef = monitor(process, Owner),
+    ok = Transfer(Owner),
+    Last = spawn(fun() -> Parent ! {last,Recv(infinity)} end),
+    parked(Last, 1000),
+    exit(Owner, kill),
+    receive {'DOWN',OwnerRef,process,Owner,killed} -> ok after 3000 -> error(no_owner_down) end,
+    Closed = receive {last,V2} -> V2 after 3000 -> no_close end,
+    io:format("~p_owner_close -> ~0p~n", [Tag,Closed]).
+sctp_slot() ->
+    case gen_sctp:open(0, [binary,{active,false}]) of
+        {ok,S} ->
+            ok = gen_sctp:listen(S, true),
+            Parent = self(),
+            First = spawn(fun() -> Parent ! {sctp_first,gen_sctp:recv(S)} end),
+            parked(First, 1000),
+            Busy = gen_sctp:recv(S, 100),
+            gen_sctp:close(S),
+            Original = receive {sctp_first,V} -> V after 3000 -> no_close end,
+            io:format("sctp_slot -> ~0p~n", [{Busy,Original}]);
+        {error,eprotonosupport} -> io:format("sctp_slot -> unsupported~n")
+    end.
 "#;
 
 #[test]
@@ -459,6 +492,28 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
     for tag in ["tcp_slot", "udp_slot"] {
         assert_eq!(verdict(&oracle.text, tag), expected, "{}", oracle.text);
     }
+    for tag in ["tcp_orphan", "udp_orphan"] {
+        assert_eq!(
+            verdict(&oracle.text, tag),
+            "{{error,ealready},{error,timeout}}",
+            "{}",
+            oracle.text
+        );
+    }
+    for tag in ["tcp_owner_close", "udp_owner_close"] {
+        assert_eq!(
+            verdict(&oracle.text, tag),
+            "{error,closed}",
+            "{}",
+            oracle.text
+        );
+    }
+    let sctp = verdict(&oracle.text, "sctp_slot");
+    assert!(
+        sctp == "unsupported" || sctp == "{{error,ealready},{error,closed}}",
+        "{}",
+        oracle.text
+    );
     let dream = run_bounded(
         escript_command(&script, true, &otp_root),
         Duration::from_secs(30),
@@ -476,5 +531,30 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
             dream.text,
             oracle.text
         );
+    }
+    for tag in [
+        "tcp_orphan",
+        "udp_orphan",
+        "tcp_owner_close",
+        "udp_owner_close",
+    ] {
+        assert_eq!(
+            verdict(&dream.text, tag),
+            verdict(&oracle.text, tag),
+            "DREAM: {}\nOTP: {}",
+            dream.text,
+            oracle.text
+        );
+    }
+    if sctp != "unsupported" {
+        assert_eq!(
+            verdict(&dream.text, "sctp_slot"),
+            sctp,
+            "DREAM: {}\nOTP: {}",
+            dream.text,
+            oracle.text
+        );
+    } else {
+        eprintln!("Pinned OTP lacks classic SCTP support; TCP and UDP remain paired");
     }
 }
