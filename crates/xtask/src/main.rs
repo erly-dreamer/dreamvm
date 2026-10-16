@@ -509,7 +509,9 @@ fn usage() {
     eprintln!("  native-text-corpus emit one exact native text budget corpus packet");
     eprintln!("  capture-native-code capture offline object native diagnostics");
     eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
-    eprintln!("  check-rustler-oracle validate the Rustler NIF oracle on stock BEAM");
+    eprintln!(
+        "  check-rustler-oracle [--dream-executable PATH] compare Rustler probes with stock BEAM"
+    );
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
