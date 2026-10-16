@@ -7297,6 +7297,28 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     type PreparedPostleaseReconcile = crate::resident_store::PreparedResidentReconcile;
     type PreparedOwnerLocalArrival = crate::resident_store::PreparedPendingResident;
 
+    fn prepare_suspension_timer_release(
+        &mut self,
+        target: &DreamPid,
+        suspender: &DreamPid,
+    ) -> bool {
+        if !self
+            .with_resident(target, |process| {
+                process.suspender_exit_releases_timers(suspender)
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let admitted = match &mut self.residents {
+            ResidentAccess::Current(resident) => {
+                resident.prepare_suspension_timer_release_service(target)
+            }
+            ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
+        };
+        admitted.is_ok()
+    }
+
     fn state(&self) -> &ProcessState {
         self.state
     }
@@ -7341,6 +7363,14 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
     ) -> Result<Self::PreparedPostleaseReconcile, dreamvm_process::PreparedResidentPostleaseReconcile>
     {
+        if let dreamvm_process::ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } =
+            request.cause()
+        {
+            let target = request.route().key().pid().clone();
+            if !self.prepare_suspension_timer_release(&target, suspender) {
+                return Err(request);
+            }
+        }
         self.residents.prepare_postlease_reconcile(request)
     }
 
@@ -7358,6 +7388,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                                 .is_some_and(|rare| rare.suspenders.remove(&suspender).is_some())
                                 && !process.has_suspend_hold()
                                 && process.status == ProcessStatus::Suspended
+                                && !process.has_suspension_timer_custody()
                             {
                                 process.status = if process.pending_trap.is_some() {
                                     ProcessStatus::TrapWaiting
@@ -7379,6 +7410,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                                 if removed
                                     && !process.has_suspend_hold()
                                     && process.status == ProcessStatus::Suspended
+                                    && !process.has_suspension_timer_custody()
                                 {
                                     process.status = if process.pending_trap.is_some() {
                                         ProcessStatus::TrapWaiting
@@ -90651,50 +90683,36 @@ impl ProcessKernel {
         SelectedSignalFoldService::Progressed
     }
 
-    fn rearm_recipient_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
-        let count = self
-            .with_resident(pid, dreamvm_process::Process::recipient_paused_timer_count)
-            .ok_or(())?;
-        let mut timers = Vec::new();
-        timers.try_reserve_exact(count).map_err(|_| ())?;
-        self.state.timers_mut().reserve_selected_insertions(count)?;
-        self.with_resident_mut(pid, |process| {
-            process.take_recipient_paused_timers(&mut timers)
-        })
-        .ok_or(())?;
-        timers.sort_unstable_by_key(|timer| (timer.remaining_ms(), timer.sequence()));
-        let now = dreamvm_timer::now_ms();
-        for timer in timers {
-            let kind = timer.kind();
-            let reference = self
-                .state
-                .timers_mut()
-                .commit_selected_rearm(timer, now)
-                .expect("complete recipient rearm capacity is preadmitted");
-            if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
-                self.with_resident_mut(pid, |process| {
-                    assert!(
-                        process.receive_timer.replace(reference).is_none(),
-                        "one original paused receive"
-                    );
-                    assert!(process.receive_timed_out.is_none());
-                });
-                continue;
-            }
-            let wheel = self.state.timers_mut().retirement_receipt();
-            let retirement = self
-                .with_resident_mut(pid, |process| {
-                    process.commit_recipient_bif_timer(
-                        reference.clone(),
-                        dreamvm_process::ResidentBifTimer::Active { wheel },
-                    )
-                })
-                .expect("original recipient survives local timer rearm");
-            self.state
-                .timers_mut()
-                .attach_recipient_retirement(&reference, retirement);
+    /// Complete admitted exit release before accepting another timer arm or body.
+    pub(crate) fn settle_suspension_timer_release(&mut self, pid: &DreamPid) -> bool {
+        let restore = self
+            .with_resident(pid, |process| {
+                process.status == ProcessStatus::Suspended
+                    && process.suspend_count() == 0
+                    && process.has_suspension_timer_custody()
+                    && !process.has_pending_suspension_timer_pause()
+            })
+            .unwrap_or(false);
+        if !restore {
+            return true;
         }
-        Ok(())
+        if self.rearm_recipient_timers(pid).is_err() {
+            return false;
+        }
+        self.with_rescheduled_resident_mut(pid, |process| {
+            if !process.has_suspend_hold() && process.status == ProcessStatus::Suspended {
+                process.status = if process.pending_trap.is_some() {
+                    ProcessStatus::TrapWaiting
+                } else {
+                    ProcessStatus::Runnable
+                };
+            }
+        });
+        true
+    }
+
+    fn rearm_recipient_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
+        self.with_resident_owner(|owner| dreamvm_process::rearm_recipient_timers(owner, pid))
     }
 
     fn drive_selected_suspension_fold(
@@ -90747,6 +90765,17 @@ impl ProcessKernel {
                     process.install_resident_timer_pauses(request, pauses)
                 });
                 return SelectedSignalFoldService::Retry;
+            }
+            if !suspended {
+                self.with_rescheduled_resident_mut(pid, |process| {
+                    if !process.has_suspend_hold() && process.status == ProcessStatus::Suspended {
+                        process.status = if process.pending_trap.is_some() {
+                            ProcessStatus::TrapWaiting
+                        } else {
+                            ProcessStatus::Runnable
+                        };
+                    }
+                });
             }
             return self.finish_selected_suspension_fold(
                 pid,
@@ -93245,6 +93274,9 @@ impl ProcessKernel {
         // Native-only owners have no interpreter system-task service. The
         // common caller still supplies its service admission decision.
         #[cfg(not(feature = "beam"))]
+        if !self.settle_suspension_timer_release(resident_pid) {
+            return false;
+        }
         let _ = allow_selected_system_task_service;
         let Some(pid_key) = self.local_pid_key(resident_pid) else {
             return false;

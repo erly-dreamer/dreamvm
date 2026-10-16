@@ -172,6 +172,11 @@ pub trait ResidentOwner {
     /// Whether `target`'s current home is this owner.
     fn home_is_local(&self, target: &Pid) -> bool;
 
+    /// Admit final suspender-exit timer restoration before withdrawing its hold.
+    /// Store owners retain their original General Service; a standalone owner
+    /// rearms its local wheel synchronously. Refusal leaves counts untouched.
+    fn prepare_suspension_timer_release(&mut self, target: &Pid, suspender: &Pid) -> bool;
+
     /// Park one resident on an async BIF trap and publish it for the next
     /// scheduler poll.
     ///

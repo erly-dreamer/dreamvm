@@ -1799,6 +1799,15 @@ refusal; channel closure alone never releases the request. Local pause and
 final rearm run outside the cohort mutex, and a complete rearm admits before
 any paused payload moves.
 
+The original final suspension release admits timer restoration before
+withdrawing the hold. A standalone owner reserves and rearms the complete
+local cohort directly. A leased scheduler owner admits its existing General
+Service seat and retains suspended status until that service restores the
+cohort. The cohort's paused count is derived under the same membership lock;
+it adds no independent timer identity or readiness authority. Trap polling
+cannot resume the body while this admitted restoration still owns suspended
+status.
+
 Selected owner-exit preparation also admits cancellation carriers for its
 active recipient timers. Local references use the current original wheel;
 moved references retain the existing preadmitted original-home cancellation

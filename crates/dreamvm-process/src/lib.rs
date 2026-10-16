@@ -505,3 +505,6 @@ pub fn alias_owner_benchmark() {
 
 #[doc(hidden)]
 pub use table::PreparedResidentTimerPause;
+
+#[doc(hidden)]
+pub use table::rearm_recipient_timers;

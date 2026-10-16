@@ -10965,6 +10965,46 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 }
 
 impl ActiveBeamResidentScope<'_> {
+    /// Admit original General Service before a final suspender-exit mutation.
+    pub(crate) fn prepare_suspension_timer_release_service(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<(), ResidentSeatError> {
+        let prepared = self.prepare_pending_pid(pid, PendingResidentKind::Service)?;
+        let attach = |slot: &mut Option<PendingResidentServiceRetry>| match slot.as_mut() {
+            Some(pending) => {
+                assert!(
+                    !prepared.insert,
+                    "original attached Service retains its index"
+                );
+                pending.kind = PendingResidentServiceKind::General;
+                pending.retry_not_before_ms = 0;
+            }
+            None => {
+                assert!(
+                    prepared.insert,
+                    "original new Service owns admitted index storage"
+                );
+                *slot = Some(PendingResidentServiceRetry {
+                    kind: PendingResidentServiceKind::General,
+                    attempt: 0,
+                    retry_not_before_ms: 0,
+                });
+            }
+        };
+        if self.addresses_pid(pid) {
+            attach(self.pending_service);
+        } else {
+            self.with_peer_body_mut(pid, |_, peer| {
+                attach(&mut peer.pending_service);
+                ((), PeerDisposition::Restore)
+            })?
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        }
+        self.commit_pending(prepared);
+        Ok(())
+    }
+
     /// Whether the withdrawn current resident retains a service retry marker.
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_pending_service(&self) -> bool {

@@ -1115,6 +1115,9 @@ impl Scheduler {
         service_authority: bool,
         trace_progress: &mut bool,
     ) -> bool {
+        if !self.kernel.settle_suspension_timer_release(pid) {
+            return false;
+        }
         if self
             .kernel
             .with_beam_task(pid, |task| {
@@ -15085,7 +15088,9 @@ impl Scheduler {
             // suspension hold is active. Preserve its notification for resume.
             if self
                 .kernel
-                .with_resident(&pid, |process| process.has_suspend_hold())
+                .with_resident(&pid, |process| {
+                    process.has_suspend_hold() || process.status == ProcessStatus::Suspended
+                })
                 == Some(true)
             {
                 assert!(
@@ -15256,7 +15261,8 @@ impl Scheduler {
         if self
             .kernel
             .with_resident(pid, |process| {
-                process.pending_trap.is_some() && process.has_suspend_hold()
+                process.pending_trap.is_some()
+                    && (process.has_suspend_hold() || process.status == ProcessStatus::Suspended)
             })
             .unwrap_or(false)
         {

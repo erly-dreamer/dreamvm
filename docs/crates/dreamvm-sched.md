@@ -369,6 +369,14 @@ trap candidate before withdrawing a hold. Both installed and extracted Store
 loans preserve the request on admission refusal. Clearing the final hold can
 therefore resume an already-ready trap through the existing candidate drain.
 
+Final suspender-exit release also admits the original General Service seat
+before withdrawing its hold when recipient timers still need restoration.
+Both installed Store and extracted resident preparation use that same seat.
+The status remains suspended until the complete timer cohort is rearmed;
+service completes this restoration before accepting another timer arm or
+resuming the body. Pending old-home pause receipts remain with their original
+signal-fold holder, including when the suspender exits before they settle.
+
 Ordinary remote native-fiber sends acknowledge actual distribution frame
 admission, rather than merely scheduler outbox insertion. The original receipt
 stays in the fiber park until its same-VM completion follows the busy-controller

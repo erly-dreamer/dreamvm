@@ -3746,7 +3746,12 @@ impl ResidentBifTimer {
 /// One original recipient-owned timer cohort, shared only for exact retirement.
 #[doc(hidden)]
 pub struct RecipientBifTimerCohort {
-    entries: Mutex<RefRegistryMap<ResidentBifTimer>>,
+    entries: Mutex<RecipientBifTimerEntries>,
+}
+
+struct RecipientBifTimerEntries {
+    timers: RefRegistryMap<ResidentBifTimer>,
+    paused: usize,
 }
 
 impl std::fmt::Debug for RecipientBifTimerCohort {
@@ -3760,13 +3765,21 @@ impl std::fmt::Debug for RecipientBifTimerCohort {
 impl RecipientBifTimerCohort {
     fn new(domain: VmIdentityDomain) -> Self {
         Self {
-            entries: Mutex::new(RefRegistryMap::new(domain)),
+            entries: Mutex::new(RecipientBifTimerEntries {
+                timers: RefRegistryMap::new(domain),
+                paused: 0,
+            }),
         }
     }
 
     fn assert_detached_root_contract(&self) {
         let Self { entries } = self;
-        let _: &Mutex<RefRegistryMap<ResidentBifTimer>> = entries;
+        let _: &Mutex<RecipientBifTimerEntries> = entries;
+        let _: fn(&RecipientBifTimerEntries) = |state| {
+            let RecipientBifTimerEntries { timers, paused } = state;
+            let _: &RefRegistryMap<ResidentBifTimer> = timers;
+            let _: &usize = paused;
+        };
         let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
     }
 }
@@ -3777,10 +3790,10 @@ impl dreamvm_timer::RecipientTimerRetirement for RecipientBifTimerCohort {
         // Only scalar active membership may retire here. Paused payloads stay
         // with the recipient and never drop under this lock.
         if matches!(
-            entries.get(reference),
+            entries.timers.get(reference),
             Some(ResidentBifTimer::Active { .. })
         ) {
-            let _ = entries.remove(reference);
+            let _ = entries.timers.remove(reference);
         }
     }
 }
@@ -3808,7 +3821,7 @@ mod recipient_timer_tests {
                     DeliveryKind::Bare,
                 )
                 .unwrap();
-            cohort.entries.lock().unwrap().insert(
+            cohort.entries.lock().unwrap().timers.insert(
                 reference.clone(),
                 ResidentBifTimer::Active {
                     wheel: wheel.retirement_receipt(),
@@ -3828,32 +3841,41 @@ mod recipient_timer_tests {
                 .take_selected_for_pause(&cancelled, &pid, 30)
                 .is_none()
         );
-        assert!(!cohort.entries.lock().unwrap().contains_key(&cancelled));
+        assert!(
+            !cohort
+                .entries
+                .lock()
+                .unwrap()
+                .timers
+                .contains_key(&cancelled)
+        );
 
         // Pause wins the same exact wheel removal. A later cancel cannot retire
         // or drop the recipient's moved payload under the cohort lock.
         let timer = wheel.take_selected_for_pause(&paused, &pid, 30).unwrap();
         assert_eq!(wheel.cancel(&paused, 30), None);
         assert!(matches!(
-            cohort.entries.lock().unwrap().get(&paused),
+            cohort.entries.lock().unwrap().timers.get(&paused),
             Some(ResidentBifTimer::Active { .. })
         ));
-        cohort
-            .entries
-            .lock()
-            .unwrap()
-            .insert(paused.clone(), ResidentBifTimer::Paused(timer));
+        {
+            let mut state = cohort.entries.lock().unwrap();
+            state
+                .timers
+                .insert(paused.clone(), ResidentBifTimer::Paused(timer));
+            state.paused += 1;
+        }
         dreamvm_timer::RecipientTimerRetirement::retire_active_timer(&*cohort, &paused);
         assert!(matches!(
-            cohort.entries.lock().unwrap().get(&paused),
+            cohort.entries.lock().unwrap().timers.get(&paused),
             Some(ResidentBifTimer::Paused(_))
         ));
 
         let (_, _, reference, _) = wheel.take_next_expired(100).unwrap().into_parts();
         assert_eq!(reference, fired);
-        assert!(!cohort.entries.lock().unwrap().contains_key(&fired));
+        assert!(!cohort.entries.lock().unwrap().timers.contains_key(&fired));
         assert!(wheel.take_next_expired(100).is_none());
-        assert_eq!(cohort.entries.lock().unwrap().len(), 1);
+        assert_eq!(cohort.entries.lock().unwrap().timers.len(), 1);
     }
 }
 
@@ -9798,6 +9820,7 @@ impl Process {
             .entries
             .lock()
             .expect("recipient timer cohort lock")
+            .timers
             .try_reserve(1)
             .map_err(|_| ())
     }
@@ -9818,13 +9841,15 @@ impl Process {
             .expect("admitted timer cohort");
         let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
         assert!(
-            entries.entries.len() < entries.entries.capacity(),
+            entries.timers.entries.len() < entries.timers.entries.capacity(),
             "recipient timer capacity is preadmitted"
         );
+        let paused = matches!(&timer, ResidentBifTimer::Paused(_));
         assert!(
-            entries.insert(reference, timer).is_none(),
+            entries.timers.insert(reference, timer).is_none(),
             "one exact active timer owns its cohort slot"
         );
+        entries.paused += usize::from(paused);
         drop(entries);
         let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = Arc::clone(cohort) as Arc<_>;
         Arc::downgrade(&owner)
@@ -9866,8 +9891,10 @@ impl Process {
         };
         let entries = cohort.entries.lock().expect("recipient timer cohort lock");
         let mut timers = Vec::new();
-        timers.try_reserve_exact(entries.len()).map_err(|_| ())?;
-        for (reference, timer) in entries.iter() {
+        timers
+            .try_reserve_exact(entries.timers.len())
+            .map_err(|_| ())?;
+        for (reference, timer) in entries.timers.iter() {
             if let ResidentBifTimer::Active { wheel } = timer {
                 timers.push((reference.clone(), wheel.clone()));
             }
@@ -9916,18 +9943,21 @@ impl Process {
             assert_eq!(timer.original_ref(), reference);
             assert!(
                 matches!(
-                    entries.get(reference),
+                    entries.timers.get(reference),
                     Some(ResidentBifTimer::Active { .. })
                 ),
                 "successful pause retains exact original active membership"
             );
-            entries.insert(reference.clone(), ResidentBifTimer::Paused(timer));
+            entries
+                .timers
+                .insert(reference.clone(), ResidentBifTimer::Paused(timer));
+            entries.paused += 1;
         } else {
             assert!(!matches!(
-                entries.get(reference),
+                entries.timers.get(reference),
                 Some(ResidentBifTimer::Paused(_))
             ));
-            entries.remove(reference);
+            entries.timers.remove(reference);
         }
     }
 
@@ -9977,9 +10007,7 @@ impl Process {
                     .entries
                     .lock()
                     .expect("recipient timer cohort lock")
-                    .values()
-                    .filter(|timer| matches!(timer, ResidentBifTimer::Paused(_)))
-                    .count()
+                    .paused
             })
     }
 
@@ -10005,20 +10033,43 @@ impl Process {
         let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
         assert!(
             entries
+                .timers
                 .values()
                 .all(|timer| matches!(timer, ResidentBifTimer::Paused(_))),
             "final release follows every original active pause receipt"
         );
         assert!(
-            timers.capacity() - timers.len() >= entries.len(),
+            timers.capacity() - timers.len() >= entries.timers.len(),
             "complete paused payload capacity"
         );
-        for (_, timer) in entries.drain() {
+        for (_, timer) in entries.timers.drain() {
             let ResidentBifTimer::Paused(timer) = timer else {
                 unreachable!("qualified original paused cohort")
             };
             timers.push(timer);
         }
+        entries.paused = 0;
+    }
+
+    /// Whether removing this suspender's whole count is the final timer release.
+    #[doc(hidden)]
+    pub fn suspender_exit_releases_timers(&self, suspender: &Pid) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.suspenders.len() == 1 && rare.suspenders.contains_key(suspender)
+        }) && self.has_suspension_timer_custody()
+    }
+
+    /// Actual retained timer custody which must settle before execution resumes.
+    #[doc(hidden)]
+    pub fn has_suspension_timer_custody(&self) -> bool {
+        self.recipient_paused_timer_count() != 0 || self.has_pending_suspension_timer_pause()
+    }
+
+    #[doc(hidden)]
+    pub fn has_pending_suspension_timer_pause(&self) -> bool {
+        self.rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .is_some_and(|holder| holder.timer_pauses.is_some())
     }
 
     /// Total suspend count across all suspenders.

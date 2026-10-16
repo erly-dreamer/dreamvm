@@ -2524,6 +2524,60 @@ impl ProcessTableRootAuthorities {
     }
 }
 
+/// Rearm the complete original recipient cohort after storage admission.
+#[doc(hidden)]
+#[allow(clippy::result_unit_err)]
+pub fn rearm_recipient_timers(owner: &mut impl ResidentOwner, pid: &Pid) -> Result<(), ()> {
+    let count = owner
+        .with_resident(pid, Process::recipient_paused_timer_count)
+        .ok_or(())?;
+    let mut timers = Vec::new();
+    timers.try_reserve_exact(count).map_err(|_| ())?;
+    owner
+        .state_mut()
+        .timers_mut()
+        .reserve_selected_insertions(count)?;
+    owner
+        .with_resident_mut(pid, |process| {
+            process.take_recipient_paused_timers(&mut timers)
+        })
+        .ok_or(())?;
+    timers.sort_unstable_by_key(|timer| (timer.remaining_ms(), timer.sequence()));
+    let now = dreamvm_timer::now_ms();
+    for timer in timers {
+        let kind = timer.kind();
+        let reference = owner
+            .state_mut()
+            .timers_mut()
+            .commit_selected_rearm(timer, now)
+            .expect("complete recipient rearm capacity is preadmitted");
+        if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
+            owner.with_resident_mut(pid, |process| {
+                assert!(
+                    process.receive_timer.replace(reference).is_none(),
+                    "one original paused receive"
+                );
+                assert!(process.receive_timed_out.is_none());
+            });
+            continue;
+        }
+        let wheel = owner.state_mut().timers_mut().retirement_receipt();
+        let retirement = owner
+            .with_resident_mut(pid, |process| {
+                process.commit_recipient_bif_timer(
+                    reference.clone(),
+                    crate::ResidentBifTimer::Active { wheel },
+                )
+            })
+            .expect("original recipient survives local timer rearm");
+        owner
+            .state_mut()
+            .timers_mut()
+            .attach_recipient_retirement(&reference, retirement);
+    }
+    Ok(())
+}
+
 /// Preadmitted rootless cancellation tied to one exact original wheel.
 #[doc(hidden)]
 pub struct PreparedResidentTimerCancellation {
@@ -9314,6 +9368,9 @@ fn commit_selected_owner_exit_suspend_release(
             if owner.state().pid_directory.directory_generation(&target) != Some(generation) {
                 return Ok(false);
             }
+            if !owner.prepare_suspension_timer_release(&target, suspender) {
+                return Ok(false);
+            }
             // The routes-disabled runtime has one canonical resident owner.
             // Its status visitor commits membership with the hold withdrawal.
             let pending_trap = owner
@@ -9330,6 +9387,7 @@ fn commit_selected_owner_exit_suspend_release(
                     .is_some_and(|rare| rare.suspenders.remove(suspender).is_some())
                     && !process.has_suspend_hold()
                     && process.status == ProcessStatus::Suspended
+                    && !process.has_suspension_timer_custody()
                 {
                     process.status = if process.pending_trap.is_some() {
                         ProcessStatus::TrapWaiting
@@ -13015,6 +13073,22 @@ impl std::ops::DerefMut for ProcessTable {
 impl crate::ResidentOwner for ProcessTable {
     type PreparedPostleaseReconcile = PreparedResidentPostleaseReconcile;
     type PreparedOwnerLocalArrival = Pid;
+
+    fn prepare_suspension_timer_release(&mut self, target: &Pid, suspender: &Pid) -> bool {
+        if !self
+            .get(target)
+            .is_some_and(|process| process.suspender_exit_releases_timers(suspender))
+        {
+            return true;
+        }
+        if self
+            .get(target)
+            .is_some_and(Process::has_pending_suspension_timer_pause)
+        {
+            return false;
+        }
+        rearm_recipient_timers(self, target).is_ok()
+    }
 
     fn state(&self) -> &ProcessState {
         &self.state
@@ -17718,6 +17792,7 @@ fn release_suspend_of_without_wake(
                 .is_some_and(|r| r.suspenders.remove(suspender).is_some())
                 && !tproc.has_suspend_hold()
                 && tproc.status == ProcessStatus::Suspended
+                && !tproc.has_suspension_timer_custody()
             {
                 tproc.status = ProcessStatus::Runnable;
                 return true;
