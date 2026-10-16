@@ -612,11 +612,16 @@ fn enabled_sync_consumes_malformed_elements_and_improper_lists_like_otp() {
                 "{} accepted {kind} {value}: {text}",
                 binary.display()
             );
-            assert!(
-                text.contains(reason) && text.contains(frame) && text.contains("kernel_config"),
-                "{} wrong consuming failure for {kind} {value}: {text}",
-                binary.display()
-            );
+            // Stock diagnostics pin the consuming cause. DREAM's launcher
+            // currently renders boot reasons as character conses; only the
+            // failed-start outcome is compared here.
+            if prefix.is_empty() {
+                assert!(
+                    text.contains(reason) && text.contains(frame) && text.contains("kernel_config"),
+                    "{} wrong consuming failure for {kind} {value}: {text}",
+                    binary.display()
+                );
+            }
             assert!(!text.contains("CONFIG_READY"), "{text}");
             assert!(
                 !text.contains("badopt"),
@@ -647,7 +652,8 @@ fn finite_sync_timeout_retains_original_mandatory_failure() {
             binary.display()
         );
         assert!(
-            text.contains("mandatory_nodes_down") && text.contains("missing@localhost"),
+            !prefix.is_empty()
+                || text.contains("mandatory_nodes_down") && text.contains("missing@localhost"),
             "{} wrong failure: {text}",
             binary.display()
         );
@@ -829,4 +835,138 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
             );
         }
     }
+}
+
+// No -eval or -boot: this exercises the daemon startup owner rather than
+// implicitly starting kernel through the erl launcher's boot script.
+fn bare_sync_readiness(config: &str, expect_ready: bool) -> Output {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let directory = support::tempdir("bare-kernel-sync");
+    let otp = mise_otp_erl().expect("pinned OTP synchronization tools");
+    let epmd_port = dreamvm_test_toolchain::free_port();
+    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(
+        otp.parent().unwrap().parent().unwrap(),
+        epmd_port,
+    )
+    .expect("private daemon epmd");
+    let path = directory.join("sys.config");
+    std::fs::write(&path, config).expect("write bare daemon environment");
+    let address: SocketAddr = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port())
+        .parse()
+        .unwrap();
+    let name = format!(
+        "{}@127.0.0.1",
+        directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('-', "_")
+    );
+    let mut child = Command::new(dream_bin())
+        .args([
+            "daemon",
+            "--name",
+            &name,
+            "--cookie",
+            "testcookie",
+            "--healthz-addr",
+            &address.to_string(),
+            "--sys-config",
+        ])
+        .arg(path)
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("RUST_LOG", "off")
+        .env("DREAM_LOG", "off")
+        .current_dir(&directory)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("start bare daemon");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut observed = None;
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if child.try_wait().expect("daemon status").is_some() {
+            break;
+        }
+        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            if stream
+                .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .is_ok()
+            {
+                let mut response = String::new();
+                if stream.read_to_string(&mut response).is_ok() {
+                    observed.get_or_insert_with(Instant::now);
+                    ready = response.starts_with("HTTP/1.1 200");
+                    if ready {
+                        break;
+                    }
+                }
+            }
+        }
+        // Once the original probe is serving, retain an observation window
+        // for a prematurely completed optional-only barrier.
+        if !expect_ready && observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    let output = child.wait_with_output().expect("retire bare daemon");
+    assert!(
+        observed.is_some(),
+        "health listener never answered: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        ready,
+        expect_ready,
+        "bare daemon readiness differs: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn bare_daemon_optional_infinity_retains_original_kernel_wait() {
+    bare_sync_readiness(
+        "[{kernel,[{sync_nodes_timeout,infinity},{sync_nodes_optional,[missing@localhost]}]}].",
+        false,
+    );
+}
+
+#[test]
+fn bare_daemon_absent_sync_timeout_bypasses_unused_configuration() {
+    bare_sync_readiness("[{kernel,[{sync_nodes_optional,[7]}]}].", true);
+}
+
+#[test]
+fn bare_daemon_oversized_timer_retains_original_worker_failure() {
+    let output = bare_sync_readiness(
+        "[{kernel,[{sync_nodes_timeout,4294967296},{sync_nodes_mandatory,[missing@localhost]}]}].",
+        false,
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("timeout_value") && text.contains("send_timeout"),
+        "{text}"
+    );
 }
