@@ -1146,10 +1146,7 @@ impl ConnectKernelOpt {
         )
     }
 
-    pub(crate) fn apply_external(
-        &self,
-        fd: crate::socket_descriptor::Nonowning,
-    ) -> std::io::Result<()> {
+    pub(crate) fn apply_external(&self, fd: crate::socket_descriptor::Nonowning) -> std::io::Result<()> {
         let (level, option, value) = match self {
             Self::NoDelay(v) => (libc::IPPROTO_TCP, libc::TCP_NODELAY, i32::from(*v)),
             Self::KeepAlive(v) => (libc::SOL_SOCKET, libc::SO_KEEPALIVE, i32::from(*v)),
@@ -1226,16 +1223,7 @@ impl ConnectKernelOpt {
             }
             Self::Ttl(v) => (libc::IPPROTO_IP, libc::IP_TTL, *v as i32),
             Self::Tclass(v) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, *v as i32),
-            Self::KeepIdle(v) => {
-                #[cfg(target_vendor = "apple")]
-                {
-                    (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, *v as i32)
-                }
-                #[cfg(not(target_vendor = "apple"))]
-                {
-                    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, *v as i32)
-                }
-            }
+            Self::KeepIdle(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, *v as i32),
             Self::KeepInterval(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, *v as i32),
             Self::KeepCount(v) => (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, *v as i32),
             Self::UserTimeout(v) => {
