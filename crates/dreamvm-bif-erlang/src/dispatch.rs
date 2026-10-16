@@ -371,14 +371,14 @@ pub struct BifTable {
     /// at [`PROCESS_BIF_SENTINEL_BASE`].
     process_resolver: MfaIndex,
     /// Local NIF-stub visibility index over the same complete process slots.
-    process_nif_resolver: HashMap<(String, String, u32), BifRef>,
+    process_nif_resolver: HashMap<(&'static str, &'static str, u32), BifRef>,
     /// Canonical inverse of the complete process slots, indexed by sentinel offset.
     ///
     /// Artifact symbolization must not search the hash map: iteration order is
     /// deliberately unspecified. This vector is populated by the same ordered
     /// registry walk that assigns sentinel offsets, so one handle has exactly
     /// one canonical MFA or no symbol at all.
-    process_symbols: Vec<(String, String, u32)>,
+    process_symbols: Vec<(&'static str, &'static str, u32)>,
     /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
     ///
     /// Populated at construction time from the known pdict MFAs:
@@ -1314,13 +1314,13 @@ impl BifTable {
             .iter()
             .map(|e| (e.module, e.function, e.arity, e.visibility));
         for (offset, (module, function, arity, visibility)) in registrations.enumerate() {
-            let key = (module.to_string(), function.to_string(), arity);
+            let key = (module, function, arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
             assert!(
                 !self.process_nif_resolver.contains_key(&key),
                 "duplicate process BIF resolver entry for {module}:{function}/{arity}",
             );
-            self.process_nif_resolver.insert(key.clone(), sentinel);
+            self.process_nif_resolver.insert(key, sentinel);
             if visibility == BifVisibility::Public {
                 mfa_index_insert(
                     &mut self.process_resolver,
@@ -1330,8 +1330,7 @@ impl BifTable {
                     sentinel,
                 );
             }
-            self.process_symbols
-                .push((module.to_string(), function.to_string(), arity));
+            self.process_symbols.push((module, function, arity));
         }
     }
 }
@@ -1424,11 +1423,7 @@ impl BifResolver for BifTable {
         self.lookup_nif_intercept(module.as_str(), function.as_str(), arity)
             .or_else(|| {
                 self.process_nif_resolver
-                    .get(&(
-                        module.as_str().to_owned(),
-                        function.as_str().to_owned(),
-                        arity,
-                    ))
+                    .get(&(module.as_str(), function.as_str(), arity))
                     .copied()
             })
     }
