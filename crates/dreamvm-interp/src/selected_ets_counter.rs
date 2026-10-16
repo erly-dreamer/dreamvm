@@ -719,4 +719,81 @@ mod tests {
             "slicing preserves the original limb-work receipts"
         );
     }
+
+    #[test]
+    fn stage_integer_retains_bounded_magnitude_prefixes() {
+        let cases: [(&str, BigInt, bool, &[u64]); 5] = [
+            ("zero", BigInt::from(0u8), false, &[]),
+            ("positive one limb", BigInt::from(u64::MAX), false, &[u64::MAX]),
+            (
+                "negative one limb",
+                -BigInt::from(u64::MAX),
+                true,
+                &[u64::MAX],
+            ),
+            ("two limbs", BigInt::from(1u8) << 64usize, false, &[0, 1]),
+            ("three limbs", BigInt::from(1u8) << 130usize, false, &[0, 0, 4]),
+        ];
+
+        for (label, value, negative, expected_limbs) in cases {
+            assert_eq!(value.sign() == Sign::Minus, negative, "{label} sign");
+            for budget in [1, 2] {
+                let mut session = SelectedTermBuildSession::new();
+                let mut pending = None;
+                let mut charged = 0;
+                let mut attempts = 0;
+                let mut complete = false;
+
+                while attempts <= expected_limbs.len() {
+                    attempts += 1;
+                    let previous_len = pending
+                        .as_ref()
+                        .map_or(0, |magnitude| magnitude.limbs.len());
+                    let progress = stage_integer(&mut session, &mut pending, &value, budget)
+                        .expect("bounded integer staging");
+                    match progress {
+                        SelectedTermBuildProgress::Pending { work } => {
+                            assert!(work <= budget, "{label}, budget {budget}");
+                            charged += work;
+                            let magnitude = pending.as_ref().expect("pending magnitude");
+                            assert_eq!(magnitude.count, expected_limbs.len(), "{label} count");
+                            assert_eq!(
+                                work,
+                                magnitude.limbs.len() - previous_len,
+                                "{label} charged limb delta"
+                            );
+                            assert_eq!(
+                                magnitude.limbs,
+                                expected_limbs[..magnitude.limbs.len()],
+                                "{label} retained prefix"
+                            );
+                            if expected_limbs.len() == 1 && budget == 1 && attempts == 1 {
+                                assert_eq!(work, 1, "one-limb budget-one first slice");
+                                assert_eq!(magnitude.limbs, expected_limbs);
+                            }
+                        }
+                        SelectedTermBuildProgress::Complete { work } => {
+                            assert!(work <= budget, "{label}, budget {budget}");
+                            charged += work;
+                            assert!(pending.is_none(), "{label} pending state cleared");
+                            assert_eq!(charged, expected_limbs.len() + 1, "{label} total work");
+                            if expected_limbs.len() == 1 {
+                                if budget == 1 {
+                                    assert_eq!(attempts, 2, "one-limb budget-one slices");
+                                    assert_eq!(work, 1, "one-limb budget-one completion");
+                                } else {
+                                    assert_eq!(attempts, 1, "one-limb budget-two slice");
+                                    assert_eq!(work, 2, "one-limb budget-two completion");
+                                }
+                            }
+                            complete = true;
+                            break;
+                        }
+                    }
+                }
+
+                assert!(complete, "{label} completes within the bounded slice count");
+            }
+        }
+    }
 }
