@@ -6216,6 +6216,117 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_lookup_retains_key_and_objects_across_table_clear() {
+        use dreamvm_term::{
+            PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
+            TermBuildRootMap, VmIdentityRuntimeOwner,
+        };
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let key = builder.small(7)?;
+            let value = builder.small(71)?;
+            let row = builder.tuple(&[key, value])?;
+            builder.select_result(row)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_atom: Atom| -> Result<dreamvm_term::AtomIndex, ()> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let row = heap
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let object = heap
+            .detach_term(&lease, row.exported_root)
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        for table_type in [TableType::Set, TableType::OrderedSet] {
+            for reverse in [false, true] {
+                let registry = ResidentEtsRegistry::new(vm.clone());
+                let table = create_table(
+                    &registry,
+                    atom("endpoint_snapshot"),
+                    vm.mint_pid(1, 0).unwrap(),
+                    ResidentEtsCreateOptions {
+                        table_type,
+                        ..ResidentEtsCreateOptions::default()
+                    },
+                )
+                .unwrap();
+                let key = OwnedTerm::portable_small(7).unwrap();
+                if let Some(hash) = table.hash() {
+                    let mutation = hash
+                        .snapshot()
+                        .query(7)
+                        .unwrap()
+                        .prepare_missing_insert(key, vec![object.clone()], 0)
+                        .unwrap_or_else(|_| panic!("empty hash table admits the original row"));
+                    hash.commit(mutation)
+                        .unwrap_or_else(|_| panic!("original row publishes"));
+                } else {
+                    let ordered = table.ordered().unwrap();
+                    let mutation = ordered
+                        .snapshot()
+                        .query()
+                        .prepare_put(key, vec![object.clone()])
+                        .unwrap_or_else(|_| panic!("empty ordered table admits the original row"));
+                    ordered
+                        .commit(mutation)
+                        .unwrap_or_else(|_| panic!("original row publishes"));
+                }
+                let mut frozen = table.begin_raw_keys(reverse).unwrap();
+                let (key, live) = frozen.next_with_liveness().unwrap().unwrap();
+                assert!(live);
+                assert_eq!(key.as_portable_small(), Some(7));
+                let mut clear = registry
+                    .prepare_clear(Arc::clone(&table))
+                    .unwrap_or_else(|_| panic!("current table admits clear"));
+                let displaced = registry.commit_clear(&mut clear).unwrap();
+                assert!(
+                    table
+                        .begin_raw_keys(reverse)
+                        .unwrap()
+                        .next_with_liveness()
+                        .unwrap()
+                        .is_none()
+                );
+
+                let (selected, mut objects) = frozen.selected_lookup().unwrap();
+                assert_eq!(selected.as_portable_small(), Some(7));
+                assert_eq!(objects.len(), 1);
+                let original = objects.next().unwrap().unwrap();
+                let values = original
+                    .select_same_backing_roles(Box::new([
+                        OwnedTermRolePath::root().tuple_field(0).unwrap(),
+                        OwnedTermRolePath::root().tuple_field(1).unwrap(),
+                    ]))
+                    .unwrap()
+                    .into_roles();
+                assert_eq!(
+                    values
+                        .iter()
+                        .map(OwnedTerm::as_portable_small)
+                        .collect::<Vec<_>>(),
+                    [Some(7), Some(71)]
+                );
+                assert!(objects.next().unwrap().is_none());
+                drop((displaced, clear, frozen));
+            }
+        }
+    }
+
+    #[test]
     fn binary_info_cursor_is_version_bound_and_work_bounded() {
         let vm = VmIdentityDomain::new();
         let owner = vm.mint_pid(1, 0).unwrap();
