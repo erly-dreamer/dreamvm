@@ -72,8 +72,6 @@ socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
 classic-accept-poll-bench = ["beam"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
-# Private immutable apply-result observation peer; no facade forwarding.
-apply-restore-classification = ["beam"]
 native-caller-reverse = ["beam"]
 # Private complete-consumer process-info collection policy; no forwarding.
 process-info-selected-fields = ["beam"]

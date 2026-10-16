@@ -1,7 +1,5 @@
 [package]
 name = "dreamvm-host-runtime"
-# The private normal consumer is an explicit binary, not an automatic bench.
-autobenches = false
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -37,20 +35,7 @@ beam = [
 # production host runtime does not inspect scheduler internals.
 test-observability = ["beam", "dreamvm/test-observability"]
 
-# Private whole-consumer qualification; the decision stays direct in Sched.
-apply-restore-consumer-bench = ["beam", "dep:dreamvm-loader", "dep:dreamvm-ir", "dep:dreamvm-bif-macro"]
-
-[[bin]]
-name = "apply_restore_consumer"
-path = "benches/apply_restore.rs"
-required-features = ["apply-restore-consumer-bench"]
-test = false
-bench = false
-
 [dependencies]
-dreamvm-loader = { path = "../dreamvm-loader", optional = true }
-dreamvm-ir = { path = "../dreamvm-ir", optional = true }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
 # SchedulerRuntime, which is the machinery behind `Vm::start`. The production

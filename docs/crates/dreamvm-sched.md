@@ -7063,11 +7063,8 @@ The yielding ETF destination delegates native-record ordinal projection to
 the original interpreter root owner. It performs no atom-name lookup, so
 repeated definition names cannot alias distinct value occurrences.
 
-The private direct `apply-restore-classification` feature compares one immutable
-ready-result observation with the ordinary repeated Task observations before
-original-home restoration. Its classification is not lease authority: original
-host restore-capacity admission, fresh resident withdrawal, post-lease callback
-qualification, diagnostic retries and retirement remain unchanged. The peer
-walks original Rust ancestry only for a terminal settlement. This is an
-unselected measured policy; the feature-off observation expressions retain
-the original behavior. No runtime performance result is claimed.
+Original-home apply restoration classifies a ready result through one immutable
+resident observation. That classification grants no lease authority: host
+restore-capacity admission, fresh resident withdrawal, post-lease callback
+qualification, diagnostic retries and retirement retain their existing gates.
+Original Rust ancestry is inspected only for a terminal settlement.

@@ -79257,47 +79257,6 @@ impl ProcessKernel {
     }
 
     pub(crate) fn restore_process_apply_parent(&mut self, pid: &DreamPid) -> bool {
-        #[cfg(not(feature = "apply-restore-classification"))]
-        let ready = self.residents.with_beam_task(pid, |task| {
-            task.process_apply_parent
-                .as_ref()
-                .map(|parent| &parent[0])
-                .is_some_and(|parent| parent.result.is_some())
-        });
-        #[cfg(not(feature = "apply-restore-classification"))]
-        if !matches!(ready, Ok(Some(true))) {
-            return false;
-        }
-        #[cfg(not(feature = "apply-restore-classification"))]
-        let rust_parent = matches!(
-            self.residents.with_beam_task(pid, |task| {
-                task.process_apply_parent
-                    .as_ref()
-                    .and_then(|parent| parent[0].rust_home_key())
-                    .is_some()
-            }),
-            Ok(Some(true))
-        );
-        #[cfg(not(feature = "apply-restore-classification"))]
-        let original_rust = matches!(
-            self.residents
-                .with_beam_task(pid, |task| task.original_rust_apply_parent().is_some()),
-            Ok(Some(true))
-        );
-        #[cfg(not(feature = "apply-restore-classification"))]
-        let uncaught = original_rust
-            && matches!(
-                self.residents.with_beam_task(pid, |task| {
-                    task.process_apply_parent.as_ref().is_some_and(|parent| {
-                        matches!(
-                            parent[0].result,
-                            Some(crate::task::ProcessApplySettlement::Terminal { .. })
-                        )
-                    })
-                }),
-                Ok(Some(true))
-            );
-        #[cfg(feature = "apply-restore-classification")]
         let Ok(Some(Some((rust_parent, uncaught)))) = self.residents.with_beam_task(pid, |task| {
             let parent = &task.process_apply_parent.as_ref()?[0];
             let result = parent.result.as_ref()?;
