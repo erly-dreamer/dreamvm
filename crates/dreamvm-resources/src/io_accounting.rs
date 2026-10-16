@@ -57,11 +57,7 @@ thread_local! {
 /// Callers must move the returned `Arc` into any async or background object.
 #[must_use]
 pub fn current_or_standalone() -> Arc<IoAccounting> {
-    dreamvm_resources_current().unwrap_or_else(|| STANDALONE.with(Arc::clone))
-}
-
-fn dreamvm_resources_current() -> Option<Arc<IoAccounting>> {
-    crate::vm_settings::current_io_accounting()
+    crate::vm_settings::current_io_accounting().unwrap_or_else(|| STANDALONE.with(Arc::clone))
 }
 
 #[cfg(test)]

@@ -634,7 +634,8 @@ impl RuntimeMetrics {
     }
 
     /// `{Total, SinceLastCall}` for the schedule-out-based counter.
-    pub fn reductions(&self) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) fn reductions(&self) -> (u64, u64) {
         self.observe_reductions(Ok::<_, std::convert::Infallible>, Ok)
             .unwrap_or_else(|never| match never {})
     }
@@ -660,7 +661,8 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` for the exact counter. `in_flight` is the
     /// caller's work in its current, not-yet-folded slot.
-    pub fn exact_reductions(&self, in_flight: u64) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) fn exact_reductions(&self, in_flight: u64) -> (u64, u64) {
         self.observe_exact_reductions(in_flight, Ok::<_, std::convert::Infallible>, Ok)
             .unwrap_or_else(|never| match never {})
     }
@@ -684,7 +686,8 @@ impl RuntimeMetrics {
     }
 
     /// `{Total, SinceLastCall}` milliseconds since this VM was created.
-    pub fn wall_clock(&self) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) fn wall_clock(&self) -> (u64, u64) {
         self.observe_wall_clock(Ok::<_, std::convert::Infallible>, Ok)
             .unwrap_or_else(|never| match never {})
     }

@@ -243,22 +243,6 @@ pub fn clear_current() {
     CURRENT.with(|slot| *slot.borrow_mut() = None);
 }
 
-/// Return the current VM's scalar settings.
-///
-/// Direct tests that invoke scalar-setting BIFs without a scheduler share
-/// compatibility state. Runtime boot and off-slot paths use explicit per-VM
-/// handles; scheduler slots install their current VM before dispatch.
-#[must_use]
-pub fn current_or_fallback() -> Arc<VmSettings> {
-    CURRENT
-        .with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|current| Arc::clone(&current.settings))
-        })
-        .unwrap_or_else(fallback)
-}
-
 /// Borrow the current VM's scalar settings without cloning its `Arc`.
 ///
 /// This is the synchronous BIF read path. `VmRegistries::set_current_vm` is the
@@ -343,10 +327,6 @@ pub fn current_services() -> Option<Arc<VmServices>> {
             .as_ref()
             .map(|current| Arc::clone(&current.services))
     })
-}
-
-fn fallback() -> Arc<VmSettings> {
-    Arc::clone(FALLBACK.get_or_init(|| Arc::new(VmSettings::new())))
 }
 
 fn fallback_ref() -> &'static VmSettings {

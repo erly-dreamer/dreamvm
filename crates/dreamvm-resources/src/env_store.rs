@@ -24,11 +24,7 @@ impl EnvStore {
     /// Sample the host process environment into a fresh VM table.
     #[must_use]
     pub fn from_host() -> Self {
-        Self::from_host_pairs(std::env::vars_os())
-    }
-
-    fn from_host_pairs(pairs: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        Self::from_pairs(pairs)
+        Self::from_pairs(std::env::vars_os())
     }
 
     /// Construct a table from explicit pairs.
@@ -136,7 +132,7 @@ mod tests {
     fn host_snapshot_preserves_non_unicode_pairs() {
         use std::os::unix::ffi::OsStringExt;
 
-        let store = EnvStore::from_host_pairs([
+        let store = EnvStore::from_pairs([
             (OsString::from("VISIBLE"), OsString::from("yes")),
             (
                 OsString::from_vec(vec![b'B', 0xff]),
