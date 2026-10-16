@@ -256,6 +256,11 @@ fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expe
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (dream_bin(), &["erl"][..])] {
+        let root = mise_otp_erl().unwrap();
+        let root = root.parent().unwrap().parent().unwrap();
+        let port = dreamvm_test_toolchain::free_port();
+        let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, port)
+            .expect("start private registrar probe epmd");
         let directory = support::tempdir("inert-epmd-config");
         let path = directory.join("kernel.config");
         std::fs::write(&path, config).unwrap();
@@ -268,6 +273,7 @@ fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expe
             .arg(path)
             .args(flags)
             .args(["-eval", expression])
+            .env("ERL_EPMD_PORT", port.to_string())
             .env("RUST_LOG", "off")
             .current_dir(&directory)
             .output()
@@ -394,4 +400,85 @@ fn file_registrar_conflicts_with_init_argument_at_named_startup() {
         );
         assert!(!text.contains("CONFIG_READY"));
     }
+}
+
+#[test]
+fn on_demand_distribution_validates_the_seeded_registrar_before_admission() {
+    assert_unnamed_registrar(
+        "[{kernel,[{epmd_module,42}]}].",
+        &[],
+        "{error,_}=net_kernel:start([kernel_ondemand_probe,shortnames]),false=is_alive(),io:format(\"CONFIG_REJECTED~n\"),halt().",
+        "invalid_parameter_value",
+    );
+}
+
+#[test]
+fn on_demand_registrar_failure_uses_live_environment_and_supervisor_result() {
+    assert_unnamed_registrar(
+        "[].",
+        &[],
+        r#"
+        Caller=self(),put(registrar_probe,original),self()!unread,
+        ok=application:set_env(kernel,epmd_module,#{original=>[42,<<"reason">>]}),
+        {error,{{{invalid_parameter_value,epmd_module,#{original:=[42,<<"reason">>]}},
+                  [{net_kernel,epmd_module,0,_},{erl_distribution,init,1,_}|_]},
+                {child,undefined,net_sup_dynamic,{erl_distribution,start_link,[#{
+                    name:=kernel_live_probe,supervisor:=net_sup_dynamic,clean_halt:=false}]},
+                 permanent,false,1000,supervisor,[erl_distribution]}}}
+            =net_kernel:start([kernel_live_probe,shortnames]),
+        false=is_alive(),nonode@nohost=node(),undefined=whereis(net_sup),
+        undefined=whereis(net_kernel),
+        false=lists:keymember(net_sup_dynamic,1,supervisor:which_children(kernel_sup)),
+        Caller=self(),original=get(registrar_probe),receive unread->ok after 0->error(lost_mail) end,
+        io:format("LIVE_REGISTRAR_REJECTED~n"),halt().
+    "#,
+        "LIVE_REGISTRAR_REJECTED",
+    );
+}
+
+#[test]
+fn on_demand_registrar_conflict_retains_original_supervisor_failure() {
+    assert_unnamed_registrar(
+        "[].",
+        &["-epmd_module", "erl_epmd"],
+        r#"
+        ok=application:set_env(kernel,epmd_module,erl_epmd),
+        {error,{{{invalid_configuration,
+                  "either -epmd_module or kernel epmd_module should be specified, not both"},
+                 [{net_kernel,epmd_module,0,_},{erl_distribution,init,1,_}|_]},
+                {child,undefined,net_sup_dynamic,{erl_distribution,start_link,[#{
+                    name:=kernel_conflict_probe,supervisor:=net_sup_dynamic,clean_halt:=false}]},
+                 permanent,false,1000,supervisor,[erl_distribution]}}}
+            =net_kernel:start([kernel_conflict_probe,shortnames]),
+        false=is_alive(),undefined=whereis(net_sup),undefined=whereis(net_kernel),
+        false=lists:keymember(net_sup_dynamic,1,supervisor:which_children(kernel_sup)),
+        io:format("LIVE_CONFLICT_REJECTED~n"),halt().
+    "#,
+        "LIVE_CONFLICT_REJECTED",
+    );
+}
+
+#[test]
+fn on_demand_start_returns_the_actual_supervisor_and_retires_its_child() {
+    assert_unnamed_registrar(
+        "[].",
+        &[],
+        r#"
+        {ok,S1}=net_kernel:start([kernel_supervisor_probe,shortnames]),
+        S1=whereis(net_sup),K1=whereis(net_kernel),true=is_pid(K1),false=(S1=:=K1),
+        {net_sup_dynamic,S1,supervisor,[erl_distribution]}=
+            lists:keyfind(net_sup_dynamic,1,supervisor:which_children(kernel_sup)),
+        {error,{already_started,S1}}=net_kernel:start([kernel_supervisor_probe,shortnames]),
+        C1=erlang:system_info(creation),
+        M1=monitor(process,S1),MK1=monitor(process,K1),ok=net_kernel:stop(),
+        receive {'DOWN',M1,process,S1,shutdown}->ok after 1000->error(supervisor_alive) end,
+        receive {'DOWN',MK1,process,K1,shutdown}->ok after 1000->error(child_alive) end,
+        undefined=whereis(net_sup),undefined=whereis(net_kernel),false=is_alive(),
+        {ok,S2}=net_kernel:start([kernel_supervisor_probe,shortnames]),
+        S2=whereis(net_sup),K2=whereis(net_kernel),true=is_pid(K2),
+        false=(S2=:=S1),false=(K2=:=K1),true=(erlang:system_info(creation)=/=C1),
+        ok=net_kernel:stop(),io:format("SUPERVISOR_LIFECYCLE~n"),halt().
+    "#,
+        "SUPERVISOR_LIFECYCLE",
+    );
 }
