@@ -2,9 +2,9 @@
 
 use std::sync::OnceLock;
 
+use crate::exception_map::{access_exception, raise};
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
 };
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use num_bigint::BigUint;
@@ -16,27 +16,10 @@ fn system_random() -> &'static SystemRandom {
     RNG.get_or_init(SystemRandom::new)
 }
 
-fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("a rejected random request leaves the exception terminal available")
-}
-
 fn return_false<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     match call.return_bool(args, false) {
         Ok(outcome) => outcome,
         Err(_) => raise(call, ExceptionSpec::SystemLimit),
-    }
-}
-
-fn access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
-    match rejection {
-        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::Projection(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
     }
 }
 

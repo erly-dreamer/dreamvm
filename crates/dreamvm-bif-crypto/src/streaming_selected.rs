@@ -1,56 +1,20 @@
 //! Selected lexical providers for `crypto.beam`'s streaming-hash NIF stubs.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
-};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::{
     CryptoHashNifErrorKind, YieldingBifContinuation, YieldingBifSeed, YieldingBifStart,
     YieldingBifStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
-use dreamvm_term::{
-    RegionSetNumber, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
+use dreamvm_term::RegionSetNumber;
 use num_traits::ToPrimitive as _;
 
+use crate::exception_map::{access_exception, install_exception, projection_exception};
 use crate::streaming::{
     HashOrXofInner, HashStateFailure, HashStateResource, XofReaderInner, new_hash_state,
 };
 
 const XOF_BYTES_PER_SLICE: usize = 64 * 1024;
-
-fn projection_exception(rejection: RegionSetTermProjectionRejection) -> ExceptionSpec {
-    match rejection {
-        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
-        RegionSetTermProjectionRejection::OwnerStorageMalformed
-        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
-        | RegionSetTermProjectionRejection::TraversalControlMismatch => ExceptionSpec::RustPanic,
-    }
-}
-
-fn access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
-    match rejection {
-        BifArgAccessRejection::Projection(rejection) => projection_exception(rejection),
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    }
-}
-
-fn install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
-    match rejection {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => ExceptionSpec::SystemLimit,
-        NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant
-        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
-    }
-}
 
 fn raise<'call>(call: &mut NativeCall<'call>, exception: ExceptionSpec) -> NativeOutcome<'call> {
     call.raise(exception)

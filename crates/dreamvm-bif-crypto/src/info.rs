@@ -30,43 +30,10 @@
 //!
 //! Raises `error:badarg` for unknown cipher/hash atoms.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
-};
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use crate::exception_map::{access_exception, install_exception, raise};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+use dreamvm_term::RegionSetTermProjectionRejection;
 use erly_symbols::Atom;
-
-fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("a rejected metadata request leaves the exception terminal available")
-}
-
-fn access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
-    match rejection {
-        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::Projection(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    }
-}
-
-fn install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
-    match rejection {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => ExceptionSpec::SystemLimit,
-        NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant
-        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // cipher_info table

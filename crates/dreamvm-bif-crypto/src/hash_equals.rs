@@ -6,49 +6,8 @@
 
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
-};
-use dreamvm_term::RegionSetTermProjectionRejection;
-
-fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("a rejected hash comparison leaves the exception terminal available")
-}
-
-fn projection_exception(rejection: RegionSetTermProjectionRejection) -> ExceptionSpec {
-    match rejection {
-        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
-        RegionSetTermProjectionRejection::OwnerStorageMalformed
-        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
-        | RegionSetTermProjectionRejection::TraversalControlMismatch => ExceptionSpec::RustPanic,
-    }
-}
-
-fn access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
-    match rejection {
-        BifArgAccessRejection::Projection(rejection) => projection_exception(rejection),
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
-    }
-}
-
-fn install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
-    match rejection {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            dreamvm_term::RegionSetTermBuildRejection::Allocation
-            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
-        ) => ExceptionSpec::SystemLimit,
-        NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant
-        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
-    }
-}
+use crate::exception_map::{access_exception, install_exception, projection_exception, raise};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
 /// Compare exactly two whole binaries without a content-dependent early exit.
 ///

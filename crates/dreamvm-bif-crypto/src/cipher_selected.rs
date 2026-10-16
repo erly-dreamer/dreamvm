@@ -10,8 +10,7 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, RegionSetTermWalkControl,
-    RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef, TermRefListItem, TermRefWalkEvent,
+    NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef, TermRefListItem,
 };
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
@@ -1706,76 +1705,20 @@ fn raise_install<'call>(
         .expect("a rejected cipher build leaves the exception terminal available")
 }
 
-fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
-    let mut bytes = Vec::new();
-    let mut failure = None;
-    let visit = root.walk_selected(|event| {
-        let TermRefWalkEvent::Enter { edge, value } = event else {
-            return RegionSetTermWalkControl::Skip;
-        };
-        let class = match value.class() {
-            Ok(class) => class,
-            Err(error) => {
-                failure = Some(projection_failure(error));
-                return RegionSetTermWalkControl::Stop;
-            }
-        };
-        match class {
-            LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
-            LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
-            LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
-                match value.as_small() {
-                    Some(byte @ 0..=255) => {
-                        if bytes.try_reserve(1).is_err() {
-                            failure = Some(CipherFailure::Allocation);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                        bytes.push(byte as u8);
-                    }
-                    _ => {
-                        failure = Some(CipherFailure::Badarg);
-                        return RegionSetTermWalkControl::Stop;
-                    }
-                }
-                RegionSetTermWalkControl::Skip
-            }
-            LexicalTermClass::Binary { .. } => {
-                match value.with_binary_bytes(|chunk| {
-                    bytes
-                        .try_reserve(chunk.len())
-                        .map_err(|_| CipherFailure::Allocation)?;
-                    bytes.extend_from_slice(chunk);
-                    Ok(())
-                }) {
-                    Ok(Some(Ok(()))) => {}
-                    Ok(Some(Err(error))) => failure = Some(error),
-                    Ok(None) => failure = Some(CipherFailure::Badarg),
-                    Err(error) => failure = Some(projection_failure(error)),
-                }
-                if failure.is_some() {
-                    RegionSetTermWalkControl::Stop
-                } else {
-                    RegionSetTermWalkControl::Skip
-                }
-            }
-            _ => {
-                failure = Some(CipherFailure::Badarg);
-                RegionSetTermWalkControl::Stop
-            }
-        }
-    });
-    if let Some(failure) = failure {
-        return Err(failure);
+impl crate::iodata::IodataFailure for CipherFailure {
+    fn badarg() -> Self {
+        Self::Badarg
     }
-    match visit {
-        Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
-        Ok(_) => Err(CipherFailure::Badarg),
-        Err(error) => Err(projection_failure(error)),
+    fn allocation() -> Self {
+        Self::Allocation
+    }
+    fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
+        projection_failure(rejection)
     }
 }
 
 fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CipherFailure> {
-    args.with_term_ref(index, copy_iodata)
+    args.with_term_ref(index, crate::iodata::copy_iodata)
         .map_err(access_failure)?
 }
 

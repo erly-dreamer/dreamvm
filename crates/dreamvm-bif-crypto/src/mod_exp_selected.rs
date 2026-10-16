@@ -1,17 +1,12 @@
 //! Selected private modular exponentiation NIF called by `crypto.beam:mod_pow/3`.
 
+use crate::exception_map::{raise, return_binary};
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeOutcome,
 };
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::RegionSetTermProjectionRejection;
 use num_bigint::BigUint;
 use num_traits::Zero;
-
-fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("a rejected modular exponentiation leaves the exception terminal available")
-}
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
     match args.with_term_ref(index, |value| value.as_binary_bytes()) {
@@ -22,23 +17,6 @@ fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, Excep
             Err(ExceptionSpec::SystemLimit)
         }
         Err(_) => Err(ExceptionSpec::RustPanic),
-    }
-}
-
-fn return_binary<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    bytes: Vec<u8>,
-) -> NativeOutcome<'call> {
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(
-            NativeCallInstallRejection::Allocation
-            | NativeCallInstallRejection::Build(
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-            ),
-        ) => raise(call, ExceptionSpec::SystemLimit),
-        Err(_) => raise(call, ExceptionSpec::RustPanic),
     }
 }
 

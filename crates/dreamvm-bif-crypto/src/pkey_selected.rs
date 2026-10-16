@@ -6,12 +6,9 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkVisit, TermRef, TermRefListItem, TermRefWalkEvent,
+    NativeOutcome, RegionSetListVisit, TermRefListItem,
 };
-use dreamvm_term::{
-    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
 #[derive(Clone, Copy, Debug)]
 enum PkeyFailure {
@@ -135,70 +132,15 @@ fn binary_at(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, PkeyFailure> {
     }
 }
 
-fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, PkeyFailure> {
-    let mut bytes = Vec::new();
-    let mut failure = None;
-    let visit = root.walk_selected(|event| {
-        let TermRefWalkEvent::Enter { edge, value } = event else {
-            return RegionSetTermWalkControl::Skip;
-        };
-        let class = match value.class() {
-            Ok(class) => class,
-            Err(error) => {
-                failure = Some(projection_failure(error));
-                return RegionSetTermWalkControl::Stop;
-            }
-        };
-        match class {
-            LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
-            LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
-            LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
-                match value.as_small() {
-                    Some(byte @ 0..=255) => {
-                        if bytes.try_reserve(1).is_err() {
-                            failure = Some(PkeyFailure::Allocation);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                        bytes.push(byte as u8);
-                    }
-                    _ => {
-                        failure = Some(PkeyFailure::Badarg);
-                        return RegionSetTermWalkControl::Stop;
-                    }
-                }
-                RegionSetTermWalkControl::Skip
-            }
-            LexicalTermClass::Binary { .. } => {
-                match value.as_binary_bytes() {
-                    Ok(Some(chunk)) => {
-                        if bytes.try_reserve(chunk.len()).is_err() {
-                            failure = Some(PkeyFailure::Allocation);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => failure = Some(PkeyFailure::Badarg),
-                    Err(error) => failure = Some(projection_failure(error)),
-                }
-                if failure.is_some() {
-                    RegionSetTermWalkControl::Stop
-                } else {
-                    RegionSetTermWalkControl::Skip
-                }
-            }
-            _ => {
-                failure = Some(PkeyFailure::Badarg);
-                RegionSetTermWalkControl::Stop
-            }
-        }
-    });
-    if let Some(failure) = failure {
-        return Err(failure);
+impl crate::iodata::IodataFailure for PkeyFailure {
+    fn badarg() -> Self {
+        Self::Badarg
     }
-    match visit {
-        Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
-        Ok(_) => Err(PkeyFailure::Badarg),
-        Err(error) => Err(projection_failure(error)),
+    fn allocation() -> Self {
+        Self::Allocation
+    }
+    fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
+        projection_failure(rejection)
     }
 }
 
@@ -225,7 +167,7 @@ fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure>
                 return Err(PkeyFailure::ExpectedDigestHead);
             }
             let bytes = root
-                .with_tuple_element(1, copy_iodata)
+                .with_tuple_element(1, crate::iodata::copy_iodata)
                 .map_err(projection_failure)?
                 .ok_or(PkeyFailure::BadDigestElement)?
                 .map_err(|failure| match failure {
@@ -238,7 +180,7 @@ fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure>
             })
         } else {
             Ok(SignInput {
-                bytes: copy_iodata(root)?,
+                bytes: crate::iodata::copy_iodata(root)?,
                 prehashed: false,
             })
         }

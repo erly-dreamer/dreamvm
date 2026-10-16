@@ -71,8 +71,7 @@ use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermNumber,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber,
 };
 
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -80,6 +79,7 @@ use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, Resu
 use dreamvm_resources::CancelToken;
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 
+use crate::exception_map::{raise, return_binary};
 use dreamvm_term::{
     OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
@@ -87,11 +87,6 @@ use dreamvm_term::{
 /// OTP's direct-call ceiling from `lib/crypto/c_src/pbkdf2_hmac.c`.
 const DIRECT_ITERATIONS_MAX: u64 = 100;
 const DIRECT_KEY_LENGTH_MAX: u64 = 64;
-
-fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("a rejected PBKDF2 call leaves its exception terminal available")
-}
 
 fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec {
     ExceptionSpec::CryptoNifError {
@@ -147,23 +142,6 @@ fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, Excep
         Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
         Ok(Err(_)) => Err(ExceptionSpec::RustPanic),
         Err(error) => Err(projection_error(error)),
-    }
-}
-
-fn return_binary<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    bytes: Vec<u8>,
-) -> NativeOutcome<'call> {
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(
-            NativeCallInstallRejection::Allocation
-            | NativeCallInstallRejection::Build(
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-            ),
-        ) => raise(call, ExceptionSpec::SystemLimit),
-        Err(_) => raise(call, ExceptionSpec::RustPanic),
     }
 }
 

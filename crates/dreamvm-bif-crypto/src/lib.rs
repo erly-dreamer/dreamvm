@@ -87,6 +87,7 @@ mod der;
 #[cfg(all(test, feature = "borrow-direct-binary-data"))]
 mod direct_data_test_source;
 
+mod exception_map;
 mod exor;
 mod extensions;
 
@@ -95,6 +96,7 @@ mod generate_key;
 mod hash_equals;
 
 mod info;
+mod iodata;
 
 mod info_fips;
 

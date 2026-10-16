@@ -9,15 +9,13 @@ use blake2::{Blake2b512, Blake2s256};
 use cmac::{Cmac, Mac as CmacTrait};
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
-    TermRefWalkEvent,
+    NativeOutcome,
 };
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::{
-    LexicalTermClass, OwnedBinaryBytes, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection,
+    OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
 use hmac::Hmac;
 use md4::Md4;
@@ -80,81 +78,20 @@ fn read_atom(args: BifArgs<'_>, index: usize) -> Result<String, MacFailure> {
 /// Flatten nested iodata with the resident owner's stackless lexical walk.
 /// An integer is valid only as a list head; a binary is valid at any edge.
 fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
-    let read = args.with_term_ref(index, |root| {
-        let mut bytes = Vec::new();
-        let mut failure = None;
-        let visit = root.walk_selected(|event| {
-            let TermRefWalkEvent::Enter { edge, value } = event else {
-                return RegionSetTermWalkControl::Skip;
-            };
-            let class = match value.class() {
-                Ok(class) => class,
-                Err(error) => {
-                    failure = Some(projection_error(error));
-                    return RegionSetTermWalkControl::Stop;
-                }
-            };
-            match class {
-                LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
-                LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
-                LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
-                    match value.as_small() {
-                        Some(byte @ 0..=255) => {
-                            if bytes.try_reserve(1).is_err() {
-                                failure = Some(MacFailure::Allocation);
-                                return RegionSetTermWalkControl::Stop;
-                            }
-                            bytes.push(byte as u8);
-                        }
-                        _ => {
-                            failure = Some(MacFailure::Badarg);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                    }
-                    RegionSetTermWalkControl::Skip
-                }
-                LexicalTermClass::Binary { .. } => {
-                    match value.with_binary_bytes(|chunk| {
-                        bytes
-                            .try_reserve(chunk.len())
-                            .map_err(|_| MacFailure::Allocation)?;
-                        bytes.extend_from_slice(chunk);
-                        Ok(())
-                    }) {
-                        Ok(Some(Ok(()))) => {}
-                        Ok(Some(Err(error))) => {
-                            failure = Some(error);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                        Ok(None) => {
-                            failure = Some(MacFailure::Badarg);
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                        Err(error) => {
-                            failure = Some(projection_error(error));
-                            return RegionSetTermWalkControl::Stop;
-                        }
-                    }
-                    RegionSetTermWalkControl::Skip
-                }
-                _ => {
-                    failure = Some(MacFailure::Badarg);
-                    RegionSetTermWalkControl::Stop
-                }
-            }
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        match visit {
-            Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
-            Ok(RegionSetTermWalkVisit::Stopped { .. } | RegionSetTermWalkVisit::Cycle { .. }) => {
-                Err(MacFailure::Badarg)
-            }
-            Err(error) => Err(projection_error(error)),
-        }
-    });
-    read.map_err(access_error)?
+    args.with_term_ref(index, crate::iodata::copy_iodata)
+        .map_err(access_error)?
+}
+
+impl crate::iodata::IodataFailure for MacFailure {
+    fn badarg() -> Self {
+        Self::Badarg
+    }
+    fn allocation() -> Self {
+        Self::Allocation
+    }
+    fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
+        projection_error(rejection)
+    }
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
