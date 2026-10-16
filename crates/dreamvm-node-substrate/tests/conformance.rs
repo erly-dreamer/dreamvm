@@ -411,6 +411,10 @@ impl NodeSubstrate for DreamConformance {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
+            // The observer's DOWN is only one of the target's monitors. Settle
+            // the rest of the exit fan-out so the battery's non-blocking
+            // `observe` sees every watcher's DOWN.
+            self.pump();
         }
     }
 
@@ -516,11 +520,13 @@ impl NodeSubstrate for DreamConformance {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
+            self.pump();
         }
         for pid in linked_terminals {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
+            self.pump();
         }
         Ok(())
     }
