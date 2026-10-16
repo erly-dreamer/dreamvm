@@ -1532,7 +1532,7 @@ impl Supervisor {
         if is_run_erl_interrupt(bytes) {
             let _ = kill_process(self.child_pid, Signal::INT);
         } else if !bytes.is_empty() {
-            write_all(&self.master, bytes)?;
+            write_fd_all(&self.master, bytes)?;
         }
         Ok(())
     }
@@ -1720,18 +1720,6 @@ fn disable_flow_control(fd: &OwnedFd) -> Result<(), String> {
     termios.input_modes.remove(InputModes::IXON);
     tcsetattr(fd, OptionalActions::Now, &termios)
         .map_err(|error| format!("cannot disable terminal output flow control: {error}"))?;
-    Ok(())
-}
-
-fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> Result<(), String> {
-    while !bytes.is_empty() {
-        match rustix::io::write(fd, bytes) {
-            Ok(0) => return Err("PTY write returned zero bytes".to_string()),
-            Ok(count) => bytes = &bytes[count..],
-            Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(format!("PTY write failed: {error}")),
-        }
-    }
     Ok(())
 }
 

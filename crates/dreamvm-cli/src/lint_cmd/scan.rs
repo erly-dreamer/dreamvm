@@ -180,7 +180,7 @@ impl Scanner {
     }
 
     fn is_suppressed(&self, lint_id: &str) -> bool {
-        let tok = format!("l{}", &lint_id[5..]); // "DVM-L010" -> "l010"
+        let tok = super::catalog::suppress_token(lint_id);
         self.suppressed
             .iter()
             .any(|frame| frame.contains(&tok) || frame.contains("all"))

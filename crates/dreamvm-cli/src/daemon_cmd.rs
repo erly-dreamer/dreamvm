@@ -485,7 +485,7 @@ pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
     // `DREAM_LOG=info`. The long-lived `daemon` subcommand does NOT call
     // the OTP-tool launcher, so its operator-facing progress lines (scraped by the
     // integration tests) are unaffected.
-    QUIET_LAUNCHER.store(true, std::sync::atomic::Ordering::Relaxed);
+    mark_quiet_launcher();
     let erl_flags = match prepare_erlexec_args(tool, erl_flags) {
         Ok(prepared) => prepared,
         Err(exit) => return exit,
@@ -4843,7 +4843,7 @@ async fn run_node(
             }
         }
         #[cfg(not(feature = "test-observability"))]
-        shim_siblings.shutdown();
+        shim_siblings.shutdown(&mut Vec::new());
         boot_sigterm_watch.abort();
         return Ok(exit_code);
     }
@@ -4994,10 +4994,7 @@ async fn run_node(
     // K-A: the distributed path stays N=1 (the shim was run single-threaded, so
     // `shim_siblings` is inert here). Wind it down explicitly so the binding is
     // consumed on this path too -- a no-op for the empty handle.
-    #[cfg(feature = "test-observability")]
     shim_siblings.shutdown(&mut Vec::new());
-    #[cfg(not(feature = "test-observability"))]
-    shim_siblings.shutdown();
 
     // B-DIST: qualify a bare node name (`-sname x` / a short `--name x`) into the
     // `name@host` form the native `DreamNode` requires. OTP's `net_kernel`
@@ -7500,10 +7497,7 @@ impl ShimSiblings {
     /// parked sibling wakes and returns, then join (bounded -- a genuinely wedged
     /// sibling must not hang shutdown, so on the deadline we detach and let process
     /// exit reap it).
-    fn shutdown(
-        self,
-        #[cfg(feature = "test-observability")] observations: &mut Vec<StoppedRuntimeObservation>,
-    ) {
+    fn shutdown(self, observations: &mut Vec<StoppedRuntimeObservation>) {
         use std::sync::atomic::Ordering;
         if let Some(dynamic_dist) = &self.dynamic_dist {
             debug_assert!(matches!(
@@ -7521,13 +7515,10 @@ impl ShimSiblings {
             while !h.is_finished() && std::time::Instant::now() < join_deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            if h.is_finished() {
-                #[cfg(feature = "test-observability")]
-                if let Ok(observation) = h.join() {
-                    observations.push(observation);
-                }
-                #[cfg(not(feature = "test-observability"))]
-                let _ = h.join();
+            if h.is_finished()
+                && let Ok(observation) = h.join()
+            {
+                observations.push(observation);
             }
         }
     }
@@ -11102,7 +11093,7 @@ async fn drive_scheduler_until_signal(
     #[cfg(feature = "test-observability")]
     shim_siblings.shutdown(&mut runtime_observations);
     #[cfg(not(feature = "test-observability"))]
-    shim_siblings.shutdown();
+    shim_siblings.shutdown(&mut Vec::new());
 
     #[cfg(feature = "test-observability")]
     {

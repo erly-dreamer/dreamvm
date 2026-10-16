@@ -55,9 +55,13 @@ impl LintDef {
     /// The lowercase suppression token this lint answers to inside a
     /// `#[allow(dreamvm::lNNN)]` attribute -- e.g. `"l001"` for `DVM-L001`.
     pub fn suppress_token(&self) -> String {
-        // "DVM-L001" -> "l001"
-        format!("l{}", &self.id[5..])
+        suppress_token(self.id)
     }
+}
+
+/// The lowercase suppression token for a lint id: `"DVM-L001"` -> `"l001"`.
+pub fn suppress_token(id: &str) -> String {
+    format!("l{}", &id[5..])
 }
 
 /// The full catalog. Order is ID order; `--list` prints it verbatim.
