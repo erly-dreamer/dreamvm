@@ -1,7 +1,7 @@
 # Runtime counters and conservation
 
 Status: Current observation guidance for
-[interop](../../plans/rust-beam-process-convergence.md) and
+[interop](rust-beam-process-convergence.md) and
 [performance recovery](../../plans/otp-performance-gap-closure.md).
 These rules concern diagnostic evidence, not BEAM reductions or authoritative
 resource accounting.

@@ -39,7 +39,7 @@ C1 retired the old owning-term callback routes. Typed declarations, codec and
 resource tests, and earlier Rustler certification do not establish current
 application Rust-function registration or callback execution. Bounded generated
 BEAM loops and runtime-installed Rust service factories are different surfaces.
-The [interop plan](../plans/rust-beam-process-convergence.md) restores a real
+The [process contract](../design/process/rust-beam-process-convergence.md) restores a real
 linked callback consumer beside interpreted same-pid apply, without making it
 wait for broad JIT/AOT coverage. Reuse working owners; qualify the complete
 public operation rather than another inactive interface.

@@ -49,10 +49,11 @@ generations survive the child.
 Rust bodies on their caller executor. Repeated calls share its pid, dictionary,
 mailbox and resource owner; return, panic, future drop and VM stop use the same
 original lifecycle owner. Imported pid scopes remain addresses and isolated
-eval remains a separate caller. Extend the existing handoff through remaining
-nested contracts and qualify supported homes together with actual hosted
-supervision, process-local state and resource terminals. Broader native
-execution consumes the same handoff. Integrated release qualification and
+eval remains a separate caller. Supported homes retain nested roots, hosted
+supervision, process-local state and resource terminals. Native proc_lib reports
+query visible foreign neighbours under the dying caller; same-pid trace takeover
+and priority-mail controls retain unread order and one Rust resumption.
+Broader native execution consumes the same handoff. Integrated release qualification and
 attributed cost removal continue together.
 
 Native application uses a real embedded tail-call support module for owned
@@ -60,10 +61,10 @@ funs and unresolved MFAs. Minimal application-only runtimes need
 no separately loaded OTP erlang module. Fun-entry errors retain the real
 bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 
-The [interop plan](../plans/rust-beam-process-convergence.md) and
+The [process contract](../design/process/rust-beam-process-convergence.md) and
 [ProcessHome design](../design/process/process-home-mailbox.md) own that
-consumer. Public imports and process-home references continue to describe
-current behavior until each activation lands.
+consumer. Public imports and process-home references describe its active
+endpoints. Functional completion does not establish joint shipping evidence.
 
 The [performance plan](../plans/otp-performance-gap-closure.md) requires every
 original pre-C1/C3 row to recover on its own workload and metric. The

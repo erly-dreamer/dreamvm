@@ -59,11 +59,10 @@ exclusive real caller context to a borrowed external body. MFA, fun, registry
 and mailbox operations share its pid, dictionary and resource owner. The body
 and unpublished result remain on the caller's executor through return,
 cancellation and VM close; known source retirement is independently contained.
-Broader nested contracts, broad generated execution and integrated release
-qualification remain unfinished. Existing bounded mailbox detachment, parent
-roots and terminal owners are the basis for
-those consumers. The [interop plan](rust-beam-process-convergence.md) owns the
-remaining boundaries; [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
+Broad generated execution and integrated release qualification remain
+unfinished. Existing bounded mailbox detachment, parent roots and terminal
+owners implement the [process contract](../design/process/rust-beam-process-convergence.md).
+[C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
 [performance status](../perf/status.md) own attribution and measured standing.
 
 ## Preserve semantics, reopen physical choices
@@ -118,9 +117,8 @@ not a requirement to exhaust all possible tuning before comparing an alternative
 
 ### 2. Deliver one mailbox and interpreter same-pid apply together
 
-Use one external Rust home first, preferably async because it exercises owned
-values, waiting, cancellation, and an external executor. The
-[interop plan](rust-beam-process-convergence.md) owns the detailed work and
+The supported Rust homes use one mailbox and interpreted same-pid apply.
+The [process contract](../design/process/rust-beam-process-convergence.md) owns their semantics and
 [ProcessHome design](../design/process/process-home-mailbox.md) owns receive.
 
 The decisive operation is a Rust process with queued mail entering a BEAM
@@ -139,9 +137,9 @@ receive engine which the next same-pid package must replace.
 
 Use the available application-authored Rust callback registration alongside
 this consumer and replace the built-in helper with a linked application
-function. The process-aware owned-MFA callback uses the same handoff and a
-one-shot Rust continuation; broader reentry remains a consumer of that owner.
-The [interop plan](rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs)
+function. Process-aware owned MFA and fun callbacks use the same handoff and
+a one-shot Rust continuation.
+The [native-function guide](../guides/native-functions.md)
 and [Rustler plan](rustler-compatibility.md) own module activation, callback
 custody, and source compatibility. This linked Rust path does not depend on
 broad generated BEAM execution.

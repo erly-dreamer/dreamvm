@@ -128,9 +128,9 @@ ADR 0029 owns the architecture. Task guides live in
 [`known-issues.md`](../process/rust-interop-known-issues.md).
 
 - **Joint runtime delivery.** Same-pid calls, one mailbox, application Rust and
-  Rustler activation, remaining homes, and performance recovery are sequenced
+  the intended Rustler profile, and performance recovery are covered
   in the [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-  and [interop plan](../plans/rust-beam-process-convergence.md). Keep their
+  and [process contract](../design/process/rust-beam-process-convergence.md). Keep their
   current contracts and completion criteria there rather than duplicating
   the implementation queue here.
 
@@ -276,7 +276,7 @@ questions to remeasure, not current-tip shares or fixed gain thresholds.
   across a complete message transaction. Prefer scope reuse and fewer wrappers
   under the [operation-cost design](../design/runtime-operation-costs.md),
   preserving mailbox order and exact monitor identity. Same-pid apply and
-  external-home receive share the [interop plan](../plans/rust-beam-process-convergence.md).
+  external-home receive share the [process contract](../design/process/rust-beam-process-convergence.md).
 - **Construction and native-boundary copying.** Use the current explicit
   heap and canonical Fragment owners. Attribute direct, cold-slot, record-byte,
   and shape misses before changing growth or backing. The
@@ -1070,10 +1070,10 @@ trigger.
 
 - **SLH-DSA.** Add the 12 FIPS 205 families when a stable safe Rust backend is
   available. Do not add raw `openssl-sys` FFI solely for this surface.
-- **Native authoring diagnostics and advisory costs.** Restore application
-  callbacks through the [interop plan](../plans/rust-beam-process-convergence.md)
-  first or alongside the real consumer. Improve the smallest public examples
-  and argument/result diagnostics when that consumer exposes actual friction.
+- **Native authoring diagnostics and advisory costs.** Preserve application
+  callbacks under the [process contract](../design/process/rust-beam-process-convergence.md).
+  Improve the smallest public examples and argument/result diagnostics when
+  that consumer exposes actual friction.
   The lexical macro performs no automatic typed conversion, and selected
   Encode is fallible; do not carry the retired infallible-encoder assumption.
   Preserve public MFA, argument position, Rust type, and codec-path detail where

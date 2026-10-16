@@ -109,7 +109,7 @@ preserving an unusable second route to the same capability.
   isolated-helper surface. It does not certify ordinary same-process
   invocation. ADR 0045 activation requires its C1 through C5 runtime
   authorities and full cross-home acceptance gates in the
-  [convergence plan](../plans/rust-beam-process-convergence.md).
+  [process contract](../design/process/rust-beam-process-convergence.md).
 - Misuse the types cannot catch is caught by the lint ladder
   (`docs/reference/native-lints.md`).
 - Current public import documentation remains accurate until ADR 0045's

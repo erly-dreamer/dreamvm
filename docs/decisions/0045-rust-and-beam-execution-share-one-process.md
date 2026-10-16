@@ -309,7 +309,7 @@ This ADR selects the endpoint and constrains C1 through C5. Current production
 continues to use fresh helpers and `TaskBridge` where the public documentation
 says it does. Public guides, references, generated APIs, and compatibility
 surfaces change only in the functional activation series that passes the
-[convergence plan](../plans/rust-beam-process-convergence.md).
+[process contract](../design/process/rust-beam-process-convergence.md).
 
 The activation series must close, rather than guess, the remaining public
 choices: exclusive context shape, caught versus uncaught import names, process

@@ -1,9 +1,9 @@
 # One process across Rust and BEAM
 
-Status: Selected by the
-[Rust interop plan](../../plans/rust-beam-process-convergence.md).
-Same-pid owned MFA and fun application is current public behavior for native
-process homes and serialized services; remaining work follows that plan.
+Status: Current process contract.
+Same-pid owned MFA and fun application is public behavior for native process
+homes and serialized services. Shared shipping evidence remains in the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
 
 ## Outcome and current boundary
 

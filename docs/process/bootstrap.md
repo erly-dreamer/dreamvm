@@ -13,9 +13,9 @@ must describe available behavior accurately.
 
 The [current work](plan.md) and
 [joint runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-give native Rust interop and performance equal shipping priority. Extend the
-interpreted same-pid consumers to process-aware callbacks and broader native
-execution while removing attributed existing costs. The
+give native Rust interop and performance equal shipping priority. Supported
+same-pid homes and process-aware callbacks share the selected process contract;
+broader native execution and attributed costs retain their own acceptance. The
 [plan index](../plans/README.md) routes other active and conditional work.
 
 The accepted C1/C3 base provides inert execution words, explicit heap and
@@ -57,8 +57,11 @@ caller's executor; the context remains exclusive. Calls share the original pid,
 dictionary, mailbox and resource owner. Normal return closes that caller; panic, future
 drop and VM stop retire its body under the existing terminal authority.
 Imported pid scopes remain sending addresses, and isolated eval keeps its own
-caller. Broader nested/native/lifecycle qualification, integrated release
-checks and original benchmark recovery remain unfinished. Bounded integer
+caller. Native proc_lib reports collect local, cross-home and visible foreign
+neighbours through their original query owners. Same-pid priority-mail and
+tracer-takeover controls preserve original unread order and one Rust resumption.
+Integrated release checks, broader generated execution and original benchmark
+recovery remain unfinished. Bounded integer
 native execution and spike improvements do not close those boundaries. The
 old owning-value backend is removed.
 
@@ -129,7 +132,7 @@ scope and runtime consumer own that evidence.
 ## Find the right authority
 
 - [Architecture](../design/architecture.md): current crate and ownership map.
-- [Process contract](../design/process/rust-beam-process-convergence.md): target
+- [Process contract](../design/process/rust-beam-process-convergence.md): current
   same-pid semantics and home rules.
 - [Operation costs](../design/runtime-operation-costs.md): common work and real
   handoff boundaries.

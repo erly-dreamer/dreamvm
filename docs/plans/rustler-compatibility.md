@@ -32,7 +32,7 @@ without its own source and oracle qualification.
 ## Restore the application consumer
 
 Use the shared Rust-function registration and callback work in the
-[interop plan](rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs).
+[native-function guide](../guides/native-functions.md).
 Extend the existing unchanged-source linked function and resource consumer
 through remaining generation, resource-terminal, and lifecycle cases. Reuse
 the stock OTP oracle to qualify the changed C1 ownership and scheduler boundary. Codec unit tests and the old owning-term program do not

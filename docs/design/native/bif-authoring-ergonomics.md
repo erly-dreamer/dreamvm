@@ -4,7 +4,7 @@ Status: Current for lexical declarations and cost metadata. Application
 callback activation is unfinished; automated cost policy is conditional.
 
 The [BIF macro scope](../../crates/dreamvm-bif-macro.md) owns expansion and
-syntax. The [interop plan](../../plans/rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs)
+syntax. The [native-function guide](../../guides/native-functions.md)
 owns application activation, and [Rustler compatibility](../../plans/rustler-compatibility.md)
 owns its compatible entrance. Declaration machinery alone does not make an
 application callback runnable.

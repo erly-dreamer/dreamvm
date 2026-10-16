@@ -43,7 +43,7 @@ presentation, and priority-message reporting. Include busy-port status,
 suspended send retry/trace semantics, owner death after unlink, and port
 link/exit behavior where the register names them.
 
-The [interop plan](rust-beam-process-convergence.md) consumes the same process
+The [process contract](../design/process/rust-beam-process-convergence.md) consumes the same process
 and mailbox semantics. A faster home/receive implementation must preserve
 accepted arrival order, timeout and cancellation, trace boundaries, and exact
 resource lifetime. Use existing ingress, process storage, and root machinery;

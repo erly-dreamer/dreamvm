@@ -1,7 +1,7 @@
 # ProcessHome receive and the shared mailbox
 
 Status: Selected by the
-[Rust interop plan](../../plans/rust-beam-process-convergence.md).
+[Rust process contract](rust-beam-process-convergence.md).
 The owner-mediated receive endpoint is active for native process homes and
 serialized services. Physical alternatives need their own consumer evidence.
 
