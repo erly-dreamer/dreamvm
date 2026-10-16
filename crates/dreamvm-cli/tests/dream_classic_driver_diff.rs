@@ -183,13 +183,13 @@ const TYPE_PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
  {ok,L} = gen_tcp:listen(0,[binary,{active,false}]), {ok,P} = inet:port(L),
  {ok,S} = prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
- Fd = prim_inet:getfd(S), ok = prim_inet:connect(S,{127,0,0,1},P,3000),
+ {ok,Fd} = prim_inet:getfd(S), true = is_integer(Fd), ok = prim_inet:connect(S,{127,0,0,1},P,3000),
  {ok,A} = gen_tcp:accept(L,3000),
- io:format("CONNECTED=~0p~n",[{prim_inet:gettype(S),prim_inet:getfd(S) =:= Fd}]),
+ io:format("CONNECTED=~0p~n",[{prim_inet:gettype(S),prim_inet:getfd(S) =:= {ok,Fd}}]),
  prim_inet:close(S),gen_tcp:close(A),gen_tcp:close(L),
  {ok,U} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
- UFd = prim_inet:getfd(U), {ok,_} = prim_inet:bind(U,{127,0,0,1},0),
- io:format("DATAGRAM=~0p~n",[{prim_inet:gettype(U),prim_inet:getfd(U) =:= UFd}]),
+ {ok,UFd} = prim_inet:getfd(U), true = is_integer(UFd), {ok,_} = prim_inet:bind(U,{127,0,0,1},0),
+ io:format("DATAGRAM=~0p~n",[{prim_inet:gettype(U),prim_inet:getfd(U) =:= {ok,UFd}}]),
  prim_inet:close(U).
 "#;
 
@@ -212,7 +212,7 @@ main(_) ->
     {ok,P} = inet:port(Peer),
     {ok,S} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
     {ok,SP} = prim_inet:bind(S,{127,0,0,1},0),
-    Fd = prim_inet:getfd(S),
+    {ok,Fd} = prim_inet:getfd(S), true = is_integer(Fd),
     [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),
     Ref = R1*256+R0,
     Result = prim_inet:connect(S,{127,0,0,1},P),
@@ -225,7 +225,7 @@ main(_) ->
                 after 3000 -> missing
             end,
             io:format("UDP_CONNECTED=~0p~n",[{prim_inet:peername(S) =:= {ok,{{127,0,0,1},P}},
-                prim_inet:getfd(S) =:= Fd,Received}]);
+                prim_inet:getfd(S) =:= {ok,Fd},Received}]);
         _ -> ok
     end,
     prim_inet:close(S),gen_udp:close(Peer).
@@ -377,7 +377,7 @@ main(_) ->
     {ok,Peer} = gen_udp:open(0,[binary,{active,false}]),
     {ok,P} = inet:port(Peer),
     {ok,S} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
-    Fd = prim_inet:getfd(S),
+    {ok,Fd} = prim_inet:getfd(S), true = is_integer(Fd),
     Result = prim_inet:connect(S,{127,0,0,1},P),
     io:format("UDP_CONNECT=~0p~n",[Result]),
     case Result of
@@ -391,7 +391,7 @@ main(_) ->
                 after 3000 -> missing
             end,
             io:format("UDP_CONNECTED=~0p~n",[{prim_inet:peername(S) =:= {ok,{{127,0,0,1},P}},
-                prim_inet:getfd(S) =:= Fd,Received}]);
+                prim_inet:getfd(S) =:= {ok,Fd},Received}]);
         _ -> ok
     end,
     prim_inet:close(S),gen_udp:close(Peer).
