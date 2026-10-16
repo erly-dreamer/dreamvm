@@ -54,11 +54,7 @@ pub async fn dist_tls_handshake_ok(
 ) -> bool {
     let tls = DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
     let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port));
-    let client = match DistClient::with_epmd(
-        "dream_tls_probe@127.0.0.1",
-        super::COOKIE,
-        epmd,
-    ) {
+    let client = match DistClient::with_epmd("dream_tls_probe@127.0.0.1", super::COOKIE, epmd) {
         Ok(c) => c.with_tls(tls),
         Err(e) => {
             eprintln!("dist_tls_handshake_ok: building initiator failed: {e}");

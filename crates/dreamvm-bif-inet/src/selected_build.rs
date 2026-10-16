@@ -503,9 +503,7 @@ pub(crate) fn sctp_event<'build, B: TermSink<'build>>(
 #[cfg(test)]
 mod sctp_encoder_tests {
     use super::*;
-    use dreamvm_term::{
-        AtomIndex, PreparedTermBuildPlan, VmIdentityDomain, VmIdentityRuntimeOwner,
-    };
+    use dreamvm_term::{PreparedTermBuildPlan, VmIdentityDomain, VmIdentityRuntimeOwner};
 
     /// Records every construction as a printable tree so the shared encoders
     /// can be compared with the OTP record layouts without a heap.
@@ -641,7 +639,7 @@ mod sctp_encoder_tests {
                 builder.select_result(term)
             })
             .expect("the plan builds");
-            dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
+            let _built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
                 Ok::<_, std::convert::Infallible>(dreamvm_term::atom_registry::intern_atom(&atom))
             })
             .unwrap_or_else(|failure| panic!("the destination build failed: {failure:?}"));
