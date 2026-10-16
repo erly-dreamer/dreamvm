@@ -13,12 +13,27 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
-pub(crate) struct Context<'a> {
+#[doc(hidden)]
+pub struct Context<'a> {
     pub tracee: &'a dreamvm_term::Pid,
     pub caller: &'a Option<(Atom, Atom, u32)>,
     pub dump: &'a [u8],
-    pub caller_line: &'a Option<super::super::ResidentStacktraceFrame>,
-    pub stack_frames: &'a [super::super::ResidentStacktraceFrame],
+    pub(crate) caller_line: &'a Option<super::super::ResidentStacktraceFrame>,
+    pub(crate) stack_frames: &'a [super::super::ResidentStacktraceFrame],
+}
+
+impl<'a> Context<'a> {
+    /// Message programs have no call-entry continuation metadata. Send programs
+    /// may inspect the actual tracee dump captured by their original owner.
+    pub fn for_message(tracee: &'a dreamvm_term::Pid, dump: &'a [u8]) -> Self {
+        Self {
+            tracee,
+            caller: &None,
+            dump,
+            caller_line: &None,
+            stack_frames: &[],
+        }
+    }
 }
 
 struct Frame {
@@ -149,19 +164,21 @@ impl LeafTransfer {
     }
 }
 
-pub(crate) struct OwnedBuild {
+#[doc(hidden)]
+pub struct OwnedBuild {
     pub sources: Vec<OwnedTerm>,
     pub plan: PreparedTermBuildPlan,
 }
 
 /// Inert exact custody of source-free expression progress.
-pub(crate) struct OwnedBuildTransfer {
+#[doc(hidden)]
+pub struct OwnedBuildTransfer {
     pub sources: Vec<OwnedTerm>,
     pub plan: dreamvm_term::PreparedTermBuildPlanTransfer,
 }
 
 impl OwnedBuild {
-    pub(crate) fn into_transfer(self) -> OwnedBuildTransfer {
+    pub fn into_transfer(self) -> OwnedBuildTransfer {
         let Self { sources, plan } = self;
         let plan = plan.into_transfer();
         OwnedBuildTransfer { sources, plan }
@@ -169,14 +186,15 @@ impl OwnedBuild {
 }
 
 impl OwnedBuildTransfer {
-    pub(crate) fn restore(self) -> OwnedBuild {
+    pub fn restore(self) -> OwnedBuild {
         let Self { sources, plan } = self;
         let plan = plan.restore();
         OwnedBuild { sources, plan }
     }
 }
 
-pub(crate) struct Primitive {
+#[doc(hidden)]
+pub struct Primitive {
     pub opcode: Call,
     pub arguments: Vec<OwnedTerm>,
 }

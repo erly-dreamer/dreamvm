@@ -6,7 +6,7 @@ use dreamvm_ets::selected_literal_build as literal;
 
 #[path = "selected_call_trace_expression.rs"]
 mod expression;
-pub(super) use expression::{
+pub use expression::{
     Context as ExpressionContext, OwnedBuild as ExpressionBuild, Primitive as ExpressionPrimitive,
 };
 
@@ -83,21 +83,20 @@ struct CacheEntry {
 }
 
 #[derive(Default)]
-pub(super) struct SourceCache {
+#[doc(hidden)]
+pub struct SourceCache {
     entries: Vec<CacheEntry>,
 }
 
-pub(super) enum Failure {
+#[doc(hidden)]
+pub enum Failure {
     Storage,
     Semantic,
     Resource,
 }
 
-pub(super) enum Progress {
-    Rejected {
-        failure: Failure,
-        work_charged: usize,
-    },
+#[doc(hidden)]
+pub enum Progress {
     Pending {
         work_charged: usize,
         allocation_retry: bool,
@@ -158,7 +157,8 @@ impl LiteralSourceTransfer {
 
 /// The match evaluator owns the request and all pattern decisions. This host
 /// continuation resolves only its exact source paths and existing term pair.
-pub(super) struct SourceRequest {
+#[doc(hidden)]
+pub struct SourceRequest {
     request: Option<SelectedTraceSemanticRequest>,
     source: Option<OwnedTerm>,
     left: Option<SourcePath>,
@@ -173,7 +173,8 @@ pub(super) struct SourceRequest {
 }
 
 /// Inert exact custody of evaluator source paths and completed host work.
-pub(super) struct SourceRequestTransfer {
+#[doc(hidden)]
+pub struct SourceRequestTransfer {
     request: Option<SelectedTraceSemanticRequest>,
     source: Option<OwnedTerm>,
     left: Option<SourcePath>,
@@ -188,7 +189,7 @@ pub(super) struct SourceRequestTransfer {
 }
 
 impl SourceRequest {
-    pub(super) fn into_transfer(self) -> SourceRequestTransfer {
+    pub fn into_transfer(self) -> SourceRequestTransfer {
         let Self {
             request,
             source,
@@ -221,7 +222,7 @@ impl SourceRequest {
 }
 
 impl SourceRequestTransfer {
-    pub(super) fn restore(self) -> SourceRequest {
+    pub fn restore(self) -> SourceRequest {
         let Self {
             request,
             source,
@@ -259,10 +260,7 @@ const _: () = {
 };
 
 impl SourceRequest {
-    pub(super) fn new(
-        request: SelectedTraceSemanticRequest,
-        source: OwnedTerm,
-    ) -> Result<Self, Failure> {
+    pub fn new(request: SelectedTraceSemanticRequest, source: OwnedTerm) -> Result<Self, Failure> {
         let expression = match request.operation() {
             SelectedTraceSemanticOperation::EvaluateGuard { recipe } => {
                 Some(expression::Expression::new(recipe, false))
@@ -320,35 +318,32 @@ impl SourceRequest {
         })
     }
 
-    pub(super) fn expression_service_pending(&self) -> bool {
+    pub fn expression_service_pending(&self) -> bool {
         self.expression.as_ref().is_some_and(|expression| {
             expression.build_pending()
                 || expression.projection_pending()
                 || expression.primitive_pending()
         })
     }
-    pub(super) fn take_body_result(&mut self) -> Option<OwnedTerm> {
+    pub fn take_body_result(&mut self) -> Option<OwnedTerm> {
         self.body_result.take()
     }
-    pub(super) fn take_expression_build(&mut self) -> Option<ExpressionBuild> {
+    pub fn take_expression_build(&mut self) -> Option<ExpressionBuild> {
         self.expression.as_mut()?.take_build()
     }
-    pub(super) fn restore_expression_build(
-        &mut self,
-        build: ExpressionBuild,
-    ) -> Result<(), Failure> {
+    pub fn restore_expression_build(&mut self, build: ExpressionBuild) -> Result<(), Failure> {
         self.expression
             .as_mut()
             .ok_or(Failure::Semantic)?
             .restore_build(build)
     }
-    pub(super) fn finish_expression_build(&mut self, source: OwnedTerm) -> Result<(), Failure> {
+    pub fn finish_expression_build(&mut self, source: OwnedTerm) -> Result<(), Failure> {
         self.expression
             .as_mut()
             .ok_or(Failure::Semantic)?
             .finish_build(source)
     }
-    pub(super) fn finish_expression_projection(
+    pub fn finish_expression_projection(
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Option<bool>, Failure> {
@@ -360,13 +355,13 @@ impl SourceRequest {
         }
         expression.finish_projection(lease).map(Some)
     }
-    pub(super) fn expression_primitive_argument_count(&self) -> Option<usize> {
+    pub fn expression_primitive_argument_count(&self) -> Option<usize> {
         self.expression.as_ref()?.primitive_argument_count()
     }
-    pub(super) fn take_expression_primitive(&mut self) -> Option<ExpressionPrimitive> {
+    pub fn take_expression_primitive(&mut self) -> Option<ExpressionPrimitive> {
         self.expression.as_mut()?.take_primitive()
     }
-    pub(super) fn finish_expression_primitive(
+    pub fn finish_expression_primitive(
         &mut self,
         result: Result<OwnedTerm, ()>,
     ) -> Result<(), Failure> {
@@ -376,11 +371,11 @@ impl SourceRequest {
             .finish_primitive(result)
     }
 
-    pub(super) fn map_finish_pending(&self) -> bool {
+    pub fn map_finish_pending(&self) -> bool {
         self.lookup_done && self.lookup_value.is_none()
     }
 
-    pub(super) fn finish_map_lookup(
+    pub fn finish_map_lookup(
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<bool, Failure> {
@@ -402,21 +397,18 @@ impl SourceRequest {
         }
     }
 
-    pub(super) fn literal_plan_pending(&self) -> bool {
+    pub fn literal_plan_pending(&self) -> bool {
         matches!(self.literal_source, Some(LiteralSource::Prepared(Some(_))))
     }
 
-    pub(super) fn take_literal_plan(&mut self) -> Result<Option<PreparedTermBuildPlan>, Failure> {
+    pub fn take_literal_plan(&mut self) -> Result<Option<PreparedTermBuildPlan>, Failure> {
         match self.literal_source.as_mut() {
             Some(LiteralSource::Prepared(plan)) => Ok(plan.take()),
             _ => Ok(None),
         }
     }
 
-    pub(super) fn restore_literal_plan(
-        &mut self,
-        plan: PreparedTermBuildPlan,
-    ) -> Result<(), Failure> {
+    pub fn restore_literal_plan(&mut self, plan: PreparedTermBuildPlan) -> Result<(), Failure> {
         match self.literal_source.as_mut() {
             Some(LiteralSource::Prepared(slot)) if slot.is_none() => {
                 *slot = Some(plan);
@@ -426,7 +418,7 @@ impl SourceRequest {
         }
     }
 
-    pub(super) fn finish_literal_source(&mut self, source: OwnedTerm) -> Result<(), Failure> {
+    pub fn finish_literal_source(&mut self, source: OwnedTerm) -> Result<(), Failure> {
         if !matches!(self.literal_source, Some(LiteralSource::Prepared(None))) {
             return Err(Failure::Semantic);
         }
@@ -434,7 +426,7 @@ impl SourceRequest {
         Ok(())
     }
 
-    pub(super) fn resume(
+    pub fn resume(
         &mut self,
         workspace: &SelectedTraceMatchEvaluationWorkspace,
         cache: &mut SourceCache,

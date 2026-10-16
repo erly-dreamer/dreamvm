@@ -338,6 +338,12 @@ Selected yielding BIFs retain the process layer's original generational root
 slab. The interpreter keeps its continuation, projection and settlement owner;
 only occupied slab words enter its exhaustive census and owner flight.
 
+Detached TRACE source and expression settlement use the same original
+`SourceRequest` and `SourceCache` adapter for evaluator-issued paths and
+recipes. Its public runtime seam lends explicit tracee and continuation
+metadata, retains source/build progress in the original transaction, and
+exposes inert transfer custody without any interpreter or mailbox mutation.
+
 Selected TRACE primitive invocation borrows the actual inventoried argument
 seats, process term scope and canonical BIF table. The same adapter charges the
 owning scheduling policy and records invocation before native dispatch; result

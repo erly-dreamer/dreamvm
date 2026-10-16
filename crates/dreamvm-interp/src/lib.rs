@@ -238,6 +238,16 @@ pub mod map_update_observation;
 mod selected_receive_trace_match;
 
 mod selected_call_trace;
+
+/// Runtime settlement of canonical TRACE evaluator requests over detached input.
+/// The original call or message transaction owns progress and publication.
+#[doc(hidden)]
+pub mod selected_trace_expression {
+    pub use super::selected_call_trace::{
+        ExpressionBuild, ExpressionContext, ExpressionPrimitive, Failure, Progress, SourceCache,
+        SourceRequest, SourceRequestTransfer,
+    };
+}
 mod selected_trace_primitive;
 #[doc(hidden)]
 pub use selected_trace_primitive::invoke_selected_trace_primitive;
