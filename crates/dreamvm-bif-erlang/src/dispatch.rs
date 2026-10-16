@@ -625,12 +625,11 @@ impl BifTable {
         let Some(functions) = self.by_mfa.get(module) else {
             return;
         };
-        let refs: Vec<BifRef> = functions
-            .values()
-            .flat_map(|arities| arities.values().copied())
-            .collect();
-        for bif in refs {
-            self.wrapper_required_bifs[bif.index() as usize] = 1;
+        let wrapper_required_bifs = &mut self.wrapper_required_bifs;
+        for arities in functions.values() {
+            for &bif in arities.values() {
+                wrapper_required_bifs[bif.index() as usize] = 1;
+            }
         }
     }
 
@@ -647,21 +646,28 @@ impl BifTable {
         self.invalidate_abi_fingerprint();
         self.wrapper_required_bifs
             .resize(self.entries.len() + self.ext.len(), 0);
-        let refs: Vec<BifRef> = self
-            .by_mfa
-            .get(module)
-            .into_iter()
-            .flat_map(|functions| functions.values())
-            .flat_map(|arities| arities.values().copied())
-            .collect();
-        for bif in refs {
-            let Some(entry) = self.entry_view(bif) else {
-                continue;
-            };
-            if entry.native_impl == native_impl
-                && entry.cost_metadata.authoring_surface == NativeAuthoringSurface::Rustler
-            {
-                self.wrapper_required_bifs[bif.index() as usize] = 1;
+        let entries = &self.entries;
+        let ext = &self.ext;
+        let wrapper_required_bifs = &mut self.wrapper_required_bifs;
+        let Some(functions) = self.by_mfa.get(module) else {
+            return;
+        };
+        for arities in functions.values() {
+            for &bif in arities.values() {
+                let index = bif.index() as usize;
+                let entry = if index < entries.len() {
+                    entries.get(index)
+                } else {
+                    ext.get(index - entries.len())
+                };
+                let Some(entry) = entry else {
+                    continue;
+                };
+                if entry.native_impl == native_impl
+                    && entry.cost_metadata.authoring_surface == NativeAuthoringSurface::Rustler
+                {
+                    wrapper_required_bifs[index] = 1;
+                }
             }
         }
     }
