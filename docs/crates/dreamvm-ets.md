@@ -92,8 +92,9 @@ singleton case. Lower multiobject versions retain the original linear slot
 cursor. The feature is default off and establishes no performance result;
 ordinary library and real interpreter-consumer qualification remain required.
 
-`next_lookup/2` and `prev_lookup/2` retain one immutable navigation version
-through key comparison and object traversal. Their canonical stored key and
+`first_lookup/1`, `last_lookup/1`, `next_lookup/2` and `prev_lookup/2`
+retain one immutable navigation version through endpoint selection or key
+comparison and object traversal. Their canonical stored key and
 complete object list come from the same bucket or ordered node. Hash tables
 share next/previous backend order; ordered tables use strict numeric term
 ordering and accept absent anchors. Destination refusal retries only the
@@ -101,6 +102,12 @@ prepared import, and the cursor retires through the original postlease cohort. O
 searches follow the retained AVL root with current semantic comparisons, then
 choose the physical subtree neighbor as OTP's `find_next` and `find_prev` do.
 They do not filter a sorted scan after internal identity ordering changes.
+Endpoint lookups skip deleted fixed anchors and return `$end_of_table` for
+an empty version. Their key and complete object list remain from that same
+version even if the current table is cleared between selection and import.
+Ordinary read access applies, including nonowner protected/public reads and
+private-table refusal. Loaded OTP folds use these primitives and retain their
+BEAM callbacks across yield, collection, return and exception unwind.
 The cursor retains the entire original root through postlease retirement.
 Two-child deletion replaces the node with its left-subtree maximum, matching
 OTP's `delsub` topology and existing safe AVL rotation decisions.
