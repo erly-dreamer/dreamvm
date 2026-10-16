@@ -181,7 +181,7 @@ impl PendingResidentClassicDatagram {
 /// sources until the callback and sender terminal have both been admitted.
 pub(crate) struct PendingResidentClassicDatagramSend {
     pub(crate) request: Option<dreamvm_interp::SelectedSendRequest>,
-    pub(crate) ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+    pub(crate) ordinary: crate::task::PreparedResidentSendTraces,
     pub(crate) seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     pub(crate) return_message: Option<dreamvm_term::OwnedTerm>,
     pub(crate) port: dreamvm_term::Port,
