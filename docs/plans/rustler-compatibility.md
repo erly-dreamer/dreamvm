@@ -14,7 +14,7 @@ monitors, exact-token demonitor, callbacks and dirty inspection under retained
 old code, final-owner monitor cancellation and separate live VMs. Its unchanged
 Rustler source and committed BEAM control agree on stock Rustler 0.37.4 and
 pinned OTP. These cases protect that existing resource contract; they do not
-certify general callback reentry or every ledger row.
+recertify every ledger row under the current runtime.
 
 The [public native-function reference](../reference/rust-sdk/native-functions.md)
 describes that available surface. Exact intended APIs, caveats, and
@@ -38,10 +38,12 @@ through remaining generation, resource-terminal, and lifecycle cases. Reuse
 the stock OTP oracle to qualify the changed C1 ownership and scheduler boundary. Codec unit tests and the old owning-term program do not
 qualify that activation.
 
-Linked Rust callbacks do not require broad JIT/AOT coverage. General callback
-reentry uses the same process-owned parent as interpreted apply. The source
-profile remains 0.37.4 under the decision below. A future upgrade must qualify
-its concrete consumer through the same public activation; the old
+Linked Rust callbacks do not require broad JIT/AOT coverage. DREAM-native
+process-aware callbacks use the same process-owned parent as interpreted
+apply; Rustler 0.37.4's `Env` has no corresponding owned-call API. That native
+entrypoint does not replace Rustler lifecycle and generation qualification.
+The source profile remains 0.37.4 under the decision below. A future upgrade
+must qualify its concrete consumer through the same public activation; the old
 certification does not certify the newer source surface.
 
 ## Contracts to preserve
@@ -71,8 +73,9 @@ certification does not certify the newer source surface.
 
 When the Rustler boundary is affected, extend the same process-owned operation
 with a supported compatible callback or resource. Reuse the existing stock
-oracle and focused terminal/generation cases. General Rust-to-BEAM reentry must
-not preserve a heap borrow or execute a second caller beneath the Rustler Env.
+oracle and focused terminal/generation cases. Every Rustler `Env` and borrowed
+term stays inside its call. The separate DREAM-native owned-call API cannot
+retain that borrow or select a second caller beneath the Rustler environment.
 A bounded leaf optimization needs actual effect and lifetime facts.
 
 Measure pure-BEAM and DREAM-native controls alongside the compatible path when
@@ -119,9 +122,9 @@ A future upgrade needs a consumer of these differences and unchanged-source
 stock/DREAM oracles before changing the package identity, feature graph,
 generated entry, supported ledger rows, public guidance, and corpus anchor
 together. The [ecosystem corpus](conformance-corpus-breadth.md) still records
-NIF-version build mismatches separately from DREAM runtime failures. General
-callback reentry and broader current-executor certification continue against
-0.37.4; they do not require this source-profile change.
+NIF-version build mismatches separately from DREAM runtime failures. Broader
+current-runtime certification continues against 0.37.4; it does not require
+this source-profile change.
 
 ## Integration
 

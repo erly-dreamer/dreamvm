@@ -132,7 +132,12 @@ crates = [
 ```
 
 The generated Cargo project patches that crate's `rustler` dependency to
-DREAM's shim. Source inside the supported subset keeps its Rustler declarations:
+DREAM's shim. Rustler's call-scoped `Env` keeps its 0.37.4 API; it does not
+expose DREAM-native `apply` or `apply_fun`. Use the separate
+[process-aware callback API](../../guides/native-functions.md#call-beam-from-a-process-aware-function)
+when Rust must select an owned BEAM call and resume afterward.
+
+Source inside the supported subset keeps its Rustler declarations:
 
 ```rust
 use rustler::Binary;

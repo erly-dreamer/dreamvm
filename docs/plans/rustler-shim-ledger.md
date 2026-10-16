@@ -17,9 +17,16 @@ The completed rows preserve earlier source-surface certification. Current C1
 supports linked application Rustler loading and the qualified normal and dirty
 callback paths. Link-time declarations alone do not activate a module, and
 this consumer proof does not recertify every earlier row under the current
-executor. The focused plan owns process-aware reentry, broader certification,
-and any upstream-version change. Read the current crate scope before treating
-an earlier passing row as evidence for the current executor.
+executor. The focused plan owns broader current-runtime lifecycle and
+generation qualification and any upstream-version change. Read the current
+crate scope before treating an earlier passing row as evidence for the current
+executor.
+
+Rustler 0.37.4's `Env` has no owned BEAM-call selection API. DREAM-native
+process-aware callbacks expose `ProcessBifContext::apply` and `apply_fun`
+through their separate public contract. This ledger does not promise that
+those methods are available on a Rustler `Env`, and their presence does not
+qualify a Rustler lifecycle or generation row.
 
 Authorities: the shim's scope doc
 (`docs/crates/dreamvm-rustler-shim.md`), the BIF-authoring decision

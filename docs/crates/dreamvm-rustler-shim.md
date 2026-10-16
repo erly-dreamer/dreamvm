@@ -18,6 +18,10 @@ lifecycle qualification, and the
 [public native-function reference](../reference/rust-sdk/native-functions.md)
 describes the available callback surface.
 
+Rustler 0.37.4's call-scoped `Env` does not select owned BEAM calls. `ProcessBifContext::apply` and `apply_fun` belong to the separate
+DREAM-native callback API. Rustler callbacks retain their upstream lexical
+return contract; this compatibility profile adds no reentry method to `Env`.
+
 Map snapshots and point lookup consume the source document's hidden sequential
 pair-attempt iterator in original wire order. Snapshot collection still refuses
 on the first malformed pair, while point lookup keeps its original skip/continue
@@ -475,8 +479,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   the optional module-load callback, and resource destructor/down callbacks.
   Both decode one portable ETF prefix,
   return its exact consumed byte count, ignore trailing bytes, reject
-  compressed tags at any nesting depth, retain DREAM's 32 MiB default size
-  bound, and apply no default depth ceiling. A selected resource callback gets
+  compressed tags at any nesting depth, and impose no default size or depth
+  policy ceiling. ETF wire widths, checked lengths and available allocation
+  still constrain decoding. A selected resource callback gets
   an immutable semantic document that its supported projections can inspect
   and `Env::send` can publish the same BEAM value. `Term::to_binary` serializes
   that document. Safe-mode active-export validation is
