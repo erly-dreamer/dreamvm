@@ -339,8 +339,7 @@ fn original_saved_call_dispatch(
 ) -> SavedCallDispatch {
     // A user-authored Rust callback does not acquire OTP builtin policy merely
     // by resolving through a process-aware registration pole.
-    if !native_impl.starts_with("dreamvm-bif-")
-        || !crate::is_canonical_bif(module, function, arity)
+    if !native_impl.starts_with("dreamvm-bif-") || !crate::is_canonical_bif(module, function, arity)
     {
         return SavedCallDispatch::Unclassified;
     }
