@@ -1252,6 +1252,9 @@ words and contributes only occupied slots to the complete root inventory. The
 execution owner retains the slab and qualifies its wrapper and slot generation
 before projection. The interpreter uses this same slab; moving its implementation
 does not change its root order, reuse, refusal or owner-transfer semantics.
+The same shared storage module retains the original semantic pair and its
+resident semantic-root cohort. Execution owners qualify its source IDs and
+preserve the existing workspace refresh and prepared transfer protocol.
 
 Selected arrival has one owner-side consumer. In a multi-scheduler VM, one
 lazy `ArrivalIngress` keeps the accepted batch, accepted and observed

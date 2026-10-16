@@ -13871,18 +13871,7 @@ mod selected_resident_yielding_snapshot_tests {
     }
 }
 
-struct ResidentYieldingSemanticPair {
-    identity: Option<(
-        dreamvm_error::YieldingRootId,
-        dreamvm_error::YieldingRootId,
-        dreamvm_error::YieldingSemanticPurpose,
-    )>,
-    semantic_roots: Vec<ProcessWord>,
-    semantic_root_admission: Option<usize>,
-    semantics: PreparedMapUpdateCandidateSemanticWorkspace,
-    postcollection_left_category_ordinal: Option<usize>,
-    postcollection_right_category_ordinal: Option<usize>,
-}
+use dreamvm_process::yielding_roots::ResidentYieldingSemanticPair;
 
 /// Process-owned roots and source-free progress for one ordinary lexical
 /// semantic operation that includes a resident operand.
@@ -14250,28 +14239,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn finish_resident_lexical_semantic(&mut self) {
         self.resident_lexical_semantic.clear();
-    }
-}
-
-impl ResidentYieldingSemanticPair {
-    fn new() -> Self {
-        Self {
-            identity: None,
-            semantic_roots: Vec::new(),
-            semantic_root_admission: None,
-            semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-            postcollection_left_category_ordinal: None,
-            postcollection_right_category_ordinal: None,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.identity = None;
-        self.semantic_roots.clear();
-        self.semantic_root_admission = None;
-        self.semantics.clear();
-        self.postcollection_left_category_ordinal = None;
-        self.postcollection_right_category_ordinal = None;
     }
 }
 

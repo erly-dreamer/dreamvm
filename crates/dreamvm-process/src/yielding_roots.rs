@@ -4,7 +4,7 @@
 //! inventories the occupied words and transfers this slab with that owner.
 //! This module performs no dispatch, result publication or term allocation.
 
-use dreamvm_term::ExecutionWord as ProcessWord;
+use dreamvm_term::{ExecutionWord as ProcessWord, PreparedMapUpdateCandidateSemanticWorkspace};
 
 pub struct ResidentYieldingRootSlot {
     generation: core::num::NonZeroU64,
@@ -492,6 +492,53 @@ impl ResidentYieldingRootSlab {
     ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
         let index = self.validate(root)?;
         Ok(self.prefix_occupied(index))
+    }
+}
+
+/// Original resident semantic pair used by selected yielding primitives.
+///
+/// Execution owners inventory `semantic_roots` and preserve the exact source
+/// IDs and workspace through collection and prepared owner transfer. Runtime
+/// consumers lend these fields together under their original holder request;
+/// the workspace never becomes a second word owner.
+pub struct ResidentYieldingSemanticPair {
+    pub identity: Option<(
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingSemanticPurpose,
+    )>,
+    pub semantic_roots: Vec<ProcessWord>,
+    pub semantic_root_admission: Option<usize>,
+    pub semantics: PreparedMapUpdateCandidateSemanticWorkspace,
+    pub postcollection_left_category_ordinal: Option<usize>,
+    pub postcollection_right_category_ordinal: Option<usize>,
+}
+
+impl Default for ResidentYieldingSemanticPair {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidentYieldingSemanticPair {
+    pub fn new() -> Self {
+        Self {
+            identity: None,
+            semantic_roots: Vec::new(),
+            semantic_root_admission: None,
+            semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+            postcollection_left_category_ordinal: None,
+            postcollection_right_category_ordinal: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.identity = None;
+        self.semantic_roots.clear();
+        self.semantic_root_admission = None;
+        self.semantics.clear();
+        self.postcollection_left_category_ordinal = None;
+        self.postcollection_right_category_ordinal = None;
     }
 }
 
