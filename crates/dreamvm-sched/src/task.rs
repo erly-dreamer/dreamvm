@@ -3095,6 +3095,7 @@ pub(crate) struct PendingSelectedPortTrace {
     pub(crate) parts: dreamvm_process::inbox::ResidentTracePortParts,
     pub(crate) first: Option<dreamvm_etf::SelectedOwnedEtfTerm>,
     pub(crate) second: Option<dreamvm_etf::SelectedOwnedEtfTerm>,
+    pub(crate) third: Option<dreamvm_etf::SelectedOwnedEtfTerm>,
     pub(crate) encoding: Option<dreamvm_etf::SelectedOwnedEtfEncodeSession>,
     pub(crate) flatten: Option<PendingSelectedPortTraceFlatten>,
     pub(crate) ready: Option<Vec<u8>>,
@@ -3111,6 +3112,7 @@ pub(crate) enum SelectedPortTraceWireSegment {
     Encoded(dreamvm_etf::EncodedEtfChunk),
     FirstOwned(usize),
     SecondOwned(usize),
+    ThirdOwned(usize),
 }
 
 impl PendingSelectedPortTrace {
@@ -3123,6 +3125,7 @@ impl PendingSelectedPortTrace {
             parts,
             first: None,
             second: None,
+            third: None,
             encoding: None,
             flatten: None,
             ready: None,
@@ -3169,6 +3172,28 @@ impl PendingSelectedPortTrace {
                 },
                 1,
             ) => Some(target),
+            (
+                ResidentTracePortParts::Receive {
+                    match_spec_result, ..
+                },
+                1,
+            )
+            | (
+                ResidentTracePortParts::Send {
+                    target: ResidentTracePortTarget::Rootless(_),
+                    match_spec_result,
+                    ..
+                },
+                1,
+            )
+            | (
+                ResidentTracePortParts::Send {
+                    target: ResidentTracePortTarget::Owned(_),
+                    match_spec_result,
+                    ..
+                },
+                2,
+            ) => match_spec_result.as_ref(),
             _ => None,
         }
     }
@@ -3185,6 +3210,7 @@ impl PendingSelectedPortTrace {
         let Self {
             first,
             second,
+            third,
             parts,
             encoding,
             flatten,
@@ -3201,7 +3227,7 @@ impl PendingSelectedPortTrace {
                 }
             }
         };
-        for encoded in [first, second].into_iter().flatten() {
+        for encoded in [first, second, third].into_iter().flatten() {
             let (source, chunks, saves) = encoded.into_parts();
             for save in saves {
                 keep(
@@ -3313,11 +3339,12 @@ impl PendingSelectedPortTrace {
         if self.ready.is_some() {
             return SelectedPortTraceAdvance::Ready { work_charged: 0 };
         }
-        for index in 0..2 {
+        for index in 0..3 {
             if self.role(index).is_none()
                 || match index {
                     0 => self.first.is_some(),
-                    _ => self.second.is_some(),
+                    1 => self.second.is_some(),
+                    _ => self.third.is_some(),
                 }
             {
                 continue;
@@ -3360,10 +3387,10 @@ impl PendingSelectedPortTrace {
                     encoded,
                     work_charged,
                 } => {
-                    if index == 0 {
-                        self.first = Some(encoded);
-                    } else {
-                        self.second = Some(encoded);
+                    match index {
+                        0 => self.first = Some(encoded),
+                        1 => self.second = Some(encoded),
+                        _ => self.third = Some(encoded),
                     }
                     SelectedPortTraceAdvance::Pending {
                         work_charged,
@@ -3419,6 +3446,12 @@ impl PendingSelectedPortTrace {
                     .second
                     .as_ref()
                     .expect("one referenced second role is encoded")
+                    .chunks()[*index]
+                    .as_ref(),
+                SelectedPortTraceWireSegment::ThirdOwned(index) => self
+                    .third
+                    .as_ref()
+                    .expect("one referenced third role is encoded")
                     .chunks()[*index]
                     .as_ref(),
             };
@@ -3577,8 +3610,16 @@ impl PendingSelectedPortTrace {
                 tracee, timestamp, ..
             } => (Event::Pid(tracee.clone()), *timestamp, 4, "exit"),
             Parts::Receive {
-                tracee, timestamp, ..
-            } => (Event::Pid(tracee.clone()), *timestamp, 4, "receive"),
+                tracee,
+                timestamp,
+                match_spec_result,
+                ..
+            } => (
+                Event::Pid(tracee.clone()),
+                *timestamp,
+                4 + usize::from(match_spec_result.is_some()),
+                "receive",
+            ),
             Parts::Call {
                 tracee,
                 timestamp,
@@ -3603,11 +3644,12 @@ impl PendingSelectedPortTrace {
                 tracee,
                 timestamp,
                 operation,
+                match_spec_result,
                 ..
             } => (
                 Event::Pid(tracee.clone()),
                 *timestamp,
-                5,
+                5 + usize::from(match_spec_result.is_some()),
                 match operation {
                     dreamvm_process::ResidentSendTraceOperation::Send => "send",
                     dreamvm_process::ResidentSendTraceOperation::SendToNonExistingProcess => {
@@ -3678,7 +3720,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 if arguments.is_some() {
-                    push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                    push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
                 } else {
                     push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
                 }
@@ -3739,7 +3781,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?
             }
             Parts::PortSendMessage { receiver, .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
                 push_port_trace_scalar(&mut segments, Event::Pid(receiver.clone()))?;
             }
             Parts::PortSendConnected {
@@ -3767,7 +3809,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(driver_name.clone()))?;
             }
             Parts::PortClosed { .. } | Parts::PortReceive { .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
             }
             Parts::Spawn {
                 child,
@@ -3779,7 +3821,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_tuple(&mut segments, 3)?;
                 push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
             }
             Parts::Schedule { .. } | Parts::GarbageCollection { .. } => {}
             Parts::Relationship { target, .. } => match target {
@@ -3787,7 +3829,7 @@ impl PendingSelectedPortTrace {
                     push_port_trace_scalar(&mut segments, Event::Pid(pid.clone()))?;
                 }
                 dreamvm_process::inbox::ResidentRelationshipTraceTarget::Owned(_) => {
-                    push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                    push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
                 }
             },
             Parts::Name { name, .. } => {
@@ -3798,21 +3840,26 @@ impl PendingSelectedPortTrace {
             } => {
                 if result.is_some() {
                     let (encoded, second) = if arguments.is_some() {
-                        (self.second.as_ref(), true)
+                        (self.second.as_ref(), 1)
                     } else {
-                        (self.first.as_ref(), false)
+                        (self.first.as_ref(), 0)
                     };
                     push_port_trace_owned(&mut segments, encoded, second)?;
                 }
             }
             Parts::Exit { .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
             }
-            Parts::Receive { .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            Parts::Receive {
+                match_spec_result, ..
+            } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
+                if match_spec_result.is_some() {
+                    push_port_trace_owned(&mut segments, self.second.as_ref(), 1)?;
+                }
             }
             Parts::ReturnFrom { .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
             }
             Parts::ReturnTo { .. } => {}
             Parts::ExceptionFrom { class, .. } => {
@@ -3821,13 +3868,17 @@ impl PendingSelectedPortTrace {
                     &mut segments,
                     Event::Atom(erly_symbols::Atom::known(class.as_str())),
                 )?;
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
             }
-            Parts::Send { target, .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            Parts::Send {
+                target,
+                match_spec_result,
+                ..
+            } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), 0)?;
                 match target {
                     ResidentTracePortTarget::Owned(_) => {
-                        push_port_trace_owned(&mut segments, self.second.as_ref(), true)?;
+                        push_port_trace_owned(&mut segments, self.second.as_ref(), 1)?;
                     }
                     ResidentTracePortTarget::Rootless(target) => match target {
                         dreamvm_process::ResidentSendTraceTarget::Pid(pid) => {
@@ -3854,6 +3905,13 @@ impl PendingSelectedPortTrace {
                             push_port_trace_scalar(&mut segments, Event::Atom(node.clone()))?;
                         }
                     },
+                }
+                if match_spec_result.is_some() {
+                    let (encoded, role) = match target {
+                        ResidentTracePortTarget::Owned(_) => (self.third.as_ref(), 2),
+                        ResidentTracePortTarget::Rootless(_) => (self.second.as_ref(), 1),
+                    };
+                    push_port_trace_owned(&mut segments, encoded, role)?;
                 }
             }
         }
@@ -3895,6 +3953,12 @@ impl PendingSelectedPortTrace {
                     .second
                     .as_ref()
                     .expect("one second owned role was encoded")
+                    .chunks()[*index]
+                    .len(),
+                SelectedPortTraceWireSegment::ThirdOwned(index) => self
+                    .third
+                    .as_ref()
+                    .expect("one third owned role was encoded")
                     .chunks()[*index]
                     .len(),
             };
@@ -4062,17 +4126,18 @@ fn push_port_trace_scalar(
 fn push_port_trace_owned(
     segments: &mut Vec<SelectedPortTraceWireSegment>,
     encoded: Option<&dreamvm_etf::SelectedOwnedEtfTerm>,
-    second: bool,
+    role: usize,
 ) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
     let encoded = encoded.expect("one retained owned trace role has a completed ETF body");
     segments
         .try_reserve(encoded.chunk_count())
         .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
     for index in 0..encoded.chunk_count() {
-        segments.push(if second {
-            SelectedPortTraceWireSegment::SecondOwned(index)
-        } else {
-            SelectedPortTraceWireSegment::FirstOwned(index)
+        segments.push(match role {
+            0 => SelectedPortTraceWireSegment::FirstOwned(index),
+            1 => SelectedPortTraceWireSegment::SecondOwned(index),
+            2 => SelectedPortTraceWireSegment::ThirdOwned(index),
+            _ => unreachable!("a trace event retains at most three owned roles"),
         });
     }
     Ok(())

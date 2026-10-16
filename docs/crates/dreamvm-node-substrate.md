@@ -528,6 +528,8 @@ uses the ordinary prepared trace write authority, and reservation refusal
 retains that same frame at the existing FIFO head. Independent source
 retirement happens after the Port table loan. No process identity substitutes
 for the Port subject, and trace writes do not generate command SEND events.
+The frame retains the fixed message, owned-target and optional match-result encoding roles together, including
+each role's deferred identity saves until the original driver disposition.
 
 Direct Port trace mutation travels as the original boxed trace-change request
 on the existing HostOp lane. Its original acknowledgement is the only result

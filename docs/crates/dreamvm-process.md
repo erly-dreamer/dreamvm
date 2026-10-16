@@ -2131,6 +2131,13 @@ retains the original Port and receiver as scalars and builds the exact nested
 `{Port, connected}` message through the same mailbox, IP and custom send
 callback projections. Prepared-plan refusal recovers those same identities.
 
+Ordinary send and receive recipes can retain one detached match-spec result
+beside their original message and authored target. The result follows those
+same prepared roots through refusal and restoration. Mailbox, IP port and
+custom tracer projections append the result before the timestamp; its presence
+does not replace the message or send destination. Selecting and evaluating the
+program remains the scheduler's original event transaction responsibility.
+
 The selected `trace_delivered/1` effect is rootless: it contains only the
 caller pid, validated `all` or VM-local pid target, and canonical reference.
 The process layer neither owns the scheduler barrier nor stores a marker term.

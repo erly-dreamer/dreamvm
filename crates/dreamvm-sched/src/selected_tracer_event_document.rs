@@ -603,6 +603,7 @@ impl SelectedTracerEventDocumentSession {
                 message,
                 target: destination,
                 operation,
+                match_spec_result,
                 ..
             } => {
                 let tag = match operation {
@@ -617,12 +618,21 @@ impl SelectedTracerEventDocumentSession {
                     pid(tracee),
                     Plan::owned(message),
                     Some(target(destination)?),
-                    None,
+                    match_spec_result.as_ref().map(Plan::owned),
                 )
             }
             ResidentTracePortParts::Receive {
-                tracee, message, ..
-            } => ("receive", pid(tracee), Plan::owned(message), None, None),
+                tracee,
+                message,
+                match_spec_result,
+                ..
+            } => (
+                "receive",
+                pid(tracee),
+                Plan::owned(message),
+                None,
+                match_spec_result.as_ref().map(Plan::owned),
+            ),
         };
         let mut options = Vec::new();
         options.try_reserve_exact(4).map_err(|_| ())?;

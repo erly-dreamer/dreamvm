@@ -1473,6 +1473,7 @@ pub enum ResidentSendTraceOperation {
 #[must_use = "a send-trace recipe must prepare, stage, or retire"]
 pub struct ResidentSendTraceRecipe {
     message: OwnedTerm,
+    match_spec_result: Option<OwnedTerm>,
     tracee: dreamvm_term::Pid,
     target: ResidentSendTraceRecipeTarget,
     operation: ResidentSendTraceOperation,
@@ -1650,6 +1651,7 @@ pub enum ResidentTracePortParts {
     Send {
         tracee: dreamvm_term::Pid,
         message: OwnedTerm,
+        match_spec_result: Option<OwnedTerm>,
         target: ResidentTracePortTarget,
         operation: ResidentSendTraceOperation,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
@@ -1658,6 +1660,7 @@ pub enum ResidentTracePortParts {
     Receive {
         tracee: dreamvm_term::Pid,
         message: OwnedTerm,
+        match_spec_result: Option<OwnedTerm>,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     },
 }
@@ -1775,12 +1778,14 @@ impl ResidentSendTraceRecipe {
             return ResidentTracePortParts::Receive {
                 tracee: self.tracee,
                 message: self.message,
+                match_spec_result: self.match_spec_result,
                 timestamp: self.timestamp,
             };
         }
         ResidentTracePortParts::Send {
             tracee: self.tracee,
             message: self.message,
+            match_spec_result: self.match_spec_result,
             target: match self.target {
                 ResidentSendTraceRecipeTarget::Rootless(target) => {
                     ResidentTracePortTarget::Rootless(target)
@@ -1808,6 +1813,7 @@ impl ResidentSendTraceRecipe {
         assert_ne!(operation, ResidentSendTraceOperation::Receive);
         Self {
             message,
+            match_spec_result: None,
             tracee,
             target: ResidentSendTraceRecipeTarget::Rootless(target),
             operation,
@@ -1824,6 +1830,7 @@ impl ResidentSendTraceRecipe {
     ) -> Self {
         Self {
             message,
+            match_spec_result: None,
             tracee,
             target: ResidentSendTraceRecipeTarget::None,
             operation: ResidentSendTraceOperation::Receive,
@@ -1848,6 +1855,7 @@ impl ResidentSendTraceRecipe {
         assert_ne!(operation, ResidentSendTraceOperation::Receive);
         Self {
             message,
+            match_spec_result: None,
             tracee,
             target: ResidentSendTraceRecipeTarget::Owned(target),
             operation,
@@ -1855,11 +1863,19 @@ impl ResidentSendTraceRecipe {
         }
     }
 
+    /// Retain the non-default result selected by this event's match program.
+    #[doc(hidden)]
+    pub fn with_match_spec_result(mut self, result: Option<OwnedTerm>) -> Self {
+        self.match_spec_result = result;
+        self
+    }
+
     fn root_count(&self) -> usize {
-        1 + usize::from(matches!(
-            &self.target,
-            ResidentSendTraceRecipeTarget::Owned(_)
-        ))
+        1 + usize::from(self.match_spec_result.is_some())
+            + usize::from(matches!(
+                &self.target,
+                ResidentSendTraceRecipeTarget::Owned(_)
+            ))
     }
 
     #[allow(
@@ -1876,6 +1892,8 @@ impl ResidentSendTraceRecipe {
             ResidentSendTraceRecipeTarget::Rootless(target) => Some(target.clone()),
             ResidentSendTraceRecipeTarget::Owned(_) | ResidentSendTraceRecipeTarget::None => None,
         };
+        let has_result = self.match_spec_result.is_some();
+        let result_index = root_count - 1;
         let operation = self.operation;
         let timestamp = self.timestamp;
         let plan_tracee = self.tracee.clone();
@@ -1917,13 +1935,23 @@ impl ResidentSendTraceRecipe {
                     )?,
                 ),
             };
-            let event = match timestamp {
-                TraceTimestampSnapshot::None => match target {
-                    Some(target) => {
-                        builder.tuple(&[trace, tracee, operation_atom, message, target])?
-                    }
-                    None => builder.tuple(&[trace, tracee, operation_atom, message])?,
-                },
+            let mut fields = [message; 7];
+            fields[..4].copy_from_slice(&[trace, tracee, operation_atom, message]);
+            let mut field_count = 4;
+            if let Some(target) = target {
+                fields[field_count] = target;
+                field_count += 1;
+            }
+            if has_result {
+                fields[field_count] = builder.existing(
+                    roots
+                        .get(result_index)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                field_count += 1;
+            }
+            let timestamp = match timestamp {
+                TraceTimestampSnapshot::None => None,
                 TraceTimestampSnapshot::Now {
                     mega_seconds,
                     seconds,
@@ -1932,56 +1960,20 @@ impl ResidentSendTraceRecipe {
                     let mega_seconds = builder.signed_integer(mega_seconds)?;
                     let seconds = builder.signed_integer(seconds)?;
                     let microseconds = builder.signed_integer(microseconds)?;
-                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
-                    match target {
-                        Some(target) => builder.tuple(&[
-                            trace,
-                            tracee,
-                            operation_atom,
-                            message,
-                            target,
-                            timestamp,
-                        ])?,
-                        None => {
-                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
-                        }
-                    }
+                    Some(builder.tuple(&[mega_seconds, seconds, microseconds])?)
                 }
-                TraceTimestampSnapshot::Monotonic(time) => {
-                    let timestamp = builder.signed_integer(time)?;
-                    match target {
-                        Some(target) => builder.tuple(&[
-                            trace,
-                            tracee,
-                            operation_atom,
-                            message,
-                            target,
-                            timestamp,
-                        ])?,
-                        None => {
-                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
-                        }
-                    }
-                }
+                TraceTimestampSnapshot::Monotonic(time) => Some(builder.signed_integer(time)?),
                 TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
                     let time = builder.signed_integer(time)?;
                     let unique = builder.signed_integer(unique)?;
-                    let timestamp = builder.tuple(&[time, unique])?;
-                    match target {
-                        Some(target) => builder.tuple(&[
-                            trace,
-                            tracee,
-                            operation_atom,
-                            message,
-                            target,
-                            timestamp,
-                        ])?,
-                        None => {
-                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
-                        }
-                    }
+                    Some(builder.tuple(&[time, unique])?)
                 }
             };
+            if let Some(timestamp) = timestamp {
+                fields[field_count] = timestamp;
+                field_count += 1;
+            }
+            let event = builder.tuple(&fields[..field_count])?;
             builder.select_result(event)
         }) {
             Ok(plan) => plan,
@@ -1996,6 +1988,7 @@ impl ResidentSendTraceRecipe {
         }
         let Self {
             message,
+            match_spec_result,
             tracee,
             target: recipe_target,
             operation,
@@ -2004,6 +1997,9 @@ impl ResidentSendTraceRecipe {
         roots.push(message);
         if let ResidentSendTraceRecipeTarget::Owned(target) = recipe_target {
             roots.push(target);
+        }
+        if let Some(result) = match_spec_result {
+            roots.push(result);
         }
         Ok((roots, plan, tracee, target, operation, timestamp))
     }
@@ -2030,9 +2026,11 @@ impl ResidentSendTraceRecipe {
                     .expect("one authored send trace retains its target root"),
             ),
         };
+        let match_spec_result = roots.next();
         debug_assert!(roots.next().is_none());
         Self {
             message,
+            match_spec_result,
             tracee,
             target,
             operation,
@@ -18827,52 +18825,64 @@ mod migration_tests {
 
     #[test]
     fn owned_authored_send_target_reserves_one_message_root_and_recovers_both_build_roots() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let recipe = ResidentSendTraceRecipe::with_owned_target(
-            OwnedTerm::portable_small(41).expect("portable message"),
-            domain.mint_pid(1, 0).expect("fixture tracee"),
-            OwnedTerm::portable_small(99).expect("portable authored target"),
-            ResidentSendTraceOperation::Send,
-            dreamvm_trace::message::TraceTimestampSnapshot::None,
-        );
-        let mut inbox = Inbox::new();
-        let publication = inbox
-            .prepare_resident_send_trace_publication(nil_word(), recipe)
-            .unwrap_or_else(|_| panic!("the owned-target recipe prevalidates"));
-        assert_eq!(
-            publication.reservation.root_count, 1,
-            "two immutable build inputs collapse into one resident trace-message root",
-        );
-        assert_eq!(
-            publication.roots.as_ref().map(Vec::len),
-            Some(2),
-            "the retry carrier keeps the message and authored target distinct",
-        );
-        let recipe = restore_prevalidated_send_trace(publication);
-        assert_eq!(
-            inbox.message_counts.0, 0,
-            "restoring a prepublication refusal leaves mailbox accounting unchanged",
-        );
+        for tagged in [false, true] {
+            let domain = dreamvm_term::VmIdentityDomain::new();
+            let recipe = ResidentSendTraceRecipe::with_owned_target(
+                OwnedTerm::portable_small(41).expect("portable message"),
+                domain.mint_pid(1, 0).expect("fixture tracee"),
+                OwnedTerm::portable_small(99).expect("portable authored target"),
+                ResidentSendTraceOperation::Send,
+                dreamvm_trace::message::TraceTimestampSnapshot::None,
+            );
+            let recipe = recipe.with_match_spec_result(
+                tagged.then(|| OwnedTerm::portable_small(73).expect("portable match result")),
+            );
+            let expected_roots = if tagged { 3 } else { 2 };
+            let mut inbox = Inbox::new();
+            let publication = inbox
+                .prepare_resident_send_trace_publication(nil_word(), recipe)
+                .unwrap_or_else(|_| panic!("the owned-target recipe prevalidates"));
+            assert_eq!(
+                publication.reservation.root_count, 1,
+                "immutable build inputs collapse into one resident trace-message root",
+            );
+            assert_eq!(
+                publication.roots.as_ref().map(Vec::len),
+                Some(expected_roots),
+                "the retry carrier keeps each original source distinct",
+            );
+            let recipe = restore_prevalidated_send_trace(publication);
+            assert_eq!(
+                inbox.message_counts.0, 0,
+                "restoring a prepublication refusal leaves mailbox accounting unchanged",
+            );
 
-        let (roots, plan, tracee, target, operation, timestamp) = recipe
-            .into_prepared_parts()
-            .unwrap_or_else(|_| panic!("the recovered owned-target recipe prepares"));
-        assert_eq!(roots.len(), 2);
-        assert_eq!(roots[0].as_portable_small(), Some(41));
-        assert_eq!(roots[1].as_portable_small(), Some(99));
-        assert!(target.is_none());
-        drop(plan);
+            let (roots, plan, tracee, target, operation, timestamp) = recipe
+                .into_prepared_parts()
+                .unwrap_or_else(|_| panic!("the recovered owned-target recipe prepares"));
+            assert_eq!(roots.len(), expected_roots);
+            assert_eq!(roots[0].as_portable_small(), Some(41));
+            assert_eq!(roots[1].as_portable_small(), Some(99));
+            if tagged {
+                assert_eq!(roots[2].as_portable_small(), Some(73));
+            }
+            assert!(target.is_none());
+            drop(plan);
 
-        let restored = ResidentSendTraceRecipe::from_prepared_parts(
-            roots, tracee, target, operation, timestamp,
-        );
-        let (roots, plan, _, target, _, _) = restored
-            .into_prepared_parts()
-            .unwrap_or_else(|_| panic!("one rejected publication recovers the exact recipe"));
-        assert_eq!(roots.len(), 2);
-        assert_eq!(roots[0].as_portable_small(), Some(41));
-        assert_eq!(roots[1].as_portable_small(), Some(99));
-        assert!(target.is_none());
-        drop(plan);
+            let restored = ResidentSendTraceRecipe::from_prepared_parts(
+                roots, tracee, target, operation, timestamp,
+            );
+            let (roots, plan, _, target, _, _) = restored
+                .into_prepared_parts()
+                .unwrap_or_else(|_| panic!("one rejected publication recovers the exact recipe"));
+            assert_eq!(roots.len(), expected_roots);
+            assert_eq!(roots[0].as_portable_small(), Some(41));
+            assert_eq!(roots[1].as_portable_small(), Some(99));
+            if tagged {
+                assert_eq!(roots[2].as_portable_small(), Some(73));
+            }
+            assert!(target.is_none());
+            drop(plan);
+        }
     }
 }

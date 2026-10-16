@@ -8,7 +8,7 @@ pub struct SelectedPortTraceFrame {
     pub port: Port,
     pub domain: VmIdentityDomain,
     pub payload: Option<Vec<u8>>,
-    pub encoded: [Option<dreamvm_etf::SelectedOwnedEtfTerm>; 2],
+    pub encoded: [Option<dreamvm_etf::SelectedOwnedEtfTerm>; 3],
     pub parts: Option<ResidentTracePortParts>,
     /// Original source waits for actual driver disposition, never queue admission.
     pub completion: Option<std::sync::mpsc::Sender<bool>>,
