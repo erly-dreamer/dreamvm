@@ -2063,6 +2063,7 @@ pub(crate) fn prepare_linked_connected(
     context: crate::ClassicBirthContext,
     registry: Arc<TcpRegistry>,
     soft: crate::resource::SoftOpts,
+    active: ActiveMode,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
     let state = SocketState::from_registered(io, context.owner.clone(), context.accounting);
     let state = match context.activity {
@@ -2075,6 +2076,19 @@ pub(crate) fn prepare_linked_connected(
     let identity = context
         .identity
         .expect("linked descriptor retains original Port identity");
+    let delivery = if active.is_active() {
+        match context.owner.clone() {
+            Some(owner) => Some(
+                context
+                    .deliveries
+                    .register(owner, identity.clone(), SocketKind::Tcp)
+                    .ok_or(crate::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(
         PreparedSelectedTcpAccept {
             identity,
@@ -2082,9 +2096,9 @@ pub(crate) fn prepare_linked_connected(
             registry: Some(registry),
             resource: Some(resource),
             socket,
-            delivery: None,
+            delivery,
             owner: context.owner,
-            active: ActiveMode::Passive,
+            active,
             notify_passive: false,
             handle: context.handle,
         },

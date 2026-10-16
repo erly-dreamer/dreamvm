@@ -1,5 +1,5 @@
 //! Raw query preparation for the original canonical classic socket row.
-use dreamvm_term::ResourceRef;
+use crate::classic_port::{ClassicPortResource, ClassicResource};
 
 #[derive(Debug)]
 pub(crate) enum ClassicControlFailure {
@@ -36,9 +36,9 @@ pub(crate) fn query(
     let command = operation.checked_sub(0x03f1_a300);
     let reply = match command {
         Some(8) => crate::inet_getopts::classic_control_getopts(resource, data, active),
-        Some(11) => stats(&resource.as_resource_ref(), data),
+        Some(11) => stats(resource, data),
         Some(12) => hostname(data),
-        Some(4 | 5) => name(&resource.as_resource_ref(), command == Some(4)),
+        Some(4 | 5) => name(resource, command == Some(4)),
         _ => return Ok(None),
     };
     match reply {
@@ -55,7 +55,7 @@ pub(crate) fn query(
         }
     }
 }
-fn stats(resource: &ResourceRef, data: &[u8]) -> Result<Vec<u8>, ClassicControlFailure> {
+fn stats(resource: &ClassicPortResource, data: &[u8]) -> Result<Vec<u8>, ClassicControlFailure> {
     use ClassicControlFailure as Error;
     let size = data
         .iter()
@@ -70,18 +70,14 @@ fn stats(resource: &ResourceRef, data: &[u8]) -> Result<Vec<u8>, ClassicControlF
         return Ok(reply);
     }
     reply.try_reserve_exact(size).map_err(|_| Error::Storage)?;
-    let values = if let Some(socket) = crate::tcp::lookup_socket(resource) {
-        socket
+    let values = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
             .with_value(|state| state.inner().stats.snapshot())
-            .ok()
-    } else if crate::tcp::lookup_listener(resource).is_some() {
-        Some([0; 10])
-    } else if let Some(socket) = crate::udp::lookup_udp(resource) {
-        socket
+            .ok(),
+        ClassicResource::Listener(_) => Some([0; 10]),
+        ClassicResource::Datagram(socket) => socket
             .with_value(|state| state.inner().stats.snapshot())
-            .ok()
-    } else {
-        None
+            .ok(),
     }
     .ok_or(Error::Driver("einval"))?;
     reply.push(1);
@@ -108,31 +104,37 @@ fn stats(resource: &ResourceRef, data: &[u8]) -> Result<Vec<u8>, ClassicControlF
     }
     Ok(reply)
 }
-fn name(resource: &ResourceRef, peer: bool) -> Result<Vec<u8>, ClassicControlFailure> {
+fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicControlFailure> {
     use crate::resource::Endpoint;
     use ClassicControlFailure as Error;
-    let endpoint = if let Some(socket) = crate::tcp::lookup_socket(resource) {
-        socket
+    let endpoint = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
             .with_value(|state| {
-                let inner = state.inner();
                 if peer {
-                    inner.peer_addr.clone()
+                    state.inner().peer_addr.clone()
                 } else {
-                    inner.local_addr.clone()
+                    state.inner().local_addr.clone()
                 }
             })
             .ok()
-            .flatten()
-    } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
-        if peer {
-            None
-        } else {
-            listener.with_value(|state| state.local_addr()).ok()
+            .flatten(),
+        ClassicResource::Listener(listener) => {
+            if peer {
+                None
+            } else {
+                listener.with_value(|state| state.local_addr()).ok()
+            }
         }
-    } else if peer {
-        crate::udp::try_udp_peer_addr(resource)
-    } else {
-        crate::udp::try_udp_local_addr(resource)
+        ClassicResource::Datagram(socket) => socket
+            .with_value(|state| {
+                if peer {
+                    state.connected_peer()
+                } else {
+                    state.clone_inner().observed_local_endpoint()
+                }
+            })
+            .ok()
+            .flatten(),
     }
     .ok_or(Error::Driver(if peer { "enotconn" } else { "einval" }))?;
     let size = match &endpoint {

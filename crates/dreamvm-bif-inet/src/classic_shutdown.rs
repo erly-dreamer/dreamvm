@@ -84,8 +84,10 @@ impl crate::classic_port::ClassicPortResource {
         if operation != 0x03f1_a32c {
             return Ok(None);
         }
-        let resource = self.as_resource_ref();
-        let socket = crate::tcp::lookup_socket(&resource);
+        let socket = match self.original_resource() {
+            crate::classic_port::ClassicResource::Connected(socket) => Some(socket),
+            _ => None,
+        };
         let inner = socket.and_then(|socket| socket.with_value(|state| state.clone_inner()).ok());
         // inet_drv checks connected state before the request length.
         let mut error = if self
@@ -117,7 +119,7 @@ impl crate::classic_port::ClassicPortResource {
             && error.is_none()
             && direction != std::net::Shutdown::Read
         {
-            let socket = crate::tcp::lookup_socket(&resource).ok_or(())?;
+            let socket = socket.ok_or(())?;
             let notice = self
                 .control_deliveries()
                 .prepare_driver_failure_notice(

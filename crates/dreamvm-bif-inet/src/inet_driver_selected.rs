@@ -194,6 +194,8 @@ pub enum InetDriverListenEffectResult {
 /// this single descriptor state rather than a second option registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InetDriverLocalOptions {
+    /// Original passive, active or once delivery mode before socket promotion.
+    pub active: i32,
     /// Number of packet bytes delivered as a list header.
     pub header: u32,
     /// `INET_MODE_LIST` or `INET_MODE_BINARY`, stored as its raw C integer.
@@ -215,6 +217,7 @@ pub struct InetDriverLocalOptions {
 impl Default for InetDriverLocalOptions {
     fn default() -> Self {
         Self {
+            active: 0,
             header: 0,
             mode: 0,
             deliver: 1,
@@ -443,9 +446,7 @@ impl InetDriverPort {
             let value = match id {
                 20 => self.local_options.buffer as u32,
                 21 => self.local_options.header,
-                // inet_start initializes INET_PASSIVE. This linked descriptor
-                // has no admitted active-mode setter or receive callback.
-                22 => 0,
+                22 => self.local_options.active as u32,
                 23 => self.local_options.packet as u32,
                 24 => self.local_options.mode as u32,
                 25 => self.local_options.deliver as u32,
@@ -633,6 +634,12 @@ impl InetDriverPort {
             match record[0] {
                 20 => options.buffer = value.max(1),
                 21 => options.header = value as u32,
+                22 if matches!(value, 0..=2) => options.active = value,
+                22 if value == 3 => return Err(UnsupportedInetDriverOption),
+                22 => {
+                    accepted = false;
+                    break;
+                }
                 23 => options.packet = value,
                 24 => options.mode = value,
                 25 => options.deliver = value,
@@ -761,6 +768,11 @@ impl InetDriverPort {
             context,
             registry,
             soft,
+            match self.local_options.active {
+                1 => dreamvm_resources::socket_delivery::ActiveMode::True,
+                2 => dreamvm_resources::socket_delivery::ActiveMode::Once,
+                _ => dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            },
         )
     }
 

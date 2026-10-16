@@ -217,9 +217,10 @@ impl PreparedClassicBirth {
         context: ClassicBirthContext,
         registry: Arc<crate::tcp::TcpRegistry>,
         soft: crate::resource::SoftOpts,
+        active: dreamvm_resources::socket_delivery::ActiveMode,
     ) -> Result<Self, ClassicBirthFailure> {
         let deliveries = Arc::clone(&context.deliveries);
-        let ready = crate::tcp::prepare_linked_connected(io, context, registry, soft)?;
+        let ready = crate::tcp::prepare_linked_connected(io, context, registry, soft, active)?;
         Ok(Self {
             prepared: PreparedBirth::Tcp(ready),
             deliveries,
