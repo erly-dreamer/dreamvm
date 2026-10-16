@@ -213,7 +213,7 @@ handle_call({reenter, Observer, Payload}, _From, Count) ->
     Marker = get(native_reentry_child),
     receive {reentry_unread, Marker} -> ok end,
     Next = linked_rustler_probe:increment(Count),
-    Previous = put(native_transaction_count, Next),
+    Previous = get(native_transaction_count),
     {reply, {self(), Previous, Next, Payload}, Next};
 handle_call({transact, Observer, Payload}, _From, Count) ->
     self() ! {transaction_probe, Payload},

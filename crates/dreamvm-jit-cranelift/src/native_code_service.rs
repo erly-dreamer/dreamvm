@@ -5113,9 +5113,35 @@ mod tests {
                         else {
                             return None;
                         };
-                        (module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
-                            && module.atom_image.get(dest.function).unwrap().as_str() == "put")
-                            .then_some(site.source)
+                        if module.atom_image.get(dest.module).unwrap().as_str() != "erlang"
+                            || module.atom_image.get(dest.function).unwrap().as_str() != "put"
+                        {
+                            return None;
+                        }
+                        // Select the original transaction-count write, rather than
+                        // an earlier dictionary setup in another callback clause.
+                        let original_key = module.instructions[..site.source.offset.index()]
+                            .iter()
+                            .rev()
+                            .take_while(|instruction| matches!(instruction,
+                                dreamvm_ir::Instruction::Move { .. }
+                                    | dreamvm_ir::Instruction::Line { .. }
+                                    | dreamvm_ir::Instruction::DebugLine { .. }
+                            ))
+                            .find_map(|instruction| match instruction {
+                                dreamvm_ir::Instruction::Move {
+                                    src,
+                                    dst: dreamvm_ir::Register::X(0),
+                                } => Some(matches!(src,
+                                    dreamvm_ir::Operand::Literal(value)
+                                        if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(atom)
+                                            if module.atom(*atom).is_some_and(|name|
+                                                name.as_str() == "native_transaction_count"))
+                                )),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        original_key.then_some(site.source)
                     })
                     .expect("original dictionary write after collection and linked callback")
             });

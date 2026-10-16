@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T09:56:23Z"
-git_commit       = "3c6a69fdbf8baf451eff189bfd43e7dd49c64f65"
+generated_at     = "2026-10-16T10:04:13Z"
+git_commit       = "4f423cb7cc1550820bf1fbf40eeef1d1025beefa"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -295,7 +295,7 @@ named_boot_probe = "2861a9155a1b00d854ba4b395f3df75cec70361312abeb4786ed21af6e4a
 native_app_env_facade_probe = "63a98ca81abe8e8e5ce2629e71c58f14841c15828e43b4b5c9f462b9ce49ccb0"
 native_boundary_mixed = "4f1715543c229845ec331c2a6bd3d5714b51100c735b069da525c2e274c56235"
 native_event_handler = "cf9be19c6efdc4dd72efe35abb045b87d38f874ad110fead2aab234ea078fe02"
-native_gen_server_transaction = "a1fe1ceef482118849895ca3fa0c827a6849a2c88f4793309b8dcf1967d0f0b6"
+native_gen_server_transaction = "c889ee83a77ebb81708e9d312f421224dfc9217a9a01a7def6b2b485b944b0d8"
 native_get_state_probe = "819adb38a5e00b13a4ea6ca740c4de171b17f5253c830b5ee30aaf5a9c87031e"
 native_ho_native_callback = "6080b8eb659f23c543273d1f3d749d5bae8f0d9a5e6a2f0e1d0d6f85c8f75521"
 native_ho_native_target = "df0059009a74c243a7629d2c2a3f2fc7d1caedbba6618530a84015fcee47d4fe"
