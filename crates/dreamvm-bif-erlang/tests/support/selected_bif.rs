@@ -312,7 +312,17 @@ fn dispatch_with_exception_value(
     function: &str,
     args: &[Term],
 ) -> (Resident, Dispatch, Option<Term>) {
-    let resident = RefCell::new(Resident::new(args));
+    dispatch_from_resident(table, module, function, Resident::new(args))
+}
+
+fn dispatch_from_resident(
+    table: &dreamvm_bif_erlang::BifTable,
+    module: &str,
+    function: &str,
+    resident: Resident,
+) -> (Resident, Dispatch, Option<Term>) {
+    let arity = resident.words.len();
+    let resident = RefCell::new(resident);
     let brand = NativeCallBrand::new();
     let mut terminal = Terminal {
         pins: Vec::new(),
@@ -325,7 +335,7 @@ fn dispatch_with_exception_value(
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
         let arguments = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
         let bif = table
-            .lookup(module, function, args.len() as u32)
+            .lookup(module, function, arity as u32)
             .expect("registered BIF");
         match table
             .dispatch(bif, &mut call, arguments)
@@ -367,6 +377,32 @@ pub fn call_with_exception_value(
         Dispatch::Yielding(start) => {
             drive_unsigned(resident, start).map_err(|exception| (exception, None))
         }
+    }
+}
+
+/// Call a registered provider with checked i61 words prepended to ETF-built
+/// trailing arguments. This keeps values above ETF's small-integer payload
+/// range immediate while still exercising the real resident BIF dispatcher.
+pub fn call_small_prefix(
+    table: &dreamvm_bif_erlang::BifTable,
+    module: &str,
+    function: &str,
+    small_prefix: &[i64],
+    trailing: &[Term],
+) -> Result<Term, ExceptionSpec> {
+    let mut resident = Resident::new(trailing);
+    let proof = dreamvm_term::execution_word_proof();
+    let mut words = small_prefix
+        .iter()
+        .map(|value| proof.small(*value).expect("test value fits i61"))
+        .collect::<Vec<_>>();
+    words.append(&mut resident.words);
+    resident.words = words;
+
+    let (resident, dispatch, _) = dispatch_from_resident(table, module, function, resident);
+    match dispatch {
+        Dispatch::Complete(result) => result,
+        Dispatch::Yielding(start) => drive_unsigned(resident, start),
     }
 }
 

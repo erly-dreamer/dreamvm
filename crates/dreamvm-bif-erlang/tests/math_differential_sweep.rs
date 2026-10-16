@@ -307,6 +307,26 @@ fn math_atan2_signed_zero_quadrants() {
 // math: rounding -- math:ceil/floor return FLOAT (contrast erlang:* below).
 // ===========================================================================
 
+// Exact IEEE ties and the adjacent representable integer are independent
+// conversion controls. floor leaves these already-integral floats unchanged.
+// These are constructed owning-provider controls, not a new live OTP receipt.
+#[test]
+fn math_integer_arguments_preserve_single_rounding_bits() {
+    for (integer, expected) in [
+        (0_i64, 0x0000_0000_0000_0000_u64),
+        (1, 0x3ff0_0000_0000_0000),
+        (-1, 0xbff0_0000_0000_0000),
+        (9_007_199_254_740_993, 0x4340_0000_0000_0000),
+        (9_007_199_254_740_994, 0x4340_0000_0000_0001),
+        (9_007_199_254_740_995, 0x4340_0000_0000_0002),
+        (-9_007_199_254_740_993, 0xc340_0000_0000_0000),
+        (i64::MAX, 0x43e0_0000_0000_0000),
+        (i64::MIN, 0xc3e0_0000_0000_0000),
+    ] {
+        assert_float_bits(&m1("floor", bigint(integer.into())).unwrap(), expected);
+    }
+}
+
 #[test]
 fn math_ceil_floor_return_float() {
     // OTP: math:ceil(7.5) = 8.0 (a Float), math:floor(7.5) = 7.0 (a Float).
@@ -410,6 +430,30 @@ fn erlang_float_of_integer() {
     assert_float_bits(&e1("float", float(2.5)).unwrap(), 0x4004000000000000);
     // non-number -> badarg.
     assert_reason(&e1("float", atom("x")).unwrap_err(), Class::Error, "badarg");
+}
+
+// These exact tie/neighbor values also cover the registered erlang providers;
+// the boxed i64 controls retain the original limb conversion path.
+#[test]
+fn erlang_float_coercion_preserves_integer_rounding_bits() {
+    for (integer, expected) in [
+        (0_i64, 0x0000_0000_0000_0000_u64),
+        (9_007_199_254_740_993, 0x4340_0000_0000_0000),
+        (9_007_199_254_740_995, 0x4340_0000_0000_0002),
+        (-9_007_199_254_740_993, 0xc340_0000_0000_0000),
+        (i64::MAX, 0x43e0_0000_0000_0000),
+        (i64::MIN, 0xc3e0_0000_0000_0000),
+    ] {
+        assert_float_bits(&e1("float", bigint(integer.into())).unwrap(), expected);
+        assert_float_bits(&call("erlang", "/", 2,
+            &[bigint(integer.into()), int(1)]).unwrap(), expected);
+        assert_float_bits(&call("erlang", "/", 2,
+            &[bigint(integer.into()), float(1.0)]).unwrap(), expected);
+    }
+    assert_float_bits(&e1("float", float(-0.0)).unwrap(), 0x8000_0000_0000_0000);
+    assert_reason(&call("erlang", "/", 2, &[int(1), int(0)]).unwrap_err(),
+        Class::Error, "badarith");
+    assert_reason(&e1("float", atom("bad")).unwrap_err(), Class::Error, "badarg");
 }
 
 #[test]
