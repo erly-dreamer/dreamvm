@@ -5481,6 +5481,47 @@ impl Scheduler {
         self.kernel.next_scheduler_deadline()
     }
 
+    /// Revalidate a local boot wait through its original timer or interpreter.
+    /// The retained PID is only an address for the next canonical read.
+    pub(crate) fn boot_external_wait_pending(
+        &mut self,
+        observed_node_waiter: &mut Option<DreamPid>,
+    ) -> bool {
+        // Scheduler retry/backoff deadlines cannot justify themselves here.
+        if self.kernel.state_mut().next_timer_deadline().is_some() {
+            return true;
+        }
+        if observed_node_waiter
+            .as_ref()
+            .is_some_and(|pid| self.boot_node_waiter_is_pending(pid))
+        {
+            return true;
+        }
+        *observed_node_waiter = None;
+        // Discovery is cold: only at budget exhaustion or after a witnessed
+        // owner stops qualifying. A quiet valid wait uses one PID lookup.
+        for pid in self.kernel.resident_pids() {
+            if self.boot_node_waiter_is_pending(&pid) {
+                *observed_node_waiter = Some(pid);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn boot_node_waiter_is_pending(&self, pid: &DreamPid) -> bool {
+        // Native service subscriptions can remain installed while their
+        // ordinary driver is idle. They are not an interpreted boot wait.
+        self.kernel.with_beam_task(pid, |_| ()).is_some()
+            && self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.status == ProcessStatus::Waiting
+                        && !process.flags.monitor_nodes.is_empty()
+                })
+                .unwrap_or(false)
+    }
+
     pub(crate) fn recoverable_stuck_waiters(&self) -> Vec<DreamPid> {
         self.kernel
             .resident_pids()

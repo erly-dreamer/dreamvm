@@ -1813,12 +1813,26 @@ work: host ingress (`external_ingress_active` is set once and never cleared
 while a native driver stays installed) and the cross-scheduler outbox (a static
 multi-scheduler capability). Both answer yes permanently on a booted node, and
 both are still tested ahead of the trap, port, and timer branches, so a wedge
-there is attributed to a latch that knows nothing about the real waiter and a
-`receive ... after T` on a booted node is polled at the latch's interval instead
-of slept to its deadline. Reordering the arm so concrete waiters come first is
-the fix; a first attempt measured a large regression and new hangs in the
-`dreamvm-cli` socket differentials, so the ordering is unchanged here and the
-reordering is queued with that measurement.
+there would otherwise be attributed to a latch that knows nothing about the
+real waiter. The short notify-aware ingress park and branch ordering remain
+unchanged. At its idle-budget boundary, a real process-timer deadline or a
+local interpreted process waiting with a live node-monitor subscription keeps
+that original wait active. Owner-exit retries and service backoff are not
+process timers and cannot exempt themselves.
+
+The boot controller retains at most one PID as a lookup address. Each poll
+revalidates the original interpreter Task, Waiting status and subscription;
+native service subscriptions alone do not qualify. Real scheduler-slot
+progress clears that address with the existing idle streak. Witness loss
+clears it before cold rediscovery through the original resident observer, so a
+quiet valid wait does not repeat a full resident walk. This covers the local
+pre-scaling application boot owner and does not census sibling subscriptions.
+The existing no-witness receive still reports its original wedge waiter.
+
+A prior attempt to reorder concrete waiters ahead of capability latches
+measured a large regression and new hangs in the `dreamvm-cli` socket
+differentials. This accounting correction retains the original polling path;
+it does not resolve that separate ordering question.
 
 The live break-menu process-list contribution also requires exclusive
 `&mut Scheduler` ownership. It binds `ResidentOps` once, preserves the existing

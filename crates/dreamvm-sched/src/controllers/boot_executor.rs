@@ -442,6 +442,11 @@ impl<'a> BootExecutor<'a> {
     /// Returns [`BootExecError`] when the script is invalid, a directive fails,
     /// the driver fails, or a liveness bound is reached.
     ///
+    /// Run the original boot instructions through their terminal replies.
+    /// Local process timers and interpreted node-monitor waits remain live
+    /// while hosted-service ingress is polled. An otherwise unwakeable boot
+    /// still reports its original waiter when the idle budget is exhausted.
+    ///
     /// # Panics
     ///
     /// Panics in the default composition if interning the fixed
@@ -959,6 +964,7 @@ fn drive_until_exit(
     const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
+    let mut observed_node_waiter = None;
 
     // This drive loop may already run inside an async runtime, so it cannot use
     // the scheduler's `block_on`-based I/O park. Register an `unpark` callback
@@ -1080,11 +1086,19 @@ fn drive_until_exit(
                 // again so the queued reply is applied before timers or wedge
                 // detection take over.
                 if scheduler.hosted_ingress_may_complete() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms
+                        && !scheduler
+                            .scheduler_mut()
+                            .boot_external_wait_pending(&mut observed_node_waiter)
+                    {
                         return wedged(scheduler.scheduler_mut(), BootWaiter::HostedIngress);
                     }
                     scheduler.park_for_io_public(1);
-                    retry_sleep_ms_total += 1;
+                    // Keep the short ingress park. A concrete external wait
+                    // does not restart the idle streak or choose another arm.
+                    retry_sleep_ms_total = retry_sleep_ms_total
+                        .saturating_add(1)
+                        .min(retry_sleep_budget_ms);
                     continue;
                 }
                 // When the run queue is empty, check whether any processes are
@@ -1283,6 +1297,7 @@ fn drive_until_exit(
             _ => {
                 retry_sleep_ms_total = 0;
                 mscheduler_wait_ms_total = 0;
+                observed_node_waiter = None;
                 continue;
             }
         }
@@ -2976,15 +2991,15 @@ mod tests {
         );
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched =
-            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-        latch_hosted_ingress(&mut sched);
-        load_io_dependencies(&mut sched);
         let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
         let bytes = std::fs::read(otp.app_ebin("kernel").unwrap().join("net_kernel.beam"))
             .expect("read pinned net_kernel wrapper");
         let repr = dreamvm_loader::parse_beam(&bytes).expect("parse net_kernel");
-        let wrapper = lower(&repr, &BifTable::new()).expect("lower net_kernel");
+        let wrapper = lower(&repr, &bifs).expect("lower net_kernel");
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        latch_hosted_ingress(&mut sched);
+        load_io_dependencies(&mut sched);
         sched
             .activate_portable_module(Arc::new(wrapper))
             .expect("activate original net_kernel monitor wrapper");
@@ -3072,11 +3087,19 @@ mod tests {
         );
 
         let mut waiters = Vec::new();
-        for latch_ingress in [false, true] {
+        for (latch_ingress, native_subscription) in [(false, false), (true, false), (true, true)] {
             let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
                 .expect("qualified test VM clock");
             if latch_ingress {
                 latch_hosted_ingress(&mut sched);
+            }
+            if native_subscription {
+                // A background taskless subscriber is not an interpreted
+                // caller waiting for external boot progress.
+                let background = sched.test_admit_resident(SpawnOpts::default());
+                assert!(sched.test_with_resident_ops(|residents| {
+                    residents.subscribe_native_monitor_nodes(&background)
+                }));
             }
             let module = load_beam(&mut sched, &dir, "boot_wedge_waiter");
             let go_idx = sched.atom_table().intern("go").expect("intern go");
@@ -3105,7 +3128,11 @@ mod tests {
 
         assert_eq!(
             waiters,
-            vec![BootWaiter::Quiescent, BootWaiter::HostedIngress],
+            vec![
+                BootWaiter::Quiescent,
+                BootWaiter::HostedIngress,
+                BootWaiter::HostedIngress,
+            ],
             "each wedge must name its own waiter rather than sharing one \
              anonymous report"
         );
