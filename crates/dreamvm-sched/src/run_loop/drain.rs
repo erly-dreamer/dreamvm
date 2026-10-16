@@ -4082,6 +4082,19 @@ impl Scheduler {
 
     fn apply_substrate_query(&mut self, query: SubstrateQuery) {
         match query {
+            SubstrateQuery::BindDistSpawnConnection {
+                requester,
+                request_ref,
+                epoch,
+                reply,
+            } => {
+                let binding = self.kernel.bind_selected_dist_spawn_connection_epoch(
+                    &requester,
+                    &request_ref,
+                    &epoch,
+                );
+                let _ = reply.send(binding);
+            }
             SubstrateQuery::RustlerNifSend {
                 caller,
                 target,

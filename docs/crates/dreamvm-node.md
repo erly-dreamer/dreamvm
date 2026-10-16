@@ -202,6 +202,13 @@ message owner and rebuilds without the token; its label is retired without
 changing the OTP wire tuple. Selected owned exit publication checks the stamp
 at synchronous connection admission, including each reverse-exit fanout peer.
 
+Before each unpublished distributed-spawn stage, the original FIFO head asks
+the requester owner to bind or revalidate its exact request reference and
+connection epoch through scheduler query ingress. A pending or dropped receipt
+retains the same stage and source. An owner-confirmed retired reference stops
+the head; a changed connection fails through the existing reply path. A bound
+receipt is checked against the current connection again before advancement.
+
 The primary drive cycle also drains the VM-shared distributed-spawn cleanup
 quarantine. An over-budget peer is removed before more outbound work or inbound
 polling, and its ordinary node-down event retires retained cleanup and resolves

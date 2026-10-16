@@ -9775,18 +9775,8 @@ pub(crate) enum SelectedInboundRelationshipPublication {
     Retry,
 }
 
-/// Binding of the original request to one exact live connection.
 #[cfg(feature = "beam")]
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelectedDistSpawnConnectionBinding {
-    /// The existing request now retains this connection, or was already bound to it.
-    Bound,
-    /// The original requester or request has already retired.
-    Retired,
-    /// A different original connection was already selected.
-    Changed,
-}
+pub use dreamvm_node_substrate::SelectedDistSpawnConnectionBinding;
 
 /// Result of one selected initiator-side distributed-spawn reply.
 #[cfg(feature = "beam")]
@@ -89148,6 +89138,10 @@ impl ProcessKernel {
         let progressed = !queries.is_empty();
         for query in queries {
             match query {
+                SubstrateQuery::BindDistSpawnConnection { reply, .. } => {
+                    let _ = reply
+                        .send(dreamvm_node_substrate::SelectedDistSpawnConnectionBinding::Retired);
+                }
                 SubstrateQuery::RustlerNifSend {
                     caller,
                     target,

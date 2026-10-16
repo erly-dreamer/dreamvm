@@ -93,6 +93,12 @@ the selected arrival owner; this protocol owns no allocator accounting store.
 The selected three-element allocator queries admit their complete batch before
 publication and await each home's receipt through the ordinary trap boundary.
 
+Distributed-spawn connection binding uses the existing process-target query
+lane. The exact requester owner validates the original request reference and
+connection epoch; a primary distribution driver never reads a sibling's
+resident state. The original outbound head retains its sources while awaiting
+the scalar receipt. Dropped queries are retryable, not evidence of retirement.
+
 ## Ownership and data flow
 
 `ProcessState` and `ResidentStore` belong to the scheduler. A Tokio task driving

@@ -134,17 +134,48 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
     assert!(schedulers[HOME].dist_outbox().take_spawn_links().is_empty());
 }
 
+fn request_spawn_binding(
+    schedulers: &mut [Scheduler],
+    requester: &DreamPid,
+    request_ref: &dreamvm_term::Ref,
+    epoch: &dreamvm_term::VmNodeConnectionEpoch,
+) -> dreamvm_sched::SelectedDistSpawnConnectionBinding {
+    let (reply, mut receiver) = tokio::sync::oneshot::channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(
+            dreamvm_node_substrate::SubstrateQuery::BindDistSpawnConnection {
+                requester: requester.clone(),
+                request_ref: request_ref.clone(),
+                epoch: epoch.clone(),
+                reply: reply.into(),
+            },
+        )
+        .unwrap();
+    let _ = schedulers[0].run_one();
+    assert_eq!(
+        receiver.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "the primary cannot answer for the original sibling owner"
+    );
+    for _ in 0..16 {
+        let _ = schedulers[1].run_one();
+        if let Ok(binding) = receiver.try_recv() {
+            return binding;
+        }
+    }
+    panic!("the original owner must settle the exact binding query");
+}
+
 #[test]
 fn distributed_spawn_binding_reaches_the_original_sibling_requester() {
+    use dreamvm_sched::SelectedDistSpawnConnectionBinding as Binding;
+
     const HOME: usize = 1;
     let mut schedulers = fixed_schedulers(HOME);
     let requester = spawn_parked_receiver(&mut schedulers[HOME], "dist_spawn_binding");
     assert!(!schedulers[0].test_contains_resident(&requester));
     assert!(schedulers[HOME].test_contains_resident(&requester));
-    let request_ref = schedulers[HOME]
-        .vm_identity_domain()
-        .mint_ref([805, 0, 0])
-        .expect("valid original spawn request ref");
     let peer = erly_symbols::NodeName::parse("peer@host").unwrap();
     let connection = schedulers[HOME]
         .vm_identity_domain()
@@ -154,35 +185,82 @@ fn distributed_spawn_binding_reaches_the_original_sibling_requester() {
         .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
         .unwrap();
     let epoch = connection.epoch();
-    schedulers[HOME].test_with_resident_ops(|residents| {
-        residents.record_dist_spawn_reply_state(
-            &requester,
-            request_ref.clone(),
-            DistSpawnReplyState {
-                connection_epoch: Some(epoch.clone()),
-                peer_node: peer,
-                reply_tag: OwnedTerm::portable_atom(erly_symbols::Atom::known("spawn_reply")),
-                no_smsg: false,
-                no_emsg: false,
-                link: false,
-                monitor: false,
-                monitor_tag: None,
-            },
+    for (id, original) in [(805, None), (806, Some(epoch.clone()))] {
+        let request_ref = schedulers[HOME]
+            .vm_identity_domain()
+            .mint_ref([id, 0, 0])
+            .expect("valid original spawn request ref");
+        schedulers[HOME].test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_reply_state(
+                &requester,
+                request_ref.clone(),
+                DistSpawnReplyState {
+                    connection_epoch: original,
+                    peer_node: peer.clone(),
+                    reply_tag: OwnedTerm::portable_atom(erly_symbols::Atom::known("spawn_reply")),
+                    no_smsg: false,
+                    no_emsg: false,
+                    link: false,
+                    monitor: false,
+                    monitor_tag: None,
+                },
+            );
+        });
+        assert_eq!(
+            request_spawn_binding(&mut schedulers, &requester, &request_ref, &epoch),
+            Binding::Bound
         );
-    });
+        let bound = schedulers[HOME]
+            .test_with_resident(&requester, |process| {
+                process.rare_opt().unwrap().dist_spawn_reply_state[&request_ref]
+                    .connection_epoch
+                    .clone()
+            })
+            .unwrap();
+        assert_eq!(bound, Some(epoch.clone()));
+        let replacement = schedulers[HOME]
+            .vm_identity_domain()
+            .prepare_node_entry(peer.as_atom().clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(2, dreamvm_term::VmNodeVisibility::Visible)
+            .unwrap();
+        assert_eq!(
+            request_spawn_binding(
+                &mut schedulers,
+                &requester,
+                &request_ref,
+                &replacement.epoch()
+            ),
+            Binding::Changed,
+            "a new connection cannot replace this request's original epoch"
+        );
+        schedulers[HOME].test_with_resident_ops(|residents| {
+            drop(residents.take_dist_spawn_reply_state(&requester, &request_ref));
+        });
+        assert!(schedulers[HOME].test_contains_resident(&requester));
+        assert_eq!(
+            request_spawn_binding(&mut schedulers, &requester, &request_ref, &epoch),
+            Binding::Retired,
+            "a live PID cannot revive an abandoned original reference"
+        );
+    }
+    schedulers[HOME].terminate_process(&requester, dreamvm_process::ExitReason::Kill);
+    for _ in 0..16 {
+        let _ = schedulers[HOME].run_one();
+        if !schedulers[HOME].test_contains_resident(&requester) {
+            break;
+        }
+    }
+    assert!(!schedulers[HOME].test_contains_resident(&requester));
+    let request_ref = schedulers[HOME]
+        .vm_identity_domain()
+        .mint_ref([805, 0, 0])
+        .unwrap();
     assert_eq!(
-        schedulers[HOME].bind_selected_dist_spawn_connection_epoch(
-            &requester,
-            &request_ref,
-            &epoch
-        ),
-        dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound,
-        "the original requester retains the exact connection binding"
-    );
-    assert_eq!(
-        schedulers[0].bind_selected_dist_spawn_connection_epoch(&requester, &request_ref, &epoch),
-        dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound,
-        "the distribution primary must not classify a live sibling requester as retired"
+        request_spawn_binding(&mut schedulers, &requester, &request_ref, &epoch),
+        Binding::Retired,
+        "an exact old request cannot outlive the original requester"
     );
 }
 

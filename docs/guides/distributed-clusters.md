@@ -76,6 +76,10 @@ after 5000 ->
 end.
 ```
 
+The requesting process can run on any scheduler in its node. Its original
+owner validates the request and connection before transmission; the process
+receives the reply through its own mailbox.
+
 The destination validates the binding against its configured scheduler total.
 An invalid target returns `badopt`. Zero leaves the child unbound. A valid
 offline target still acknowledges creation; the child starts executing only

@@ -70,6 +70,18 @@ pub enum AllocatorObservationFailure {
     Publication,
 }
 
+/// Original requester-owner verdict for a distributed-spawn connection.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedDistSpawnConnectionBinding {
+    /// The exact request retains this connection, or was already bound to it.
+    Bound,
+    /// The original requester or request has retired.
+    Retired,
+    /// The original request already selects a different connection.
+    Changed,
+}
+
 /// Outcome of an exact scheduler-thread binding control.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,6 +770,19 @@ pub struct ProcessKillEntry {
 // refusal after that admission.
 #[allow(clippy::large_enum_variant)]
 pub enum SubstrateQuery {
+    /// Bind one original distributed-spawn reference on its requester owner.
+    #[doc(hidden)]
+    BindDistSpawnConnection {
+        /// Original requester, which determines the authoritative home.
+        requester: DreamPid,
+        /// Exact request reference retained by that requester.
+        request_ref: dreamvm_term::Ref,
+        /// Live connection selected by the original outbound head.
+        epoch: dreamvm_term::VmNodeConnectionEpoch,
+        /// Scalar receipt, completed only by the requester owner.
+        reply: QueryReply<SelectedDistSpawnConnectionBinding>,
+    },
+
     /// Apply Rustler's `enif_send(env, pid, NULL, message)` on the caller's
     /// authoritative scheduler.
     ///
@@ -1000,6 +1025,7 @@ impl SubstrateQuery {
     #[must_use]
     pub fn process_target(&self) -> Option<&DreamPid> {
         match self {
+            Self::BindDistSpawnConnection { requester, .. } => Some(requester),
             Self::RustlerNifSend { caller, .. } => Some(caller),
             Self::IsProcessAlive { pid, .. }
             | Self::KillProcess { pid, .. }

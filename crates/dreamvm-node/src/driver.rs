@@ -245,6 +245,9 @@ pub(crate) struct SelectedDistSpawnHead {
     requester: DreamPid,
     request_ref: dreamvm_term::Ref,
     connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
+    binding: Option<
+        tokio::sync::oneshot::Receiver<dreamvm_node_substrate::SelectedDistSpawnConnectionBinding>,
+    >,
     stage: Option<SelectedDistSpawnStage>,
 }
 
@@ -1070,6 +1073,7 @@ impl SelectedDistSpawnHead {
             connection_epoch,
             requester: from.clone(),
             request_ref: request_ref.clone(),
+            binding: None,
             stage: Some(SelectedDistSpawnStage::Initial {
                 identity: SelectedDistSpawnWireIdentity {
                     peer: target_node,
@@ -1111,15 +1115,50 @@ impl SelectedDistSpawnHead {
             } else {
                 self.connection_epoch = Some(current);
             }
-            match scheduler.bind_selected_dist_spawn_connection_epoch(
-                &self.requester,
-                &self.request_ref,
-                self.connection_epoch
-                    .as_ref()
-                    .expect("the original epoch is bound"),
-            ) {
-                dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound => {}
-                dreamvm_sched::SelectedDistSpawnConnectionBinding::Retired => {
+            if self.binding.is_none() {
+                let (reply, receiver) = tokio::sync::oneshot::channel();
+                let query = dreamvm_node_substrate::SubstrateQuery::BindDistSpawnConnection {
+                    requester: self.requester.clone(),
+                    request_ref: self.request_ref.clone(),
+                    epoch: self
+                        .connection_epoch
+                        .as_ref()
+                        .expect("original epoch bound")
+                        .clone(),
+                    reply: reply.into(),
+                };
+                if scheduler.substrate_query_sender().send(query).is_ok() {
+                    self.binding = Some(receiver);
+                    scheduler.scheduler_inbox_notify().notify_one();
+                }
+                return SelectedDistSpawnDrive::Pending(self);
+            }
+            let binding = self
+                .binding
+                .as_mut()
+                .expect("original binding wait")
+                .try_recv();
+            match binding {
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    return SelectedDistSpawnDrive::Pending(self);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    // A moving or closing route can discard a query. Only the
+                    // original owner may classify this exact ref as retired.
+                    self.binding = None;
+                    return SelectedDistSpawnDrive::Pending(self);
+                }
+                Ok(dreamvm_node_substrate::SelectedDistSpawnConnectionBinding::Bound) => {
+                    self.binding = None;
+                    // The receipt can arrive after a reconnect. It grants no
+                    // authority over a replacement connection incarnation.
+                    if node.selected_dist_spawn_connection_epoch(peer).as_ref()
+                        != self.connection_epoch.as_ref()
+                    {
+                        return self.fail_noconnection(scheduler);
+                    }
+                }
+                Ok(dreamvm_node_substrate::SelectedDistSpawnConnectionBinding::Retired) => {
                     if scheduler
                         .retire_uninstalled_dist_spawn_request(&self.requester, &self.request_ref)
                     {
@@ -1130,7 +1169,7 @@ impl SelectedDistSpawnHead {
                     }
                     return SelectedDistSpawnDrive::Complete;
                 }
-                dreamvm_sched::SelectedDistSpawnConnectionBinding::Changed => {
+                Ok(dreamvm_node_substrate::SelectedDistSpawnConnectionBinding::Changed) => {
                     return self.fail_noconnection(scheduler);
                 }
             }
