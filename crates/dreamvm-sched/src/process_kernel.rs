@@ -87604,7 +87604,7 @@ impl ProcessKernel {
                         }
                     }
                 } else {
-                    self.pending_quiescence_acks.push(ack.clone());
+                    self.pending_quiescence_acks.push(ack);
                 }
             }
         }
