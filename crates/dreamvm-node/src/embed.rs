@@ -273,7 +273,13 @@ fn build_named_node(
         }
 
         let registries = scheduler.vm_registries();
-        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie)?;
+        if let Err(error) =
+            dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie)
+        {
+            node.stop_listening();
+            epmd.shutdown().await;
+            return Err(error.into());
+        }
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, config.name.as_str());
         let creation = node.node_creation();

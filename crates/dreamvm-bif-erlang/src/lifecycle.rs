@@ -148,6 +148,9 @@ pub fn get_default_cookie_for(
         .cookies
         .read()
         .map_err(|_| crate::vm_registries::CookieProjectionError::Unavailable)?;
+    if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
+        return Ok(Some("nocookie".to_owned()));
+    }
     crate::vm_registries::CookieStore::project(store.default_cookie.as_ref())
 }
 
@@ -1836,38 +1839,14 @@ fn selected_auth_cookie_call<'call>(
                             "throw" => Class::Throw,
                             _ => Class::Error,
                         };
-                        let flags = match class {
-                            Class::Error => dreamvm_error::ExceptionFlags::generic_error(),
-                            Class::Exit => dreamvm_error::ExceptionFlags::new()
-                                .with_bits(dreamvm_error::ExceptionFlags::FLAG_SAVETRACE),
-                            Class::Throw => dreamvm_error::ExceptionFlags::new().with_bits(
-                                dreamvm_error::ExceptionFlags::FLAG_SAVETRACE
-                                    | dreamvm_error::ExceptionFlags::FLAG_THROWN,
-                            ),
-                        };
-                        let exception =
-                            dreamvm_term::OwnedTermCohort::new(vec![reason, stacktrace])
-                                .ok()
-                                .and_then(|terms| {
-                                    dreamvm_error::OwnedException::from_term_cohort(
-                                        class,
-                                        flags,
-                                        dreamvm_error::StackTrace::empty(),
-                                        false,
-                                        dreamvm_error::OwnedExceptionTermLayout {
-                                            provided_stacktrace: true,
-                                            ..Default::default()
-                                        },
-                                        terms,
-                                    )
-                                    .ok()
-                                });
-                        match exception {
+                        let exception = dreamvm_term::OwnedTermCohort::new(vec![reason, stacktrace])
+                        .ok().and_then(|terms| dreamvm_error::ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(class).finish_owned(terms).ok());
+                    match exception {
                             Some(exception) => dreamvm_error::resume::raise_owned(exception),
                             None => dreamvm_error::resume::raise_build(Class::Error, |builder| {
                                 let reason =
                                     builder.atom(erly_symbols::Atom::known("system_limit"))?;
-                                builder.select(reason)
+                                builder.select_result(reason)
                             }),
                         }
                     }
@@ -1879,7 +1858,7 @@ fn selected_auth_cookie_call<'call>(
                         };
                         dreamvm_error::resume::raise_build(Class::Error, move |builder| {
                             let reason = builder.atom(erly_symbols::Atom::known(reason))?;
-                            builder.select(reason)
+                            builder.select_result(reason)
                         })
                     }
                 }
@@ -1938,7 +1917,7 @@ pub fn bif_set_cookie_1_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("poisoned cookie store terminal");
     };
-    if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
+    if !matches!(store.owner, crate::vm_registries::CookieOwner::Native) {
         drop(store);
         return call
             .raise(ExceptionSpec::CookieDistributionNotStarted)
@@ -2049,7 +2028,7 @@ pub fn bif_set_cookie_2_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("cookie store terminal");
     };
-    if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
+    if !matches!(store.owner, crate::vm_registries::CookieOwner::Native) {
         drop(store);
         return call
             .raise(ExceptionSpec::CookieDistributionNotStarted)
@@ -2146,7 +2125,22 @@ pub fn bif_get_cookie_0_selected<'call>(
     // OTP's auth process is absent before distribution starts, even when the
     // daemon has already seeded a cookie for a future distributed node.
     let cookie = if is_alive_override() {
-        get_default_cookie().unwrap_or_default()
+        let vm = current_or_fallback();
+        let result = vm
+            .cookies
+            .read()
+            .map_err(|_| ExceptionSpec::RustPanic)
+            .and_then(|store| {
+                if !matches!(store.owner, crate::vm_registries::CookieOwner::Native) {
+                    return Ok(None);
+                }
+                crate::vm_registries::CookieStore::project(store.default_cookie.as_ref())
+                    .map_err(|_| ExceptionSpec::Badarg)
+            });
+        match result {
+            Ok(cookie) => cookie,
+            Err(spec) => return call.raise(spec).expect("native cookie projection terminal"),
+        }
     } else {
         None
     };
@@ -2240,19 +2234,32 @@ pub fn bif_get_cookie_1_selected<'call>(
     }
     let cookie = if is_alive_override() {
         let vm = current_or_fallback();
-        vm.cookies.read().ok().and_then(|store| {
-            let value = if is_local_node(node.as_str()) {
-                store.default_cookie.clone()
-            } else {
-                store
-                    .cookie_for(dreamvm_term::OwnedTerm::portable_atom(node.clone()))
-                    .ok()
-                    .flatten()
-            };
-            crate::vm_registries::CookieStore::project(value.as_ref())
-                .ok()
-                .flatten()
-        })
+        let result = vm
+            .cookies
+            .read()
+            .map_err(|_| ExceptionSpec::RustPanic)
+            .and_then(|store| {
+                if !matches!(store.owner, crate::vm_registries::CookieOwner::Native) {
+                    return Ok(None);
+                }
+                let value = if is_local_node(node.as_str()) {
+                    store.default_cookie.clone()
+                } else {
+                    store
+                        .cookie_for(dreamvm_term::OwnedTerm::portable_atom(node.clone()))
+                        .map_err(|_| ExceptionSpec::SystemLimit)?
+                };
+                crate::vm_registries::CookieStore::project(value.as_ref())
+                    .map_err(|_| ExceptionSpec::Badarg)
+            });
+        match result {
+            Ok(cookie) => cookie,
+            Err(spec) => {
+                return call
+                    .raise(spec)
+                    .expect("native peer cookie projection terminal");
+            }
+        }
     } else {
         None
     };

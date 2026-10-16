@@ -70,8 +70,15 @@ pub use crate::peer_connection::{
 /// always does.
 pub trait DistCookieResolver: Send + Sync {
     /// The cookie to authenticate with for `peer_node`, or `None` to use the
-    /// client or listener's construction cookie.
-    fn cookie_for(&self, peer_node: &NodeName) -> Option<String>;
+    /// client or listener's construction cookie. A typed error rejects the
+    /// handshake without substituting that construction cookie.
+    ///
+    /// # Errors
+    /// Returns a typed rejection when the selected cookie cannot authenticate.
+    fn cookie_for(
+        &self,
+        peer_node: &NodeName,
+    ) -> Result<Option<String>, erly_erldist::CookieResolverError>;
 }
 
 /// DREAM's outbound Erlang distribution client.
@@ -257,15 +264,17 @@ impl DistClient {
 
     /// The cookie to present to `peer_node`: the resolver's answer when one is
     /// installed and has an opinion, else the construction cookie.
-    fn cookie_for(&self, peer_node: &NodeName) -> std::borrow::Cow<'_, str> {
-        match self
+    fn cookie_for(&self, peer_node: &NodeName) -> Result<std::borrow::Cow<'_, str>, DistError> {
+        let selected = self
             .cookie_resolver
             .as_ref()
-            .and_then(|resolver| resolver.cookie_for(peer_node))
-        {
+            .map(|resolver| resolver.cookie_for(peer_node))
+            .transpose()?
+            .flatten();
+        Ok(match selected {
             Some(cookie) => std::borrow::Cow::Owned(cookie),
             None => std::borrow::Cow::Borrowed(self.cookie.as_str()),
-        }
+        })
     }
 
     /// Use the supplied VM-owned socket-wire accounting handle.
@@ -295,8 +304,8 @@ impl DistClient {
 
     /// Enable TLS for outbound distribution connections.
     ///
-    /// After this, [`connect_peer`](Self::connect_peer) dials the peer over a
-    /// TLS-wrapped socket (mutual-TLS node auth per the
+    /// After this, [`connect_peer`](Self::connect_peer)
+    /// dials the peer over a TLS-wrapped socket (mutual-TLS node auth per the
     /// `DistTlsConfig` posture) instead of plaintext TCP. The transport selector
     /// is config-driven: a node configured with dist-TLS material calls this on
     /// its dialer so it dials out over TLS, paralleling the acceptor side
@@ -499,7 +508,7 @@ impl DistClient {
 
     async fn connect_peer_inner(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node);
+        let cookie = self.cookie_for(peer_node)?;
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
@@ -584,7 +593,7 @@ impl DistClient {
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node);
+        let cookie = self.cookie_for(peer_node)?;
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,

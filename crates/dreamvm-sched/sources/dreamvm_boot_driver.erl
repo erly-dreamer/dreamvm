@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -84,6 +84,21 @@ seed_auth_cookie() ->
 
 auth_cast(Message) ->
     {noreply, undefined} = auth:handle_cast(Message, undefined),
+    ok.
+
+%% These original callbacks never inspect auth's private state. Their effects
+%% remain under the supervised auth PID and the loaded OTP callback body.
+auth_info(M = {F,badcookie,net_kernel,{F,spawn,_,_,_,_}}) -> auth_info_callback(M);
+auth_info(M = {F,badcookie,net_kernel,{F,spawn_link,_,_,_,_}}) -> auth_info_callback(M);
+auth_info(M = {_,badcookie,ddd_server,_}) -> auth_info_callback(M);
+auth_info(M = {_,badcookie,rex,_}) -> auth_info_callback(M);
+auth_info(M = {F,badcookie,net_kernel,{'$gen_call',{F,_},{is_auth,_}}}) -> auth_info_callback(M);
+auth_info(M = {_,badcookie,_,{{auth_reply,_},_}}) -> auth_info_callback(M);
+auth_info({_,badcookie,_,_}) -> erlang:error(not_supported);
+auth_info(_) -> ok.
+
+auth_info_callback(Message) ->
+    {noreply, undefined} = auth:handle_info(Message, undefined),
     ok.
 
 run(Script) ->

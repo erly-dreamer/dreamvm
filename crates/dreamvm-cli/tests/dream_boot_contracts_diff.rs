@@ -362,6 +362,42 @@ fn auth_retains_recognized_raw_cookie_terms() {
 }
 
 #[test]
+fn accepted_auth_cookie_write_survives_waiting_caller_death() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_auth_caller_death_{}", std::process::id());
+    let expression = concat!(
+        "P=whereis(auth),ok=sys:suspend(P),Parent=self(),",
+        "{W,R}=spawn_monitor(fun()->Parent!{cookie_call,erlang:set_cookie(committed_cookie)} end),",
+        "Wait=fun F(0)->erlang:error(missing_auth_request);F(N)->",
+        "{messages,Ms}=process_info(P,messages),",
+        "case lists:any(fun({'$gen_call',{Caller,_},{set_our_cookie,committed_cookie}})->Caller=:=W;(_)->false end,Ms) of ",
+        "true->ok;false->receive {cookie_call,_}->erlang:error(bypassed_auth) after 1->F(N-1) end end end,",
+        "ok=Wait(5000),exit(W,kill),receive {'DOWN',R,process,W,killed}->ok after 5000->erlang:error(missing_caller_exit) end,",
+        "ok=sys:resume(P),hello=gen_server:call(P,echo),committed_cookie=erlang:get_cookie(),",
+        "erlang:display({auth_caller_death,P=:=whereis(auth)}),halt()."
+    );
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "initial_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{auth_caller_death,true}"
+        );
+    }
+}
+
+#[test]
 fn auth_handles_original_legacy_reply_envelopes() {
     let Some(otp) = otp_root() else { return };
     let name = format!("dream_auth_legacy_{}", std::process::id());

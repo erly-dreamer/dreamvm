@@ -9,6 +9,9 @@ use thiserror::Error;
 /// DREAM-specific routing errors that have no erly analogue.
 #[derive(Debug, Error)]
 pub enum DistError {
+    /// The original cookie authority cannot supply a protocol cookie.
+    #[error("distribution cookie resolution failed: {0}")]
+    CookieResolution(#[from] erly_erldist::CookieResolverError),
     /// The distribution handshake or connection failed.
     ///
     /// Wraps `erly_erldist_tokio::DistTokioError`.

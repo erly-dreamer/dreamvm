@@ -441,10 +441,16 @@ fn retired_auth_cookie_controls_inbound_handshakes() {
     inbound_cookie_changes_match_otp(InboundCookieChange::RetireAuth);
 }
 
+#[test]
+fn raw_nonatom_cookie_rejects_inbound_construction_fallback() {
+    inbound_cookie_changes_match_otp(InboundCookieChange::RawInvalid);
+}
+
 #[derive(Clone, Copy)]
 enum InboundCookieChange {
     Write(WireArm),
     RetireAuth,
+    RawInvalid,
 }
 
 fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
@@ -473,11 +479,13 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
         InboundCookieChange::Write(WireArm::Default) => "default",
         InboundCookieChange::Write(WireArm::PerNode) => "peer",
         InboundCookieChange::RetireAuth => "retired",
+        InboundCookieChange::RawInvalid => "raw_invalid",
     };
     let (cookies, wrong_cookie): (&[&str], &str) = match arm {
         InboundCookieChange::Write(_) => (&["inbound_changed_cookie", ""], "inbound_wrong_cookie"),
         // The construction cookie must also be rejected after auth retires.
         InboundCookieChange::RetireAuth => (&["nocookie"], "inbound_boot_cookie"),
+        InboundCookieChange::RawInvalid => (&["nocookie"], "inbound_boot_cookie"),
     };
     let mut transcripts = Vec::new();
     for (engine, (binary, prefix)) in [
@@ -510,9 +518,17 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
                 InboundCookieChange::RetireAuth => {
                     "begin ok=supervisor:terminate_child(net_sup,auth), true end".to_owned()
                 }
+                InboundCookieChange::RawInvalid => {
+                    "gen_server:call(auth,{set_our_cookie,{raw_cookie,[]}})".to_owned()
+                }
+            };
+            let expected_cookie = if matches!(arm, InboundCookieChange::RawInvalid) {
+                "{raw_cookie,[]}".to_owned()
+            } else {
+                format!("'{cookie}'")
             };
             let expression = format!(
-                "true={set}, io:format(\"READY=~p~n\",[erlang:get_cookie('{peer_node}')=:='{cookie}']), \
+                "true={set}, io:format(\"READY=~p~n\",[erlang:get_cookie('{peer_node}')=:={expected_cookie}]), \
                  receive stop -> halt() end."
             );
             let stderr_path = directory.join("receiver.stderr");
@@ -609,7 +625,14 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
     }
     assert_eq!(
         transcripts[0],
-        vec!["{pang,pong,true}"; cookies.len()],
+        vec![
+            if matches!(arm, InboundCookieChange::RawInvalid) {
+                "{pang,pang,false}"
+            } else {
+                "{pang,pong,true}"
+            };
+            cookies.len()
+        ],
         "pinned inbound cookie control"
     );
     assert_eq!(

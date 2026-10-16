@@ -46,15 +46,28 @@ impl std::fmt::Debug for VmCookieResolver {
 }
 
 impl DistCookieResolver for VmCookieResolver {
-    fn cookie_for(&self, peer_node: &NodeName) -> Option<String> {
-        let store = self.registries.cookies.read().ok()?;
+    fn cookie_for(
+        &self,
+        peer_node: &NodeName,
+    ) -> Result<Option<String>, erly_erldist::CookieResolverError> {
+        use dreamvm_bif_erlang::vm_registries::{CookieProjectionError, CookieStore};
+        use erly_erldist::CookieResolverError;
+        let store = self
+            .registries
+            .cookies
+            .read()
+            .map_err(|_| CookieResolverError::Unavailable)?;
         if matches!(store.owner, CookieOwner::Absent) {
-            return Some("nocookie".to_owned());
+            return Ok(Some("nocookie".to_owned()));
         }
-        if let Some(per_node) = store.per_node.get(peer_node.as_str()) {
-            return Some(per_node.clone());
-        }
-        store.default_cookie.clone()
+        let key = dreamvm_term::OwnedTerm::portable_atom(peer_node.clone().into());
+        let value = store
+            .cookie_for(key)
+            .map_err(|_| CookieResolverError::Unavailable)?;
+        CookieStore::project(value.as_ref()).map_err(|error| match error {
+            CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
+            CookieProjectionError::Unavailable => CookieResolverError::Unavailable,
+        })
     }
 }
 
@@ -73,30 +86,42 @@ mod tests {
     #[test]
     fn empty_store_has_no_opinion() {
         let resolver = VmCookieResolver::new(registries());
-        assert_eq!(resolver.cookie_for(&peer()), None);
+        assert_eq!(resolver.cookie_for(&peer()), Ok(None));
     }
 
     #[test]
     fn explicit_empty_default_and_override_have_an_opinion() {
         let vm = registries();
-        vm.cookies.write().unwrap().default_cookie = Some(String::new());
+        vm.cookies.write().unwrap().default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
+            erly_symbols::Atom::known(""),
+        ));
         let resolver = VmCookieResolver::new(Arc::clone(&vm));
-        assert_eq!(resolver.cookie_for(&peer()), Some(String::new()));
+        assert_eq!(resolver.cookie_for(&peer()), Ok(Some(String::new())));
         let mut store = vm.cookies.write().unwrap();
-        store.default_cookie = Some("construction_override".to_owned());
-        store
+        store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("construction_override"),
+        ));
+        store.per_node = store
             .per_node
-            .insert(peer().as_str().to_owned(), String::new());
+            .put(
+                dreamvm_term::OwnedTerm::portable_atom(peer().into()),
+                dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("")),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
         drop(store);
-        assert_eq!(resolver.cookie_for(&peer()), Some(String::new()));
+        assert_eq!(resolver.cookie_for(&peer()), Ok(Some(String::new())));
     }
 
     #[test]
     fn default_cookie_applies_to_every_peer() {
         let vm = registries();
-        vm.cookies.write().unwrap().default_cookie = Some("shared".to_owned());
+        vm.cookies.write().unwrap().default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("shared"),
+        ));
         let resolver = VmCookieResolver::new(vm);
-        assert_eq!(resolver.cookie_for(&peer()), Some("shared".to_owned()));
+        assert_eq!(resolver.cookie_for(&peer()), Ok(Some("shared".to_owned())));
     }
 
     #[test]
@@ -104,14 +129,22 @@ mod tests {
         let vm = registries();
         {
             let mut store = vm.cookies.write().unwrap();
-            store.default_cookie = Some("shared".to_owned());
-            store
+            store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("shared"),
+            ));
+            store.per_node = store
                 .per_node
-                .insert("peer@host".to_owned(), "private".to_owned());
+                .put(
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("peer@host")),
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("private")),
+                )
+                .unwrap()
+                .into_version()
+                .unwrap();
         }
         let resolver = VmCookieResolver::new(vm);
-        assert_eq!(resolver.cookie_for(&peer()), Some("private".to_owned()));
+        assert_eq!(resolver.cookie_for(&peer()), Ok(Some("private".to_owned())));
         let other = NodeName::parse("other@host").expect("valid node name");
-        assert_eq!(resolver.cookie_for(&other), Some("shared".to_owned()));
+        assert_eq!(resolver.cookie_for(&other), Ok(Some("shared".to_owned())));
     }
 }

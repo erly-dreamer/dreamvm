@@ -828,6 +828,29 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Join the declared exception roles to their detached owned cohort.
+    ///
+    /// This preserves the original class, flags and stack schema when a
+    /// same-process call returns a caught exception to a native continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a construction rejection if the cohort does not match the
+    /// selected schema's exact role count.
+    pub fn finish_owned(
+        self,
+        terms: OwnedTermCohort,
+    ) -> Result<OwnedException, OwnedExceptionConstructionRejection> {
+        OwnedException::from_term_cohort(
+            self.class,
+            self.flags,
+            self.stack_trace,
+            self.omit_raise_site_frame,
+            self.layout,
+            terms,
+        )
+    }
+
     /// Join the atomic install outputs to their opaque resident owner.
     ///
     /// `installed` is a fixed inline array. Only the schema prefix is live;

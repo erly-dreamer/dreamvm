@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use dreamvm_bif_erlang::vm_registries::{CookieOwner, CookieStore};
 use dreamvm_nif::{
-    ConvError, Decode, Encode, OwnedTerm, SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind,
+    ConvError, Decode, OwnedTerm, SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind,
     SelectedTermDocument,
 };
 use dreamvm_sched::{Scheduler, SelectedNativeChildFactoryRefusal};
@@ -324,7 +324,7 @@ impl TypedGenServer for Auth {
         } else {
             None
         };
-        let local = OwnedTerm::portable_atom(self.identity.wire_identity().node().clone());
+        let local = OwnedTerm::portable_atom(self.identity.wire_identity().node().clone().into());
         let result = {
             let mut store = self.cookies.write().expect("cookie store poisoned");
             if store.owner != CookieOwner::Auth(self.owner.clone()) {
@@ -399,6 +399,10 @@ impl TypedGenServer for Auth {
                 TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known("system_limit")))
             }
         }
+    }
+
+    fn trap_exit() -> bool {
+        true
     }
 
     fn handle_foreign_cast(
