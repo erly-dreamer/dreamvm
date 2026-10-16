@@ -342,6 +342,37 @@ pub struct SctpSndRcvInfo {
     pub assoc_id: i32,
 }
 
+impl SctpSndRcvInfo {
+    /// Copy with fallible storage reservation for the variable-length flags.
+    fn try_deep_clone(&self) -> Result<Self, ()> {
+        Ok(Self {
+            flags: try_copy_slice(&self.flags)?,
+            ..*self
+        })
+    }
+}
+
+impl SctpPayload {
+    /// Copy with fallible storage reservation for every variable-length part.
+    fn try_deep_clone(&self) -> Result<Self, ()> {
+        Ok(match self {
+            Self::Data { data, list } => Self::Data {
+                data: try_copy_slice(data)?,
+                list: *list,
+            },
+            Self::Event(event) => Self::Event(event.try_deep_clone()?),
+        })
+    }
+}
+
+/// Copy `source` into a vector whose storage is reserved fallibly.
+fn try_copy_slice<T: Copy>(source: &[T]) -> Result<Vec<T>, ()> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len()).map_err(|_| ())?;
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
 /// A flag from `#sctp_sndrcvinfo.flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SctpMsgFlag {
@@ -493,6 +524,36 @@ pub enum SctpEvent {
 }
 
 impl SctpEvent {
+    /// Copy with fallible storage reservation for the variable-length parts.
+    fn try_deep_clone(&self) -> Result<Self, ()> {
+        Ok(match self {
+            Self::SendFailed {
+                data_sent,
+                error,
+                info,
+                assoc_id,
+                data,
+            } => Self::SendFailed {
+                data_sent: *data_sent,
+                error: *error,
+                info: info.try_deep_clone()?,
+                assoc_id: *assoc_id,
+                data: try_copy_slice(data)?,
+            },
+            Self::RemoteError {
+                error,
+                assoc_id,
+                causes,
+            } => Self::RemoteError {
+                error: *error,
+                assoc_id: *assoc_id,
+                causes: try_copy_slice(causes)?,
+            },
+            // Every other variant carries only scalars.
+            scalar => scalar.clone(),
+        })
+    }
+
     /// Whether OTP flags this event as an error, replacing the `ok` / `sctp`
     /// tag with `error` / `sctp_error`.
     ///
@@ -2750,61 +2811,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
     }
 }
 
-struct SelectedOwnedSctpSndRcvInfo {
-    stream: u16,
-    ssn: u16,
-    flags: Vec<SctpMsgFlag>,
-    ppid: u32,
-    context: u32,
-    timetolive: u32,
-    tsn: u32,
-    cumtsn: u32,
-    assoc_id: i32,
-}
-
-enum SelectedOwnedSctpPayload {
-    Data { data: Vec<u8>, list: bool },
-    Event(SelectedOwnedSctpEvent),
-}
-
-enum SelectedOwnedSctpEvent {
-    AssocChange {
-        state: SctpAssocState,
-        error: u32,
-        outbound_streams: u32,
-        inbound_streams: u32,
-        assoc_id: i32,
-    },
-    PaddrChange {
-        addr: Option<std::net::SocketAddr>,
-        state: SctpAddrState,
-        error: i32,
-        assoc_id: i32,
-    },
-    SendFailed {
-        data_sent: bool,
-        error: u32,
-        info: SelectedOwnedSctpSndRcvInfo,
-        assoc_id: i32,
-        data: Vec<u8>,
-    },
-    RemoteError {
-        error: u16,
-        assoc_id: i32,
-        causes: Vec<u16>,
-    },
-    ShutdownEvent {
-        assoc_id: i32,
-    },
-    AdaptationEvent {
-        adaptation_ind: u32,
-        assoc_id: i32,
-    },
-    PdapiEvent {
-        assoc_id: i32,
-    },
-}
-
 enum SelectedSocketSctpBuildPhase {
     PayloadOrCauses,
     EventInfoFlags,
@@ -2824,8 +2830,8 @@ struct SelectedSctpSndRcvInfoFields {
     assoc_id: i32,
 }
 
-impl From<&SelectedOwnedSctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
-    fn from(info: &SelectedOwnedSctpSndRcvInfo) -> Self {
+impl From<&SctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
+    fn from(info: &SctpSndRcvInfo) -> Self {
         Self {
             stream: info.stream,
             ssn: info.ssn,
@@ -2903,8 +2909,8 @@ fn selected_sctp_sndrcvinfo<'build>(
 #[doc(hidden)]
 pub struct SelectedDeferredSocketSctpBuilder {
     from: std::net::SocketAddr,
-    ancillary: Vec<SelectedOwnedSctpSndRcvInfo>,
-    payload: SelectedOwnedSctpPayload,
+    ancillary: Vec<SctpSndRcvInfo>,
+    payload: SctpPayload,
     socket: SocketIdentity,
     emit_passive: bool,
     phase: SelectedSocketSctpBuildPhase,
@@ -2944,139 +2950,28 @@ impl SelectedDeferredSocketSctpBuilder {
             return Err(());
         }
 
-        fn copy_info(source: &SctpSndRcvInfo) -> Result<SelectedOwnedSctpSndRcvInfo, ()> {
-            let mut flags = Vec::new();
-            flags
-                .try_reserve_exact(source.flags.len())
-                .map_err(|_| ())?;
-            flags.extend_from_slice(&source.flags);
-            Ok(SelectedOwnedSctpSndRcvInfo {
-                stream: source.stream,
-                ssn: source.ssn,
-                flags,
-                ppid: source.ppid,
-                context: source.context,
-                timetolive: source.timetolive,
-                tsn: source.tsn,
-                cumtsn: source.cumtsn,
-                assoc_id: source.assoc_id,
-            })
-        }
-
         let mut ancillary = Vec::new();
         ancillary
             .try_reserve_exact(source_ancillary.len())
             .map_err(|_| ())?;
         for info in source_ancillary {
-            ancillary.push(copy_info(info)?);
+            ancillary.push(info.try_deep_clone()?);
         }
-
-        let payload = match source_payload {
-            SctpPayload::Data { data: source, list } => {
-                let mut data = Vec::new();
-                data.try_reserve_exact(source.len()).map_err(|_| ())?;
-                data.extend_from_slice(source);
-                SelectedOwnedSctpPayload::Data { data, list: *list }
-            }
-            SctpPayload::Event(event) => {
-                let event = match event {
-                    SctpEvent::AssocChange {
-                        state,
-                        error,
-                        outbound_streams,
-                        inbound_streams,
-                        assoc_id,
-                    } => SelectedOwnedSctpEvent::AssocChange {
-                        state: *state,
-                        error: *error,
-                        outbound_streams: *outbound_streams,
-                        inbound_streams: *inbound_streams,
-                        assoc_id: *assoc_id,
-                    },
-                    SctpEvent::PaddrChange {
-                        addr,
-                        state,
-                        error,
-                        assoc_id,
-                    } => SelectedOwnedSctpEvent::PaddrChange {
-                        addr: *addr,
-                        state: *state,
-                        error: *error,
-                        assoc_id: *assoc_id,
-                    },
-                    SctpEvent::SendFailed {
-                        data_sent,
-                        error,
-                        info,
-                        assoc_id,
-                        data: source,
-                    } => {
-                        let info = copy_info(info)?;
-                        let mut data = Vec::new();
-                        data.try_reserve_exact(source.len()).map_err(|_| ())?;
-                        data.extend_from_slice(source);
-                        SelectedOwnedSctpEvent::SendFailed {
-                            data_sent: *data_sent,
-                            error: *error,
-                            info,
-                            assoc_id: *assoc_id,
-                            data,
-                        }
-                    }
-                    SctpEvent::RemoteError {
-                        error,
-                        assoc_id,
-                        causes: source,
-                    } => {
-                        let mut causes = Vec::new();
-                        causes.try_reserve_exact(source.len()).map_err(|_| ())?;
-                        causes.extend_from_slice(source);
-                        SelectedOwnedSctpEvent::RemoteError {
-                            error: *error,
-                            assoc_id: *assoc_id,
-                            causes,
-                        }
-                    }
-                    SctpEvent::ShutdownEvent { assoc_id } => {
-                        SelectedOwnedSctpEvent::ShutdownEvent {
-                            assoc_id: *assoc_id,
-                        }
-                    }
-                    SctpEvent::AdaptationEvent {
-                        adaptation_ind,
-                        assoc_id,
-                    } => SelectedOwnedSctpEvent::AdaptationEvent {
-                        adaptation_ind: *adaptation_ind,
-                        assoc_id: *assoc_id,
-                    },
-                    SctpEvent::PdapiEvent { assoc_id } => SelectedOwnedSctpEvent::PdapiEvent {
-                        assoc_id: *assoc_id,
-                    },
-                };
-                SelectedOwnedSctpPayload::Event(event)
-            }
-        };
+        let payload = source_payload.try_deep_clone()?;
 
         let next_payload_or_cause = match &payload {
-            SelectedOwnedSctpPayload::Data { data, list: true } => data.len(),
-            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::RemoteError {
-                causes, ..
-            }) => causes.len(),
+            SctpPayload::Data { data, list: true } => data.len(),
+            SctpPayload::Event(SctpEvent::RemoteError { causes, .. }) => causes.len(),
             _ => 0,
         };
         let next_event_info_flag = match &payload {
-            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed {
-                info, ..
-            }) => info.flags.len(),
+            SctpPayload::Event(SctpEvent::SendFailed { info, .. }) => info.flags.len(),
             _ => 0,
         };
         let next_ancillary = ancillary.len();
         let next_ancillary_flag = ancillary.last().map_or(0, |info| info.flags.len());
         let nil = dreamvm_term::execution_word_proof().nil();
-        let phase = if matches!(
-            payload,
-            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed { .. })
-        ) {
+        let phase = if matches!(payload, SctpPayload::Event(SctpEvent::SendFailed { .. })) {
             SelectedSocketSctpBuildPhase::EventInfoFlags
         } else {
             SelectedSocketSctpBuildPhase::PayloadOrCauses
@@ -3136,9 +3031,7 @@ impl SelectedDeferredSocketSctpBuilder {
     fn prepare_event_info_flags(
         &self,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed { info, .. }) =
-            &self.payload
-        else {
+        let SctpPayload::Event(SctpEvent::SendFailed { info, .. }) = &self.payload else {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         };
         if self.next_event_info_flag > info.flags.len() {
@@ -3168,7 +3061,7 @@ impl SelectedDeferredSocketSctpBuilder {
         &self,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
         match &self.payload {
-            SelectedOwnedSctpPayload::Data { data, list: true } => {
+            SctpPayload::Data { data, list: true } => {
                 if self.next_payload_or_cause > data.len() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
@@ -3191,7 +3084,7 @@ impl SelectedDeferredSocketSctpBuilder {
                 })?;
                 Self::yielded(plan, count as u32)
             }
-            SelectedOwnedSctpPayload::Data { data, list: false } => {
+            SctpPayload::Data { data, list: false } => {
                 let mut data_copy = Vec::new();
                 data_copy
                     .try_reserve_exact(data.len())
@@ -3203,16 +3096,16 @@ impl SelectedDeferredSocketSctpBuilder {
                 })?;
                 Self::yielded(plan, 0)
             }
-            SelectedOwnedSctpPayload::Event(event) => self.prepare_event(event),
+            SctpPayload::Event(event) => self.prepare_event(event),
         }
     }
 
     fn prepare_event(
         &self,
-        event: &SelectedOwnedSctpEvent,
+        event: &SctpEvent,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
         let (plan, reductions) = match event {
-            SelectedOwnedSctpEvent::AssocChange {
+            SctpEvent::AssocChange {
                 state,
                 error,
                 outbound_streams,
@@ -3245,7 +3138,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     0,
                 )
             }
-            SelectedOwnedSctpEvent::PaddrChange {
+            SctpEvent::PaddrChange {
                 addr,
                 state,
                 error,
@@ -3274,7 +3167,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     0,
                 )
             }
-            SelectedOwnedSctpEvent::SendFailed {
+            SctpEvent::SendFailed {
                 data_sent,
                 error,
                 info,
@@ -3313,7 +3206,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     0,
                 )
             }
-            SelectedOwnedSctpEvent::RemoteError {
+            SctpEvent::RemoteError {
                 error,
                 assoc_id,
                 causes,
@@ -3351,7 +3244,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     count as u32,
                 )
             }
-            SelectedOwnedSctpEvent::ShutdownEvent { assoc_id } => {
+            SctpEvent::ShutdownEvent { assoc_id } => {
                 let assoc_id = *assoc_id;
                 (
                     PreparedTermBuildPlan::build(4, move |builder, _roots| {
@@ -3363,7 +3256,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     0,
                 )
             }
-            SelectedOwnedSctpEvent::AdaptationEvent {
+            SctpEvent::AdaptationEvent {
                 adaptation_ind,
                 assoc_id,
             } => {
@@ -3380,7 +3273,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     0,
                 )
             }
-            SelectedOwnedSctpEvent::PdapiEvent { assoc_id } => {
+            SctpEvent::PdapiEvent { assoc_id } => {
                 let assoc_id = *assoc_id;
                 (
                     PreparedTermBuildPlan::build(4, move |builder, _roots| {
@@ -3464,14 +3357,7 @@ impl SelectedDeferredSocketSctpBuilder {
         let from = self.from;
         let socket = self.socket.clone();
         let emit_passive = self.emit_passive;
-        let error = matches!(
-            self.payload,
-            SelectedOwnedSctpPayload::Event(
-                SelectedOwnedSctpEvent::SendFailed { .. }
-                    | SelectedOwnedSctpEvent::RemoteError { .. }
-                    | SelectedOwnedSctpEvent::PdapiEvent { .. }
-            )
-        );
+        let error = matches!(&self.payload, SctpPayload::Event(event) if event.is_error());
         let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
             let mut ancillary = builder.existing(
                 roots
