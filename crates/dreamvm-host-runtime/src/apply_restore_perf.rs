@@ -469,14 +469,13 @@ impl SchedulerRuntimeService for HomeService {
         }
         let watch = &self.shared.watches[home - 1];
         let held = watch.pid.lock().unwrap();
-        if let Some(pid) = held.as_ref() {
-            if scheduler.is_alive(pid)
-                && !watch
-                    .observed
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
-                watch.ready.notify_all();
-            }
+        if let Some(pid) = held.as_ref()
+            && scheduler.is_alive(pid)
+            && !watch
+                .observed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            watch.ready.notify_all();
         }
     }
     fn begin_shutdown(&mut self, _: &mut dreamvm_sched::Scheduler, _: &tokio::runtime::Handle) {}
