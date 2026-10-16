@@ -160,10 +160,15 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
 
     // The same controller and child execute under pinned OTP. Only the outer
     // worker body is replaced by the real Rust process below.
-    let fixture = dreamvm_test_fixtures::fixture_path("convergence_apply_mailbox");
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fixture.path().join("convergence_apply_mailbox.beam"),
+        dreamvm_test_fixtures::fixture_bytes("convergence_apply_mailbox"),
+    )
+    .unwrap();
     let oracle = std::process::Command::new("timeout")
         .args(["15", "mise", "exec", "--", "erl", "+S", "2:2", "-noshell", "-pa"])
-        .arg(fixture.parent().unwrap())
+        .arg(fixture.path())
         .args([
             "-eval",
             r#"ok = convergence_apply_mailbox:run_priority_trace_handoff(), io:format("HANDOFF=ok~n"), halt()."#,
@@ -186,7 +191,7 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
     let target = node
         .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
             let controller = controller.await.expect("original controller admitted");
-            context
+            let previous = context
                 .apply(
                     atom("convergence_apply_pdict"),
                     atom("write"),
@@ -194,6 +199,10 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
                 )
                 .await
                 .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(previous).unwrap(),
+                Term::Atom(atom("undefined"))
+            );
             context
                 .send(context.self_pid(), atom("handoff_unread"))
                 .unwrap();
