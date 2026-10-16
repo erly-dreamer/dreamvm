@@ -1053,6 +1053,10 @@ pub enum SelectedTraceePublicationRejection {
 #[doc(hidden)]
 pub enum SelectedTraceePublication {
     /// Install exact effective flags and tracer association.
+    ///
+    /// Tracee rows may carry zero flags: a child that inherits only one-shot
+    /// bits keeps its tracer association with no flags, as in OTP. Future
+    /// trace defaults never carry zero flags.
     Set {
         flags: u32,
         association: SelectedTraceeAssociation,
@@ -1231,7 +1235,7 @@ fn admitted_session_row<'a>(
 ///
 /// # Panics
 ///
-/// Panics if a set publication has no flags, lacks reserved capacity, or
+/// Panics if a set publication lacks reserved capacity or
 /// exhausts registration space that preparation already admitted.
 fn publish_tracee_row<K: Eq + std::hash::Hash + Clone>(
     rows: &mut HashMap<K, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
@@ -1245,7 +1249,6 @@ fn publish_tracee_row<K: Eq + std::hash::Hash + Clone>(
             .remove(key)
             .map(|(flags, association, _)| (flags, association)),
         SelectedTraceePublication::Set { flags, association } => {
-            assert_ne!(flags, 0, "a zero-flag tracee is removed, not installed");
             assert!(
                 rows.contains_key(key) || rows.len() < rows.capacity(),
                 "tracee publication requires reserved capacity"
@@ -1596,13 +1599,10 @@ impl SessionMap {
                     .checked_add(1)
                     .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
             }
-            // OTP strips the one-shot bits from the inherited flags; a child
-            // left with none is simply untraced.
-            if flags == 0 {
-                let reservation = self.reserve_selected_tracee(change.session_id, 0)?;
-                changes.push((reservation, SelectedTraceePublication::Remove));
-                continue;
-            }
+            // OTP strips the one-shot bits from the inherited flags but keeps
+            // the child's tracer association, so a child left with no flags
+            // still reports `{tracer, Tracer}` and traces nothing (the
+            // routes below gate on flag bits).
             let reservation =
                 self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
             changes.push((
@@ -1973,8 +1973,8 @@ impl SessionMap {
     ///
     /// # Panics
     ///
-    /// Panics if a set publication has no flags, lacks reserved capacity, or
-    /// exhausts registration space that preparation already admitted.
+    /// Panics if a set publication lacks reserved capacity or exhausts
+    /// registration space that preparation already admitted.
     pub fn publish_selected_tracee(
         &mut self,
         reservation: &SelectedTraceeReservation,
@@ -3610,8 +3610,12 @@ mod selected_proc_route_tests {
         );
     }
 
+    /// OTP keeps the child's tracer and strips the one-shot bits:
+    /// `trace_info(Child, flags)` is `{flags, []}` and `trace_info(Child,
+    /// tracer)` is the parent's tracer (probed on the pinned OTP for both
+    /// `set_on_first_spawn` and `set_on_first_link`).
     #[test]
-    fn one_shot_only_inheritance_leaves_the_target_untraced() {
+    fn one_shot_only_inheritance_keeps_the_tracer_with_no_flags() {
         use crate::flags::{TRACE_SOL1, TRACE_SOS1};
         let source = pid(1);
         let tracer = pid(2);
@@ -3644,12 +3648,17 @@ mod selected_proc_route_tests {
             }
             .unwrap();
             assert!(prepared.routes.is_empty());
-            sessions.commit_selected_link_trace_target(child.clone(), prepared);
+            let (aggregate, _) =
+                sessions.commit_selected_link_trace_target(child.clone(), prepared);
+            assert_eq!(aggregate, 0, "no flag bit survives to the process");
+            let (flags, association, _) = &sessions.0[&SESSION_DEFAULT].selected_tracees[&child];
+            assert_eq!(*flags, 0, "one-shot flags are consumed");
             assert!(
-                !sessions.0[&SESSION_DEFAULT]
-                    .selected_tracees
-                    .contains_key(&child),
-                "one-shot flags are consumed, leaving the child untraced"
+                matches!(
+                    association.destination(),
+                    Some(SelectedTraceDestination::Process(ref pid)) if *pid == tracer
+                ),
+                "the tracer association survives"
             );
         }
     }

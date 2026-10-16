@@ -6819,6 +6819,40 @@ pub fn process_trace_pair(
 mod selected_profile_tests {
     use super::*;
 
+    /// A child that inherits only one-shot bits keeps its tracer with no flags.
+    /// Pinned OTP: `trace_info(Child, flags)` is `{flags, []}` and
+    /// `trace_info(Child, tracer)` is the parent's tracer.
+    #[test]
+    fn trace_info_reads_back_a_tracer_with_no_flags() {
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+        };
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let child = domain.mint_pid(3, 0).unwrap();
+        let tracer = domain.mint_pid(2, 0).unwrap();
+        let mut map = SessionMap::default();
+        map.get_or_default_mut(SESSION_DEFAULT);
+        let reservation = map.reserve_selected_tracee(SESSION_DEFAULT, 1).unwrap();
+        map.publish_selected_tracee(
+            &reservation,
+            child.clone(),
+            SelectedTraceePublication::Set {
+                flags: 0,
+                association: SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                    tracer.clone(),
+                )),
+            },
+        )
+        .unwrap();
+        let snapshot =
+            selected_process_trace_info_snapshot_map(&map, &child, Some(SESSION_DEFAULT)).unwrap();
+        assert_eq!(snapshot.flags, 0);
+        assert!(matches!(
+            snapshot.tracer,
+            Some(dreamvm_resources::ResidentTraceInfoTracer::Process(ref pid)) if *pid == tracer
+        ));
+    }
+
     #[test]
     fn stale_same_mfa_time_return_preserves_restarted_invocation() {
         let domain = dreamvm_term::VmIdentityDomain::new();
