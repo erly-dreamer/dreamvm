@@ -7,52 +7,115 @@ use dreamvm_node_substrate::selected_port_home::{
 
 #[test]
 fn selected_linked_setup_retains_reply_until_backing_or_close() {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _runtime = runtime.enter();
-    for udp in [false, true] {
+    for (udp, operation) in [
+        (false, 0x03f1_a31b),
+        (true, 0x03f1_a306),
+        (true, 0x03f1_a303),
+    ] {
         for close in [false, true] {
             let mut scheduler = Scheduler::new(
-                dreamvm_atom_table::AtomTable::default(), dreamvm_bif_erlang::BifTable::new(),
-            ).unwrap();
+                dreamvm_atom_table::AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
+            )
+            .unwrap();
             scheduler.kernel.claim_resident_home().unwrap();
             let caller = scheduler.test_admit_resident(SpawnOpts::default());
             let _globals = scheduler.install_vm_globals();
-            let protocol = if udp { dreamvm_bif_inet::InetDriverProtocol::Udp }
-                else { dreamvm_bif_inet::InetDriverProtocol::Tcp };
-            let identity = scheduler.io.port_table.prepare_selected_port_open(
-                dreamvm_port::ResidentPortOpen::InetDriver {
-                    parallelism: false, protocol, binary_mode: true,
-                    name: if udp { "udp_inet" } else { "tcp_inet" }.to_owned(),
-                }, caller.clone(),
-            ).unwrap();
+            let protocol = if udp {
+                dreamvm_bif_inet::InetDriverProtocol::Udp
+            } else {
+                dreamvm_bif_inet::InetDriverProtocol::Tcp
+            };
+            let identity = scheduler
+                .io
+                .port_table
+                .prepare_selected_port_open(
+                    dreamvm_port::ResidentPortOpen::InetDriver {
+                        parallelism: false,
+                        protocol,
+                        binary_mode: true,
+                        name: if udp { "udp_inet" } else { "tcp_inet" }.to_owned(),
+                    },
+                    caller.clone(),
+                )
+                .unwrap();
             let port = identity.port().clone();
             identity.prepare_host(runtime.handle()).unwrap().commit();
-            scheduler.io.port_table.prepare_inet_driver_control(
-                &port, 0x03f1_a301, &[1, if udp { 2 } else { 1 }, if udp { 2 } else { 1 }],
-            ).unwrap().unwrap().commit();
+            scheduler
+                .io
+                .port_table
+                .prepare_inet_driver_control(
+                    &port,
+                    0x03f1_a301,
+                    &[1, if udp { 2 } else { 1 }, if udp { 2 } else { 1 }],
+                )
+                .unwrap()
+                .unwrap()
+                .commit();
             if !udp {
-                let bind = scheduler.io.port_table.prepare_inet_bind_request(&port, &[1,0,0,127,0,0,1])
-                    .unwrap().unwrap().unwrap();
-                assert!(matches!(scheduler.io.port_table.bind_inet_driver_after_admission(&port, &bind).unwrap(),
-                    Some(dreamvm_bif_inet::InetDriverBindEffectResult::Finished(Ok(_)))));
+                let bind = scheduler
+                    .io
+                    .port_table
+                    .prepare_inet_bind_request(&port, &[1, 0, 0, 127, 0, 0, 1])
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    scheduler
+                        .io
+                        .port_table
+                        .bind_inet_driver_after_admission(&port, &bind)
+                        .unwrap(),
+                    Some(dreamvm_bif_inet::InetDriverBindEffectResult::Finished(Ok(
+                        _
+                    )))
+                ));
             }
-            let operation = if udp { 0x03f1_a306 } else { 0x03f1_a31b };
-            let data = if udp { vec![1,0,0,127,0,0,1] } else { vec![0,5] };
+            let data = match operation {
+                0x03f1_a303 => vec![255, 255, 255, 255, 1, 0, 9, 127, 0, 0, 1],
+                0x03f1_a306 => vec![1, 0, 0, 127, 0, 0, 1],
+                _ => vec![0, 5],
+            };
             let effects = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
-                scheduler.kernel.host_op_sender(), caller.clone(),
-            ).unwrap();
-            scheduler.io.port_table.fail_next_linked_backing_preparation_for_test();
+                scheduler.kernel.host_op_sender(),
+                caller.clone(),
+            )
+            .unwrap();
+            scheduler
+                .io
+                .port_table
+                .fail_next_linked_backing_preparation_for_test();
             let mut input = None;
-            scheduler.apply_original_home_port_request_after_input(SelectedPortHomeRequest {
-                command_execution: SelectedPortCommandExecution::Queued,
-                port: port.clone(), resume_ip: 17,
-                call: SelectedPortHomeCall::Control { operation, data },
-                completion: effects.into(),
-            }, &mut input);
+            scheduler.apply_original_home_port_request_after_input(
+                SelectedPortHomeRequest {
+                    command_execution: SelectedPortCommandExecution::Queued,
+                    port: port.clone(),
+                    resume_ip: 17,
+                    call: SelectedPortHomeCall::Control { operation, data },
+                    completion: effects.into(),
+                },
+                &mut input,
+            );
             assert!(input.is_none());
-            assert!(!scheduler.io.port_table.linked_setup_is_ready(&port, operation).unwrap());
-            assert!(scheduler.kernel.take_one_trusted_host_op().is_none(), "no reply before backing");
-            let Some(HostOp::SelectedPortHome(request)) = scheduler.kernel.take_pending_host_relationship() else {
+            assert!(
+                !scheduler
+                    .io
+                    .port_table
+                    .linked_setup_is_ready(&port, operation)
+                    .unwrap()
+            );
+            assert!(
+                scheduler.kernel.take_one_trusted_host_op().is_none(),
+                "no reply before backing"
+            );
+            let Some(HostOp::SelectedPortHome(request)) =
+                scheduler.kernel.take_pending_host_relationship()
+            else {
                 panic!("original Home owns the successful host result");
             };
             let SelectedPortHomeCall::ControlAwaitBacking { result, .. } = &request.call else {
@@ -60,7 +123,7 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
             };
             assert_eq!(result[0], 1);
             let original_reply = result.clone();
-            // Retrying the original head cannot replay BIND/LISTEN, even if
+            // Retrying the original head cannot replay BIND/LISTEN/CONNECT, even if
             // its backing remains refused. Its stored reply is unchanged.
             scheduler.apply_original_home_port_request_after_input(request, &mut input);
             assert!(scheduler.kernel.take_one_trusted_host_op().is_none());
@@ -72,18 +135,36 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
             } else {
                 scheduler.io.port_table.advance_linked_tcp_connect();
             }
-            assert!(scheduler.io.port_table.linked_setup_is_ready(&port, operation).unwrap());
-            let Some(HostOp::SelectedPortHome(request)) = scheduler.kernel.take_pending_host_relationship() else {
+            assert!(
+                scheduler
+                    .io
+                    .port_table
+                    .linked_setup_is_ready(&port, operation)
+                    .unwrap()
+            );
+            let Some(HostOp::SelectedPortHome(request)) =
+                scheduler.kernel.take_pending_host_relationship()
+            else {
                 panic!("the same Home head survives refusal");
             };
             scheduler.apply_original_home_port_request_after_input(request, &mut input);
-            let Some(HostOp::Resident { subject, op: ResidentHostOp::PortHomeCompleted(completed), .. }) =
-                scheduler.kernel.take_one_trusted_host_op() else { panic!("one original completion"); };
+            let Some(HostOp::Resident {
+                subject,
+                op: ResidentHostOp::PortHomeCompleted(completed),
+                ..
+            }) = scheduler.kernel.take_one_trusted_host_op()
+            else {
+                panic!("one original completion");
+            };
             assert_eq!(subject, caller);
             assert_eq!(completed.port, port);
             assert_eq!(completed.resume_ip, 17);
             assert!(completed.incident.is_none());
-            let SelectedPortHomeResult::Control { result: Ok(reply), binary_reply: false } = completed.result else {
+            let SelectedPortHomeResult::Control {
+                result: Ok(reply),
+                binary_reply: false,
+            } = completed.result
+            else {
                 panic!("retain the original successful setup result");
             };
             assert_eq!(reply, original_reply);
