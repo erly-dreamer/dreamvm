@@ -256,6 +256,25 @@ impl AsRawFd for ClassicExternalSocket {
 pub(super) struct Nonowning(pub(super) RawFd);
 
 impl Nonowning {
+    pub(super) fn read_integer_option(self, level: i32, option: i32) -> io::Result<i32> {
+        let mut bytes = [0; std::mem::size_of::<libc::c_int>()];
+        let used =
+            crate::raw_sockopt::raw_getsockopt_into_ordinal(self.0, level, option, &mut bytes)?;
+        if used != bytes.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(i32::from_ne_bytes(bytes))
+    }
+
+    pub(super) fn write_integer_option(
+        self,
+        level: i32,
+        option: i32,
+        value: i32,
+    ) -> io::Result<()> {
+        crate::raw_sockopt::raw_setsockopt_ordinal(self.0, level, option, &value.to_ne_bytes())
+    }
+
     pub(super) fn writev(self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
         let count = libc::c_int::try_from(slices.len())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -355,25 +374,5 @@ pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
 }
 
 pub(super) fn integer_option(fd: RawFd, option: i32) -> io::Result<i32> {
-    let mut value: libc::c_int = 0;
-    let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
-    // SAFETY: value and length are writable objects with the supplied sizes.
-    // The kernel validates the ordinal; no descriptor borrow or ownership is
-    // inferred from an Erlang integer.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            option,
-            (&mut value as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != std::mem::size_of_val(&value) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(value)
+    Nonowning(fd).read_integer_option(libc::SOL_SOCKET, option)
 }

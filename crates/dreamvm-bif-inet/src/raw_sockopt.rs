@@ -1030,17 +1030,28 @@ pub(crate) fn raw_getsockopt_buffer(
     fd: impl AsFd,
     level: i32,
     optname: i32,
+    buf: Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    raw_getsockopt_buffer_ordinal(fd.as_fd().as_raw_fd(), level, optname, buf)
+}
+
+/// Read a supplied raw query buffer without borrowing or adopting an external
+/// descriptor. The kernel validates the ordinal and retains no pointer.
+pub(crate) fn raw_getsockopt_buffer_ordinal(
+    fd: i32,
+    level: i32,
+    optname: i32,
     mut buf: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
     let size = buf.len();
     let mut optlen = libc::socklen_t::try_from(size)
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: same argument as raw_setsockopt. `buf` is a valid mutable
-    // buffer of `size` bytes; the kernel writes at most `optlen` bytes and
-    // updates `optlen` to the actual length written. No aliasing beyond call.
+    // SAFETY: `buf` is exclusive initialized storage of `size` bytes and
+    // optlen is an exclusive initialized length. The kernel validates the
+    // ordinal, writes at most optlen bytes, and retains no pointer or fd borrow.
     let ret = unsafe {
         libc::getsockopt(
-            fd.as_fd().as_raw_fd(),
+            fd,
             level,
             optname,
             buf.as_mut_ptr() as *mut libc::c_void,
