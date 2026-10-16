@@ -2058,6 +2058,45 @@ fn selected_tcp_accept_completion(
     })
 }
 
+pub(crate) fn prepare_linked_listener(
+    io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+    context: crate::ClassicBirthContext,
+    soft: crate::resource::SoftOpts,
+    active: ActiveMode,
+) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
+    let local = io
+        .get_ref()
+        .local_addr()
+        .ok()
+        .and_then(crate::resource::socket2_endpoint)
+        .ok_or(crate::ClassicBirthFailure::Error(atom_einval()))?;
+    let state = ListenerState::new(
+        ListenerKind::Registered(io),
+        local,
+        context.owner.clone(),
+        soft,
+        context.accounting,
+    );
+    let state = match context.activity {
+        Some(source) => state.with_classic_activity(source),
+        None => state,
+    };
+    state.set_listen_active(active);
+    let resource = Resource::new_unregistered(state);
+    let socket = resource.as_resource_ref();
+    Ok(ClassicTcpBirthReady(ClassicTcpBirthResult::Listener(
+        PreparedSelectedTcpListen {
+            identity: context
+                .identity
+                .expect("linked listener retains original Port identity"),
+            resource: Some(resource),
+            socket,
+            owner: context.owner,
+            notify_passive: false,
+        },
+    )))
+}
+
 pub(crate) fn prepare_linked_connected(
     io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
     context: crate::ClassicBirthContext,

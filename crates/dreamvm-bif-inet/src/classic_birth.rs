@@ -228,6 +228,21 @@ impl PreparedClassicBirth {
         })
     }
 
+    pub(crate) fn linked_listener(
+        io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+        context: ClassicBirthContext,
+        soft: crate::resource::SoftOpts,
+        active: dreamvm_resources::socket_delivery::ActiveMode,
+    ) -> Result<Self, ClassicBirthFailure> {
+        let deliveries = Arc::clone(&context.deliveries);
+        let ready = crate::tcp::prepare_linked_listener(io, context, soft, active)?;
+        Ok(Self {
+            prepared: PreparedBirth::Tcp(ready),
+            deliveries,
+            backend_override: None,
+        })
+    }
+
     pub(crate) fn linked_datagram(
         io: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
         context: ClassicBirthContext,

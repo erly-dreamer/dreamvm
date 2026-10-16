@@ -13,6 +13,7 @@ pub(super) enum ClassicIoOutcome {
     Connect(InetDriverConnectOutcome),
     TcpReceive(dreamvm_bif_inet::ClassicTcpRecvResult),
     DatagramBound,
+    ListenerBound,
     DatagramReceive(dreamvm_bif_inet::ClassicDatagramRecvResult),
 }
 
@@ -579,6 +580,120 @@ impl PortTable {
         Ok(Some(reply))
     }
 
+    /// Admit the original raw TCP LISTEN and retain its same-Port promotion.
+    #[doc(hidden)]
+    pub fn prepare_linked_tcp_listen(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Option<Vec<u8>>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(&self.identity_domain)
+            || caller.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(Error::Badarg);
+        }
+        let Some((driver, actual, _, pending)) = self.inet_drivers.get(&key) else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        if driver.protocol() != dreamvm_bif_inet::InetDriverProtocol::Tcp {
+            return Ok(None);
+        }
+        if pending.is_some() {
+            return Err(Error::SystemLimit);
+        }
+        let request = match driver.prepare_listen_request(data) {
+            Ok(request) => request,
+            Err(error) => {
+                return selected_inet_bind_reply(Err(linked_listen_error(error))).map(Some);
+            }
+        };
+        let registry = dreamvm_bif_inet::snapshot_current_tcp_registry().ok_or(Error::Badarg)?;
+        let monitors =
+            dreamvm_bif_inet::snapshot_current_monitor_registry().ok_or(Error::Badarg)?;
+        let context =
+            dreamvm_bif_inet::ClassicBirthContext::capture().map_err(|_| Error::Badarg)?;
+        if !directory.belongs_to_vm(context.deliveries().identity_domain())
+            || !directory.belongs_to_vm(monitors.identity_domain())
+        {
+            return Err(Error::Badarg);
+        }
+        let deliveries = Arc::clone(context.deliveries());
+        let generation = directory
+            .directory_generation(caller)
+            .ok_or(Error::Badarg)?;
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        self.reserve_pending_port_delivery_capacity(1)
+            .map_err(|_| Error::SystemLimit)?;
+        self.pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        let mut operation = PendingClassicAsyncIo {
+            port: port.clone(),
+            caller: caller.clone(),
+            reference: None,
+            directory,
+            generation,
+            lifecycle,
+            registry: dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry),
+            monitors,
+            deliveries,
+            future: None,
+            outcome: None,
+            status: None,
+            delivery: None,
+            prepared: None,
+            completion_credit: Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            }),
+            runtime,
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }),
+        };
+        let (driver, _, _, _) = self.inet_drivers.get_mut(&key).expect("same admitted row");
+        let result = match driver.listen_after_admission(&request) {
+            dreamvm_bif_inet::InetDriverListenEffectResult::Finished(result) => result,
+            dreamvm_bif_inet::InetDriverListenEffectResult::Stale => return Err(Error::Badarg),
+        };
+        let succeeded = result.is_ok();
+        match result {
+            Ok(()) => reply.push(1),
+            Err(error) => reply.extend_from_slice(
+                SelectedInetBindReply::from_result(Err(linked_listen_error(error))).as_bytes(),
+            ),
+        }
+        if succeeded {
+            operation.outcome = Some(ClassicIoOutcome::ListenerBound);
+            // The synchronous listen reply may immediately be followed by a
+            // raw accept in this same Home turn. Complete the original ready
+            // backing transition before publishing that reply; refusal retains
+            // this operation in its original descriptor seat for retry.
+            self.advance_linked_tcp_connect_operation(key, false, operation);
+            self.data_notify.notify_one();
+        }
+        Ok(Some(reply))
+    }
+
     /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {
@@ -642,6 +757,7 @@ impl PortTable {
             Some(
                 ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)
                     | ClassicIoOutcome::DatagramBound
+                    | ClassicIoOutcome::ListenerBound
             )
         ) {
             if self.classic_ports.try_reserve(1).is_err() {
@@ -666,7 +782,11 @@ impl PortTable {
                 let _runtime = operation.runtime.enter();
                 match &operation.registry {
                     dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) => {
-                        driver.prepare_connected_backing(context, Arc::clone(registry))
+                        if matches!(operation.outcome, Some(ClassicIoOutcome::ListenerBound)) {
+                            driver.prepare_listener_backing(context)
+                        } else {
+                            driver.prepare_connected_backing(context, Arc::clone(registry))
+                        }
                     }
                     dreamvm_bif_inet::ClassicBirthRegistry::Udp(_) => {
                         driver.prepare_bound_datagram_backing(context)
@@ -723,6 +843,7 @@ impl PortTable {
             ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)
             | ClassicIoOutcome::TcpReceive(_)
             | ClassicIoOutcome::DatagramBound
+            | ClassicIoOutcome::ListenerBound
             | ClassicIoOutcome::DatagramReceive(_) => Ok(()),
             ClassicIoOutcome::Connect(InetDriverConnectOutcome::TimedOut) => {
                 Err(erly_symbols::Atom::known("timeout"))
@@ -828,5 +949,15 @@ impl PortTable {
     pub fn restore_classic_async_io_front(&mut self, operation: PendingClassicAsyncIo) {
         self.pending_port_deliveries
             .push_front(SelectedPortDeliveryEntry::AsyncIo(operation));
+    }
+}
+
+// LISTEN and BIND share inet_drv's error encoding; only their success payloads
+// differ. Keep the original fixed errno encoder after the admitted syscall.
+fn linked_listen_error(error: InetDriverListenError) -> InetDriverBindError {
+    match error {
+        InetDriverListenError::BadPort => InetDriverBindError::BadPort,
+        InetDriverListenError::Invalid => InetDriverBindError::Invalid,
+        InetDriverListenError::Host(error) => InetDriverBindError::Host(error),
     }
 }

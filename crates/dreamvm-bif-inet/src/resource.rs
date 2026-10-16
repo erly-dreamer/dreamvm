@@ -372,6 +372,7 @@ pub(crate) fn bound_unix_socket(
 #[derive(Clone)]
 pub(crate) enum ListenerKind {
     Tcp(Arc<TcpListener>),
+    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(Arc<UnixListener>),
 }
 
@@ -379,6 +380,7 @@ impl AsFd for ListenerKind {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
             ListenerKind::Tcp(l) => l.as_fd(),
+            ListenerKind::Registered(l) => l.get_ref().as_fd(),
             ListenerKind::Unix(l) => l.as_fd(),
         }
     }
@@ -1184,6 +1186,14 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
     let operation = async {
         match &kind {
             ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
+            ListenerKind::Registered(listener) => {
+                let (socket, _) = listener
+                    .async_io(tokio::io::Interest::READABLE, |listener| listener.accept())
+                    .await?;
+                socket.set_nonblocking(true)?;
+                tokio::io::unix::AsyncFd::new(socket)
+                    .map(|socket| AcceptedStream::Registered(Arc::new(socket)))
+            }
             ListenerKind::Unix(l) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
         }
     };

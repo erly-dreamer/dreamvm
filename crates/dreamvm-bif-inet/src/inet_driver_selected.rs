@@ -891,6 +891,24 @@ impl InetDriverPort {
         )
     }
 
+    /// Prepare the original listening descriptor for the existing accept owner.
+    /// Registration refusal preserves the same socket for promotion retry.
+    #[doc(hidden)]
+    pub fn prepare_listener_backing(
+        &mut self,
+        context: crate::ClassicBirthContext,
+    ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
+        let io = self.register_original_descriptor().map_err(|_| {
+            crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
+        })?;
+        crate::PreparedClassicBirth::linked_listener(
+            io,
+            context,
+            self.backing_soft_options(),
+            self.backing_active_mode(),
+        )
+    }
+
     /// Candidate original asynchronous operation token, before host admission.
     #[doc(hidden)]
     #[must_use]
