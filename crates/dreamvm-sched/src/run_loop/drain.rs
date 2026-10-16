@@ -12972,7 +12972,7 @@ impl Scheduler {
             return Err(event);
         }
 
-        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber).cloned() {
+        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber) {
             let plan = match prepare_selected_nodeup_message_plan(
                 &pending.node,
                 pending.connection_id,
@@ -13265,11 +13265,7 @@ impl Scheduler {
             }
         }
 
-        if let Some(original) = pending
-            .pending_monitors
-            .get(pending.next_pending_monitor)
-            .cloned()
-        {
+        if let Some(original) = pending.pending_monitors.get(pending.next_pending_monitor) {
             let from = match &original.target {
                 dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid.clone()),
                 dreamvm_process::DistMonitorTarget::Name { name, .. } => {
@@ -13294,7 +13290,7 @@ impl Scheduler {
             }
             self.kernel
                 .state_mut()
-                .commit_selected_nodedown_pending_monitor(&original);
+                .commit_selected_nodedown_pending_monitor(original);
             pending.next_pending_monitor += 1;
             self.io.pending_selected_nodedown = Some(pending);
             return Err(event);
@@ -13303,7 +13299,6 @@ impl Scheduler {
         if let Some(stale) = pending
             .pending_spawn_monitors
             .get(pending.next_pending_spawn_monitor)
-            .cloned()
         {
             let relationship = DistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(stale.watcher.clone()),
@@ -13318,7 +13313,7 @@ impl Scheduler {
             if !self
                 .kernel
                 .state_mut()
-                .commit_selected_nodedown_spawn_monitor(&stale)
+                .commit_selected_nodedown_spawn_monitor(stale)
             {
                 tracing::error!(
                     target: "dreamvm_sched::distribution",
@@ -13360,7 +13355,7 @@ impl Scheduler {
             return Err(event);
         }
 
-        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber).cloned() {
+        if let Some(subscriber) = pending.subscribers.get(pending.next_subscriber) {
             let plan = match prepare_selected_nodedown_message_plan(
                 &pending.node,
                 pending.cause,
@@ -13404,11 +13399,7 @@ impl Scheduler {
             return Err(event);
         }
 
-        if let Some(monitor) = pending
-            .node_monitors
-            .get(pending.next_node_monitor)
-            .cloned()
-        {
+        if let Some(monitor) = pending.node_monitors.get(pending.next_node_monitor) {
             let plan = match prepare_selected_nodedown_message_plan(
                 &pending.node,
                 pending.cause,
