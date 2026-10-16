@@ -2901,67 +2901,11 @@ pub struct CodeServer {
     next_boot_loaded_claim: Option<u64>,
 }
 
-/// One successful boot load, preserving its published filesystem name.
-#[derive(Clone, Debug)]
-pub struct BootLoadedEntry {
-    /// Canonical module identity.
-    pub module: Atom,
-    /// The exact loader-resolved native filesystem path.
-    pub filename: PathBuf,
-}
-
-/// Why a boot-load notification or fetch could not be prepared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BootLoadedRejection {
-    /// Another fetch retains the current cohort until its result publishes.
-    Busy,
-    /// Metadata or notification capacity could not be reserved.
-    Allocation,
-    /// The nonwrapping fetch generation was exhausted.
-    GenerationExhausted,
-    /// The receipt did not belong to this registry or exact current claim.
-    Invariant,
-}
-
-/// Allocation-complete notification retained until its module publishes.
-#[must_use = "a boot-load notice must publish with its module or retire"]
-pub struct BootLoadedNotification {
-    server: u64,
-    generation: NonZeroU64,
-    entries: Vec<RecordedBootLoad>,
-}
-
-/// An exclusive, nondestructive claim of the current boot-loaded prefix.
-#[must_use = "a boot-loaded claim must commit or cancel"]
-pub struct BootLoadedClaim {
-    server: u64,
-    generation: u64,
-    entries: Vec<RecordedBootLoad>,
-}
-
-impl BootLoadedClaim {
-    /// Retained entries in OTP's most-recent-notification-first order.
-    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &BootLoadedEntry> {
-        self.entries.iter().map(|record| record.entry.as_ref())
-    }
-}
-
-/// An issuing boot-script position bound to this registry's immutable plan.
-#[derive(Clone)]
-pub struct BootLoadPosition {
-    server: u64,
-    module: Atom,
-    group: u64,
-    ordinal: usize,
-}
-
-#[derive(Clone)]
-struct RecordedBootLoad {
-    entry: Arc<BootLoadedEntry>,
-    group: u64,
-    ordinal: usize,
-    singleton: bool,
-}
+mod boot_loaded;
+use boot_loaded::RecordedBootLoad;
+pub use boot_loaded::{
+    BootLoadPosition, BootLoadedClaim, BootLoadedEntry, BootLoadedNotification, BootLoadedRejection,
+};
 
 impl CodeServer {
     /// Install the actual boot script's prim-load positions before admission.
