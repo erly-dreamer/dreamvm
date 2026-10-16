@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The original OS-port busy decision before command data is decoded.
+#[doc(hidden)]
+pub enum SelectedPortSendBusyAdmission {
+    /// The command may continue under this one non-busy snapshot.
+    NotBusy,
+    /// The original nosuspend policy refuses the unsent command.
+    NoSuspend,
+    /// No output is accepted; the caller retries after this drain notification.
+    Drain(crate::SelectedPortBusyDrain),
+}
+
 /// Borrowing selected OS-port command with a dormant host worker.
 #[doc(hidden)]
 #[must_use = "a prepared port command must install its trap or retire"]
@@ -1103,6 +1114,36 @@ impl PortTable {
             || self.ip_tracers.contains_key(&id)
     }
 
+    /// Decide busy before flattening or packet framing an original port send.
+    ///
+    /// # Errors
+    /// Returns original identity or monitor-storage refusal before publication.
+    #[doc(hidden)]
+    pub fn prepare_port_send_busy(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        nosuspend: bool,
+    ) -> Result<SelectedPortSendBusyAdmission, crate::ResidentPortCommandError> {
+        use crate::ResidentPortCommandError as Error;
+        use SelectedPortSendBusyAdmission as Admission;
+        let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        let Some(original) = self.ports.get(&id) else {
+            return Ok(Admission::NotBusy);
+        };
+        if !original.selected_busy_snapshot() {
+            return Ok(Admission::NotBusy);
+        }
+        if nosuspend {
+            return Ok(Admission::NoSuspend);
+        }
+        let drain = original.selected_busy_drain();
+        self.reserve_selected_busy_suspend(true)
+            .map_err(|_| Error::SystemLimit)?;
+        self.record_busy_suspend(caller.clone(), port.clone());
+        Ok(Admission::Drain(drain))
+    }
+
     /// Admit the original flat command without entering its output callback.
     /// RAM/IP driver decoding remains after RECEIVE. OS preserves its original
     /// busy snapshot and dormant worker; `None` is the nosuspend busy result.
@@ -1137,7 +1178,7 @@ impl PortTable {
         let Some(port_object) = self.ports.get(&id) else {
             return Err(Error::Badarg);
         };
-        let already_busy = port_object.selected_busy_snapshot();
+        let already_busy = !bang && port_object.selected_busy_snapshot();
         if policy.nosuspend && already_busy {
             return Ok(None);
         }

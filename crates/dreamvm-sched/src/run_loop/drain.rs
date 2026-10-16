@@ -581,6 +581,13 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_rustler_call_completion(self.pid, request)
     }
 
+    fn install_busy_port_send_retry(
+        &mut self,
+        request: dreamvm_error::BusyPortSendResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel.install_parked_busy_port_send_retry(self.pid, request)
+    }
+
     fn install_trace_admission_ready(&mut self) -> Result<(), dreamvm_error::ResumeFailure> {
         self.kernel.install_parked_trace_admission_ready(self.pid)
     }
@@ -5832,6 +5839,29 @@ impl Scheduler {
                     unreachable!("bang callback marker has no deferred effect")
                 })))
         };
+        // OTP erts_port_output checks BUSY before inspecting command iodata
+        // or entering its output callback. No driver queue head is retained.
+        if matches!(operation, Bang::Command { .. }) {
+            use dreamvm_port::SelectedPortSendBusyAdmission as Busy;
+            let admission = self.io.port_table.prepare_port_send_busy(
+                port, caller, policy.nosuspend,
+            );
+            let result = match admission {
+                Ok(Busy::NotBusy) => None,
+                Ok(Busy::NoSuspend) => Some(ResultSource::Call(Ok(
+                    SelectedPortHomeTerminal::try_new(Plan::Bool(false))
+                        .unwrap_or_else(|_| unreachable!("busy refusal has no table effect")),
+                ))),
+                Ok(Busy::Drain(wait)) => Some(ResultSource::BusySend(
+                    dreamvm_node_substrate::selected_port_home::SelectedPortSendBusyWait::Drain(wait),
+                )),
+                Err(_) => return Err(Call::Bang { operation, data, policy }),
+            };
+            if let Some(result) = result {
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
+                return Ok((result, incident, None));
+            }
+        }
         let owner = match self.io.port_table.owner_snapshot(port) {
             Ok(Some(owner)) => owner,
             Err(dreamvm_port::PortIdentityError::Storage) => {
@@ -16826,6 +16856,19 @@ impl Scheduler {
             // Unreachable in practice (`has_pending_fatal_exit` just said one is
             // queued), but if the queue changed under us, fall through to the
             // ordinary resume path rather than stranding the process.
+        }
+
+        // A busy send has accepted no command or return value. A surviving
+        // direct exit converts through the original signal fold while its
+        // exact drain wait and authored send arguments remain parked.
+        if self.kernel.with_resident(pid, |process| process.busy_port_send.is_some()).unwrap_or(false) {
+            match self.fold_parked_signals(pid) {
+                ParkedFoldOutcome::Terminated | ParkedFoldOutcome::Yielded => return,
+                ParkedFoldOutcome::Drained => {
+                    self.kernel.publish_pending_trap(pid);
+                    return;
+                }
+            }
         }
 
         // Signal control may settle during final halt, but an interruption

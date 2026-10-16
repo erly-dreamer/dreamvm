@@ -202,6 +202,11 @@ pub struct PortWrite {
     pub suspended: bool,
 }
 
+/// Drain notification for an unsent command. It owns no bytes or write turn.
+#[doc(hidden)]
+pub type SelectedPortBusyDrain =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
 /// Dormant selected OS-port write prepared before lexical trap publication.
 ///
 /// The host worker is admitted but waits on a private start latch. Dropping
@@ -2748,6 +2753,26 @@ impl Port {
     /// OTP: `ERTS_PTS_FLG_BUSY_PORT`.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+    }
+
+    /// Retain the original busy/close notification without accepting output.
+    pub(crate) fn selected_busy_drain(&self) -> SelectedPortBusyDrain {
+        let busy = Arc::clone(&self.busy);
+        let closed = Arc::clone(&self.command_closed);
+        let notify = Arc::clone(&self.busy_notify);
+        Box::pin(async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                // Register before the state read so drain and close cannot
+                // disappear between that read and the first await.
+                notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) || !busy.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        })
     }
 
     /// Close the port-side data and command descriptors and mark the port as

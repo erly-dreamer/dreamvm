@@ -121,7 +121,8 @@ pub use port::{
 
 #[doc(hidden)]
 pub use port::{
-    PortWriteCompletion, SelectedPortWriteError, SelectedPortWriteOutcome, SelectedPortWriteReturn,
+    PortWriteCompletion, SelectedPortBusyDrain, SelectedPortWriteError, SelectedPortWriteOutcome,
+    SelectedPortWriteReturn,
 };
 pub use port_id::PortIdGenerator;
 pub use ram_file::{RamFilePort, RamReply};
@@ -168,3 +169,6 @@ pub use table::{SelectedInetBindReply, selected_inet_bind_reply};
 
 #[doc(hidden)]
 pub use port_id::SelectedPortLiveRetirement;
+
+#[doc(hidden)]
+pub use table::SelectedPortSendBusyAdmission;

@@ -183,6 +183,36 @@ impl RustlerCallResumeRequest {
     }
 }
 
+/// Exact original unsent port-send attempt resumed after its drain wait.
+/// This coordinate contains no argument, process pointer or heap capability.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyPortSendResumeRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+}
+
+impl BusyPortSendResumeRequest {
+    /// Retain the original send holder's nonwrapping generation and source IP.
+    #[must_use]
+    pub const fn new(generation: core::num::NonZeroU64, resume_ip: usize) -> Self {
+        Self {
+            generation,
+            resume_ip,
+        }
+    }
+    /// Original nonwrapping send-attempt generation, not a code generation.
+    #[must_use]
+    pub const fn generation(self) -> core::num::NonZeroU64 {
+        self.generation
+    }
+    /// Original instruction, whose arguments remain resident.
+    #[must_use]
+    pub const fn resume_ip(self) -> usize {
+        self.resume_ip
+    }
+}
+
 /// Single-use destination-scoped continuation for one native completion.
 #[doc(hidden)]
 pub trait ResumeRecipe: Send + 'static {
@@ -571,6 +601,14 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Retire exactly one unsent busy attempt without publishing a result.
+    fn install_busy_port_send_retry(
+        &mut self,
+        _request: BusyPortSendResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Restore the exact yielding wrapper after its trace permission wait.
     fn install_trace_admission_ready(&mut self) -> Result<(), ResumeFailure> {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
@@ -644,6 +682,22 @@ impl<'resume> ResumeContext<'resume> {
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.begin_attempt()?;
         self.destination.install_rustler_call_completion(request)?;
+        self.terminal = ResumeContextTerminal::Continued;
+        Ok(ResumeDisposition {
+            kind: ResumeDispositionKind::Continued,
+        })
+    }
+
+    /// Resume the original authored send at its unchanged instruction.
+    ///
+    /// # Errors
+    /// Rejects a missing, stale, or already consumed busy-send holder.
+    pub fn resume_busy_port_send(
+        &mut self,
+        request: BusyPortSendResumeRequest,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_busy_port_send_retry(request)?;
         self.terminal = ResumeContextTerminal::Continued;
         Ok(ResumeDisposition {
             kind: ResumeDispositionKind::Continued,

@@ -793,10 +793,21 @@ impl SelectedPortHomeTerminal {
     }
 }
 
+/// The original busy wait before and after caller-specific resume preparation.
+#[doc(hidden)]
+pub enum SelectedPortSendBusyWait {
+    /// Only the old port's drain/close notification is retained.
+    Drain(dreamvm_port::SelectedPortBusyDrain),
+    /// Caller trap-seat refusal retains its already prepared exact resume.
+    Resume(dreamvm_process::TrapFuture),
+}
+
 /// Terminal produced after the original home has completed its table operation.
 #[doc(hidden)]
 #[must_use = "a home result must install or retire its sole source"]
 pub enum SelectedPortHomeResult {
+    /// The command remains unsent and its original caller must retry.
+    BusySend(SelectedPortSendBusyWait),
     Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
     /// A contained callback incident has no invented operation result.
     IncidentOnly,
@@ -821,6 +832,9 @@ impl SelectedPortHomeResult {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(Ok(result)) => result.retire(),
+            Self::BusySend(wait) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait)))
+            }
             Self::Control {
                 result: Ok(bytes), ..
             } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes))),

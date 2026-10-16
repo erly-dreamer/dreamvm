@@ -44388,6 +44388,73 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.selected_send = None;
     }
 
+    /// Qualify a drain-only port wait without consuming its resident arguments.
+    #[doc(hidden)]
+    pub fn selected_busy_port_send_resume(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<dreamvm_error::BusyPortSendResumeRequest, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        if holder.policy.nosuspend
+            || holder.badarg_prepared
+            || !matches!(
+                holder.target,
+                SelectedSendTarget::Port {
+                    operation: dreamvm_port::ResidentPortBang::Command { .. },
+                    ..
+                }
+            )
+        {
+            return Err(SelectedSendFailure::StaleRequest);
+        }
+        Ok(dreamvm_error::BusyPortSendResumeRequest::new(
+            request.generation,
+            request.resume_ip,
+        ))
+    }
+
+    /// Charge an actual unsent busy attempt only after its trap is installed.
+    #[doc(hidden)]
+    pub fn park_selected_busy_port_send(&mut self, request: &SelectedSendRequest) {
+        self.selected_busy_port_send_resume(request)
+            .expect("an installed busy wait retains its original send holder");
+        let holder = self
+            .validate_selected_send_request(request)
+            .expect("the same busy attempt remains resident");
+        let cost = match holder.site {
+            SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
+            _ => dreamvm_bif_erlang::SEND_COST,
+        };
+        self.charge_raw_reductions(cost);
+    }
+
+    /// Consume only the exact unsent attempt, leaving IP and X0/X1 unchanged.
+    /// Ordinary dispatch then resolves the original authored target again.
+    #[doc(hidden)]
+    pub fn resume_busy_port_send(
+        &mut self,
+        request: dreamvm_error::BusyPortSendResumeRequest,
+    ) -> Result<(), SelectedSendFailure> {
+        self.validate_busy_port_send_resume(request)?;
+        self.selected_send = None;
+        Ok(())
+    }
+
+    /// Validate only the original busy attempt before the resume latch commits.
+    #[doc(hidden)]
+    pub fn validate_busy_port_send_resume(
+        &self,
+        request: dreamvm_error::BusyPortSendResumeRequest,
+    ) -> Result<(), SelectedSendFailure> {
+        let original = SelectedSendRequest {
+            generation: request.generation(),
+            resume_ip: request.resume_ip(),
+            _thread_bound: core::marker::PhantomData,
+        };
+        self.selected_busy_port_send_resume(&original)?;
+        Ok(())
+    }
+
     /// Consume one selected send after its destination-scoped trap is seated.
     ///
     /// The trap owns the eventual result, so this commit advances only the

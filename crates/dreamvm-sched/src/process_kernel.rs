@@ -6063,6 +6063,7 @@ impl ResidentCallbackContext<'_, '_> {
             if process.pending_trap.is_some() {
                 return false;
             }
+            process.busy_port_send = None;
             process.pending_trap = future.take();
             process.status = ProcessStatus::TrapWaiting;
             true
@@ -18355,6 +18356,19 @@ impl dreamvm_error::ResumeRecipe for RustlerWorkerResume {
         context: &mut dreamvm_error::ResumeContext<'_>,
     ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
         context.resume_rustler_call(self.0)
+    }
+}
+
+#[cfg(feature = "beam")]
+struct BusyPortSendResume(dreamvm_error::BusyPortSendResumeRequest);
+
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for BusyPortSendResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.resume_busy_port_send(self.0)
     }
 }
 
@@ -50180,6 +50194,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let bang = pending.bang.as_mut().expect("one original bang caller");
         let original = bang.request.as_ref().expect("one original bang request");
+        if matches!(completion.result, ResultSource::BusySend(_)) {
+            use dreamvm_node_substrate::selected_port_home::SelectedPortSendBusyWait as Wait;
+            let resume = match task.interp.selected_busy_port_send_resume(original) {
+                Ok(resume) => resume,
+                Err(_) => {
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::PortHome(pending),
+                    ));
+                    return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+                }
+            };
+            let ResultSource::BusySend(wait) =
+                std::mem::replace(&mut completion.result, ResultSource::IncidentOnly)
+            else {
+                unreachable!("the original busy disposition was qualified")
+            };
+            let future: dreamvm_error::TrapFuture = match wait {
+                Wait::Drain(drain) => Box::pin(async move {
+                    drain.await;
+                    dreamvm_error::TrapCompletion::Resume(Box::new(BusyPortSendResume(resume)))
+                }),
+                Wait::Resume(future) => future,
+            };
+            let pid = self.process().pid.clone();
+            if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+                completion.result = ResultSource::BusySend(Wait::Resume(future));
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            task.interp.park_selected_busy_port_send(original);
+            self.process_mut().busy_port_send = Some(resume);
+            let _ = bang.request.take();
+            let containment = bang
+                .containment
+                .take()
+                .expect("same busy-attempt containment");
+            let outcome =
+                self.finish_selected_beam_send_postpublication(task, heap_scope, containment);
+            if matches!(outcome, RunningResidentSendSettlement::Fatal(_)) {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::PortHome(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+            }
+            return RunningResidentMaterialization::Retry(pending);
+        }
         // Preserve the original admission decision, rather than interpreting
         // the eventual return word as proof that a send was accepted.
         let busy = matches!(&completion.result,
@@ -50651,7 +50710,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } => return Err(Failure::Dispatch),
                     Plan::Effect(_) => return Err(Failure::Dispatch),
                 },
-                ResultSource::IncidentOnly => return Err(Failure::Dispatch),
+                ResultSource::IncidentOnly | ResultSource::BusySend(_) => {
+                    return Err(Failure::Dispatch);
+                }
                 ResultSource::Call(Err(_)) | ResultSource::Control { result: Err(_), .. } => {
                     unreachable!("failed terminals prepared above")
                 }
@@ -73692,6 +73753,39 @@ impl ProcessKernel {
         result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
     }
 
+    /// Reoffer only the exact original unsent send after its busy wait.
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_parked_busy_port_send_retry(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_error::BusyPortSendResumeRequest,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+            .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let result = lease.with_active_beam(|scope| {
+            let (task, _, _, resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || resident.process().busy_port_send != Some(request)
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            task.interp
+                .validate_busy_port_send_resume(request)
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+            Ok(())
+        });
+        lease
+            .restore_origin()
+            .expect("busy retry restores its exact parked origin");
+        result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trace_admission_ready(
         &mut self,
@@ -73778,6 +73872,17 @@ impl ProcessKernel {
             {
                 return false;
             }
+            let busy_port_send = resident.process().busy_port_send;
+            if busy_port_send.is_some()
+                && !matches!(
+                    terminal,
+                    ResumeContextTerminal::Continued
+                        | ResumeContextTerminal::Failed
+                        | ResumeContextTerminal::Unattempted
+                )
+            {
+                return false;
+            }
             let direct_process_bif = match task
                 .interp
                 .validate_parked_direct_process_bif_resume(terminal)
@@ -73798,7 +73903,9 @@ impl ProcessKernel {
                 }
                 ResumeContextTerminal::Continued => {
                     if task.interp.has_resident_exception()
-                        || if direct_process_bif {
+                        || if let Some(request) = busy_port_send {
+                            task.interp.resume_busy_port_send(request).is_err()
+                        } else if direct_process_bif {
                             !task.interp.finish_parked_rustler_call_resume()
                         } else {
                             !task.interp.finish_parked_trace_admission()
@@ -73809,6 +73916,9 @@ impl ProcessKernel {
                     }
                 }
                 ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
+                    if let Some(request) = busy_port_send {
+                        let _ = task.interp.resume_busy_port_send(request);
+                    }
                     task.interp.retire_failed_parked_yielding_bif();
                     task.interp.retire_failed_parked_rustler_call();
                     if task.interp.has_resident_exception() {
@@ -73836,6 +73946,7 @@ impl ProcessKernel {
             if direct_process_bif {
                 let _ = task.interp.finish_parked_direct_process_bif_resume();
             }
+            resident.process_mut().busy_port_send = None;
             resident.process_mut().status = ProcessStatus::Runnable;
             true
         });

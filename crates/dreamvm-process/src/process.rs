@@ -4766,6 +4766,10 @@ pub struct Process {
     /// Cleared whenever the await or fiber park resolves.
     pub trap_wants_mailbox: bool,
 
+    /// The original I/O trap parks an unsent busy-port send, not a receive.
+    /// This affects OTP observation only; explicit suspension holds stay separate.
+    pub busy_port_send: Option<dreamvm_error::BusyPortSendResumeRequest>,
+
     // `pending_introspect` and `pending_purge_scan`
     // live on `ProcessRareState`; reach them via the non-materialising helper
     // methods below or, for purge, via [`Process::rare_mut`] /
@@ -5324,6 +5328,14 @@ impl Process {
         }
     }
 
+    fn selected_process_info_status(&self, observed: &ProcessStatus) -> SelectedProcessInfoStatus {
+        if self.busy_port_send.is_some() && matches!(observed, ProcessStatus::TrapWaiting) {
+            SelectedProcessInfoStatus::Suspended
+        } else {
+            SelectedProcessInfoStatus::from_process_status(observed)
+        }
+    }
+
     /// Capture the process-control half of one selected process-info answer.
     #[doc(hidden)]
     pub fn selected_process_info_snapshot(
@@ -5341,7 +5353,7 @@ impl Process {
         observed_status: &ProcessStatus,
     ) -> SelectedProcessInfoSnapshot {
         let rare = self.rare_opt();
-        let status = SelectedProcessInfoStatus::from_process_status(observed_status);
+        let status = self.selected_process_info_status(observed_status);
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
@@ -5432,7 +5444,7 @@ impl Process {
         fields: SelectedProcessInfoFields,
     ) -> SelectedProcessInfoSnapshot {
         let rare = self.rare_opt();
-        let status = SelectedProcessInfoStatus::from_process_status(observed_status);
+        let status = self.selected_process_info_status(observed_status);
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
@@ -7556,6 +7568,7 @@ impl Process {
 
                 pending_owner_exit_reason: None,
                 trap_wants_mailbox: false,
+                busy_port_send: None,
 
                 initial_call: None,
                 reductions: 0,
@@ -11231,6 +11244,7 @@ pub struct ProcessOwnerTransfer {
     pending_trap: Option<TrapFuture>,
     pending_owner_exit_reason: Option<ExitReason>,
     trap_wants_mailbox: bool,
+    busy_port_send: Option<dreamvm_error::BusyPortSendResumeRequest>,
     initial_call: Option<(AtomIndex, AtomIndex, u32)>,
     reductions: u64,
     rare: Option<ProcessRareOwnerFlight>,
@@ -11288,6 +11302,7 @@ impl Process {
             pending_trap,
             pending_owner_exit_reason,
             trap_wants_mailbox,
+            busy_port_send,
             initial_call,
             reductions,
             rare,
@@ -11320,6 +11335,7 @@ impl Process {
                 pending_trap,
                 pending_owner_exit_reason,
                 trap_wants_mailbox,
+                busy_port_send,
                 initial_call,
                 reductions,
                 rare,
@@ -11404,6 +11420,7 @@ impl ProcessOwnerTransfer {
             pending_trap,
             pending_owner_exit_reason,
             trap_wants_mailbox,
+            busy_port_send,
             initial_call,
             reductions,
             rare,
@@ -11432,6 +11449,7 @@ impl ProcessOwnerTransfer {
             pending_trap,
             pending_owner_exit_reason,
             trap_wants_mailbox,
+            busy_port_send,
             initial_call,
             reductions,
             rare,
