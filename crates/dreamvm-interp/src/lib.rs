@@ -33057,7 +33057,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         site: ResidentStatelessBifSite,
         tail: bool,
-        owner: &ExecutionModuleDispatchBorrow,
+        owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
         self.resident_stateless_bif.as_ref().is_some_and(|holder| {
             holder.resume_ip == self.ip
@@ -33066,7 +33066,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.destination == Register::X(0)
                 && holder.fail == Label::NO_FAIL
                 && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
+                && Arc::ptr_eq(&holder.owner.0, owner)
                 && holder.arguments.is_empty()
                 && holder.system_info_sequential_tracer.is_some()
                 && holder.terminal.is_some()
@@ -33276,7 +33276,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         site: ResidentStatelessBifSite,
         tail: bool,
-        owner: &ExecutionModuleDispatchBorrow,
+        owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
         self.resident_stateless_bif.as_ref().is_some_and(|holder| {
             holder.resume_ip == self.ip
@@ -33285,7 +33285,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.destination == Register::X(0)
                 && holder.fail == Label::NO_FAIL
                 && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
+                && Arc::ptr_eq(&holder.owner.0, owner)
                 && holder.arguments.is_empty()
                 && holder.compatibility_build.is_some()
         })
@@ -33295,7 +33295,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         site: ResidentStatelessBifSite,
         tail: bool,
-        owner: &ExecutionModuleDispatchBorrow,
+        owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
         self.selected_compatibility_build_request_retained(site, tail, owner)
             && self
@@ -66714,7 +66714,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.selected_compatibility_build_replay_ready(
                 resident_site,
                 is_tail,
-                &owner,
+                &owner.0,
             ) {
                 return Some(
                     self.process
@@ -66769,7 +66769,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.selected_compatibility_build_replay_ready(
                 resident_site,
                 is_tail,
-                &owner,
+                &owner.0,
             ) {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(
@@ -67256,7 +67256,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.selected_compatibility_build_replay_ready(
                 resident_site,
                 is_tail,
-                &owner,
+                &owner.0,
             ) {
                 return Some(
                     self.process
@@ -67631,7 +67631,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.selected_compatibility_build_replay_ready(
                 stateless_site,
                 is_tail,
-                &owner,
+                &owner.0,
             ) {
                 return Some(
                     self.process
@@ -68492,7 +68492,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let owner = self.cur_module.owner().dispatch_borrow();
                 if self
                     .process
-                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
                 {
                     return Some(
                         self.process
@@ -68604,7 +68604,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let owner = self.cur_module.owner().dispatch_borrow();
                 if self
                     .process
-                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
                 {
                     return Some(
                         self.process
@@ -68660,7 +68660,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 if self
                     .process
-                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
                 {
                     return Some(
                         self.process
@@ -68691,7 +68691,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 if self
                     .process
-                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
                 {
                     return Some(
                         self.process
@@ -68993,7 +68993,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+            .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
         {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(
@@ -69084,7 +69084,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+            .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
         {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(
@@ -69526,7 +69526,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let owner = self.cur_module.owner().dispatch_borrow();
             if self
                 .process
-                .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
             {
                 trace_call_ext_intercept(is_tail, module_name, func_name, arity);
                 return Some(
@@ -69707,7 +69707,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if !self
             .process
-            .selected_compatibility_build_request_retained(site, is_tail, &owner)
+            .selected_compatibility_build_request_retained(site, is_tail, &owner.0)
         {
             let context = self.proc_ctx.as_ref()?;
             let name = context.atom_table.intern("standard_error").ok()?;
@@ -69730,7 +69730,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(
                 if self
                     .process
-                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
                 {
                     self.process
                         .replay_selected_compatibility_build(site, is_tail, owner)
@@ -69762,14 +69762,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
-        let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .selected_system_info_sequential_tracer_replay_ready(resident_site, tail, &owner)
+            .selected_system_info_sequential_tracer_replay_ready(
+                resident_site,
+                tail,
+                &self.cur_module.owner().record,
+            )
         {
             return Some(
                 self.process
-                    .replay_selected_system_info_sequential_tracer(resident_site, tail, owner)
+                    .replay_selected_system_info_sequential_tracer(
+                        resident_site,
+                        tail,
+                        self.cur_module.owner().dispatch_borrow(),
+                    )
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
             );
         }
@@ -69799,7 +69806,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         trace_call_ext_intercept(tail, "erlang", "system_info", destination_arity);
         Some(
             self.process
-                .prepare_selected_system_info_sequential_tracer(resident_site, tail, owner, answer)
+                .prepare_selected_system_info_sequential_tracer(
+                    resident_site,
+                    tail,
+                    self.cur_module.owner().dispatch_borrow(),
+                    answer,
+                )
                 .and_then(|()| self.finish_resident_stateless_bif_replay()),
         )
     }
@@ -69815,14 +69827,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
-        let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .selected_compatibility_build_replay_ready(resident_site, tail, &owner)
+            .selected_compatibility_build_replay_ready(
+                resident_site,
+                tail,
+                &self.cur_module.owner().record,
+            )
         {
             return Some(
                 self.process
-                    .replay_selected_compatibility_build(resident_site, tail, owner)
+                    .replay_selected_compatibility_build(
+                        resident_site,
+                        tail,
+                        self.cur_module.owner().dispatch_borrow(),
+                    )
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
             );
         }
@@ -69843,7 +69862,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .prepare_selected_compatibility_build(
                     resident_site,
                     tail,
-                    owner,
+                    self.cur_module.owner().dispatch_borrow(),
                     ResidentCompatibilityBuildAnswer::SystemLogger(destination),
                 )
                 .and_then(|()| self.finish_resident_stateless_bif_replay()),
@@ -69957,7 +69976,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .selected_compatibility_build_replay_ready(resident_site, tail, &owner)
+            .selected_compatibility_build_replay_ready(resident_site, tail, &owner.0)
         {
             return Some(
                 self.process
@@ -70120,7 +70139,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.selected_compatibility_build_replay_ready(
                 resident_site,
                 is_tail,
-                &owner,
+                &owner.0,
             ) {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(
@@ -70571,7 +70590,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if self.process.selected_compatibility_build_replay_ready(
                     stateless_site,
                     is_tail,
-                    &owner,
+                    &owner.0,
                 ) {
                     trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                     return Some(
