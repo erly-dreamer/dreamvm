@@ -49,6 +49,9 @@ lookup retains that exact key and complete object cohort through bounded import
 and postlease retirement. Endpoints need no anchor comparison; deleted fixed
 seats are skipped before selection. Read-access and table validation use the
 original point holder, without a second first/lookup observation.
+Endpoint failures retain the original locator or access classification through
+holder retirement. Their failing BIF frame uses the canonical ETS formatter and
+the pinned `id`, `type`, or `access` cause, including direct process entry.
 The same private public-point descriptors select ordinary calls and enumerate
 their canonical OTP BIF subset into the native process-entry catalog, including
 exact overload arities. A direct builtin spawn or hibernate target re-enters the

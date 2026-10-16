@@ -4912,7 +4912,7 @@ enum ResidentEtsBinaryInfoStart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResidentEtsTerminal {
     Ready,
-    Badarg,
+    Badarg { cause: Option<&'static str> },
     SystemLimit,
 }
 
@@ -5257,6 +5257,7 @@ struct ResidentEtsHolder {
     destination: ResidentOperandDestination,
     registry: Arc<ResidentEtsRegistry>,
     ets_super_user_target: Option<bool>,
+    endpoint_badarg_cause: Option<&'static str>,
     lookup_element_index: Option<usize>,
     key_root: Option<ProcessWord>,
     candidate_root: Option<ProcessWord>,
@@ -22081,6 +22082,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             registry,
             ets_super_user_target: None,
+            endpoint_badarg_cause: None,
             lookup_element_index: None,
             key_root: matches!(
                 operation,
@@ -24231,7 +24233,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let terminal = match holder.stage {
             ResidentEtsStage::Ready => Some(ResidentEtsTerminal::Ready),
-            ResidentEtsStage::Badarg => Some(ResidentEtsTerminal::Badarg),
+            ResidentEtsStage::Badarg => Some(ResidentEtsTerminal::Badarg {
+                cause: holder.endpoint_badarg_cause,
+            }),
             ResidentEtsStage::SystemLimit => Some(ResidentEtsTerminal::SystemLimit),
             _ => None,
         };
@@ -49234,6 +49238,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if arity > self.x_regs.len() {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
         }
+        let format_module = bif_format_module(module).unwrap_or("erl_erts_errors");
         let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
             let mut args = builder.nil()?;
             for ordinal in (0..arity).rev() {
@@ -49254,7 +49259,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let cause = builder.atom(Atom::known(cause))?;
-            let error_module = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_module = builder.atom(Atom::known(format_module))?;
             let error_info = builder.ordered_atom_map(&[
                 (Atom::known("cause"), cause),
                 (Atom::known("module"), error_module),
@@ -49281,6 +49286,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if arity > self.x_regs.len() {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
         }
+        let format_module = bif_format_module(module).unwrap_or("erl_erts_errors");
         let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
             let mut args = builder.nil()?;
             for ordinal in (0..arity).rev() {
@@ -49301,7 +49307,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let error_info_key = builder.atom(Atom::known("module"))?;
-            let error_info_value = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_info_value = builder.atom(Atom::known(format_module))?;
             let error_info = builder.singleton_map(error_info_key, error_info_value)?;
             let roles = builder.tuple(&[reason, module, function, args, error_info])?;
             builder.select_result(roles)
@@ -73443,17 +73449,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     return Some(self.advance_after_intercept(is_tail));
                 }
-                Ok(Some(ResidentEtsTerminal::Badarg)) => {
-                    return Some(Err(self
-                        .process
-                        .request_bif_badarg_materialization(
+                Ok(Some(ResidentEtsTerminal::Badarg { cause })) => {
+                    let error = if let Some(cause) = cause {
+                        self.process.request_bif_badarg_cause_materialization(
+                            static_module,
+                            static_function,
+                            arity as usize,
+                            cause,
+                        )
+                    } else {
+                        self.process.request_bif_badarg_materialization(
                             static_module,
                             static_function,
                             arity as usize,
                         )
-                        .unwrap_or_else(
-                            InterpError::ResidentExceptionMaterializationFailed,
-                        )));
+                    };
+                    return Some(Err(error.unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
                 }
                 Ok(Some(ResidentEtsTerminal::SystemLimit)) => {
                     return Some(Err(self
@@ -73777,11 +73790,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsTableLookup::Foreign,
                         )
                         | Err(()) => {
-                            self.process
+                            let holder = self
+                                .process
                                 .resident_ets
                                 .as_mut()
-                                .expect("an ETS holder was admitted")
-                                .stage = ResidentEtsStage::Badarg;
+                                .expect("an ETS holder was admitted");
+                            if matches!(
+                                operation,
+                                ResidentEtsOperation::FirstLookup
+                                    | ResidentEtsOperation::LastLookup
+                            ) {
+                                // erl_db.c preserves the original lookup failure in
+                                // fvalue until its failing BIF frame is materialized.
+                                holder.endpoint_badarg_cause = match lookup {
+                                    Ok(ResidentEtsTableLookup::Missing) => Some("id"),
+                                    Ok(
+                                        ResidentEtsTableLookup::InvalidReference
+                                        | ResidentEtsTableLookup::Foreign,
+                                    ) => Some("type"),
+                                    _ => None,
+                                };
+                            }
+                            holder.stage = ResidentEtsStage::Badarg;
                             continue;
                         }
                         Ok(ResidentEtsTableLookup::Invariant) => {
@@ -73852,11 +73882,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         if operation == ResidentEtsOperation::SetOptions {
                             self.process.withdraw_ets_clear_receipt();
                         }
-                        self.process
+                        let holder = self
+                            .process
                             .resident_ets
                             .as_mut()
-                            .expect("an ETS holder was admitted")
-                            .stage = ResidentEtsStage::Badarg;
+                            .expect("an ETS holder was admitted");
+                        if matches!(
+                            operation,
+                            ResidentEtsOperation::FirstLookup | ResidentEtsOperation::LastLookup
+                        ) {
+                            holder.endpoint_badarg_cause = Some("access");
+                        }
+                        holder.stage = ResidentEtsStage::Badarg;
                         continue;
                     }
                     if resume_page {
@@ -96563,6 +96600,7 @@ pub(crate) struct ResidentEtsHolderOwnerFlight {
     destination: ResidentOperandDestination,
     registry: Arc<ResidentEtsRegistry>,
     ets_super_user_target: Option<bool>,
+    endpoint_badarg_cause: Option<&'static str>,
     lookup_element_index: Option<usize>,
     key_root: Option<ProcessWord>,
     candidate_root: Option<ProcessWord>,
@@ -96735,6 +96773,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             destination,
             registry,
             ets_super_user_target,
+            endpoint_badarg_cause,
             lookup_element_index,
             key_root,
             candidate_root,
@@ -96764,7 +96803,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = self;
-        ResidentEtsHolderOwnerFlight { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsHolderOwnerFlight { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
         ResidentEtsDetachSource,
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     )> as crate::resident_owner_transfer::Custody>::withdraw(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage) }
@@ -96781,6 +96820,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             destination,
             registry,
             ets_super_user_target,
+            endpoint_badarg_cause,
             lookup_element_index,
             key_root,
             candidate_root,
@@ -96810,7 +96850,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = source;
-        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
         ResidentEtsDetachSource,
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     )> as crate::resident_owner_transfer::Custody>::restore(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage) }
