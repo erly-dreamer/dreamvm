@@ -639,6 +639,18 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   retain the separate erlc/escript compiler differentials. Resolve this
   compiler execution cost without changing their deadlines or oracle.
 
+- **Attribute the embedded child-tools SDK compile timeout.**
+  `embedded-child-tools::empty_host_path::mix_can_reenter_the_embedding_binary_without_host_tools`
+  repeatedly fails on the current runtime in the first VM's
+  `compile_and_load_blocking`, whose original compile budget is ten seconds.
+  The reported error is `compile:forms/2` evaluation timed out with the runner
+  cancelled. Neither VM reaches its child-command probe, so this does not
+  establish a Mix or rebar3 reentry failure. Trace the original
+  [host-runtime compilation](../crates/dreamvm-host-runtime.md) and
+  [embedded CLI](../crates/dreamvm-cli.md) boundary. The cause remains
+  unestablished; preserve the original deadlines, fixture, and oracle while
+  attributing it separately from the larger source-escript controls above.
+
 `just preflight` uses cargo-nextest for workspace tests. The remaining
 developer-velocity problem is the serial `just acceptance` suite. Parallelize
 it by isolating EPMD ports, node names, TCP ports, temporary directories, and
