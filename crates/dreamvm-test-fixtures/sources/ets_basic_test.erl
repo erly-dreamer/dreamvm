@@ -1,16 +1,19 @@
 %% ets_basic_test: minimal ETS round-trip fixture.
 %%
-%% Exercises ordinary ETS round trips and exact-object deletion through
-%% interpreted bytecode. The facade runs these same bytes on pinned OTP.
+%% Exercises ordinary ETS round trips, exact-object deletion, sparse fixed
+%% snapshots, and a sliced compound-key hash through interpreted bytecode. The
+%% facade runs these same bytes on pinned OTP.
 %%
-%% run/0: create a set table, insert {key, 42}, look up key, return the
-%%        value field (position 2) of the first result.
+%% run/0: check deletion, sparse fixed snapshots, and a sliced compound-key
+%%        round trip, then insert {key, 42}, look up key, and return the value
+%%        field (position 2) of the first result.
 -module(ets_basic_test).
 -export([run/0]).
 
 run() ->
     pass = delete_objects(),
     pass = sparse_fixed_snapshot(),
+    pass = hash_pending_roundtrip(),
     Tid = ets:new(test_table, [set]),
     ets:insert(Tid, {key, 42}),
     [{key, Value}] = ets:lookup(Tid, key),
@@ -96,3 +99,16 @@ sparse_fixed_snapshot() ->
     after
         ets:delete(Table)
     end.
+%% Each nested tuple requires exact semantic hash work. At 96 levels this key
+%% exceeds the interpreter's 64-work slice and keeps ETS in its Hash stage
+%% until the ordinary resumable hash completes.
+hash_pending_roundtrip() ->
+    Tid = ets:new(hash_pending, [set]),
+    Key = deep_key(96, hash_leaf),
+    true = ets:insert(Tid, {Key, hash_value}),
+    [{Key, hash_value}] = ets:lookup(Tid, Key),
+    true = ets:delete(Tid),
+    pass.
+
+deep_key(0, Tail) -> Tail;
+deep_key(Depth, Tail) -> deep_key(Depth - 1, {Depth, Tail}).

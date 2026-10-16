@@ -2971,9 +2971,10 @@ mod tests {
     // -----------------------------------------------------------------------
     // ETS dispatch through the VM
     //
-    // Run ets_basic_test:run/0 via Vm::run_scheduled.  The fixture calls
-    // ordinary round trips and exact-object deletion from interpreted
-    // bytecode. Both DREAM and pinned OTP execute the same committed fixture.
+    // Run ets_basic_test:run/0 via Vm::run_scheduled. The fixture covers
+    // ordinary round trips, exact-object deletion, and a runtime-built
+    // 96-level compound ETS key whose exact hash exceeds one 64-work slice.
+    // Both DREAM and pinned OTP execute the same committed fixture.
     //
     // OTP citation: ets:new/2, ets:insert/2, ets:lookup/2 in
     //   erts/emulator/beam/erl_db.c (ets_new_2, ets_insert_2, ets_lookup_2).
