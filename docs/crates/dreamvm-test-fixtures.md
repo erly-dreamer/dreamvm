@@ -47,7 +47,7 @@ OTP fixtures should be loaded through the byte API.
   ```
 
 - Review the `.beam` and provenance changes together.
-- Add the fixture to the lookup tables in `src/lib.rs`.
+- Add its name to the `fixture_table!` in `src/lib.rs`; `fixture_bytes` and `list_fixtures` derive from it. A second generation that reuses an existing module name also goes in `SHARED_MODULE_FIXTURES`.
 - Run the focused byte check and the normal gate:
 
   ```console
@@ -81,8 +81,6 @@ The fixture tools serve different costs and failure modes:
 
 - `cargo xtask check-fixture-provenance` is the normal gate. It requires every
   committed `.beam` to have a source record and checks recorded source hashes.
-- `cargo xtask verify-fixtures` checks the provenance tables from the source
-  side without running OTP.
 - `cargo xtask verify-fixtures-deep [STEM ...]` recompiles Erlang fixtures in
   temporary directories and byte-compares them with the committed files. With
   no stems it checks the complete Erlang corpus and starts hundreds of compiler
