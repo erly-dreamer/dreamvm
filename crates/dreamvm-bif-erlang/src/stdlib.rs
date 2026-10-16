@@ -341,13 +341,6 @@ impl LengthContinuation {
 }
 
 impl YieldingBifContinuation for LengthContinuation {
-    fn scheduling_mfa(&self, mut original: erly_symbols::Mfa) -> erly_symbols::Mfa {
-        // erl_bif_guard.c::erlang_length_trap retains the cursor, count and
-        // original argument under the private erlang:length/3 trap export.
-        original.arity = 3;
-        original
-    }
-
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,

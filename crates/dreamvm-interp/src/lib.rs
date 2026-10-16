@@ -14272,6 +14272,8 @@ impl ResidentYieldingPortableHash {
 struct ResidentYieldingBifOrigin {
     bif: BifRef,
     site: ResidentStatelessBifSite,
+    trap_arity: Option<u32>,
+    trapped: bool,
     arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
@@ -14411,6 +14413,8 @@ impl ResidentYieldingBif {
             origin: origin_bif.map(|(bif, site)| ResidentYieldingBifOrigin {
                 bif,
                 site,
+                trap_arity,
+                trapped: false,
                 arguments: origin_arguments,
             }),
             map_snapshots,
@@ -54125,16 +54129,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_deref()
             .and_then(|table| table.entry_view(origin.bif))
             .expect("a resident yielding BIF retains its original dispatch row");
-        let original = erly_symbols::Mfa {
+        Some(erly_symbols::Mfa {
             module: erly_symbols::Atom::from_utf8(entry.module.as_bytes())
                 .expect("the registered BIF module is a canonical atom"),
             function: erly_symbols::Atom::from_utf8(entry.function.as_bytes())
                 .expect("the registered BIF function is a canonical atom"),
-            arity: entry.arity,
-        };
-        Some(match holder.continuation.as_ref() {
-            Some(continuation) => continuation.scheduling_mfa(original),
-            None => original,
+            arity: if origin.trapped {
+                origin.trap_arity.unwrap_or(entry.arity)
+            } else {
+                entry.arity
+            },
         })
     }
 
