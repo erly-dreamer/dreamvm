@@ -98,44 +98,16 @@ impl Scheduler {
                 suspends.freeze_front_recipients(recipients);
             }
             while let Some(monitor) = suspends.next_front_recipient() {
-                let publication = if self.kernel.contains_resident(monitor) {
-                    let plan =
-                        match dreamvm_port::prepare_selected_busy_port_plan(&suspended, &port) {
-                            Ok(plan) => plan,
-                            Err(_) => return,
-                        };
-                    match self
-                        .kernel
-                        .publish_selected_message_build_plan(monitor, plan, true)
-                    {
-                        Ok(publication) => publication,
-                        Err(_) => return,
-                    }
-                } else if self.kernel.resident_is_alive_observed(monitor) {
-                    let event = super::helpers::SelectedSystemMonitorEvent::BusyPort {
-                        process: suspended.clone(),
-                        port: port.clone(),
-                    };
-                    if !super::helpers::queue_selected_system_monitor_event(
-                        self.kernel.system_monitor_sender(),
-                        monitor,
-                        event,
-                    ) {
-                        return;
-                    }
-                    None
-                } else {
-                    None
+                let plan = match dreamvm_port::prepare_selected_busy_port_plan(&suspended, &port) {
+                    Ok(plan) => plan,
+                    Err(_) => return,
                 };
-                suspends.mark_front_recipient_delivered();
-                if publication
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.retirement_incident)
+                if self
+                    .kernel
+                    .publish_selected_system_message(monitor, plan)
+                    .is_err()
                 {
-                    tracing::error!(
-                        target: "dreamvm_sched::port_delivery",
-                        "busy-port monitor publication contained a destination retirement panic"
-                    );
+                    return;
                 }
                 suspends.mark_front_recipient_delivered();
             }
