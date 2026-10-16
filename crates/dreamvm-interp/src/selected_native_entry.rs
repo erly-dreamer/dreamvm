@@ -4685,7 +4685,8 @@ mod deferred_history_debit_tests {
                 .unwrap();
             let mut process =
                 crate::Process::new_with_nil(pid, dreamvm_term::execution_word_proof().nil());
-            process.seed_activated_dispatch_module(&module);
+            process.module = Some(Arc::clone(&module));
+            process.dispatch_module = Some(owner.shared_execution_handle());
             process.fcalls = 100;
             process.defer_saved_call_refresh();
             if external {
