@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::native_resource::{
     ErasedNativeResource, NativeResourceAllocationKey, NativeResourceDownJob,
 };
+use crate::resource_registry::LocalPidKey;
 
 /// Hard correctness bound for resource types owned by one module generation.
 ///
@@ -80,24 +81,13 @@ pub struct NativeResourceMonitor {
     serial: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct LocalNativeResourcePid {
-    id: u32,
-    serial: u32,
-}
-
-impl LocalNativeResourcePid {
-    fn from_pid(
-        pid: &dreamvm_term::Pid,
-        domain: &dreamvm_bif_traits::LocalPidDomain,
-    ) -> Option<Self> {
-        if !domain.contains(pid) {
-            return None;
-        }
-        let id = pid.id();
-        let serial = pid.serial();
-        Some(Self { id, serial })
-    }
+fn local_native_resource_pid(
+    pid: &dreamvm_term::Pid,
+    domain: &dreamvm_bif_traits::LocalPidDomain,
+) -> Option<LocalPidKey> {
+    domain
+        .contains(pid)
+        .then(|| LocalPidKey::new(pid.id(), pid.serial()))
 }
 
 /// VM-wide process-liveness view used by Rustler resource monitors.
@@ -668,7 +658,7 @@ impl NativeResourceDomain {
             return None;
         }
         let bound_domain = state.pid_domain.clone()?;
-        let target_key = LocalNativeResourcePid::from_pid(pid, &bound_domain)?;
+        let target_key = local_native_resource_pid(pid, &bound_domain)?;
         let liveness = state.process_liveness.as_ref()?.upgrade()?;
         lease.registration.down_callback()?;
         let allocation_key = NativeResourceAllocationKey::from_lease(allocation);
@@ -799,7 +789,7 @@ impl NativeResourceDomain {
         let Some(target_key) = state
             .pid_domain
             .as_ref()
-            .and_then(|domain| LocalNativeResourcePid::from_pid(pid, domain))
+            .and_then(|domain| local_native_resource_pid(pid, domain))
         else {
             return;
         };
@@ -903,7 +893,7 @@ struct NativeResourceFinalizerState {
     monitors: HashMap<NativeResourceMonitor, NativeResourceMonitorEntry>,
     // Both indexes append checked monotone serials under this mutex.
     // Removing tokens preserves their order for allocation-free cohort searches.
-    by_target: HashMap<LocalNativeResourcePid, Vec<NativeResourceMonitor>>,
+    by_target: HashMap<LocalPidKey, Vec<NativeResourceMonitor>>,
     by_allocation: HashMap<NativeResourceAllocationKey, Vec<NativeResourceMonitor>>,
     notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
     next_notifier: usize,
@@ -934,7 +924,7 @@ struct NativeResourceMonitorEntry {
     allocation: dreamvm_term::WeakNativeResourceAllocationLease,
     allocation_key: NativeResourceAllocationKey,
     target: dreamvm_term::Pid,
-    target_key: LocalNativeResourcePid,
+    target_key: LocalPidKey,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
 }
 
@@ -967,7 +957,7 @@ impl NativeResourceAuxJob {
 fn reserve_monitor_indexes_locked(
     state: &mut NativeResourceFinalizerState,
     allocation: NativeResourceAllocationKey,
-    target: LocalNativeResourcePid,
+    target: LocalPidKey,
 ) -> Result<(), NativeResourceFinalizerAdmissionError> {
     state
         .monitors
@@ -1010,7 +1000,7 @@ fn remove_monitor_locked(state: &mut NativeResourceFinalizerState, monitor: Nati
 
 fn remove_monitor_from_target_locked(
     state: &mut NativeResourceFinalizerState,
-    target: LocalNativeResourcePid,
+    target: LocalPidKey,
     monitor: NativeResourceMonitor,
 ) {
     let remove_key = if let Some(monitors) = state.by_target.get_mut(&target) {
@@ -1703,17 +1693,11 @@ mod tests {
         let external = dreamvm_term::Pid::external(local.to_erly());
 
         assert_eq!(
-            LocalNativeResourcePid::from_pid(&local, &local_domain),
-            Some(LocalNativeResourcePid { id: 17, serial: 0 })
+            local_native_resource_pid(&local, &local_domain),
+            Some(LocalPidKey::new(17, 0))
         );
-        assert_eq!(
-            LocalNativeResourcePid::from_pid(&foreign, &local_domain),
-            None
-        );
-        assert_eq!(
-            LocalNativeResourcePid::from_pid(&external, &local_domain),
-            None
-        );
+        assert_eq!(local_native_resource_pid(&foreign, &local_domain), None);
+        assert_eq!(local_native_resource_pid(&external, &local_domain), None);
     }
 
     fn bound_set<T: Send + Sync + 'static>(

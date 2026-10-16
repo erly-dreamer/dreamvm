@@ -34,12 +34,12 @@ fn down(
 
 struct LiveSet {
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
-    alive: Mutex<HashSet<LocalNativeResourcePid>>,
+    alive: Mutex<HashSet<LocalPidKey>>,
     domain: Mutex<Option<Weak<NativeResourceDomain>>>,
 }
 impl NativeResourceProcessLiveness for LiveSet {
     fn is_process_alive(&self, pid: &Pid) -> bool {
-        LocalNativeResourcePid::from_pid(pid, &self.pid_domain)
+        local_native_resource_pid(pid, &self.pid_domain)
             .is_some_and(|key| self.alive.lock().unwrap().contains(&key))
     }
     fn bind_native_resource_domain(&self, domain: Weak<NativeResourceDomain>) {
@@ -54,7 +54,7 @@ impl LiveSet {
             self.alive
                 .lock()
                 .unwrap()
-                .insert(LocalNativeResourcePid::from_pid(pid, &self.pid_domain).unwrap())
+                .insert(local_native_resource_pid(pid, &self.pid_domain).unwrap())
         );
     }
     fn exit(&self, pid: &Pid) {
@@ -74,7 +74,7 @@ impl LiveSet {
             self.alive
                 .lock()
                 .unwrap()
-                .remove(&LocalNativeResourcePid::from_pid(pid, &self.pid_domain).unwrap())
+                .remove(&local_native_resource_pid(pid, &self.pid_domain).unwrap())
         );
     }
 }

@@ -32,16 +32,21 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
+/// The identity of a process local to one VM: its pid id and serial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct LocalPidKey {
+pub(crate) struct LocalPidKey {
     id: u32,
     serial: u32,
 }
 
 impl LocalPidKey {
+    pub(crate) const fn new(id: u32, serial: u32) -> Self {
+        Self { id, serial }
+    }
+
     fn from_pid(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
-        Some(Self { id, serial })
+        Some(Self::new(id, serial))
     }
 }
 

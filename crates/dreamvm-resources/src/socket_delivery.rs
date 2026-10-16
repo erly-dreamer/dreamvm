@@ -1849,12 +1849,7 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    SocketMessage::Datagram {
-                        from,
-                        data,
-                        ancillary,
-                        list,
-                    } => {
+                    datagram @ SocketMessage::Datagram { .. } => {
                         // UDP datagrams use the same active-mode budget as TCP
                         // data. Each datagram is one active-mode credit,
                         // matching OTP `inet_drv.c:1554` -- one message per
@@ -1865,12 +1860,7 @@ impl SocketDeliveryRegistry {
                             owner: s.owner.clone(),
                             socket: s.socket.clone(),
                             kind: s.kind,
-                            message: SocketMessage::Datagram {
-                                from,
-                                data,
-                                ancillary,
-                                list,
-                            },
+                            message: datagram,
                             emit_passive,
                         });
                     }
