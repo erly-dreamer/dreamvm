@@ -17347,12 +17347,7 @@ impl<'owner> TaskNativeOwnerAuthority<'owner> {
 }
 
 #[cfg(feature = "beam")]
-type ParkedBeamGcOutcome = (
-    dreamvm_gc::GcStats,
-    u32,
-    bool,
-    Option<crate::host_attachment::HostPanic>,
-);
+type ParkedBeamGcOutcome = (u32, bool, Option<crate::host_attachment::HostPanic>);
 
 #[cfg(feature = "beam")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95355,6 +95350,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         mode: dreamvm_process::GcRequest,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
+        let gc_accounting = Arc::clone(&self.gc_accounting);
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
         let Some(mut lease) = residents
             .lease_pid(pid)
@@ -95621,6 +95617,10 @@ impl ProcessKernel {
         let Some((stats, reductions, retirement_incident, kill)) = collected else {
             return Ok(None);
         };
+        // OTP erl_process.c completes scheduler_gc_proc before notifying the
+        // system task. A sibling requester must observe this collection before
+        // its successful reply, even when later publication is contained.
+        gc_accounting.record(&stats);
         let mut context = ResidentCallbackContext {
             state,
             residents: ResidentAccess::Unleased(residents),
@@ -95640,7 +95640,7 @@ impl ProcessKernel {
                     .map(|_| ());
             retain_first_panic(result, &mut first);
         }
-        Ok(Some((stats, reductions, kill, first)))
+        Ok(Some((reductions, kill, first)))
     }
 
     /// Settle the exact root-free CPC dependency without folding a fatal exit.

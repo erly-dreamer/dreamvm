@@ -2919,7 +2919,10 @@ is:
   `check_process_code` scans the saved frames. Completion replies are
   delivered to the requester and the work's reduction cost is charged to the
   parked process. Like the existing taskless off-slot collection, a parked
-  serve records GC accounting but emits no `gc_minor_start`/`gc_major_start`
+  serve records each completed collection in the original VM accounting before
+  publishing its replies, including when several requests share that collection.
+  Refusal records nothing; a later completed collection records again. It emits
+  no `gc_minor_start`/`gc_major_start`
   trace pair; only the in-slot boundary collection emits those events.
   Under the selected heap, queued and pending request identifiers stay in the
   process root census until the exact running or parked inventory detaches

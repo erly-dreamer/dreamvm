@@ -13477,9 +13477,9 @@ mod suspended_signal_service_tests {
                 .collect_parked_beam_process(&target, GcRequest::Major)
                 .expect("the original parked BEAM owner admits collection")
                 .expect("the accepted system GC completes");
-            assert!(!outcome.2, "this collection must not kill its target");
+            assert!(!outcome.1, "this collection must not kill its target");
             assert!(
-                outcome.3.is_none(),
+                outcome.2.is_none(),
                 "collection and reply have no retirement incident"
             );
             let expected_count = before + phase as u64 + 1;

@@ -1841,12 +1841,11 @@ impl Scheduler {
                 .with_resident(pid, |process| process.flags.gc_request)
                 .flatten();
             if let Some(mode) = requested {
-                let Ok(Some((stats, gc_reductions, kill, incident))) =
+                let Ok(Some((gc_reductions, kill, incident))) =
                     self.kernel.collect_parked_beam_process(pid, mode)
                 else {
                     return false;
                 };
-                self.env.vm_registries.gc_accounting.record(&stats);
                 self.charge_parked_system_reductions(pid, gc_reductions);
                 if kill {
                     if let Some(incident) = incident {
