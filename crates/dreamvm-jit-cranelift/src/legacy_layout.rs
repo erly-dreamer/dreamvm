@@ -77,20 +77,12 @@ pub(crate) struct LegacyTargetLayout {
 
 pub(crate) const CODE_CTX_RUNTIME_OFFSET: i32 =
     std::mem::offset_of!(LegacyCodeLayout, runtime) as i32;
-pub(crate) const CODE_CTX_SLOTS_OFFSET: i32 = std::mem::offset_of!(LegacyCodeLayout, slots) as i32;
 pub(crate) const CODE_CTX_MATERIALS_OFFSET: i32 =
     std::mem::offset_of!(LegacyCodeLayout, materials) as i32;
 pub(crate) const CODE_CTX_LOCAL_CONTEXTS_OFFSET: i32 =
     std::mem::offset_of!(LegacyCodeLayout, local_contexts) as i32;
-pub(crate) const RUNTIME_CTX_EPOCH_OFFSET: i32 =
-    std::mem::offset_of!(LegacyRuntimeLayout, epoch_addr) as i32;
 pub(crate) const RUNTIME_CTX_HELPERS_OFFSET: i32 =
     std::mem::offset_of!(LegacyRuntimeLayout, helper_entries) as i32;
-pub(crate) const DISPATCH_SLOT_TARGET_OFFSET: i32 = 0;
-pub(crate) const NATIVE_TARGET_ENTRY_OFFSET: i32 =
-    std::mem::offset_of!(LegacyTargetLayout, entry) as i32;
-pub(crate) const NATIVE_TARGET_CODE_CTX_OFFSET: i32 =
-    std::mem::offset_of!(LegacyTargetLayout, code_ctx) as i32;
 
 /// Status: normal (no error, no deopt).
 pub const JITFRAME_OK: u32 = 0;

@@ -92,8 +92,7 @@ use crate::context::{
 };
 use crate::legacy_layout::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
-    CODE_CTX_SLOTS_OFFSET, DISPATCH_SLOT_TARGET_OFFSET, NATIVE_TARGET_CODE_CTX_OFFSET,
-    NATIVE_TARGET_ENTRY_OFFSET, RUNTIME_CTX_EPOCH_OFFSET, RUNTIME_CTX_HELPERS_OFFSET,
+    RUNTIME_CTX_HELPERS_OFFSET,
 };
 use crate::text_artifact_observation::{
     TextArtifactBudgetDeclarations, TextArtifactBudgetDeclaredBytes,
@@ -668,34 +667,6 @@ fn diagnostic_operand_value(
         Operand::Register(Register::Y(index)) => Some(NativeDiagnosticValue::Y(u32::from(*index))),
         Operand::Literal(_) => None,
     }
-}
-
-/// Current-code external dispatch remains an MFA resolution point. Unlike a
-/// local JIT cache entry, it does not represent an old frame's generation.
-type DispatchKey = (Atom, Atom, u32);
-
-fn dispatch_key(module: &Atom, name: &Atom, arity: u32) -> DispatchKey {
-    (module.clone(), name.clone(), arity)
-}
-
-fn dispatch_key_for_ext(
-    module: &DreamModule,
-    dest: &dreamvm_ir::ExtFunc,
-) -> Result<DispatchKey, JitError> {
-    let target_module = module.atom(dest.module).ok_or(JitError::ForeignAtomLocus)?;
-    let target_function = module
-        .atom(dest.function)
-        .ok_or(JitError::ForeignAtomLocus)?;
-    Ok(dispatch_key(target_module, target_function, dest.arity))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ExtRawFixnumOp {
-    op: InspectionIntegerOpcode,
-    a_x: usize,
-    b_x: usize,
-    dst_x: usize,
-    reduction_cost: i32,
 }
 
 /// The resolved non-member native call-out targets of a recursion SCC
@@ -2998,7 +2969,6 @@ fn lower_artifact_definition(
             definition: definition_identity,
         },
     )?;
-    let empty_ext = ExtCallCtx::default();
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
@@ -3049,7 +3019,6 @@ fn lower_artifact_definition(
                 function,
                 instructions,
                 &native_map,
-                &empty_ext,
                 None,
                 &y_depth,
                 bound.func_id,
@@ -3156,7 +3125,6 @@ fn lower_artifact_definition(
                 &member.func_ir,
                 &module.instructions[start..end],
                 &native_map,
-                &empty_ext,
                 Some(rec),
                 &member.y_depth,
                 bound.func_id,
@@ -3250,7 +3218,6 @@ fn lower_artifact_definition(
                 &member.func_ir,
                 &instructions,
                 &native_map,
-                &empty_ext,
                 Some(rec),
                 &y_depth,
                 bound.func_id,
@@ -3316,7 +3283,6 @@ fn lower_artifact_definition(
                 &members[0].func_ir,
                 &instructions,
                 &native_map,
-                &empty_ext,
                 Some(rec),
                 &y_depth,
                 bound.func_id,
@@ -3409,7 +3375,6 @@ fn lower_artifact_definition(
                 &member.func_ir,
                 &instructions,
                 &native_map,
-                &empty_ext,
                 Some(rec),
                 &y_depth,
                 bound.func_id,
@@ -5611,35 +5576,6 @@ enum ProcessExitStep {
     Wait,
 }
 
-/// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
-///
-/// Threaded through `emit_body` -> `emit_instrs` so the `CallExt`/`CallExtOnly`
-/// arms can lower a cross-module call to a `call_indirect` through the target's
-/// persistent dispatch slot, guarded by the code-load epoch. `epoch0` is the
-/// code-load epoch snapshotted at compile time. Empty (`Default`) for every
-/// non-cross-module region: a leaf / S3a-inline / S3d-native / recursion body
-/// contains no `CallExt`, so the arms never fire.
-#[derive(Default)]
-struct ExtCallCtx {
-    raw_fixnum: HashMap<DispatchKey, ExtRawFixnumOp>,
-    /// Gate-2 dispatch-slot resolution: a plain ext target's persistent
-    /// dispatch slot. The `Arc` keeps each slot nameable during emission; the
-    /// slot's LIFETIME guarantee comes from the `DispatchTable`, which never
-    /// removes slots (see `crate::dispatch`).
-    /// Slot keys in deterministic first-IR-encounter order. Generated code uses
-    /// the index in this vector, never `HashMap` iteration order.
-    slot_order: Vec<DispatchKey>,
-    epoch0: u64,
-}
-
-impl ExtCallCtx {
-    fn slot_ordinal(&self, key: &DispatchKey) -> Option<usize> {
-        self.slot_order
-            .iter()
-            .position(|candidate| candidate == key)
-    }
-}
-
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
@@ -6445,7 +6381,6 @@ fn lower_body(
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     native_map: &NativeMap,
-    ext: &ExtCallCtx,
     rec: Option<RecursionCtx>,
     y_depth: &[usize],
     func_id: FuncId,
@@ -6605,7 +6540,6 @@ fn lower_body(
         module,
         &label_map,
         native_map,
-        ext,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -7288,82 +7222,6 @@ fn instruction_writes_x(instr: &Instruction, x: usize) -> bool {
     }
 }
 
-#[cfg(test)]
-fn summarize_ext_raw_fixnum(
-    instrs: &[Instruction],
-    bif_table: &BifTable,
-) -> Option<ExtRawFixnumOp> {
-    let mut raw = None;
-    let mut returned = false;
-    let mut reduction_cost = 0u32;
-
-    for instr in instrs {
-        if returned {
-            match instr {
-                Instruction::Label { .. }
-                | Instruction::Line { .. }
-                | Instruction::DebugLine { .. }
-                | Instruction::TestHeap { .. } => {
-                    continue;
-                }
-                _ => return None,
-            }
-        }
-        reduction_cost += StandardCost::cost(instr);
-
-        match instr {
-            Instruction::Label { .. }
-            | Instruction::Line { .. }
-            | Instruction::DebugLine { .. }
-            | Instruction::TestHeap { .. }
-            | Instruction::IsInteger { .. } => {}
-            Instruction::GcBif2 { bif, a, b, dst, .. }
-            | Instruction::Bif2 { bif, a, b, dst, .. } => {
-                if raw.is_some() {
-                    return None;
-                }
-                let op = inspection_integer_opcode(bif_table, *bif)?;
-                if !matches!(
-                    op,
-                    InspectionIntegerOpcode::Add
-                        | InspectionIntegerOpcode::Sub
-                        | InspectionIntegerOpcode::Mul
-                ) {
-                    return None;
-                }
-                let a_x = fixnum_x_operand(a)?;
-                let b_x = fixnum_x_operand(b)?;
-                let Register::X(dst_x) = dst else {
-                    return None;
-                };
-                raw = Some(ExtRawFixnumOp {
-                    op,
-                    a_x,
-                    b_x,
-                    dst_x: *dst_x as usize,
-                    reduction_cost: 0,
-                });
-            }
-            Instruction::Return => {
-                returned = true;
-            }
-            _ => return None,
-        }
-    }
-
-    let mut raw = returned.then_some(raw).flatten()?;
-    raw.reduction_cost = reduction_cost.try_into().ok()?;
-    Some(raw)
-}
-
-#[cfg(test)]
-fn fixnum_x_operand(op: &Operand) -> Option<usize> {
-    match classify_fixnum_operand(op)? {
-        FixnumOperand::XReg(i) => Some(i),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ListFilterRemNeZeroPlan {
     cost_pack: u64,
@@ -7870,7 +7728,6 @@ fn emit_instrs(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     native_map: &NativeMap,
-    ext: &ExtCallCtx,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -7933,9 +7790,8 @@ fn emit_instrs(
     // tail-cycle member labels use the same delayed seal because member jumps can
     // add predecessors after the target label's textual block was emitted.
     let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
-    let loop_lattice_on = inst_id == 0
-        && rec.is_none()
-        && lattice_eligible(module, instrs, self_loop, bif_table, ext);
+    let loop_lattice_on =
+        inst_id == 0 && rec.is_none() && lattice_eligible(module, instrs, self_loop, bif_table);
     let fused_tail_label_arity = rec.as_ref().and_then(|r| {
         if r.fused_tail_labels.is_empty() {
             None
@@ -8313,10 +8169,8 @@ fn emit_instrs(
                 instr,
                 Instruction::Call { .. } | Instruction::Return | Instruction::IsInteger { .. }
             );
-        let raw_ext_keeps_lattice = raw_ext_fixnum_for_instr(module, ext, instr).is_some();
         if lattice.active
             && !typed_keeps_raw_state
-            && !raw_ext_keeps_lattice
             && !matches!(
                 instr,
                 Instruction::GcBif2 { .. }
@@ -11296,7 +11150,6 @@ fn emit_instrs(
                                 module,
                                 label_map,
                                 native_map,
-                                ext,
                                 frame_ptr,
                                 ctx_ptr,
                                 zero,
@@ -11643,7 +11496,7 @@ fn emit_instrs(
             //      `has_ext_calls` reinterpret path), sound because the region is
             //      pure. A heap UNWIND is first translated to DEOPT because its
             //      resume IP belongs to the callee module.
-            Instruction::CallExt { arity: _, dest } => {
+            Instruction::CallExt { .. } => {
                 if block_terminated {
                     continue;
                 }
@@ -11677,79 +11530,10 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                let key = dispatch_key_for_ext(module, dest)?;
-                if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
-                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
-                    if charge {
-                        charge_reductions(builder, frame_ptr, raw.reduction_cost);
-                    }
-                    emit_fixnum_arith(
-                        builder,
-                        helper_abi,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        deopt_block,
-                        raw.op,
-                        &FixnumOperand::XReg(raw.a_x),
-                        &FixnumOperand::XReg(raw.b_x),
-                        raw.dst_x,
-                        &mut lattice,
-                        None,
-                    );
-                    block_terminated = false;
-                    continue;
-                }
-                let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
-                    // SLOT DISPATCH: atomically load one pointer to the callee's
-                    // immutable then load BOTH its entry and exact
-                    // code context. The target is either a compiled native pair
-                    // or the interpreter-trampoline pair (which returns
-                    // JITFRAME_DEOPT). The epoch guard stays per-site: it bounds
-                    // a reload's observation window, and sync/clear keeps slot
-                    // contents at the caller's generation whenever it passes.
-                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
-                    let sig_ref = builder.import_signature(main_sig(jit_module, None));
-                    let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
-                    let target_addr = builder
-                        .ins()
-                        .iadd_imm(slot_addr, i64::from(DISPATCH_SLOT_TARGET_OFFSET));
-                    let target =
-                        builder
-                            .ins()
-                            .atomic_load(I64, MemFlagsData::trusted(), target_addr);
-                    let entry = builder.ins().load(
-                        I64,
-                        MemFlagsData::trusted(),
-                        target,
-                        NATIVE_TARGET_ENTRY_OFFSET,
-                    );
-                    let callee_ctx = builder.ins().load(
-                        I64,
-                        MemFlagsData::trusted(),
-                        target,
-                        NATIVE_TARGET_CODE_CTX_OFFSET,
-                    );
-                    builder
-                        .ins()
-                        .call_indirect(sig_ref, entry, &[frame_ptr, callee_ctx])
-                } else {
-                    // Admission guarantees membership; the `None` arm is defensive.
-                    builder.ins().jump(deopt_block, &[]);
-                    block_terminated = true;
-                    continue;
-                };
-                let status = builder.inst_results(call)[0];
-                emit_ext_unwind_deopt_guard(builder, status);
-                let fail = builder.create_block();
-                let cont_block = builder.create_block();
-                builder.ins().brif(status, fail, &[], cont_block, &[]);
-                builder.switch_to_block(fail);
-                builder.seal_block(fail);
-                builder.ins().return_(&[status]);
-                builder.switch_to_block(cont_block);
-                builder.seal_block(cont_block);
-                block_terminated = false;
+                // No cross-module native call is lowered: the interpreter re-runs
+                // the call through the live module table.
+                builder.ins().jump(deopt_block, &[]);
+                block_terminated = true;
             }
 
             // `call_ext_only {arity, dest}` -- a CROSS-MODULE TAIL call (P1/P2).
@@ -11759,7 +11543,7 @@ fn emit_instrs(
             // DIRECTLY (OK propagates the result; a non-OK deopt/exception
             // propagates to the outermost interpreter re-run). As above, a heap
             // UNWIND becomes DEOPT before it crosses the module boundary.
-            Instruction::CallExtOnly { arity: _, dest } => {
+            Instruction::CallExtOnly { .. } => {
                 if block_terminated {
                     continue;
                 }
@@ -11770,42 +11554,7 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 }
-                let key = dispatch_key_for_ext(module, dest)?;
-                let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
-                    // SLOT DISPATCH (tail form) -- see the `CallExt` arm.
-                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
-                    let sig_ref = builder.import_signature(main_sig(jit_module, None));
-                    let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
-                    let target_addr = builder
-                        .ins()
-                        .iadd_imm(slot_addr, i64::from(DISPATCH_SLOT_TARGET_OFFSET));
-                    let target =
-                        builder
-                            .ins()
-                            .atomic_load(I64, MemFlagsData::trusted(), target_addr);
-                    let entry = builder.ins().load(
-                        I64,
-                        MemFlagsData::trusted(),
-                        target,
-                        NATIVE_TARGET_ENTRY_OFFSET,
-                    );
-                    let callee_ctx = builder.ins().load(
-                        I64,
-                        MemFlagsData::trusted(),
-                        target,
-                        NATIVE_TARGET_CODE_CTX_OFFSET,
-                    );
-                    builder
-                        .ins()
-                        .call_indirect(sig_ref, entry, &[frame_ptr, callee_ctx])
-                } else {
-                    builder.ins().jump(deopt_block, &[]);
-                    block_terminated = true;
-                    continue;
-                };
-                let status = builder.inst_results(call)[0];
-                emit_ext_unwind_deopt_guard(builder, status);
-                builder.ins().return_(&[status]);
+                builder.ins().jump(deopt_block, &[]);
                 block_terminated = true;
             }
 
@@ -12443,22 +12192,6 @@ fn native_callable(
 }
 
 // ---------------------------------------------------------------------------
-// Cross-module CallExt caller admission (P1/P2)
-// ---------------------------------------------------------------------------
-
-fn raw_ext_fixnum_for_instr<'a>(
-    module: &DreamModule,
-    ext: &'a ExtCallCtx,
-    instr: &Instruction,
-) -> Option<&'a ExtRawFixnumOp> {
-    let Instruction::CallExt { dest, .. } = instr else {
-        return None;
-    };
-    let key = dispatch_key_for_ext(module, dest).ok()?;
-    ext.raw_fixnum.get(&key)
-}
-
-// ---------------------------------------------------------------------------
 // Recursion mode (Shape-1 non-tail self-recursion) admission
 // ---------------------------------------------------------------------------
 
@@ -12543,34 +12276,6 @@ fn scc_members_reaching_head(
         }
     }
     reached
-}
-
-/// Lower actual execution-word call publication operations for the existing
-/// fused recursion selection. This draft has no native product, mapping,
-/// binding or invocation path; its exact initialization and emitted storage
-/// facts are the next inputs to the statepoint verifier port.
-#[allow(dead_code)]
-pub(crate) fn lower_execution_word_recursion_publications(
-    module: &DreamModule,
-    head: &FunctionIr,
-    bif_table: &BifTable,
-    call_conv: CallConv,
-) -> Result<
-    Vec<crate::execution_word_lowering::RecursiveCallPublicationDraft>,
-    crate::execution_word_lowering::RecursiveCallPublicationError,
-> {
-    use crate::execution_word_lowering::{
-        RecursiveCallPublicationError, lower_member_call_publications,
-    };
-    let members = recursion_scc(module, head, bif_table)
-        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
-    if !fused_non_tail_scc_admitted(module, &members)
-        && !fused_tail_cycle_admitted(module, &members)
-    {
-        return Err(RecursiveCallPublicationError::NotRecursion);
-    }
-    let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
-    lower_member_call_publications(module, &entries, call_conv)
 }
 
 /// Emit the actual initial integer recursion body through the shared fused
@@ -13203,99 +12908,6 @@ fn clif_iconst(function: &Function, value: Value) -> Option<u64> {
     }
 }
 
-/// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
-/// positioned on a fresh, sealed "epoch unchanged" block.
-///
-/// Emits an inline SeqCst `atomic_load` of the owning VM's
-/// [`dreamvm_interp::CodeLoadEpoch`] (resolved through the current immutable
-/// runtime/code binding), compares to the
-/// compile-time snapshot `epoch0`, and branches to `deopt_block` when they differ
-/// -- so a hot code reload since compile time re-runs the region in the
-/// interpreter (which re-resolves the callee through the live `module_table`)
-/// rather than calling the baked, now-stale native entry.
-///
-/// This replaces a call/ret to `shim_code_load_epoch` (which itself called out to
-/// `code_load_epoch` -- two non-inlinable frames per `CallExt` site) with one
-/// load. Correctness is preserved on both axes the shim provided:
-///
-///   - MEMORY ORDER: `atomic_load` is SeqCst, stronger than the Acquire
-///     `code_load_epoch` used, and it creates happens-before edges Cranelift will
-///     not reorder the guard across (the doc contract of the opcode). So observing
-///     the reload's Release epoch bump here still implies the newly
-///     installed `module_table` code is visible -- the exact pairing the shim's
-///     opaque-call Acquire load gave.
-///   - OBSERVATION BOUNDARY: the load is emitted PER `CallExt` SITE and reads the
-///     LIVE global each time the guard runs, so a concurrent mid-region bump is
-///     observed at the next external-call boundary -- OTP late-binding semantics,
-///     unchanged from the per-site shim call. Pinned by
-///     `tests/callext_epoch_guard.rs`.
-fn emit_ext_epoch_guard(
-    builder: &mut FunctionBuilder<'_>,
-    ctx_ptr: Value,
-    epoch0: u64,
-    deopt_block: Block,
-) {
-    let runtime_ctx = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        CODE_CTX_RUNTIME_OFFSET,
-    );
-    let addr = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        runtime_ctx,
-        RUNTIME_CTX_EPOCH_OFFSET,
-    );
-    let cur = builder
-        .ins()
-        .atomic_load(I64, MemFlagsData::trusted(), addr);
-    let e0 = builder.ins().iconst(I64, epoch0 as i64);
-    let changed = builder.ins().icmp(IntCC::NotEqual, cur, e0);
-    let guard_ok = builder.create_block();
-    builder.ins().brif(changed, deopt_block, &[], guard_ok, &[]);
-    builder.switch_to_block(guard_ok);
-    builder.seal_block(guard_ok);
-}
-
-/// Load one persistent dispatch-slot address from the current code binding.
-fn emit_ext_slot_addr(builder: &mut FunctionBuilder<'_>, ctx_ptr: Value, ordinal: usize) -> Value {
-    let slots = builder
-        .ins()
-        .load(I64, MemFlagsData::trusted(), ctx_ptr, CODE_CTX_SLOTS_OFFSET);
-    let offset = i32::try_from(ordinal * std::mem::size_of::<usize>())
-        .expect("dispatch-slot ordinal offset fits i32");
-    builder
-        .ins()
-        .load(I64, MemFlagsData::trusted(), slots, offset)
-}
-
-/// Keep a heap-reservation unwind inside its module boundary.
-///
-/// [`dreamvm_interp::UnwoundFrame`] stores an instruction offset but not the
-/// module that owns it. A native cross-module callee therefore cannot hand its
-/// unwind record directly to the caller's interpreter. Cross-module regions
-/// are admitted only when whole-region replay is safe, so reinterpret this one
-/// status as a deopt; `execute_jit` restores the entry arguments and the live
-/// interpreter reaches the same heap check through the ordinary module table.
-fn emit_ext_unwind_deopt_guard(
-    builder: &mut FunctionBuilder<'_>,
-    status: cranelift_codegen::ir::Value,
-) {
-    let is_unwind = builder
-        .ins()
-        .icmp_imm(IntCC::Equal, status, i64::from(JITFRAME_UNWIND));
-    let deopt = builder.create_block();
-    let keep_status = builder.create_block();
-    builder.ins().brif(is_unwind, deopt, &[], keep_status, &[]);
-    builder.switch_to_block(deopt);
-    builder.seal_block(deopt);
-    let deopt_status = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
-    builder.ins().return_(&[deopt_status]);
-    builder.switch_to_block(keep_status);
-    builder.seal_block(keep_status);
-}
-
 fn emit_move(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
@@ -13801,16 +13413,8 @@ fn lattice_eligible(
     instrs: &[Instruction],
     self_loop: SelfLoop,
     bif_table: &BifTable,
-    ext: &ExtCallCtx,
 ) -> bool {
-    lattice_eligible_for_ext(
-        module,
-        instrs,
-        self_loop.label,
-        self_loop.arity,
-        bif_table,
-        ext,
-    )
+    lattice_eligible_for_ext(module, instrs, self_loop.label, self_loop.arity, bif_table)
 }
 
 fn leaf_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
@@ -13884,14 +13488,7 @@ fn lattice_eligible_for(
     loop_arity: u32,
     bif_table: &BifTable,
 ) -> bool {
-    lattice_eligible_for_ext(
-        module,
-        instrs,
-        loop_label,
-        loop_arity,
-        bif_table,
-        &ExtCallCtx::default(),
-    )
+    lattice_eligible_for_ext(module, instrs, loop_label, loop_arity, bif_table)
 }
 
 #[derive(Clone, Default)]
@@ -13906,7 +13503,6 @@ fn lattice_eligible_for_ext(
     loop_label: u32,
     loop_arity: u32,
     bif_table: &BifTable,
-    ext: &ExtCallCtx,
 ) -> bool {
     let arity = loop_arity as usize;
     let mut labels = HashMap::new();
@@ -13941,7 +13537,7 @@ fn lattice_eligible_for_ext(
 
         let instr = &instrs[idx];
         let before = facts.clone();
-        lattice_transfer(module, instr, &mut facts, bif_table, ext);
+        lattice_transfer(module, instr, &mut facts, bif_table);
         let branch_facts = lattice_branch_known(instr, &before, &facts);
 
         if matches!(instr, Instruction::CallOnly { label, arity: a }
@@ -14020,7 +13616,6 @@ fn lattice_transfer(
     instr: &Instruction,
     facts: &mut LatticeFacts,
     bif_table: &BifTable,
-    ext: &ExtCallCtx,
 ) {
     let invalidate_x = |reg: Register, facts: &mut LatticeFacts| {
         if let Register::X(i) = reg {
@@ -14092,10 +13687,6 @@ fn lattice_transfer(
         }
         instr if is_static_append_call_ext(module, instr) => {
             facts.x.remove(&0);
-        }
-        Instruction::CallExt { .. } if raw_ext_fixnum_for_instr(module, ext, instr).is_some() => {
-            let raw = raw_ext_fixnum_for_instr(module, ext, instr).expect("checked above");
-            facts.x.insert(raw.dst_x);
         }
         Instruction::GcBif1 { dst, .. }
         | Instruction::Bif1 { dst, .. }
@@ -15879,34 +15470,6 @@ fn unsupported_name(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public execution entry point
-// ---------------------------------------------------------------------------
-
-/// Insert a freshly-compiled function under its key. If it is a MUTUAL-recursion
-/// entry (`recursive` with batch-compiled siblings in `_native_callees`), drain
-/// each sibling into its OWN cache entry FIRST: each member selects its own
-/// context in the shared binding group, so an independent entry per member keeps
-/// the group alive while any member's code can run and makes a direct call to a sibling find
-/// compiled code (no recompile / no `jit_*` name collision), and -- via the
-/// shared `scc_group` on every entry -- lets the hook remove the whole set
-/// atomically on demotion. A non-recursion S3d entry keeps owning its native
-/// callees (they are inline helpers, not independently-dispatched functions), so
-/// the drain is gated on `recursive`.
-///
-/// CRITICAL: a recursion entry's `_native_callees` mixes TWO kinds of owned
-/// callee -- the SCC SIBLINGS (drained above) AND the non-member CALL-OUTS
-/// (`plan_recursion_call_outs`: e.g. `t_atom`/`t_integer`, appended in
-/// `compile_function_with_ext_inner`). A call-out is reached ONLY via a baked
-/// `FuncId` from this SCC's body, never by cache lookup, so it must NOT be
-/// drained under its `(module, name, arity)` key: a DIFFERENT SCC that shares the
-/// same call-out target compiles its OWN copy (distinct code + exact binding)
-/// under that same key, and the later `insert` would DROP the earlier copy while
-/// the earlier SCC's native code still loads that copy's runtime material through
-/// its exact callee context -- dropping the binding would be a use-after-free
-/// (observed as dialyzer `erl_types` `#c{}` corruption). So
-/// drain only true SCC members and keep the call-outs owned by the entry, which
-/// the cache retains for exactly as long as this SCC's code can run.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19748,42 +19311,6 @@ mod tests {
             static_append_nil_rhs_frame_window(&module, &instrs, 1, 2, 2).is_none(),
             "frame elision is only valid for the self-tail loop backedge"
         );
-    }
-
-    #[test]
-    fn raw_ext_fixnum_summary_detects_simple_add_leaf() {
-        let bif_table = BifTable::new();
-        let instrs = vec![
-            Instruction::Label { n: 2 },
-            Instruction::IsInteger {
-                fail: Label(1),
-                src: Operand::Register(Register::X(0)),
-            },
-            Instruction::IsInteger {
-                fail: Label(1),
-                src: Operand::Register(Register::X(1)),
-            },
-            Instruction::GcBif2 {
-                fail: Label(0),
-                live: 2,
-                bif: test_bif(&bif_table, "+"),
-                a: Operand::Register(Register::X(0)),
-                b: Operand::Register(Register::X(1)),
-                dst: Register::X(0),
-            },
-            Instruction::Return,
-        ];
-
-        let raw = summarize_ext_raw_fixnum(&instrs, &bif_table)
-            .expect("simple add leaf should get a raw ext summary");
-
-        assert!(matches!(raw.op, InspectionIntegerOpcode::Add));
-        assert_eq!(raw.a_x, 0);
-        assert_eq!(raw.b_x, 1);
-        assert_eq!(raw.dst_x, 0);
-        // One reduction, the `Return`: the two `is_integer` guards and the
-        // `GcBif2` are not call boundaries and charge nothing.
-        assert_eq!(raw.reduction_cost, 1);
     }
 
     #[test]

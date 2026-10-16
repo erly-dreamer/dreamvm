@@ -17,7 +17,6 @@ scoped-term-control-jit = []
 # Private original-dispatcher consumer for a scoped prepared BIF effect.
 # This does not enable or imply an executable backend.
 prepared-effect-loop-jit = []
-unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
 # forwarded native-boundary observer attributes an exact external call through

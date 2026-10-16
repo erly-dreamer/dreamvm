@@ -2163,7 +2163,7 @@ impl NativeCodeService {
     /// build to produce the object, maps and P2 seal. Every pending result means
     /// the caller must continue in
     /// the interpreter; polling is test evidence, not scheduler blocking.
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn request_module(
         &self,
         module: &DreamModule,
@@ -2964,15 +2964,6 @@ impl NativeCodeService {
     }
 
     fn bind_callable_head(
-        &self,
-        code_server: &mut dreamvm_code_server::CodeServer,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        head: Option<(usize, u32)>,
-    ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, head)
-    }
-
-    fn bind_callable_head_with(
         &self,
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,

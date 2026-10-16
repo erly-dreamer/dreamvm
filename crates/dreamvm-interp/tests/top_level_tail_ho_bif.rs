@@ -12,7 +12,7 @@
 //! - a real caller frame (`len=2`): resume at its `return_ip` -- the ETS
 //!   GAP-14 path the `ets_foldl_tail_call_resume` test already covers;
 //! - a sentinel / empty stack (`len=1`): the HO BIF was tail-called as a whole
-//!   process body, so resume via `APPLY_FUN_TAIL_RETURN` (a top-level tail
+//!   process body, so resume via `TAIL_TRACE_RETURN_SENTINEL` (a top-level tail
 //!   return that honours the halt sentinel).
 //!
 //! The BIF (`bif_apply_fun_call_step`) and NIF-intercept (`op_nif_start_bif_-
@@ -63,7 +63,7 @@ fn run(function: &str, n: i64) -> Term {
 
 /// The Step-3 case: `ets:foldl/3` as a process's whole tail body runs to
 /// completion and yields the fold result (the `caller_is_sentinel` /
-/// `APPLY_FUN_TAIL_RETURN` resume), instead of faulting
+/// `TAIL_TRACE_RETURN_SENTINEL` resume), instead of faulting
 /// `UnsupportedInstruction`.
 #[test]
 fn ho_bif_as_whole_process_body_resumes_to_exit() {

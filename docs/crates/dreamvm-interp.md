@@ -1051,13 +1051,9 @@ scheduler run without depending on an unstarted `init` request loop.
 
 `Dispatcher<P>` drives the instruction loop. The hot path keeps the instruction
 offset and reduction counter local, while opcode helpers own the less common
-state transitions. Source is grouped by behavior:
+state transitions. Most opcode arms are `Dispatcher` methods in `src/lib.rs`;
+the extracted groups are:
 
-- `dispatch/guards.rs` handles type tests and comparisons, delegating shared
-  predicates such as reference classification to `dreamvm-term` so opcode and
-  direct-BIF paths cannot drift;
-- `dispatch/data.rs` handles tuples, lists, and other term operations;
-- `dispatch/maps.rs` handles map instructions;
 - `dispatch/binary.rs` handles bit syntax, match contexts, and binary builders;
 - `dispatch/runtime_*.rs` contains the runtime calls that need interpreter
   context, such as code loading, module metadata, statistics, and native
@@ -1526,7 +1522,6 @@ semantics. External funs use current-export resolution instead.
 This is deliberately not a universal module-execution lease. Ordinary MFA
 routes stay Direct, and spawn(Fun), `HostOp::ApplyFunNative`, native binding,
 and generated callable-generation binding remain outside this C1 boundary.
-Callable bodies run interpreted when the `unsafe-jit` feature is enabled.
 
 ## Scheduling and reductions
 

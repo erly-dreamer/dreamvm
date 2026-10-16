@@ -113,7 +113,7 @@ test-observability = [
 # conservatively disabled because the former type-erased scheduler probe could
 # alias an armed Store lease. Default off; enabled transitively by the
 # `dreamvm` and `dreamvm-cli` unsafe-jit features.
-unsafe-jit = ["beam", "dreamvm-interp/unsafe-jit"]
+unsafe-jit = ["beam"]
 
 [dependencies]
 allocator-api2 = "0.2.21"

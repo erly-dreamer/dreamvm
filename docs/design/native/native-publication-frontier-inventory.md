@@ -833,8 +833,8 @@ the service may bind it.
 
 - Frontier: `OPEN`.
 - Evidence: [`RuntimeModuleIdentity`, `CacheKey`, `cache_key_is_current`,
-  `module_is_current`, `JitCache`, and
-  `insert_compiled_with_siblings`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+  `module_is_current`, and
+  `JitCache`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
 - Current authority: raw source SHA or process-local synthetic generation plus
   MFA distinguishes cache entries. Current external selection compares the
   module table. Cache insertion retains compiled roots and recursion groups.

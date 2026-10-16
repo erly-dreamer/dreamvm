@@ -1431,8 +1431,7 @@ impl<'a> ProcessBifCtx<'a> {
 // branching on policy. Codegen on the default `LatencyPolicy` path is identical
 // to the v0.1 hand-written single-policy version.
 //
-// Sub-trait definitions live here for v0.2 substrate; the full GcStrategy and
-// pool-coordinator machinery lands when dreamvm-gc and dreamvm-sched arrive.
+// `LatencyPolicy` is the only policy; the trait keeps its knobs compile-time.
 // ---------------------------------------------------------------------------
 
 /// Per-instruction cost model.
@@ -1451,8 +1450,7 @@ pub trait CostModel: Send + Sync + 'static {
 /// When to check the reduction budget.
 ///
 /// Compile-time specialised per pool; the check site is a simple `bool`
-/// predicate on `fcalls` that the compiler inlines at every call boundary
-/// (or never, for `NoYield`).
+/// predicate on `fcalls` that the compiler inlines at every call boundary.
 pub trait YieldStrategy: Send + Sync + 'static {
     /// Return `true` if the process should yield to the scheduler.
     ///
@@ -1500,15 +1498,10 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     /// `false` for cooperative/OS-thread pools.
     const ALLOW_PREEMPTION: bool;
 
-    /// Whether async preemption (signal-based watchdog) is active for
-    /// processes on this pool.
-    const ALLOW_ASYNC_PREEMPT: bool;
-
     /// BIF cost scaling: numerator of the `raw_cost * NUMER / DENOM` factor
     /// applied in the macro-generated BIF wrapper.
     ///
     /// - `LatencyPolicy`: 1 (identity, DENOM = 1).
-    /// - `ThroughputPolicy`: 1 (yields 10x less via DENOM = 10).
     /// - A free-cost pool: set NUMERATOR = 0 (saturating_mul yields 0;
     ///   DENOM stays 1 or any nonzero value -- division never fires).
     const COST_MULTIPLIER_NUMERATOR: u32;
@@ -1519,10 +1512,6 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     /// regardless of denominator). Do NOT use DENOMINATOR = 0 -- that relies on
     /// checked_div protection and conflates "free pool" with "divide-by-zero."
     const COST_MULTIPLIER_DENOMINATOR: u32;
-
-    /// `true` iff processes on this pool run on dedicated OS threads (1:1)
-    /// rather than multiplexed (M:N).
-    const USE_OS_THREADS: bool;
 }
 
 /// Instructions one slot may dispatch before yielding regardless of reductions.
@@ -1650,19 +1639,6 @@ impl YieldStrategy for AtCallBoundary {
     }
 }
 
-/// Never yield.
-///
-/// Used by cooperative and OS-thread pools where yield is explicit-only.
-/// The compiler sees this as a dead branch and removes the check site.
-pub struct NoYield;
-
-impl YieldStrategy for NoYield {
-    #[inline(always)]
-    fn should_yield(_fcalls: i32) -> bool {
-        false
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GC strategy placeholders
 // ---------------------------------------------------------------------------
@@ -1681,9 +1657,7 @@ impl GcStrategy for DefaultGc {}
 ///
 /// - Slot budget: 4000 (matches `CONTEXT_REDS` in `erl_vm.h`).
 /// - Yield at every call boundary.
-/// - Async preemption: on.
 /// - BIF cost scaling: 1/1 (identity).
-/// - OS threads: no (M:N green threads).
 ///
 /// This is the default pool policy.
 pub struct LatencyPolicy;
@@ -1695,10 +1669,8 @@ impl SchedulingPolicy for LatencyPolicy {
 
     const SLOT_BUDGET: i32 = 4000;
     const ALLOW_PREEMPTION: bool = true;
-    const ALLOW_ASYNC_PREEMPT: bool = true;
     const COST_MULTIPLIER_NUMERATOR: u32 = 1;
     const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
-    const USE_OS_THREADS: bool = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -3240,16 +3212,6 @@ pub const APPLY_FUN_RETURN_SENTINEL: usize = usize::MAX;
 /// Picked as `usize::MAX - 1` for the same reason as
 /// [`APPLY_FUN_RETURN_SENTINEL`]: it cannot be a real `return_ip`.
 pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
-
-/// Resume-IP marker for a HO BIF that was invoked as a *tail call*
-/// (`call_ext_only`) when the caller frame was itself a sentinel/halt frame
-/// (top-level entry, or a closure body whose final action is the tail HO
-/// call). The HO BIF's caller frame is not a real return target to jump to;
-/// instead, once the HO BIF produces its final value the sentinel handler must
-/// perform a tail return (pop the next frame, honouring the halt sentinel).
-/// `handle_sentinel_with_pending_apply_fun` special-cases this value in its
-/// `NativeOutcome::Return` arm.
-pub const APPLY_FUN_TAIL_RETURN: usize = usize::MAX - 1;
 
 /// The one owner of the module currently executing in an activation slot.
 ///
@@ -8432,121 +8394,6 @@ fn selected_port_bang_operation(
         })
         .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
     decoded.map_err(|_| ResidentStatelessBifFailure::Dispatch)
-}
-
-#[cfg(any())]
-fn selected_port_iodata(
-    args: BifArgs<'_>,
-    index: usize,
-) -> Result<Vec<u8>, ResidentStatelessBifFailure> {
-    use dreamvm_bif_traits::{
-        TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
-    };
-
-    args.with_term_ref(index, |root| {
-        let mut bytes = Vec::new();
-        let mut valid = true;
-        let visit = root.walk_selected(|event| match event {
-            TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
-            TermRefWalkEvent::Enter { edge, value } => {
-                if value.is_nil() {
-                    return TermRefWalkControl::Skip;
-                }
-                match value.as_binary_bytes() {
-                    Ok(Some(chunk)) => {
-                        if bytes.try_reserve(chunk.len()).is_err() {
-                            valid = false;
-                            return TermRefWalkControl::Stop;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                        return TermRefWalkControl::Skip;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        valid = false;
-                        return TermRefWalkControl::Stop;
-                    }
-                }
-                if matches!(edge, TermRefWalkEdge::ListHead)
-                    && let Some(byte) = value.as_small()
-                    && let Ok(byte) = u8::try_from(byte)
-                {
-                    if bytes.try_reserve(1).is_err() {
-                        valid = false;
-                        return TermRefWalkControl::Stop;
-                    }
-                    bytes.push(byte);
-                    return TermRefWalkControl::Skip;
-                }
-                match value.with_cons(|_, _| ()) {
-                    Ok(Some(())) => TermRefWalkControl::ListCell,
-                    _ => {
-                        valid = false;
-                        TermRefWalkControl::Stop
-                    }
-                }
-            }
-        });
-        match visit {
-            Ok(TermRefWalkVisit::Complete { .. }) if valid => Ok(bytes),
-            Ok(_) => Err(ResidentStatelessBifFailure::Dispatch),
-            Err(RegionSetTermProjectionRejection::Allocation) => {
-                Err(ResidentStatelessBifFailure::HolderAllocation)
-            }
-            Err(_) => Err(ResidentStatelessBifFailure::ForeignOperand),
-        }
-    })
-    .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
-}
-
-#[cfg(any())]
-fn selected_port_atom_list(
-    args: BifArgs<'_>,
-    index: usize,
-) -> Result<Vec<Atom>, ResidentStatelessBifFailure> {
-    use dreamvm_bif_traits::{TermRefListItem, TermRefListVisit};
-
-    args.with_term_ref(index, |value| {
-        let mut atoms = Vec::new();
-        let mut failure = None;
-        let visit = value.visit_list(usize::MAX, |item| match item {
-            TermRefListItem::Element(value) => match value.as_atom() {
-                Ok(Some(atom)) => {
-                    if atoms.try_reserve(1).is_err() {
-                        failure = Some(ResidentStatelessBifFailure::HolderAllocation);
-                        false
-                    } else {
-                        atoms.push(atom);
-                        true
-                    }
-                }
-                Ok(None) => {
-                    failure = Some(ResidentStatelessBifFailure::Dispatch);
-                    false
-                }
-                Err(_) => {
-                    failure = Some(ResidentStatelessBifFailure::ForeignOperand);
-                    false
-                }
-            },
-            TermRefListItem::ImproperTail(_) => {
-                failure = Some(ResidentStatelessBifFailure::Dispatch);
-                false
-            }
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        match visit {
-            Ok(TermRefListVisit::Proper { .. }) => Ok(atoms),
-            Ok(_) => Err(ResidentStatelessBifFailure::Dispatch),
-            Err(RegionSetTermProjectionRejection::Allocation) => {
-                Err(ResidentStatelessBifFailure::HolderAllocation)
-            }
-            Err(_) => Err(ResidentStatelessBifFailure::ForeignOperand),
-        }
-    })
-    .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
 }
 
 /// Ordered argument roots selected by an existing resident build terminal.
@@ -60877,7 +60724,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// process here would abandon the rest of the fold (the C-BEAM-divergent
     /// "returns after the first trapping element" bug). Instead arm the
     /// `resume_via_sentinel_return` one-shot so the wake runs `tail_return_step`
-    /// -> `return_terminal` -> `handle_sentinel_with_pending_apply_fun`, threading
+    /// -> `return_terminal`, threading
     /// the BIF's result back into the iteration.
     fn trap_terminating_top_level(
         &mut self,
@@ -60908,7 +60755,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (`pending_apply_fun` empty -- spawned fun / `apply(F, [])`) HALTs the
     /// process with `x_regs[0]`; a native-HO-BIF closure (`pending_apply_fun`
     /// non-empty -- `lists:filtermap`, `ets:foldl`, ...) resumes the HO
-    /// continuation via `handle_sentinel_with_pending_apply_fun`. A trap must
+    /// continuation through the sentinel return. A trap must
     /// reach that same terminal once the BIF completes, so this re-pushes the
     /// sentinel `frame` the caller popped, arms the `resume_via_sentinel_return`
     /// one-shot, and parks with `InterpError::Trapped`. On wake

@@ -440,44 +440,11 @@ Calls use several native shapes:
 - self-tail recursion becomes a native loop;
 - eligible self-recursive, mutually recursive, and tail-cycle groups compile
   as a strongly connected component with explicit yield and unwind state;
-- a head-level cross-module `CallExt` or `CallExtOnly` resolves through a
-  versioned per-MFA dispatch slot: the site emits the code-load epoch guard,
-  atomically loads one immutable native-target pointer, then calls its entry
-  with that same target's exact code context.
-
-Each dispatch slot is an address-stable `{target_pointer, generation}` pair
-owned by the hook's `DispatchTable` (inside its `JitCache`); slots are created
-on first reference and never removed, only reset. The pointer names the shared
-native ABI's immutable `{entry, code_ctx}` `NativeTarget`, so entry and context
-cannot tear across generations and a callee never receives its caller's binding.
-Each compiled caller also owns an immutable binding that retains its referenced
-slots and lists their addresses by deterministic first-IR-encounter ordinal.
-Generated code receives the current binding directly, then loads the slot address
-by that ordinal; it does not embed the allocation address. The slot retains the
-published target together with its code binding until reset or replacement.
-Cache and table drop clear publications first, breaking possible
-binding-to-slot cycles between mutually calling modules. The target is either a
-compiled `ext_callable` callee (installed when that callee compiles) or the
-interpreter trampoline, a Rust function with the generated-function ABI that
-returns the deopt status, so a not-yet-compiled or non-`ext_callable` callee
-routes the caller through its ordinary whole-region deopt into the live
-interpreter, and the callee's own warmup later upgrades the slot in place.
-Caller admission therefore no longer depends on the callee's compile state; what
-may be installed into a slot still does (the external-call contract below).
-`generation` records the code-load epoch at install/reset; the per-site
-epoch guard remains the emitted staleness check because it also bounds the
-cross-thread reload observation window. Retirement (deopt demotion) returns
-the slot to the trampoline in the same step as the graveyard move; an epoch
-clear resets every slot under the new generation. Nested external calls inside
-an inlined local callee still fall to the interpreter. Cross-module calls
-inside a recursion SCC (in a member body OR in a non-member call-out) also
-stay on the interpreter: a call-out's ext-call argument staging can overwrite
-the call-out's input registers before the call, and the recursion deopt path
-re-executes the call from those (now clobbered) registers, so a native
-ext-calling call-out would pass wrong arguments (the `inet_dns`
-`hexstr`/`io_lib:format` miscompile). Admitting them natively needs a deopt
-path that preserves the call-out's input arguments; that is deferred with the
-recursion-member cross-module work.
+- a cross-module `CallExt` or `CallExtOnly` is not lowered natively: the
+  region leaves through its deopt block and the interpreter resolves the callee
+  through the live module table. Cross-module calls inside a recursion SCC
+  likewise stay on the interpreter, because a call-out's argument staging can
+  overwrite its input registers before the deopt path re-executes the call.
 
 ### Process-aware regions
 
@@ -510,13 +477,9 @@ reached through stable first-encounter ordinals. That reuse belongs to the
 
 Different raw inputs cannot satisfy each other's lookup. Identical bytes may
 share current bridge text, but ADR 0042 requires distinct future bindings for
-each successful VM load and for current and old generations. The per-MFA
-dispatch slot remains the current-code external resolution point: only an
-entry matching the live module table may seed or install it, and retiring an
-old entry compare-clears the slot only when it still contains that entry's
-exact pointer. Local calls from an old frame continue through old-code
-authority; external calls resolve current code through the module table and
-slot.
+each successful VM load and for current and old generations. Local calls from
+an old frame continue through old-code authority; external calls resolve
+current code through the module table.
 
 Each hook tracks hotness before compiling and demotes a function or recursive
 group to interpreter-only after repeated runtime deoptimizations.
@@ -524,9 +487,7 @@ Cross-module targets that are not warm yet receive a small retry window rather
 than permanent demotion.
 
 Every VM owns a `CodeLoadEpoch`. A hook clears its compiled, hotness, and deopt
-state when it observes a different VM identity or a newer epoch. Embedded
-cross-module call sites carry their own epoch guard as well, so code replacement
-cannot jump through a stale native address. Retired callees stay alive until
+state when it observes a different VM identity or a newer epoch. Retired callees stay alive until
 the cache is cleared because already-generated callers may still reference
 them.
 
@@ -537,9 +498,7 @@ with the committed tracing registry visible before the next call site.
 That epoch is VM-global and every module publication bumps it, including a lazy
 autoload of a module the cache holds nothing for, so the clear is much wider
 than the cache key requires: `CacheKey` already carries the SHA-256 of the
-complete `.beam` input, and cross-module edges are separately protected by the
-versioned dispatch slot and by the `CallExt` epoch guard, which is emitted at
-external call sites rather than at region entry. The measured cost of the width
+complete `.beam` input. The measured cost of the width
 is large on any workload that interleaves module loads with execution: 66.3%
 of instructions on repeated `compile:forms/2` against 2.1% for the same
 admission without the interleaved load, and effectively no admission at all
@@ -551,23 +510,15 @@ the performance-parity section of the backlog.
 once, for the perf lab's admission sweeps. Like `DREAM_JIT_PROCESS_OPS` it is an
 implementation and testing control, not a stable application configuration API.
 
-**Recursion call-out ownership (hazard).** A recursion SCC's non-member
-call-outs, helper functions its native body reaches through a baked `FuncId`
-(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`), own
-separate typed material stores and exact code contexts. The SCC's machine code
-passes the call-out's exact context, so a call-out's `CompiledFunction` must
-outlive the code that calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
-*members* (those in `scc_group`) into their own per-generation function
-cache entries; non-member call-outs stay owned by the SCC entry's
-`_native_callees`. Draining a call-out into a per-MFA key is a use-after-free
-waiting to happen: two SCCs that share a call-out target (or a standalone leaf
-under the same key) each compile a distinct copy, and the second `insert` would
-drop the first copy's exact binding while the first SCC still calls it,
-surfacing as garbage `#c{}` records (dialyzer `case_clause
-{[],[],[],[]}`) or a `shim_put_tuple` SIGSEGV. This is the second occurrence in
-this family (the first was the `t_atom/1` heap-exit double-wrap). Pinned by
-`crates/dreamvm/tests/jit_shared_callout_literals.rs`; see
-`insert_compiled_with_siblings` for the enforcement.
+**Recursion call-out ownership.** A recursion SCC's non-member call-outs,
+helper functions its native body reaches through a baked `FuncId` (e.g. an
+`[t_atom(A) || A <- L]` comprehension calling `t_atom/1`), own separate typed
+material stores and exact code contexts. Two SCCs that share a call-out target
+each compile a distinct copy, so the copy must be owned by the code that calls
+it. Artifact planning keys every definition by its exact identity and
+`ArtifactModulePlan::insert_definition` asserts that one identity has one
+canonical definition, so a duplicate cannot replace a copy still in use. The
+behavioral pin is `crates/dreamvm/tests/jit_shared_callout_literals.rs`.
 
 ## Correctness and fallback
 

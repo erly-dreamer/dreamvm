@@ -89,7 +89,7 @@ scoped-term-control-jit = [
 ]
 # Retained feature forwarding for object inspection consumers. The interpreter
 # feature supplies no generated execution entry; safe lowering is the default.
-unsafe-jit = ["dreamvm-interp/unsafe-jit"]
+unsafe-jit = []
 
 # Expose one pointer-free, tool-only observation of the real prepared-build,
 # object-emission, P1 load, P2 seal, and final-drop path. This feature carries

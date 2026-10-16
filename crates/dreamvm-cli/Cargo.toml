@@ -194,7 +194,6 @@ default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc
 # by this composition root.
 unsafe-jit = [
     "dreamvm-jit-cranelift/unsafe-jit",
-    "dreamvm-interp/unsafe-jit",
     "dreamvm-sched/unsafe-jit",
 ]
 # Maintainer-only scheduler, process, GC, map-update, and socket-construction
