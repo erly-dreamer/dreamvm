@@ -540,7 +540,10 @@ wrapper refuses before decoding, and final release destroys the allocation
 once. The same source passes the published Rustler profile on pinned OTP.
 Resource registration and the optional load callback execute outside the
 code-server lock; resource values use typed leases after generation
-validation.
+validation. Callback veto and panic discard unpublished resource registration,
+not ordinary sends already performed. The linked wrapper control requires
+callback-entry sends from both rejected outcomes, preservation of the committed
+BEAM fallback, and a valid retry that constructs and decodes its resources.
 
 This boundary does not preempt or infer the physical work of custom Rustler
 codecs, ETF decode, user bodies, load callbacks, or resource callbacks. Normal

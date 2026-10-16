@@ -297,8 +297,11 @@ first, then runs the optional callback outside the code-server lock. The module
 generation commits only when automatic inventory succeeds and the callback
 returns `true`. Callback `false` or panic, an automatic registration conflict,
 or an automatic inventory that reaches the per-generation limit of 1,024
-resource names rolls back the staged native state and makes `load_nif/2` return
-a load error. Exact repeated registration of the same Rust type and name is
+resource names rolls back the staged resource registration and makes
+`load_nif/2` return a load error. Sends performed before a callback returns
+`false` or panics remain visible. A rejected `on_load` candidate leaves the
+committed BEAM fallback usable, and a later valid load can retry registration.
+Exact repeated registration of the same Rust type and name is
 idempotent; a different Rust type claiming that name is an error. As described
 below, a manual registration error is catchable, so callback code may still
 choose to commit other successfully staged types.
