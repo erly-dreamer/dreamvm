@@ -277,7 +277,7 @@ pub use process::PendingInternalSystemCodeCheck;
 #[doc(hidden)]
 pub use process::{
     PreparedPortMonitorOrigin, PreparedSelectedSuspendHold, PreparedSelectedSuspendOrigin,
-    ResidentBifTimer, SelectedSuspendRejection,
+    RecipientBifTimerCohort, ResidentBifTimer, SelectedSuspendRejection,
 };
 
 pub use process::{

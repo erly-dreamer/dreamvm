@@ -50,6 +50,14 @@ preserving the payload verbatim, including an old public timeout reference
 inside a wrapped message. Refusal retains the exact paused value. These wheel
 primitives do not themselves activate suspension or change process ownership.
 
+A recipient timer may carry one weak, purpose-specific active-membership
+retirement capability. Cancellation and committed expiry invoke it only after
+removing the exact wheel entry. It removes active membership in the original
+recipient cohort, never a paused payload. Taking an entry for suspension does
+not invoke retirement. The wheel owns no strong process or cohort reference.
+Paused entries retain their original insertion sequence so the suspend owner
+can order a complete equal-deadline rearm before publication.
+
 ## Delivery and routing
 
 `DeliveryKind` records the action at expiry:

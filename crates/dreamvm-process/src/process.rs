@@ -3739,6 +3739,45 @@ impl ResidentBifTimer {
     }
 }
 
+/// One original recipient-owned timer cohort, shared only for exact retirement.
+#[doc(hidden)]
+pub struct RecipientBifTimerCohort {
+    entries: Mutex<RefRegistryMap<ResidentBifTimer>>,
+}
+
+impl std::fmt::Debug for RecipientBifTimerCohort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecipientBifTimerCohort")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RecipientBifTimerCohort {
+    fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            entries: Mutex::new(RefRegistryMap::new(domain)),
+        }
+    }
+
+    fn assert_detached_root_contract(&self) {
+        let Self { entries } = self;
+        let _: &Mutex<RefRegistryMap<ResidentBifTimer>> = entries;
+        let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
+    }
+}
+
+impl dreamvm_timer::RecipientTimerRetirement for RecipientBifTimerCohort {
+    fn retire_active_timer(&self, reference: &DreamRef) {
+        let mut entries = self.entries.lock().expect("recipient timer cohort lock");
+        // Only scalar active membership may retire here. Paused payloads stay
+        // with the recipient and never drop under this lock.
+        if matches!(entries.get(reference), Some(ResidentBifTimer::Active)) {
+            let _ = entries.remove(reference);
+        }
+    }
+}
+
 /// Closed refusal from selected suspension relationship admission.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3840,7 +3879,7 @@ pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     /// Exact active refs or sole paused payloads owned by this recipient.
-    pub recipient_bif_timers: RefRegistryMap<ResidentBifTimer>,
+    pub recipient_bif_timers: Arc<RecipientBifTimerCohort>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     /// Process-local sequential-trace Lamport counter.
     ///
@@ -4201,7 +4240,9 @@ impl ProcessRareState {
 
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
-        let _: &RefRegistryMap<ResidentBifTimer> = recipient_bif_timers;
+        let _: &Arc<RecipientBifTimerCohort> = recipient_bif_timers;
+        let _: fn(&RecipientBifTimerCohort) =
+            RecipientBifTimerCohort::assert_detached_root_contract;
         let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
         let _: &Option<NativeDictionaryStorage> = parked_process_dictionary;
         let _: fn(&crate::table::PreparedResidentTimerCancellation) =
@@ -4322,7 +4363,7 @@ impl ProcessRareState {
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             timer_cancellations: None,
-            recipient_bif_timers: RefRegistryMap::new(identity_domain.clone()),
+            recipient_bif_timers: Arc::new(RecipientBifTimerCohort::new(identity_domain.clone())),
             parked_process_dictionary: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
@@ -9651,18 +9692,26 @@ impl Process {
             .as_deref_mut()
             .expect("admitted cold timer state")
             .recipient_bif_timers
+            .entries
+            .lock()
+            .expect("recipient timer cohort lock")
             .try_reserve(1)
             .map_err(|_| ())
     }
 
     /// Commit an admitted timer slot under the same original recipient.
     #[doc(hidden)]
-    pub fn commit_recipient_bif_timer(&mut self, reference: DreamRef, timer: ResidentBifTimer) {
-        let entries = &mut self
+    pub fn commit_recipient_bif_timer(
+        &mut self,
+        reference: DreamRef,
+        timer: ResidentBifTimer,
+    ) -> std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement> {
+        let cohort = &self
             .rare
             .as_deref_mut()
             .expect("prepared timer cohort")
             .recipient_bif_timers;
+        let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
         assert!(
             entries.entries.len() < entries.entries.capacity(),
             "recipient timer capacity is preadmitted"
@@ -9671,20 +9720,9 @@ impl Process {
             entries.insert(reference, timer).is_none(),
             "one exact active timer owns its cohort slot"
         );
-    }
-
-    /// Retire only exact active membership after cancellation or committed expiry.
-    #[doc(hidden)]
-    pub fn retire_recipient_bif_timer(&mut self, reference: &DreamRef) {
-        let Some(rare) = self.rare_opt_mut() else {
-            return;
-        };
-        if matches!(
-            rare.recipient_bif_timers.get(reference),
-            Some(ResidentBifTimer::Active)
-        ) {
-            let _ = rare.recipient_bif_timers.remove(reference);
-        }
+        drop(entries);
+        let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = Arc::clone(cohort) as Arc<_>;
+        Arc::downgrade(&owner)
     }
 
     /// Total suspend count across all suspenders.
@@ -10254,7 +10292,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 // root inventory and exact installed heap remain upper scheduler authorities.
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
-    recipient_bif_timers: RefRegistryMap<ResidentBifTimer>,
+    recipient_bif_timers: Arc<RecipientBifTimerCohort>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,

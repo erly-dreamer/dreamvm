@@ -381,6 +381,15 @@ impl FiredTimer {
     }
 }
 
+/// Exact active-membership retirement for a recipient-owned BIF timer.
+///
+/// Implementations remove only the matching active entry from the original
+/// recipient cohort. They do not run user code or retire a paused payload.
+#[doc(hidden)]
+pub trait RecipientTimerRetirement: std::fmt::Debug + Send + Sync {
+    fn retire_active_timer(&self, reference: &Ref);
+}
+
 /// One exact timer removed from its wheel by the recipient's suspend owner.
 ///
 /// The original reference is no longer readable or cancellable. The sole
@@ -394,6 +403,7 @@ pub struct PausedTimer {
     destination: SelectedTimerDestination,
     payload: Option<SelectedTimerPayload>,
     remaining_ms: u64,
+    sequence: u64,
     kind: DeliveryKind,
 }
 
@@ -408,6 +418,11 @@ impl PausedTimer {
         self.remaining_ms
     }
 
+    /// Original wheel insertion sequence for equal-deadline cohort rearm.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     /// Exhaustive proof that this moved timer retains no resident word roots.
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
@@ -416,12 +431,14 @@ impl PausedTimer {
             destination,
             payload,
             remaining_ms,
+            sequence,
             kind,
         } = self;
         let _: &Ref = original_ref;
         let _: &SelectedTimerDestination = destination;
         let _: &Option<SelectedTimerPayload> = payload;
         let _: &u64 = remaining_ms;
+        let _: &u64 = sequence;
         let _: &DeliveryKind = kind;
     }
 }
@@ -481,6 +498,7 @@ struct LiveTimer {
     deadline: u64,
     kind: DeliveryKind,
     seq: u64,
+    recipient: Option<Weak<dyn RecipientTimerRetirement>>,
 }
 
 impl LiveTimer {
@@ -491,12 +509,14 @@ impl LiveTimer {
             deadline,
             kind,
             seq,
+            recipient,
         } = self;
         let _: &SelectedTimerDestination = destination;
         let _: &Option<SelectedTimerPayload> = payload;
         let _: &u64 = deadline;
         let _: &DeliveryKind = kind;
         let _: &u64 = seq;
+        let _: &Option<Weak<dyn RecipientTimerRetirement>> = recipient;
         let _: fn(DeliveryKind) = DeliveryKind::assert_detached_root_contract;
     }
 }
@@ -781,8 +801,30 @@ impl TimerWheel {
             destination: live.destination,
             payload: live.payload,
             remaining_ms: live.deadline.saturating_sub(now),
+            sequence: live.seq,
             kind: live.kind,
         })
+    }
+
+    /// Attach the original recipient's weak active-membership capability.
+    ///
+    /// The caller commits cohort membership first, before publishing the arm
+    /// acknowledgement. This operation allocates no storage and cannot fail.
+    #[doc(hidden)]
+    pub fn attach_recipient_retirement(
+        &mut self,
+        reference: &Ref,
+        recipient: Weak<dyn RecipientTimerRetirement>,
+    ) {
+        let live = self
+            .entries
+            .get_mut(reference)
+            .expect("committed recipient timer");
+        assert!(
+            live.recipient.is_none(),
+            "one original recipient capability"
+        );
+        live.recipient = Some(recipient);
     }
 
     /// Rearm one moved timer after complete wheel capacity admission.
@@ -819,6 +861,7 @@ impl TimerWheel {
                 deadline,
                 kind: paused.kind,
                 seq,
+                recipient: None,
             },
         );
         self.heap.push(Reverse(HeapSlot {
@@ -857,6 +900,7 @@ impl TimerWheel {
                 deadline,
                 kind,
                 seq,
+                recipient: None,
             },
         );
         self.heap.push(Reverse(HeapSlot {
@@ -898,6 +942,7 @@ impl TimerWheel {
                 deadline,
                 kind,
                 seq,
+                recipient: None,
             },
         );
         self.heap.push(Reverse(HeapSlot {
@@ -940,6 +985,7 @@ impl TimerWheel {
                 deadline,
                 kind,
                 seq,
+                recipient: None,
             },
         );
         self.heap.push(Reverse(HeapSlot {
@@ -970,10 +1016,12 @@ impl TimerWheel {
     /// `compact_stale_slots` bounds how many can accumulate.
     pub fn cancel(&mut self, r: &Ref, now: u64) -> Option<u64> {
         r.local_parts(&self.identity_domain)?;
-        let left = self
-            .entries
-            .remove(r)
-            .map(|live| live.deadline.saturating_sub(now))?;
+        let live = self.entries.remove(r)?;
+        let left = live.deadline.saturating_sub(now);
+        if let Some(recipient) = live.recipient.as_ref().and_then(Weak::upgrade) {
+            recipient.retire_active_timer(r);
+        }
+        drop(live);
         self.compact_stale_slots();
         Some(left)
     }
@@ -1068,6 +1116,9 @@ impl TimerWheel {
                 }
                 _ => continue,
             };
+            if let Some(recipient) = live.recipient.take().and_then(|owner| owner.upgrade()) {
+                recipient.retire_active_timer(&slot.timer_ref);
+            }
             return Some(FiredTimer {
                 destination: live.destination,
                 payload: live.payload.take(),

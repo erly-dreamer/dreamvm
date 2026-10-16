@@ -93983,10 +93983,16 @@ impl ProcessKernel {
                         } else {
                             dreamvm_process::ResidentBifTimer::Active
                         };
-                        self.with_rescheduled_resident_mut(pid, |process| {
-                            process.commit_recipient_bif_timer(reference.clone(), entry)
-                        })
-                        .expect("the original timer recipient retains its admitted slot");
+                        let retirement = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                process.commit_recipient_bif_timer(reference.clone(), entry)
+                            })
+                            .expect("the original timer recipient retains its admitted slot");
+                        if !held {
+                            self.state
+                                .timers_mut()
+                                .attach_recipient_retirement(&reference, retirement);
+                        }
                         ack.complete(SelectedTimerArmResult::Armed(reference));
                     }
                 }

@@ -1783,6 +1783,14 @@ until the last resume, then publishes exactly one runnable wake. This is a
 resident-state and queue-membership rule only; it grants no movement, home
 selection, migration, or steal authority.
 
+Recipient BIF timer membership lives in one process-owned shared cohort,
+keyed by the existing VM-qualified reference map. Original wheel entries hold
+only a weak active-retirement capability. Cancellation and expiry remove only
+active membership; paused payloads remain under the recipient owner. No cohort
+lock spans wheel operations, scheduler callbacks or payload retirement. Moving
+the original rare owner moves the same strong cohort reference, rather than
+rebuilding membership on another home.
+
 Receive timers remain an ADDRESS gap. OTP pauses the process timer and BIF
 timers for each active suspend monitor, then restores their saved remaining
 duration when that monitor is released. The current owner keeps the receive
