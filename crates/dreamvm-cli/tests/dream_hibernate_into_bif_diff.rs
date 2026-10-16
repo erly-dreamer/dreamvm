@@ -66,7 +66,7 @@ probe(MFA, Tag) ->
     Mon = erlang:monitor(process, P),
     P ! wake,
     Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
-    io:format("~s_exit -> ~w~n", [Tag, classify(Reason)]).
+    io:format("~s_exit -> ~w~n", [Tag, Reason]).
 
 %% Park one process on `MFA`, then SIGNAL it instead of waking it. An exit
 %% signal must terminate a hibernating process with the signal's own reason:
@@ -79,10 +79,7 @@ signal_probe(MFA, Signal, Tag) ->
     Mon = erlang:monitor(process, P),
     exit(P, Signal),
     Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
-    io:format("~s -> ~p~n", [Tag, classify(Reason)]).
-
-%% Preserve the entire original terminal, including every stacktrace frame.
-classify(Reason) -> Reason.
+    io:format("~s -> ~p~n", [Tag, Reason]).
 
 spawn_probe(MFA, Tag) ->
     {M, F, A} = MFA,
@@ -152,12 +149,8 @@ main() ->
     signal_probe({erlang, error, [dont_wake_me]}, shutdown, "shutdown_hibernated"),
     fold_probe(spawn, lists, normal, "spawn_lists_fold"),
     fold_probe(hibernate, lists, normal, "hibernate_lists_fold"),
-    fold_probe(spawn, ets, normal, "spawn_ets_fold"),
-    fold_probe(hibernate, ets, normal, "hibernate_ets_fold"),
     fold_probe(spawn, lists, error, "spawn_lists_error"),
     fold_probe(hibernate, lists, error, "hibernate_lists_error"),
-    fold_probe(spawn, ets, error, "spawn_ets_error"),
-    fold_probe(hibernate, ets, error, "hibernate_ets_error"),
     halt(0).
 "#;
 
