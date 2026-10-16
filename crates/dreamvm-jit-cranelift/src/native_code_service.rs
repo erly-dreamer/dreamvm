@@ -4969,6 +4969,43 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "scoped-term-control-jit")]
+    static OWNED_REENTRY_ENTERED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "scoped-term-control-jit")]
+    static OWNED_REENTRY_RESUMED: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[dreamvm_bif_macro::bif(
+        module = "native_gen_server_transaction",
+        name = "owned_reentry",
+        arity = 0,
+        cost = 1,
+        wants_process = true
+    )]
+    fn transaction_owned_reentry<'call>(
+        _caller: &dreamvm_term::Pid,
+        call: &mut dreamvm_bif_traits::NativeCall<'call>,
+        args: dreamvm_bif_traits::BifArgs<'call>,
+        process: &mut dreamvm_process::ProcessBifContext<'_>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        OWNED_REENTRY_ENTERED.fetch_add(1, Ordering::SeqCst);
+        let thread = std::thread::current().id();
+        process
+            .apply(
+                call,
+                args,
+                Atom::known("native_gen_server_transaction"),
+                Atom::known("reentry_child"),
+                vec![],
+                move |result| {
+                    assert_eq!(std::thread::current().id(), thread);
+                    OWNED_REENTRY_RESUMED.fetch_add(1, Ordering::SeqCst);
+                    dreamvm_error::resume::return_owned(result.expect("original BEAM child returns"))
+                },
+            )
+            .expect("one owned child uses the original process callback")
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
@@ -5008,6 +5045,8 @@ mod tests {
         for (native, function_name) in [
             (false, "load_and_run"),
             (true, "load_and_run"),
+            (false, "load_and_run_reentry"),
+            (true, "load_and_run_reentry"),
             (false, "load_and_run_traced"),
             (true, "load_and_run_traced"),
             (false, "load_and_run_trace_takeover"),
@@ -5026,6 +5065,11 @@ mod tests {
             (false, "retained_ping_pong"),
             (true, "retained_ping_pong"),
         ] {
+            let reentry = function_name == "load_and_run_reentry";
+            if reentry {
+                OWNED_REENTRY_ENTERED.store(0, Ordering::SeqCst);
+                OWNED_REENTRY_RESUMED.store(0, Ordering::SeqCst);
+            }
             let refused = function_name == "load_and_run_resource_refused";
             let retained = function_name == "retained_ping_pong";
             let ordinary = function_name == "load_and_repeat" || retained;
@@ -5235,6 +5279,10 @@ mod tests {
             let calls = execution_word_invocation::observation::snapshot();
             let effects =
                 crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+            if reentry {
+                assert_eq!(OWNED_REENTRY_ENTERED.load(Ordering::SeqCst), 1);
+                assert_eq!(OWNED_REENTRY_RESUMED.load(Ordering::SeqCst), 1);
+            }
             if !native || function_name == "load_and_run_traced" {
                 // Canonical call tracing deliberately excludes native entry.
                 // The real fixture checks both call and return events before
@@ -5246,6 +5294,10 @@ mod tests {
                 calls.term_calls > 0,
                 "{function_name}: actual callback enters native: {calls:?}"
             );
+            if reentry {
+                assert_eq!(calls.term_returns, 1, "original native callback returns once");
+                continue;
+            }
             if retained {
                 assert!(
                     calls.term_returns > 0,

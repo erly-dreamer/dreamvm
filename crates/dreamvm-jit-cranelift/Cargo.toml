@@ -41,6 +41,11 @@ sha2 = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The real transaction consumer links an application-style process callback.
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-process = { path = "../dreamvm-process" }
+inventory = { workspace = true }
 # Resident execution laws use the original scheduler system-task test seam.
 dreamvm-sched = { path = "../dreamvm-sched", features = ["test-observability"] }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

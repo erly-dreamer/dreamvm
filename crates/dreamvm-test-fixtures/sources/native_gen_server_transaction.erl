@@ -5,7 +5,8 @@
 
 -export([load_and_run/2, load_and_run_traced/2, load_and_run_resource/2,
          load_and_run_killed/2, load_and_run_limited/2, load_and_run_reloaded/3,
-         load_and_run_trace_takeover/2,
+         load_and_run_trace_takeover/2, load_and_run_reentry/2,
+         owned_reentry/0, reentry_child/0,
          run/1, start_link/0, repeat/2, load_and_repeat/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -16,6 +17,10 @@ load_and_run(Wrapper, Payload) ->
 load_and_run_traced(Wrapper, Payload) ->
     load_wrapper(Wrapper),
     run(Payload, traced).
+
+load_and_run_reentry(Wrapper, Payload) ->
+    load_wrapper(Wrapper),
+    run(Payload, reentry).
 
 load_and_run_trace_takeover(Wrapper, Payload) ->
     load_wrapper(Wrapper),
@@ -128,7 +133,8 @@ run(Payload, Mode) ->
         _ -> ok
     end,
     Client = spawn(fun() ->
-        Result = gen_server:call(Server, {transact, Observer, Payload}, infinity),
+        Request = case Mode of reentry -> reenter; _ -> transact end,
+        Result = gen_server:call(Server, {Request, Observer, Payload}, infinity),
         Observer ! {transaction_result, self(), Result}
     end),
     receive {transaction_waiting, Server} -> ok end,
@@ -197,6 +203,18 @@ init([]) ->
     put(native_transaction_count, 0),
     {ok, 0}.
 
+handle_call({reenter, Observer, Payload}, _From, Count) ->
+    Original = self(),
+    Marker = make_ref(),
+    put(native_reentry_input, {Observer, Payload, Marker, Original}),
+    self() ! {reentry_unread, Marker},
+    {Original, Marker, Payload} = ?MODULE:owned_reentry(),
+    Original = self(),
+    Marker = get(native_reentry_child),
+    receive {reentry_unread, Marker} -> ok end,
+    Next = linked_rustler_probe:increment(Count),
+    Previous = put(native_transaction_count, Next),
+    {reply, {self(), Previous, Next, Payload}, Next};
 handle_call({transact, Observer, Payload}, _From, Count) ->
     self() ! {transaction_probe, Payload},
     receive {transaction_probe, Payload} -> ok end,
@@ -216,3 +234,16 @@ handle_info(_Message, State) ->
 
 terminate(_Reason, _State) ->
     ok.
+
+%% Stock OTP uses this bytecode counterpart. The linked DREAM process callback
+%% selects the same owned child through ProcessBifContext::apply.
+owned_reentry() -> reentry_child().
+
+reentry_child() ->
+    {Observer, Payload, Marker, Original} = get(native_reentry_input),
+    Original = self(),
+    Observer ! {transaction_waiting, self()},
+    receive {transaction_continue, Payload, 0} -> ok end,
+    true = erlang:garbage_collect(),
+    undefined = put(native_reentry_child, Marker),
+    {self(), Marker, Payload}.
