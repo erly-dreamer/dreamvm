@@ -703,7 +703,7 @@ must identify the actual build profile and workload.
 
   `dream_remote_gc_diff::remote_gc_waits_for_the_parked_targets_collection_like_otp`
   reports `remote_gc|{true,false}` versus OTP's `{true,true}`. The collection
-  succeeds but its cumulative reclaimed-word observation does not increase.
+  succeeds but its cumulative collection-count observation does not increase.
   Trace the original [system-task owner](../crates/dreamvm-sched.md) and
   [collection accounting](../crates/dreamvm-gc.md), without assuming a lost
   collection or changing the numeric oracle.
