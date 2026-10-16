@@ -13456,7 +13456,7 @@ mod suspended_signal_service_tests {
             }
             // Import the original arrival before folding its system-task signal.
             // Keep the parked task itself stopped at its receive continuation.
-            for _ in 0..4 {
+            for _ in ids {
                 let _ = sched.kernel.drain_selected_resident_staging(&target, None);
                 let _ = sched.kernel.drain_selected_signals_with_progress(
                     &target,
@@ -13488,6 +13488,12 @@ mod suspended_signal_service_tests {
                 expected_count,
                 "the owner records one completed collection, independent of reply count"
             );
+            assert!(matches!(
+                sched.kernel.drain_selected_resident_staging(&requester, None),
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                    retirement_incident: false,
+                }
+            ));
             for id in ids {
                 let reply = take_mailbox(&mut sched, &requester)
                     .expect("the original requester receives each completed GC reply");
