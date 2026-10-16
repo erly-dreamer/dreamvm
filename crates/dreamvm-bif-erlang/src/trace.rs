@@ -853,6 +853,83 @@ pub fn selected_trace_pattern_generation(vm: &crate::vm_registries::VmRegistries
     vm.selected_trace_pattern_generation.load(Ordering::Acquire)
 }
 
+/// Failure before an original scalar silent action publishes its session row.
+#[doc(hidden)]
+pub enum SelectedSilentTraceFailure<E> {
+    Storage,
+    Generation,
+    Publication,
+    Caller(E),
+}
+
+/// Apply the original scalar silent action to its exact session association.
+/// The caller commits its already-admitted result and PCB aggregate before
+/// the same write guard publishes the prepared session row. No callback runs
+/// on storage or generation refusal.
+///
+/// # Errors
+/// Returns refusal before publication, or the original caller's commit error.
+#[doc(hidden)]
+pub fn apply_selected_silent<R, E>(
+    vm: &crate::vm_registries::VmRegistries,
+    session_id: u64,
+    expected_generation: u64,
+    pid: &DreamPid,
+    value: bool,
+    commit: impl FnOnce(Option<u32>) -> Result<R, E>,
+) -> Result<(R, Option<u32>), SelectedSilentTraceFailure<E>> {
+    use SelectedSilentTraceFailure as Failure;
+    let mut sessions = vm.trace.write().unwrap();
+    if selected_trace_pattern_generation(vm) != expected_generation {
+        return Err(Failure::Generation);
+    }
+    let reservation = sessions
+        .reserve_selected_tracee(session_id, 0)
+        .map_err(|failure| match failure {
+            dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation => {
+                Failure::Storage
+            }
+            _ => Failure::Generation,
+        })?;
+    let association = sessions
+        .get(session_id)
+        .and_then(|row| row.selected_tracees.get(pid))
+        .map(|(_, association, _)| association);
+    let Some(association) = association else {
+        drop(sessions);
+        return commit(None)
+            .map(|result| (result, None))
+            .map_err(Failure::Caller);
+    };
+    let prepared = sessions
+        .prepare_selected_tracee_change(
+            session_id,
+            pid,
+            value,
+            dreamvm_trace::flags::TRACE_SILENT,
+            Some(association),
+            // Both names borrow this same immutable stored association.
+            |old, proposed| Ok::<bool, ()>(std::ptr::eq(old, proposed)),
+            |_, _| Err(()),
+        )
+        .map_err(|_| Failure::Publication)?;
+    let aggregate = prepared.aggregate_process_flags;
+    let result = match commit(Some(aggregate)) {
+        Ok(result) => result,
+        Err(failure) => {
+            drop(sessions);
+            drop(prepared);
+            return Err(Failure::Caller(failure));
+        }
+    };
+    let displaced = sessions
+        .publish_selected_tracee(&reservation, pid.clone(), prepared.publication)
+        .expect("the same write guard retains the reserved silent session");
+    drop(sessions);
+    drop(displaced);
+    Ok((result, Some(aggregate)))
+}
+
 /// Read flags for the exact call program's session and current process.
 #[doc(hidden)]
 pub fn selected_session_process_flags(

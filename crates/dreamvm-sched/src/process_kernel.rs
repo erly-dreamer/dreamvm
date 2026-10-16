@@ -9116,6 +9116,7 @@ fn service_selected_message_trace_evaluation(
     atoms: &AtomTable,
     bifs: &dreamvm_bif_erlang::BifTable,
     kind: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind,
+    session: Option<(&dreamvm_bif_erlang::VmRegistries, u64, u64)>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -9168,6 +9169,72 @@ fn service_selected_message_trace_evaluation(
                 .primitive
                 .as_mut()
                 .ok_or((Failure::Semantic, 0))?;
+            if primitive.opcode == dreamvm_ets::SelectedTraceCallOpcode::Silent {
+                use dreamvm_bif_erlang::trace::SelectedSilentTraceFailure as SilentFailure;
+                let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
+                if primitive.invoked {
+                    return Err((Failure::Semantic, 0));
+                }
+                let bank = process
+                    .selected_message_trace_roots_mut(&primitive.roots)
+                    .map_err(|_| (Failure::Semantic, 0))?;
+                let word = *bank.arguments.first().ok_or((Failure::Semantic, 0))?;
+                let value = heap
+                    .with_term_ref(word, |term| term.as_atom())
+                    .map_err(|_| (Failure::Resource, 0))?
+                    .map_err(|_| (Failure::Resource, 0))?
+                    .and_then(|atom| match atom.as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    });
+                let true_result =
+                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("true"));
+                let Some(value) = value else {
+                    primitive.invoked = true;
+                    primitive.ready = Some(Ok(true_result));
+                    return Ok(Step::Pending {
+                        work: 0,
+                        allocation_retry: false,
+                    });
+                };
+                let pid = process.pid.clone();
+                let applied = dreamvm_bif_erlang::trace::apply_selected_silent(
+                    vm,
+                    session_id,
+                    generation,
+                    &pid,
+                    value,
+                    |aggregate| -> Result<(), Failure> {
+                        let publish = || {
+                            primitive.invoked = true;
+                            primitive.ready = Some(Ok(true_result));
+                        };
+                        if let Some(aggregate) = aggregate {
+                            process
+                                .with_selected_tracee_aggregate(aggregate, publish)
+                                .ok_or(Failure::Resource)?;
+                        } else {
+                            publish();
+                        }
+                        Ok(())
+                    },
+                );
+                return match applied {
+                    Ok(((), aggregate)) => Ok(Step::Pending {
+                        work: usize::from(aggregate.is_some()),
+                        allocation_retry: false,
+                    }),
+                    Err(SilentFailure::Storage) => Ok(Step::Pending {
+                        work: 0,
+                        allocation_retry: true,
+                    }),
+                    Err(SilentFailure::Generation | SilentFailure::Publication) => {
+                        Err((Failure::Resource, 0))
+                    }
+                    Err(SilentFailure::Caller(failure)) => Err((failure, 0)),
+                };
+            }
             let mut calls = 0;
             let outcome = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
@@ -9273,6 +9340,7 @@ fn advance_selected_send_trace_filter(
         atoms,
         bifs,
         dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind::Send,
+        Some((vm, route.session_id, route.generation)),
         memory,
     )? {
         Step::Pending {
@@ -9411,6 +9479,7 @@ fn advance_selected_receive_trace_filters(
         atoms,
         context.bifs(),
         dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind::Receive,
+        None,
         memory,
     )? {
         Step::Pending {
@@ -24416,79 +24485,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.selected_call_trace_action_session(request)?;
             let vm = self.vm_registries.ok_or(Failure::ProgramGeneration)?;
             let pid = task.interp.pid.clone();
-            let mut sessions = vm.trace.write().unwrap();
-            if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
-                != expected_generation
-            {
-                return Err(Failure::ProgramGeneration);
-            }
-            let reservation = match sessions.reserve_selected_tracee(session_id, 0) {
-                Ok(reservation) => reservation,
-                Err(dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation) => {
-                    drop(sessions);
-                    return Ok(Some(true));
-                }
-                Err(_) => return Err(Failure::ProgramGeneration),
-            };
-            let association = sessions
-                .get(session_id)
-                .and_then(|row| row.selected_tracees.get(&pid))
-                .map(|(_, association, _)| association);
-            let Some(association) = association else {
-                drop(sessions);
-                task.interp.begin_selected_call_trace_special(request)?;
-                task.interp.publish_selected_call_trace_scalar_result(
-                    request,
-                    dreamvm_interp::SelectedCallTraceScalarResult::Boolean(true),
-                )?;
-                return Ok(Some(false));
-            };
-            let prepared = sessions.prepare_selected_tracee_change(
+            use dreamvm_bif_erlang::trace::SelectedSilentTraceFailure as SilentFailure;
+            let applied = dreamvm_bif_erlang::trace::apply_selected_silent(
+                vm,
                 session_id,
+                expected_generation,
                 &pid,
                 value,
-                dreamvm_trace::flags::TRACE_SILENT,
-                Some(association),
-                // Both references identify this same immutable stored association
-                // under the write guard. Silent never replaces tracer authority.
-                |old, proposed| Ok::<bool, ()>(std::ptr::eq(old, proposed)),
-                |_, _| Err(()),
-            );
-            let prepared = match prepared {
-                Ok(prepared) => prepared,
-                Err(_) => {
-                    drop(sessions);
-                    return Err(Failure::Publication);
-                }
-            };
-            if let Err(error) = task.interp.begin_selected_call_trace_special(request) {
-                drop(sessions);
-                drop(prepared);
-                return Err(error);
-            }
-            let aggregate = prepared.aggregate_process_flags;
-            let applied = self.with_resident_ops(heap_scope, |ops| {
-                ops.with_selected_tracee_aggregate(&pid, aggregate, || {
-                    task.interp
-                        .publish_selected_call_trace_scalar_result(
+                |aggregate| -> Result<(), Failure> {
+                    task.interp.begin_selected_call_trace_special(request)?;
+                    if let Some(aggregate) = aggregate {
+                        let applied = self.with_resident_ops(heap_scope, |ops| {
+                            ops.with_selected_tracee_aggregate(&pid, aggregate, || {
+                                task.interp
+                                    .publish_selected_call_trace_scalar_result(
+                                        request,
+                                        dreamvm_interp::SelectedCallTraceScalarResult::Boolean(
+                                            true,
+                                        ),
+                                    )
+                                    .expect(
+                                        "admitted trace action installs only its scalar terminal",
+                                    );
+                            })
+                        });
+                        if applied.is_none() {
+                            return Err(Failure::Publication);
+                        }
+                    } else {
+                        task.interp.publish_selected_call_trace_scalar_result(
                             request,
                             dreamvm_interp::SelectedCallTraceScalarResult::Boolean(true),
-                        )
-                        .expect("admitted trace action installs only its scalar terminal");
-                })
-            });
-            if applied.is_none() {
-                drop(sessions);
-                drop(prepared);
-                return Err(Failure::Publication);
+                        )?;
+                    }
+                    Ok(())
+                },
+            );
+            match applied {
+                Ok(((), Some(aggregate))) => {
+                    task.interp.refresh_selected_current_trace_flags(aggregate);
+                    task.interp.charge_reductions(1);
+                }
+                Ok(((), None)) => {}
+                Err(SilentFailure::Storage) => return Ok(Some(true)),
+                Err(SilentFailure::Generation) => return Err(Failure::ProgramGeneration),
+                Err(SilentFailure::Publication) => return Err(Failure::Publication),
+                Err(SilentFailure::Caller(failure)) => return Err(failure),
             }
-            let displaced = sessions
-                .publish_selected_tracee(&reservation, pid, prepared.publication)
-                .expect("the write guard retains the reserved trace session");
-            drop(sessions);
-            drop(displaced);
-            task.interp.refresh_selected_current_trace_flags(aggregate);
-            task.interp.charge_reductions(1);
             return Ok(Some(false));
         }
         if matches!(
@@ -27569,6 +27612,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             },
         );
+        task.interp
+            .refresh_selected_current_trace_flags(resident.process().flags.trace_flags);
         let work = match &outcome {
             Ok((_, work, _)) | Err((_, work)) => *work,
         };

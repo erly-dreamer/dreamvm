@@ -7779,6 +7779,33 @@ impl Process {
             .finish_primitive(request)
     }
 
+    /// Publish the original prepared trace result and aggregate under this
+    /// exact live process owner. The callback is infallible and allocates no
+    /// storage; its result is already admitted by the original caller.
+    #[doc(hidden)]
+    pub fn with_selected_tracee_aggregate<R>(
+        &mut self,
+        flags: u32,
+        publish_prepared_result: impl FnOnce() -> R,
+    ) -> Option<(u32, R)> {
+        if !matches!(
+            self.status,
+            ProcessStatus::Created
+                | ProcessStatus::Runnable
+                | ProcessStatus::Running
+                | ProcessStatus::Waiting
+                | ProcessStatus::TrapWaiting
+                | ProcessStatus::Hibernated
+                | ProcessStatus::Suspended
+        ) {
+            return None;
+        }
+        let previous = self.flags.trace_flags;
+        let result = publish_prepared_result();
+        self.flags.trace_flags = flags;
+        Some((previous, result))
+    }
+
     /// Reserve the cold holder before an ordinary message becomes visible.
     ///
     /// Publication then moves a frozen route snapshot into this slot without

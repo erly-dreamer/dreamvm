@@ -8721,23 +8721,7 @@ impl<'a> ResidentOps<'a> {
         publish_prepared_result: impl FnOnce() -> R,
     ) -> Option<(u32, R)> {
         self.write_process(pid, |process| {
-            let process = process?;
-            if !matches!(
-                process.status,
-                ProcessStatus::Created
-                    | ProcessStatus::Runnable
-                    | ProcessStatus::Running
-                    | ProcessStatus::Waiting
-                    | ProcessStatus::TrapWaiting
-                    | ProcessStatus::Hibernated
-                    | ProcessStatus::Suspended
-            ) {
-                return None;
-            }
-            let previous = process.flags.trace_flags;
-            let result = publish_prepared_result();
-            process.flags.trace_flags = flags;
-            Some((previous, result))
+            process?.with_selected_tracee_aggregate(flags, publish_prepared_result)
         })
     }
 

@@ -2540,6 +2540,16 @@ Subsystem behavior should remain in its lower owner when one exists:
 `dreamvm-bif-erlang` adapts those services to BEAM-visible BIF contracts. It
 should not fork their identity or lifecycle types.
 
+The scalar `{silent, Bool}` match action uses one original session-row
+operation for call and send consumers. It validates the captured session and
+provider generation, reserves publication before effects, and qualifies the
+same immutable tracer association under the original write guard. The caller
+publishes its admitted result and canonical PCB aggregate before that guard
+publishes the session row. Nonboolean arguments remain the original true
+no-op. Storage refusal leaves the action uninvoked; publication never replays
+an accepted action. Event consumers reread that session's silent flag after
+the program before deciding whether to publish the current event.
+
 Every public and internal `trace_pattern` entry point obtains the installed
 trace-dialect validator through `ResidentOps`. As in OTP, it validates options
 first and selects Call, Send, or Receive from the raw subject before validating
