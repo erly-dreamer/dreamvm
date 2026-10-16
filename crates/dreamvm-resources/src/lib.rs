@@ -115,7 +115,6 @@ pub mod cross_sched;
 pub mod decoupled_inbox;
 pub mod dist_inbox;
 pub mod env_store;
-mod erased;
 mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
@@ -155,7 +154,6 @@ pub mod prim_buffer;
 #[doc(hidden)]
 pub mod process_exit;
 mod resource;
-mod resource_ref;
 pub mod resource_registry;
 pub mod runtime_metrics;
 pub mod sendfile_duplication;
@@ -249,7 +247,7 @@ pub use resource_registry::{ResourceOwner, ResourceOwnerError, ResourceOwnerRegi
 pub use inventory;
 // `dreamvm-term` owns the canonical in-VM handle. Re-export it here alongside
 // `Resource<T>` so native-resource consumers need only this crate's API.
-pub use resource_ref::ResourceRef;
+pub use dreamvm_term::ResourceRef;
 
 #[cfg(test)]
 mod tests;

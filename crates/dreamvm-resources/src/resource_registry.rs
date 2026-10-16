@@ -257,34 +257,6 @@ impl ResourceOwnerRegistry {
         fired
     }
 
-    /// Prune dead weaks and drop empty owner entries.
-    ///
-    /// Normal resource close and drop paths deregister directly. This remains
-    /// as defensive housekeeping and is not required on a production hot path.
-    pub fn compact(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let RegistryState {
-            by_owner,
-            owner_by_hook,
-            leases,
-        } = &mut *state;
-        by_owner.retain(|_, hooks| {
-            hooks.retain(|identity, weak| {
-                let live = weak.strong_count() > 0;
-                if !live {
-                    owner_by_hook.remove(identity);
-                }
-                live
-            });
-            !hooks.is_empty()
-        });
-        leases.retain(|_, lease| lease.strong_count() > 0);
-    }
-
     /// Number of owner entries currently held (test / diagnostic).
     pub fn tracked_owners(&self) -> usize {
         self.state

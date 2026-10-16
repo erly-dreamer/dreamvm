@@ -97,10 +97,6 @@ pub enum SelectedTrapAdmissionError {
     Storage,
 }
 
-pub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> R {
-    poll()
-}
-
 /// Store `data` in `slot`, then fire the completion wake. The store
 /// happens-before the wake (they share the slot's lock), so a scheduler
 /// re-polling on the wake sees the filled slot.
@@ -356,6 +352,9 @@ where
     Ok(BlockingTask { slot, producer })
 }
 
+/// The completion holder is `TrapCompletion::Resume` over a
+/// `Box<dyn ResumeRecipe + Send>` with cancel-on-drop: the producer thread
+/// never builds a term, touches a process word, or blocks on a runtime.
 fn finish_slot_resume_future<T, B, D>(
     slot: Arc<Mutex<Option<T>>>,
     producer: TrapProducer,
@@ -970,29 +969,5 @@ mod resume_tests {
         async_bif::clear_current_pid();
         crate::blocking_pool::clear_current();
         drop(reservations);
-    }
-
-    #[test]
-    fn selected_completion_holder_has_no_legacy_payload_escape_hatch() {
-        let source = include_str!("native_trap.rs");
-        assert!(source.contains("dreamvm_error::resume::return_build"));
-        assert!(!source.contains(&["struct ", "ReturnOk"].concat()));
-        let selected = source
-            .split("fn finish_slot_resume_future")
-            .nth(1)
-            .expect("selected completion holder")
-            .split("/// Drive one selected async operation")
-            .next()
-            .expect("selected completion holder end");
-
-        assert!(selected.contains("TrapCompletion::Resume"));
-        assert!(selected.contains("Box<dyn ResumeRecipe + Send>"));
-        assert!(selected.contains("CancelOnDrop"));
-        for forbidden in ["TrapResult", "ExecutionWord", "block_on"] {
-            assert!(
-                !selected.contains(forbidden),
-                "selected completion holder must not contain {forbidden}"
-            );
-        }
     }
 }

@@ -15280,10 +15280,7 @@ impl Scheduler {
                 let fut = proc.pending_trap.as_mut()?;
                 // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
                 // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-                let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
-                    fut.as_mut().poll(&mut noop_cx)
-                });
-                Some(polled)
+                Some(fut.as_mut().poll(&mut noop_cx))
             });
 
             let Some(Some(poll_result)) = polled else {
@@ -16875,17 +16872,15 @@ impl Scheduler {
         // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
         let Some(polled) = self.kernel.with_resident_mut(pid, |proc| {
-            dreamvm_resources::native_trap::collect_resume_effects(|| {
-                if let Some(fut) = proc.pending_trap.as_mut() {
-                    fut.as_mut().poll(&mut noop_cx)
-                } else {
-                    // No trap installed (a `TrapWaiting` park owned by the
-                    // apply_fun seam): nothing to poll; take the abandon arm
-                    // below, which resumes the process through the normal
-                    // abandon path.
-                    std::task::Poll::Pending
-                }
-            })
+            if let Some(fut) = proc.pending_trap.as_mut() {
+                fut.as_mut().poll(&mut noop_cx)
+            } else {
+                // No trap installed (a `TrapWaiting` park owned by the
+                // apply_fun seam): nothing to poll; take the abandon arm
+                // below, which resumes the process through the normal
+                // abandon path.
+                std::task::Poll::Pending
+            }
         }) else {
             return;
         };

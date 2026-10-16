@@ -4,15 +4,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::erased::ErasedResource;
 use crate::error::ResourceError;
 use crate::nif_resource::{NifResource, OnOwnerDown};
 use crate::resource_registry::{
     OwnerDownHook, OwnerRegistration, ResourceOwner, ResourceOwnerError,
 };
-// ResourceRef re-exported from dreamvm-term; used in as_resource_ref() below.
-use crate::resource_ref::ResourceRef;
+use dreamvm_term::ErasedResource;
+// The canonical handle lives in dreamvm-term; used in as_resource_ref() below.
 use dreamvm_term::Pid;
+use dreamvm_term::ResourceRef;
 
 // ---------------------------------------------------------------------------
 // ResourceState -- marker trait
