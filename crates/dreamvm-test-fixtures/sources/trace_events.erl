@@ -13,7 +13,7 @@
 -export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
--export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0]).
+-export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0, message_trace_actions/0]).
 
 -export([reject_bytecode_tracer/0, enabled/3, trace/5]).
 
@@ -228,3 +228,67 @@ wrapper_collect(Events) ->
         {finish, Parent} -> Parent ! {events, lists:reverse(Events)};
         Event -> wrapper_collect([Event | Events])
     end.
+
+%% A real send program changes only its captured session through the original
+%% trace action. Repeating it distinguishes trace's changed result from the
+%% unconditional true returned by one-flag enable and disable actions.
+message_trace_actions() ->
+    lists:foreach(fun(Named) ->
+        Session = case Named of
+            default -> default;
+            named -> trace:session_create(message_actions, self(), [])
+        end,
+        lists:foreach(fun(Mode) -> message_trace_action(Session, Named, Mode) end,
+                      [enable, enable_for, disable, disable_for, trace, trace_for]),
+        case Session of
+            default -> ok;
+            _ -> true = trace:session_destroy(Session)
+        end
+    end, [default, named]),
+    ok.
+
+message_trace_action(Session, Named, Mode) ->
+    Parent = self(),
+    {P, Watch} = spawn_monitor(?MODULE, message_dump_worker, [Parent]),
+    Action = case Mode of
+        enable -> {enable_trace, procs};
+        enable_for -> {enable_trace, {const,P}, procs};
+        disable -> {disable_trace, procs};
+        disable_for -> {disable_trace, {const,P}, procs};
+        trace -> {trace, [], [procs]};
+        trace_for -> {trace, {const,P}, [], [procs]}
+    end,
+    Flags = case Mode of
+        disable -> [send,procs];
+        disable_for -> [send,procs];
+        _ -> [send]
+    end,
+    Spec = [{['_',hit],[],[{message,{{Mode,Action,Action}}}]}],
+    case Session of
+        default ->
+            1 = erlang:trace_pattern(send, Spec, []),
+            1 = erlang:trace(P, true, Flags);
+        _ ->
+            1 = trace:send(Session, Spec, []),
+            1 = trace:process(Session, P, true, Flags)
+    end,
+    P ! send,
+    receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+    Events = message_dump_events(P, Parent),
+    {flags, After} = case Session of
+        default -> erlang:trace_info(P, flags);
+        _ -> trace:info(Session, P, flags)
+    end,
+    case Session of
+        default ->
+            1 = erlang:trace(P, false, [all]),
+            1 = erlang:trace_pattern(send, true, []);
+        _ ->
+            1 = trace:process(Session, P, false, [all]),
+            1 = trace:send(Session, true, [])
+    end,
+    P ! stop,
+    receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
+    io:format("TRACE_ACTION=~w~n", [{Named,Mode,lists:member(procs,After),Events}]).

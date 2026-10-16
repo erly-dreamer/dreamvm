@@ -602,3 +602,23 @@ fn public_trace_wrappers_preserve_real_keyfind_calls() {
          TRACE_WRAPPER={pattern,{call_count,3},[{meta,[call_count],{erlang,ensure_tracer_module_loaded,2}},{tracer,[call],{erlang,ensure_tracer_module_loaded,2}}]}\n",
     );
 }
+
+#[test]
+fn send_message_trace_actions_match_pinned_otp() {
+    committed_trace_control(
+        "message_trace_actions",
+        r#"TRACE_ACTION={default,enable,true,[{send,hit,{enable,true,true}}]}
+TRACE_ACTION={default,enable_for,true,[{send,hit,{enable_for,true,true}}]}
+TRACE_ACTION={default,disable,false,[{send,hit,{disable,true,true}}]}
+TRACE_ACTION={default,disable_for,false,[{send,hit,{disable_for,true,true}}]}
+TRACE_ACTION={default,trace,true,[{send,hit,{trace,false,true}}]}
+TRACE_ACTION={default,trace_for,true,[{send,hit,{trace_for,false,true}}]}
+TRACE_ACTION={named,enable,true,[{send,hit,{enable,true,true}}]}
+TRACE_ACTION={named,enable_for,true,[{send,hit,{enable_for,true,true}}]}
+TRACE_ACTION={named,disable,false,[{send,hit,{disable,true,true}}]}
+TRACE_ACTION={named,disable_for,false,[{send,hit,{disable_for,true,true}}]}
+TRACE_ACTION={named,trace,true,[{send,hit,{trace,false,true}}]}
+TRACE_ACTION={named,trace_for,true,[{send,hit,{trace_for,false,true}}]}
+"#,
+    );
+}
