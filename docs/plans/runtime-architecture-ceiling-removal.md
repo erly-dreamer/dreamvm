@@ -195,6 +195,9 @@ mixed populations for density slopes and post-peak shrink. Cover idle,
 receiving, queued, linked, monitored and supervised states where ownership
 differs, without requiring a full Cartesian benchmark matrix. Exercise Thread
 homes at their admitted pool bound rather than spawning 100K OS threads.
+Separate resident, directory/arrival, queue, heap, Fragment, attachment,
+parent, spill, binding, allocator and OS costs; attribute shared text
+proportionally.
 These resource and scaling qualifications remain open shipping obligations;
 functional interop completion does not establish them.
 
