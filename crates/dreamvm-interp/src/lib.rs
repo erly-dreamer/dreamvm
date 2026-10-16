@@ -49736,10 +49736,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     line: location.map_or(0, |location| location.line),
                 });
             };
-        // The generated native-entry image is an executable coordinate, not
-        // a BEAM caller. Genuine failing-BIF frames are retained separately
-        // in the exception's original synthetic/prebuilt roles.
-        if !omit_raise_site && !current.is_native_process_entry() {
+        // Builtin catalog coordinates are not BEAM callers. The exact native
+        // entry intercept also admits OTP's exported apply instruction wrappers;
+        // those retain their genuine wrapper frame behind any BIF error prefix.
+        let instruction_wrapper = current.is_native_process_entry()
+            && current.function_at_ip(self.ip).is_some_and(|function| {
+                matches!(
+                    native_entry_intercept_kind(
+                        current.atom(current.name).atom().as_str(),
+                        current.atom(function.name).atom().as_str(),
+                        function.arity,
+                    ),
+                    Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
+                )
+            });
+        if !omit_raise_site && (!current.is_native_process_entry() || instruction_wrapper) {
             append(current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;

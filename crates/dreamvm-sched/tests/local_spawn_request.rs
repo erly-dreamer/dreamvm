@@ -71,6 +71,31 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc failed for {name}");
 }
 
+fn pinned_caller_result(dir: &Path, caller: &str) -> EtfTerm {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP oracle");
+    let result_path = dir.join(format!("{caller}-otp-result.etf"));
+    let path = result_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let eval = format!("ok=file:write_file(\"{path}\",term_to_binary({caller}:run())), halt().");
+    let output = Command::new("timeout")
+        .arg("10s")
+        .arg(otp.executable("erl").expect("pinned erl"))
+        .args(["+S", "1:1", "-noshell", "-pa"])
+        .arg(dir)
+        .args(["-eval", &eval])
+        .output()
+        .expect("run exact caller on pinned OTP");
+    assert!(
+        output.status.success(),
+        "pinned caller failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    erly_etf::decode_with_prefix(&std::fs::read(result_path).expect("read pinned caller result"))
+        .expect("pinned caller emits ETF")
+}
+
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
@@ -524,6 +549,7 @@ fn spawn_two_tuple_mf_exits_badfun_not_panic() {
     // reach a terminal state (or the scheduler would panic mid-slot). Reaching
     // this assertion at all proves the VM survived.
     let value = drive_caller_with_otp(&dir, "spawn_mf_badfun", true);
+    assert_eq!(value, pinned_caller_result(&dir, "spawn_mf_badfun"));
     let EtfTerm::Tuple(down) = &value else {
         panic!(
             "expected {{down, Reason}}, got {value:?} -- the monitoring parent \
@@ -532,6 +558,34 @@ fn spawn_two_tuple_mf_exits_badfun_not_panic() {
     };
     assert_eq!(atom_str(&down[0]), "down", "parent must observe the DOWN");
     assert_badfun_apply_reason(&down[1], "mymod", "worker");
+}
+
+#[test]
+fn native_apply_failures_keep_exact_pinned_exception_frames() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("native_apply_frames");
+    compile(
+        &erlc,
+        &dir,
+        "native_apply_frames",
+        "-module(native_apply_frames).
+-export([run/0]).
+         run() -> [child({mymod,worker}, []), child(fun erlang:abs/1, []),
+                   child(fun erlang:abs/1, not_a_list)].
+         child(F, A) ->
+             {P,R}=spawn_monitor(erlang,apply,[F,A]),
+             receive {'DOWN',R,process,P,Why} -> Why after 2000 -> no_down end.
+",
+    );
+    let expected = pinned_caller_result(&dir, "native_apply_frames");
+    let actual = drive_caller_with_otp(&dir, "native_apply_frames", true);
+    assert_eq!(
+        actual, expected,
+        "complete original child reasons and frames"
+    );
 }
 
 /// Resilience: a `try spawn({M, F}) of ... catch ... end` around the legacy

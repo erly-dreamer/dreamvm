@@ -26,6 +26,12 @@ Compound values use the selected resumable operation with original root
 custody, work budget and per-slice receipts. No whole-graph immutable reader
 bypasses that operation, including equal packed words from distinct sources.
 
+Native catalog entries exclude generated builtin coordinates from exception
+frames. The original native-entry intercept distinguishes exported apply
+instruction wrappers: their exact current function retains its genuine frame,
+including behind a synthetic argument/error-info prefix. Ordinary call-fun
+opcodes and other generated builtin entries keep their existing frame policy.
+
 Native fun application uses the real embedded
 `dreamvm_native_apply:apply/2` tail-call bridge for ordinary `apply/2`.
 The unpublished original-heap X0 and X1 contain the fun and proper argument
