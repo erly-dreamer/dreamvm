@@ -140,12 +140,11 @@ impl SelectedProfileEvent {
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
     {
-        let event = self.clone();
-        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
             let profile = builder.atom(Atom::known("profile"))?;
-            let timestamp = selected_profile_timestamp(builder, event.timestamp)?;
-            let result = match &event.kind {
+            let timestamp = selected_profile_timestamp(builder, self.timestamp)?;
+            let result = match &self.kind {
                 SelectedProfileKind::RunnableProcess { pid, active, mfa } => {
                     let pid = builder.pid(pid.clone())?;
                     let activity = selected_profile_activity(builder, *active)?;

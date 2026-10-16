@@ -5150,10 +5150,9 @@ impl SelectedSystemProfileContinuation {
                 None => return Err(YieldingResumeFailure::BackendInvariant),
             }
         }
-        let previous = guard.clone();
-        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let result = selected_build_system_profile(builder, previous.as_ref())?;
+            let result = selected_build_system_profile(builder, guard.as_ref())?;
             builder.select_result(result)
         });
         let plan = match plan {
