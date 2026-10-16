@@ -5227,10 +5227,11 @@ impl PreparedClassicUdpCommand {
 /// Returns the unchanged original command if the typed resource is unavailable.
 #[doc(hidden)]
 pub fn prepare_classic_udp_command(
-    resource: &dreamvm_term::ResourceRef,
+    resource: &crate::ClassicPortResource,
     command: Vec<u8>,
 ) -> Result<PreparedClassicUdpCommand, Vec<u8>> {
-    let Some(socket) = lookup_udp(resource) else {
+    let crate::classic_port::ClassicResource::Datagram(socket) = resource.original_resource()
+    else {
         return Err(command);
     };
     let Ok(inner) = socket.with_value(UdpSocketState::clone_inner) else {

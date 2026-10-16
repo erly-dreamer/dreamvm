@@ -7389,7 +7389,7 @@ impl PortTable {
         let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
             return Err((crate::ResidentPortCommandError::Badarg, data));
         };
-        dreamvm_bif_inet::prepare_classic_udp_command(&resource.as_resource_ref(), data)
+        dreamvm_bif_inet::prepare_classic_udp_command(resource, data)
             .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
     }
 
@@ -7414,7 +7414,7 @@ impl PortTable {
         let source = resource.as_resource_ref();
         if resource.datagram_delivery_route().is_some() {
             let bytes = crate::decode_owned_port_iodata(data)?;
-            dreamvm_bif_inet::prepare_classic_udp_command(&source, bytes)
+            dreamvm_bif_inet::prepare_classic_udp_command(resource, bytes)
                 .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
                 .map_err(|_| Error::Badarg)
         } else {
