@@ -1595,29 +1595,11 @@ impl<'a> ManifestDecoder<'a> {
 
     fn function(&mut self) -> Result<NativeFunctionIdentity, ArtifactManifestError> {
         let entry_label = self.u32()?;
-        let role = match self.u8()? {
-            0 => NativeFunctionRole::Entry,
-            1 => NativeFunctionRole::TailBody,
-            2 => NativeFunctionRole::TailEntry,
-            3 => NativeFunctionRole::FusedCall,
-            4 => NativeFunctionRole::FusedBody,
-            5 => NativeFunctionRole::FusedEntry,
-            6 => NativeFunctionRole::FusedTail,
-            7 => NativeFunctionRole::ExecutionWordIntegerEntry,
-            8 => NativeFunctionRole::ExecutionWordIntegerBody,
-            9 => NativeFunctionRole::ScopedTermControlEntry,
-            10 => NativeFunctionRole::ScopedTermControlBody,
-            11 => NativeFunctionRole::ScopedTermControlOperationThunk,
-            21 => NativeFunctionRole::PreparedBifEffectLoopEntry,
-            22 => NativeFunctionRole::PreparedBifEffectLoopBody,
-            23 => NativeFunctionRole::PreparedBifEffectCallout,
-            tag => {
-                return Err(ArtifactManifestError::UnknownTag {
-                    kind: "native function role",
-                    tag,
-                });
-            }
-        };
+        let tag = self.u8()?;
+        let role = NativeFunctionRole::from_code(tag).ok_or(ArtifactManifestError::UnknownTag {
+            kind: "native function role",
+            tag,
+        })?;
         Ok(NativeFunctionIdentity::new(entry_label, role))
     }
 

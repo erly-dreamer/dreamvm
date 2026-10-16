@@ -51,6 +51,28 @@ impl NativeFunctionRole {
     pub const fn code(self) -> u8 {
         self as u8
     }
+
+    /// Decode a stable discriminant; `None` for a code no role owns.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Entry,
+            1 => Self::TailBody,
+            2 => Self::TailEntry,
+            3 => Self::FusedCall,
+            4 => Self::FusedBody,
+            5 => Self::FusedEntry,
+            6 => Self::FusedTail,
+            7 => Self::ExecutionWordIntegerEntry,
+            8 => Self::ExecutionWordIntegerBody,
+            9 => Self::ScopedTermControlEntry,
+            10 => Self::ScopedTermControlBody,
+            11 => Self::ScopedTermControlOperationThunk,
+            21 => Self::PreparedBifEffectLoopEntry,
+            22 => Self::PreparedBifEffectLoopBody,
+            23 => Self::PreparedBifEffectCallout,
+            _ => return None,
+        })
+    }
 }
 
 /// Artifact-local value identity of one native function definition.

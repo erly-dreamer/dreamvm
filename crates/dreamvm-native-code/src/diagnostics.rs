@@ -2078,16 +2078,7 @@ fn decode_function(
 }
 
 fn decode_role(tag: u8) -> Result<NativeFunctionRole, NativeDiagnosticError> {
-    match tag {
-        0 => Ok(NativeFunctionRole::Entry),
-        1 => Ok(NativeFunctionRole::TailBody),
-        2 => Ok(NativeFunctionRole::TailEntry),
-        3 => Ok(NativeFunctionRole::FusedCall),
-        4 => Ok(NativeFunctionRole::FusedBody),
-        5 => Ok(NativeFunctionRole::FusedEntry),
-        6 => Ok(NativeFunctionRole::FusedTail),
-        tag => Err(unknown_tag("function role", tag)),
-    }
+    NativeFunctionRole::from_code(tag).ok_or_else(|| unknown_tag("function role", tag))
 }
 
 fn decode_artifact_key(
@@ -2821,6 +2812,18 @@ mod tests {
             .shared_flags
             .insert("effective_enable_verifier".to_owned(), "true".to_owned());
         NativeDiagnosticProducerIdentity::new(raw, dimensions).unwrap()
+    }
+
+    #[test]
+    fn every_encodable_function_role_decodes() {
+        for code in 0..=u8::MAX {
+            if let Some(role) = NativeFunctionRole::from_code(code) {
+                assert_eq!(role.code(), code);
+                assert_eq!(decode_role(code), Ok(role));
+            } else {
+                assert!(decode_role(code).is_err());
+            }
+        }
     }
 
     #[test]
