@@ -1280,21 +1280,56 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
 
 #[test]
 fn namespaced_erl_no_epmd_does_not_fall_back_to_native_distribution() {
-    dreamvm_cli()
-        .args([
-            "erl",
-            "-no_epmd",
-            "-proto_dist",
-            "inet_tcp",
-            "-noshell",
-            "-eval",
-            "io:format(\"~p~n\", [net_kernel:start([dream_no_epmd_dynamic, shortnames])]), halt().",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout("{error,nodistribution}\n")
-        .stderr(predicate::str::is_empty());
+    // The real supervisor owns both the error graph and its diagnostics.
+    // Successful native fallback must not replace the failed original child.
+    let expression = r#"
+        Result = net_kernel:start([dream_no_epmd_dynamic, shortnames]),
+        Expected = case Result of
+            {error, {{shutdown, {failed_to_start_child, net_kernel,
+                                {'EXIT', nodistribution}}},
+                     {child, undefined, net_sup_dynamic,
+                      {erl_distribution, start_link,
+                       [#{name := dream_no_epmd_dynamic,
+                          supervisor := net_sup_dynamic}]},
+                      permanent, false, 1000, supervisor, [erl_distribution]}}} -> true;
+            _ -> false
+        end,
+        io:format("NO_EPMD_RESULT=~p~n",
+                  [{Expected, is_alive(), whereis(net_kernel), whereis(net_sup)}]),
+        halt().
+    "#;
+    let mut dream = dreamvm_cli();
+    dream.arg("erl");
+    let mut commands = vec![dream];
+    if let Some(otp_root) = support::otp_root() {
+        commands.push(Command::new(support::tool_bin(&otp_root, "erl")));
+    }
+    for mut command in commands {
+        let assertion = command
+            .args([
+                "-no_epmd",
+                "-proto_dist",
+                "inet_tcp",
+                "-noshell",
+                "-eval",
+                expression,
+            ])
+            .env("ERL_FLAGS", "+S 2:2")
+            .timeout(std::time::Duration::from_secs(30))
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        let stdout = String::from_utf8_lossy(&assertion.get_output().stdout);
+        let rows: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("NO_EPMD_RESULT="))
+            .collect();
+        assert_eq!(
+            rows,
+            ["NO_EPMD_RESULT={true,false,undefined,undefined}"],
+            "original supervisor refusal and absent publication: {stdout}"
+        );
+    }
 }
 
 #[test]
