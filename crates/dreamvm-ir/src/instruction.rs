@@ -16,7 +16,7 @@ use crate::{ModuleAtomIndex, ModuleValue};
 /// BEAM programs use X-registers for argument passing and Y-registers for
 /// stack-frame (callee-saved) slots. The interpreter allocates the register
 /// file; this type is purely a key into it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Register {
     /// X-register at the given index (argument / result / temporaries).
     X(u16),
@@ -37,7 +37,7 @@ pub enum Register {
 /// never a GC root: the boxed result is materialised back into an X/Y register
 /// by `fmove` before any allocation point (the `test_heap` the compiler emits
 /// after the float ops).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FReg(pub u32);
 
 // ---------------------------------------------------------------------------
