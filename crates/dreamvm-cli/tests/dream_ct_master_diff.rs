@@ -80,7 +80,7 @@ fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
-/// A scratch directory under the worktree's on-disk target, removed on drop.
+/// A scratch directory under the worktree's on-disk target, retained on failure.
 ///
 /// Not `/tmp`: the development host mounts it as tmpfs, and a Common Test run
 /// writes a whole log tree.
@@ -102,7 +102,14 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if std::thread::panicking() {
+            eprintln!(
+                "CTmaster diagnostic files retained at {}",
+                self.path.display()
+            );
+        } else {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -332,8 +339,10 @@ fn run_engine(
             "-eval",
             "receive after infinity -> ok end.",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        // The remote controller reports its progress here. File-backed output
+        // cannot block a live peer on an undrained pipe during a stalled run.
+        .stdout(std::fs::File::create(dir.join("node.stdout")).expect("create node stdout"))
+        .stderr(std::fs::File::create(dir.join("node.stderr")).expect("create node stderr"))
         .spawn()
         .ok()?;
     let _node = ChildGuard { child: node };
