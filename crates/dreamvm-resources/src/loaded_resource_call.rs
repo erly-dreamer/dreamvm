@@ -91,6 +91,7 @@ impl LoadedResourceCallCapability {
     }
 
     /// Linked BEAM module whose exact generation owns this set.
+    #[doc(hidden)]
     pub fn module(&self) -> &'static str {
         self.module
     }

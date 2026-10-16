@@ -1319,6 +1319,7 @@ impl NativeResourceSet {
     }
 
     /// Rust identity registered under `name`, when present.
+    #[doc(hidden)]
     pub fn type_id_for_name(&self, name: &str) -> Option<TypeId> {
         self.by_name.get(name).copied().map(|entry| entry.type_id())
     }

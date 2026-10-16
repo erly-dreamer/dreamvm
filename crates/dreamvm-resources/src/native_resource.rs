@@ -431,6 +431,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     }
 
     /// Whether two typed handles own the same allocation.
+    #[doc(hidden)]
     pub fn same_allocation(&self, other: &Self) -> bool {
         self.allocation.same_allocation(&other.allocation)
     }
@@ -647,6 +648,7 @@ impl ErasedNativeResource {
     }
 
     /// Whether two erased handles own the same allocation.
+    #[doc(hidden)]
     pub fn same_allocation(&self, other: &Self) -> bool {
         self.allocation.same_allocation(&other.allocation)
     }

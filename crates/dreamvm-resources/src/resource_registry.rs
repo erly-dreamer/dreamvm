@@ -263,6 +263,7 @@ impl ResourceOwnerRegistry {
     }
 
     /// Number of owner entries currently held (test / diagnostic).
+    #[doc(hidden)]
     pub fn tracked_owners(&self) -> usize {
         self.state
             .lock()
@@ -272,6 +273,7 @@ impl ResourceOwnerRegistry {
     }
 
     /// Number of resource hooks currently held (test / diagnostic).
+    #[doc(hidden)]
     pub fn tracked_resources(&self) -> usize {
         self.state
             .lock()
