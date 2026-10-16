@@ -64,15 +64,13 @@
 //!   runtime manifest or native ABI.
 //! - [`NativeDiagnosticDirectory`] explicitly opens or creates one opt-in
 //!   sidecar directory and atomically persists canonical diagnostic records.
-//! - [`NativeLiveCodeIndex`] binds finalized live-JIT address ranges to the
-//!   existing diagnostic definition and producer identities for one explicit
-//!   profiling run and code lifetime.
 //! - [`NativeBoundaryProbe`] joins one exact diagnostic definition and BEAM
 //!   call site to ephemeral runtime route and phase counts when the nondefault
 //!   `test-observability` feature is enabled.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
-//! - [`StaticArtifactRegistration`] is an inert description of statically linked
-//!   text; it installs no registry and calls no entry.
+//! - [`StaticArtifactRegistrationPlan`] is an inert, deterministic projection of
+//!   a validated manifest's callable catalog for static linking; it installs no
+//!   registry and calls no entry.
 //!
 //! # Related crates
 //!
