@@ -9775,12 +9775,12 @@ fn module_info_atom(name: &'static str) -> Atom {
 
 fn build_module_info_mfa_list<'build>(
     builder: &mut TermBuilder<'build>,
-    rows: &[(Atom, u32)],
+    rows: impl Iterator<Item = (Atom, u32)>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     let mut list = builder.nil()?;
-    for (name, arity) in rows.iter().rev() {
-        let name = builder.atom(name.clone())?;
-        let arity = builder.small(i64::from(*arity))?;
+    for (name, arity) in rows {
+        let name = builder.atom(name)?;
+        let arity = builder.small(i64::from(arity))?;
         let pair = builder.tuple(&[name, arity])?;
         list = builder.cons(pair, list)?;
     }
@@ -9870,59 +9870,31 @@ fn prepare_module_info_term_build_plan(
         None
     };
 
-    let mut exports = Vec::new();
-    exports
-        .try_reserve_exact(module.metadata.exports.len())
-        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-    if exports.capacity() != module.metadata.exports.len() {
-        return Err(ModuleInfoMaterializationFailure::HolderAllocation);
-    }
-    exports.extend(
-        module
-            .metadata
-            .exports
-            .iter()
-            .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
-    );
-    let mut functions = Vec::new();
-    functions
-        .try_reserve_exact(module.functions.len())
-        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-    if functions.capacity() != module.functions.len() {
-        return Err(ModuleInfoMaterializationFailure::HolderAllocation);
-    }
-    functions.extend(
-        module
-            .functions
-            .iter()
-            .map(|function| (owner.atom(function.name).atom().clone(), function.arity)),
-    );
     let descriptors = owner.activated_module().nif_descriptors();
-    let mut nifs = Vec::new();
-    nifs.try_reserve_exact(descriptors.len())
-        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-    if nifs.capacity() != descriptors.len() {
-        return Err(ModuleInfoMaterializationFailure::HolderAllocation);
-    }
-    nifs.extend(
-        descriptors
-            .iter()
-            .map(|descriptor| (descriptor.name().atom().clone(), descriptor.arity())),
-    );
     let mut md5 = Vec::new();
-    md5.try_reserve_exact(module.metadata.md5.len())
-        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-    if md5.capacity() != module.metadata.md5.len() {
-        return Err(ModuleInfoMaterializationFailure::HolderAllocation);
+    if matches!(key, ModuleInfoKey::All | ModuleInfoKey::Md5) {
+        md5.try_reserve_exact(module.metadata.md5.len())
+            .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
+        if md5.capacity() != module.metadata.md5.len() {
+            return Err(ModuleInfoMaterializationFailure::HolderAllocation);
+        }
+        md5.extend_from_slice(&module.metadata.md5);
     }
-    md5.extend_from_slice(&module.metadata.md5);
     let local_root_count =
         usize::from(attributes_role.is_some()) + usize::from(compile_role.is_some());
     let plan = PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
         let answer = match key {
             ModuleInfoKey::All => {
                 let module_value = builder.atom(module_atom.clone())?;
-                let exports_value = build_module_info_mfa_list(builder, &exports)?;
+                let exports_value = build_module_info_mfa_list(
+                    builder,
+                    module
+                        .metadata
+                        .exports
+                        .iter()
+                        .rev()
+                        .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
+                )?;
                 let attributes_value = match attributes_role {
                     Some(role) => builder.existing(
                         roots
@@ -9957,9 +9929,30 @@ fn prepare_module_info_term_build_plan(
             }
             ModuleInfoKey::Module => builder.atom(module_atom)?,
             ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(md5))?,
-            ModuleInfoKey::Exports => build_module_info_mfa_list(builder, &exports)?,
-            ModuleInfoKey::Functions => build_module_info_mfa_list(builder, &functions)?,
-            ModuleInfoKey::Nifs => build_module_info_mfa_list(builder, &nifs)?,
+            ModuleInfoKey::Exports => build_module_info_mfa_list(
+                builder,
+                module
+                    .metadata
+                    .exports
+                    .iter()
+                    .rev()
+                    .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity)),
+            )?,
+            ModuleInfoKey::Functions => build_module_info_mfa_list(
+                builder,
+                module
+                    .functions
+                    .iter()
+                    .rev()
+                    .map(|function| (owner.atom(function.name).atom().clone(), function.arity)),
+            )?,
+            ModuleInfoKey::Nifs => build_module_info_mfa_list(
+                builder,
+                descriptors
+                    .iter()
+                    .rev()
+                    .map(|descriptor| (descriptor.name().atom().clone(), descriptor.arity())),
+            )?,
             ModuleInfoKey::NativeAddresses => builder.nil()?,
             ModuleInfoKey::Attributes => match attributes_role {
                 Some(role) => builder.existing(
