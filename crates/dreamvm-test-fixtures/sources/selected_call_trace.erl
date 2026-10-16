@@ -9,6 +9,8 @@
     run/0,
     running_termination/0,
     running_termination_worker/2,
+    running_bif_origins/0,
+    running_bif_worker/2,
     suffix_wrapper/0,
     suffix_wrapper_worker/1,
     reverse_wrapper/0,
@@ -837,3 +839,51 @@ running_termination_worker(Parent, Mode) ->
         normal -> ok;
         uncaught -> erlang:error(running_terminal_failure)
     end.
+
+%% Build before tracing so the observed work is the original selected BIF.
+%% Scheduling counts may vary, but a suspended ordinary BIF must own its MFA;
+%% inline length keeps the actual caller instead.
+running_bif_origins() ->
+    lists:foreach(fun(Mode) ->
+        Tracer = spawn(?MODULE, barrier_mailbox, []),
+        Worker = spawn(?MODULE, running_bif_worker, [self(), Mode]),
+        receive {Worker, ready} -> ok end,
+        running_termination_waiting(Worker),
+        1 = erlang:trace(Worker, true, [running, {tracer, Tracer}]),
+        Worker ! go,
+        receive {Worker, done} -> ok end,
+        running_termination_waiting(Worker),
+        1 = erlang:trace(Worker, false, [running]),
+        Ref = erlang:trace_delivered(Worker),
+        receive {trace_delivered, Worker, Ref} -> ok end,
+        {messages, Messages} = erlang:process_info(Tracer, messages),
+        Caller = {?MODULE, running_bif_worker, 2},
+        Bif = case Mode of
+            member -> {lists, member, 2};
+            reverse -> {lists, reverse, 2};
+            length -> Caller
+        end,
+        true = lists:all(fun({trace, P, Edge, MFA}) ->
+            P =:= Worker andalso (Edge =:= in orelse Edge =:= out)
+                andalso (MFA =:= Caller orelse MFA =:= Bif)
+        end, Messages),
+        true = lists:any(fun({trace, _, out, MFA}) -> MFA =:= Bif;
+                            (_) -> false end, Messages),
+        true = lists:any(fun({trace, _, in, MFA}) -> MFA =:= Bif;
+                            (_) -> false end, Messages),
+        Worker ! stop,
+        Tracer ! stop
+    end, [member, reverse, length]),
+    selected_running_bif_origins.
+
+running_bif_worker(Parent, Mode) ->
+    List = lists:seq(1, 3000000),
+    Parent ! {self(), ready},
+    receive go -> ok end,
+    case Mode of
+        member -> false = lists:member(absent, List);
+        reverse -> [3000000 | _] = lists:reverse(List, []);
+        length -> 3000000 = length(List)
+    end,
+    Parent ! {self(), done},
+    receive stop -> ok end.

@@ -1240,3 +1240,12 @@ fn running_trace_ends_at_normal_and_uncaught_worker_termination() {
     assert!(otp.lines().any(|line| line == expected), "{otp}");
     assert_eq!(run_dream_function("running_termination"), expected);
 }
+
+#[test]
+fn running_trace_names_the_suspended_bif_and_preserves_inline_callers() {
+    let expected = "selected_running_bif_origins";
+    let otp = run_pinned_otp("running_bif_origins")
+        .expect("pinned OTP is required for yielding BIF running origins");
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(run_dream_function("running_bif_origins"), expected);
+}
