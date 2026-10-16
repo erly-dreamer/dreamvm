@@ -1,5 +1,8 @@
 use super::*;
+use crate::env::{ProcessCapability, SendCapability};
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 
 fn atom(s: &str) -> Arc<SelectedCallTerm> {
     Arc::new(SelectedCallTerm::Atom(

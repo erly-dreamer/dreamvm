@@ -735,7 +735,7 @@ mod tests {
         }
     }
 
-    impl crate::ProcessCapability for TestProcess {
+    impl crate::env::ProcessCapability for TestProcess {
         fn pid(&self) -> dreamvm_term::Pid {
             panic!("the codec test process does not expose a caller pid")
         }
@@ -774,7 +774,7 @@ mod tests {
         }
     }
 
-    impl crate::SendCapability for TestProcess {
+    impl crate::env::SendCapability for TestProcess {
         fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
             self.domain.clone()
         }
