@@ -429,3 +429,47 @@ main(_) ->
     );
     assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_fdopen_keeps_external_descriptor_alive() {
+    const SOURCE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,P} = inet:port(L),
+    {ok,C} = gen_tcp:connect({127,0,0,1},P,[binary,{active,false}],3000),
+    {ok,A} = gen_tcp:accept(L,3000),
+    {ok,Fd} = prim_inet:getfd(C), true = is_integer(Fd),
+    {ok,W} = prim_inet:fdopen(tcp,inet,stream,Fd),
+    true = (prim_inet:getfd(W) =:= {ok,Fd}),
+    ok = prim_inet:setopts(W,[{mode,binary},{active,false}]),
+    ok = gen_tcp:send(A,<<"wrapper">>),
+    {ok,<<"wrapper">>} = prim_inet:recv(W,0,3000),
+    ok = prim_inet:send(W,<<"reply">>),
+    {ok,<<"reply">>} = gen_tcp:recv(A,0,3000),
+    ok = prim_inet:close(W),
+    ok = gen_tcp:send(C,<<"still-open">>),
+    {ok,<<"still-open">>} = gen_tcp:recv(A,0,3000),
+    ok = gen_tcp:send(A,<<"not-shutdown">>),
+    {ok,<<"not-shutdown">>} = gen_tcp:recv(C,0,3000),
+    io:format("FDOPEN_TCP=~0p~n",[{is_port(W),prim_inet:getfd(C) =:= {ok,Fd},erlang:port_info(W) =:= undefined}]),
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),
+    {ok,U} = gen_udp:open(0,[binary,{active,false}]),
+    {ok,UFd} = prim_inet:getfd(U), true = is_integer(UFd),
+    {ok,UW} = prim_inet:fdopen(udp,inet,dgram,UFd),
+    true = (prim_inet:getfd(UW) =:= {ok,UFd}),
+    ok = prim_inet:setopts(UW,[{mode,binary},{active,false}]),
+    {ok,UP} = inet:port(U),
+    {ok,Peer} = gen_udp:open(0,[binary,{active,false}]),
+    ok = gen_udp:send(Peer,{127,0,0,1},UP,<<"udp-wrapper">>),
+    {ok,{_,_,<<"udp-wrapper">>}} = prim_inet:recvfrom(UW,0,3000),
+    ok = prim_inet:close(UW),
+    ok = gen_udp:send(Peer,{127,0,0,1},UP,<<"udp-open">>),
+    {ok,{_,_,<<"udp-open">>}} = gen_udp:recv(U,0,3000),
+    io:format("FDOPEN_UDP=~0p~n",[{prim_inet:getfd(U) =:= {ok,UFd},erlang:port_info(UW) =:= undefined}]),
+    gen_udp:close(U),gen_udp:close(Peer).
+"#;
+    let stock = verdict(&run_probe(SOURCE, false));
+    assert_eq!(stock, "FDOPEN_TCP={true,true,true}\nFDOPEN_UDP={true,true}");
+    assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
+}
