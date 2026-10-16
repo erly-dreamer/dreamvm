@@ -23,7 +23,9 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
   and runs normal/dirty callbacks, exceptions, resource identity, independent
   resource monitors and final-owner cancellation from a Rustler-only
   application crate. Old local calls and resource callbacks retain their
-  exact activation across wrapper replacement.
+  exact activation across wrapper replacement. Its held dirty-call control
+  kills the original caller before releasing the admitted body, then retains
+  the resource through an old-generation binary owner until final destruction.
 - `rustler-feature-default` proves the Rustler shim's default feature chain
   resolves for an external consumer.
 - `rustler-feature-requester` proves the supported explicit Rustler features

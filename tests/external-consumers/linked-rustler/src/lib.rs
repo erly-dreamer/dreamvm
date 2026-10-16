@@ -143,6 +143,96 @@ fn watcher_state(resource: rustler::ResourceArc<Watcher>) -> (usize, usize) {
     )
 }
 
+// The resource is the original body's gate and retained binary backing. No
+// Rustler Env or borrowed Term escapes any call.
+struct HeldBody {
+    receiver: rustler::LocalPid,
+    id: u64,
+    progress: std::sync::Mutex<HeldProgress>,
+    release: std::sync::Condvar,
+    bytes: [u8; 128],
+}
+
+#[derive(Default)]
+struct HeldProgress {
+    entered: usize,
+    finished: usize,
+    released: bool,
+}
+
+#[rustler::resource_impl]
+impl rustler::Resource for HeldBody {
+    fn destructor(self, env: rustler::Env<'_>) {
+        let progress = self.progress.lock().expect("held body progress");
+        let (entered, finished) = (progress.entered, progress.finished);
+        drop(progress);
+        let _ = env.send(
+            &self.receiver,
+            (linked_held_closed(), self.id, entered, finished),
+        );
+    }
+}
+
+rustler::atoms! { linked_held_entered, linked_held_closed }
+
+#[rustler::nif]
+fn new_held_body(receiver: rustler::LocalPid, id: u64) -> rustler::ResourceArc<HeldBody> {
+    rustler::ResourceArc::new(HeldBody {
+        receiver,
+        id,
+        progress: std::sync::Mutex::new(HeldProgress::default()),
+        release: std::sync::Condvar::new(),
+        bytes: [90; 128],
+    })
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn held_dirty_body(
+    env: rustler::Env<'_>,
+    resource: rustler::ResourceArc<HeldBody>,
+) -> rustler::ResourceArc<HeldBody> {
+    {
+        let mut progress = resource.progress.lock().expect("held body progress");
+        progress.entered += 1;
+    }
+    let _ = env.send(
+        &resource.receiver,
+        (linked_held_entered(), resource.id, env.pid()),
+    );
+    let mut progress = resource.progress.lock().expect("held body progress");
+    while !progress.released {
+        progress = resource.release.wait(progress).expect("held body release");
+    }
+    progress.finished += 1;
+    drop(progress);
+    resource
+}
+
+#[rustler::nif]
+fn release_held_body(resource: rustler::ResourceArc<HeldBody>) -> bool {
+    resource
+        .progress
+        .lock()
+        .expect("held body progress")
+        .released = true;
+    resource.release.notify_all();
+    true
+}
+
+#[rustler::nif]
+fn held_body_state(resource: rustler::ResourceArc<HeldBody>) -> (usize, usize) {
+    let progress = resource.progress.lock().expect("held body progress");
+    (progress.entered, progress.finished)
+}
+
+#[rustler::nif]
+fn held_body_binary<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<HeldBody>,
+) -> rustler::Binary<'a> {
+    resource.make_binary(env, |resource| &resource.bytes)
+}
+
 rustler::init!("linked_rustler_probe");
 
 #[cfg(test)]
@@ -256,5 +346,15 @@ mod tests {
                 .expect("normal and dirty Rustler callbacks through real BEAM code");
             assert!(result);
         }
+    }
+    #[test]
+    fn killed_dirty_caller_preserves_old_resource_body_and_binary_until_final_owner() {
+        let vm = vm();
+        let result: bool = vm.node().eval_blocking(
+            "linked_rustler_loader", "caller_death",
+            &[include_bytes!("../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
+            Duration::from_secs(15),
+        ).expect("killed original dirty caller retains its admitted body and final binary owner");
+        assert!(result);
     }
 }

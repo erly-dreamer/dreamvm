@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T05:04:12Z"
-git_commit       = "6a78ba19d5dff806f2eb95b1a7415eda32ce85a0"
+generated_at     = "2026-10-16T06:06:19Z"
+git_commit       = "00094009711ad5279cda115f69016b8ab983c441"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -259,9 +259,9 @@ json_encode2_decode3 = "66f81d920622c5c74d423de7c4112eb3c84e84e334a3f6b9fcf4eb26
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
 lattice_loop = "08fa0a4cd645d722188746303f31f20289ee3040756b152fc0505a2817e295ef"
-linked_rustler_loader = "cfee2921b77dbb0d2a1e3199c1e7ba11daec19c2d84bf4d2da78a8ee85e58720"
-linked_rustler_probe = "1f39b1fad42a3c1963ac711cec8b3fe9b8bbb153b336637a5db26bd365cd9f41"
-linked_rustler_probe_unloaded = "3a8bfdb877137a43ccfd56729d2b8476d30981aa382efe70dddb7bbf1bbe8dfa"
+linked_rustler_loader = "3b06388d3308d0a7b341396296e5978bcd3273c8967d13ecd86686cae3c46e82"
+linked_rustler_probe = "e8e6d050c66a9c667cd284f0f3b6c4634f50be5b5911ae8aa128c29659429d88"
+linked_rustler_probe_unloaded = "c9043f62cbf61383ed9b7793fbbd497f42d3abaa6d5f51ad2e503ad08a229b6f"
 list_to_tuple_selected = "664b09ee8733978288f5cfb6cc6a49314bf4aa3a1aacd74a17844f02117f8c77"
 lists_ho_oracle = "f2702bc56a548c831406d6525a8dafc7e2707bf05fe1796b76c215126a5fcf2b"
 lists_parity_edges = "fcb18db0c5512acaba29c228257bcdb0f182d89791961fc57007fe943e3d3dc7"
@@ -313,6 +313,7 @@ nif_resource_fixture = "d32bccad5d71c52dbe5d0b94be0723818390d1ff6dc6d2403b6ad840
 node_eval_probe = "2de5e99babc81bac0e56d7d975e0c7d59a0eb0c1e6e0edfc6b65dc976f3b8e36"
 node_import_probe = "0a1dc280b2f262e09a253f264c96d3813d283657d488392faa89073047f4288f"
 observed_gc = "12c99b8eb61bad59d0dbd1785abe2444556ec56a595ba617e5fa1547b50df136"
+on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80925625238798e"
 on_load_driver = "eff863d7bc2f7084c81330e3bab8658a43dd64bd56526db026257ec46edf94c6"
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
 on_load_fail_driver = "78095e43107c27a47d3d58669958f8526476db050c59db75a71e1666aca0a52f"
@@ -493,4 +494,3 @@ xcache_target_gen2 = "b0af7e5debfe1b4c0cb90ecc2de8cfe9718aa783ba12863be4b92b33dd
 xrec_defs = "853eb223088969dc1a3e66ca5b09e2599e83295803188d8c9a1dc0802d933510"
 xrec_user = "4bb873e88df4e7730144731229bb2085813dfbcd083bfb1386bd8c728bf6dee7"
 zstd_probe = "5a5dd5d745d3dec372a18b799c15148ef8e25f447e371d02541c5677e1f2f290"
-on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80925625238798e"

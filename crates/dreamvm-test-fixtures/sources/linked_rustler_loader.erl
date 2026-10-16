@@ -1,5 +1,5 @@
 -module(linked_rustler_loader).
--export([load/1, generation/1, resource_generation/1, resource_release/0]).
+-export([load/1, generation/1, resource_generation/1, resource_release/0, caller_death/1]).
 
 load(Bytes) ->
     Loaded = code:load_binary(
@@ -77,4 +77,69 @@ resource_release() ->
         {linked_resource_down, 88, _, _, _} -> erlang:error(resource_dead_owner_down);
         {linked_resource_closed, 88, _, _} -> erlang:error(resource_duplicate_destructor)
     after 0 -> true
+    end.
+
+caller_death(Bytes) ->
+    Receiver = self(),
+    Id = 99,
+    {Owner, OwnerMonitor} = spawn_monitor(fun() ->
+        linked_rustler_probe:held_owner(Receiver, Id)
+    end),
+    {Caller, BinaryOwner} = receive
+        {held_ready, Id, Owner, C, B} -> {C, B}
+    after 5000 -> error(held_owner_not_ready)
+    end,
+    CallerMonitor = monitor(process, Caller),
+    BinaryMonitor = monitor(process, BinaryOwner),
+    try
+        receive {linked_held_entered, Id, Caller} -> ok
+        after 5000 -> error(dirty_body_not_admitted) end,
+        true = load(Bytes),
+        true = try linked_rustler_probe:held_body_state(not_a_resource) of _ -> false
+               catch error:nif_not_loaded -> true end,
+        true = exit(Caller, kill),
+        ok = await_dirty_caller_closing(Caller, erlang:monotonic_time(millisecond) + 5000),
+        Owner ! inspect,
+        receive {held_waiting, Id, {1, 0}} -> ok
+        after 5000 -> error(dirty_body_did_not_remain_admitted) end,
+        receive {linked_held_closed, Id, _, _} -> error(resource_retired_before_body)
+        after 0 -> ok end,
+        Owner ! release_body,
+        receive {held_finished, Id, {1, 1}} -> ok
+        after 5000 -> error(original_dirty_body_not_finished) end,
+        receive {'DOWN', CallerMonitor, process, Caller, killed} -> ok
+        after 5000 -> error(original_dirty_caller_not_killed) end,
+        Owner ! release_owner,
+        receive {'DOWN', OwnerMonitor, process, Owner, normal} -> ok
+        after 5000 -> error(original_resource_owner_not_finished) end,
+        BinaryOwner ! inspect,
+        receive {held_binary_retained, Id, BinaryOwner} -> ok
+        after 5000 -> error(old_generation_binary_lost) end,
+        receive {linked_held_closed, Id, _, _} -> error(resource_retired_before_binary)
+        after 0 -> ok end,
+        BinaryOwner ! release,
+        receive {'DOWN', BinaryMonitor, process, BinaryOwner, normal} -> ok
+        after 5000 -> error(binary_owner_not_finished) end,
+        receive {linked_held_closed, Id, 1, 1} -> ok
+        after 5000 -> error(resource_final_owner_not_retired) end,
+        receive
+            {unexpected_held_return, Id, _} -> error(killed_caller_resumed);
+            {linked_held_closed, Id, _, _} -> error(duplicate_resource_terminal);
+            {'DOWN', CallerMonitor, process, Caller, _} -> error(duplicate_caller_terminal)
+        after 0 -> true end
+    after
+        %% Release the original gate even when an oracle assertion fails.
+        Owner ! inspect,
+        Owner ! release_body,
+        Owner ! release_owner,
+        BinaryOwner ! release
+    end.
+
+await_dirty_caller_closing(Caller, Deadline) ->
+    case process_info(Caller, status) of
+        undefined -> ok;
+        {status, exiting} -> ok;
+        _ ->
+            true = erlang:monotonic_time(millisecond) < Deadline,
+            receive after 1 -> await_dirty_caller_closing(Caller, Deadline) end
     end.
