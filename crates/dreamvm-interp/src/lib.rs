@@ -32842,12 +32842,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             );
         }
         #[cfg(feature = "stateless-x-prefix-argument-reuse-diagnostic")]
-        let vacant_argument_snapshot = self.stateless_vacant.as_ref().map(|storage| {
-            (
-                storage.capacities()[2],
-                storage.allocation_identity()[2],
-            )
-        });
+        let vacant_argument_snapshot = self
+            .stateless_vacant
+            .as_ref()
+            .map(|storage| (storage.capacities()[2], storage.allocation_identity()[2]));
         #[cfg(feature = "stateless-x-prefix-argument-reuse-experiment")]
         let mut arguments = self
             .stateless_vacant
@@ -32878,9 +32876,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } else {
                 0
             };
-            let retained_argument_capacity_bytes = vacancy_words.map(|capacity| {
-                capacity.saturating_mul(core::mem::size_of::<ProcessWord>())
-            });
+            let retained_argument_capacity_bytes = vacancy_words
+                .map(|capacity| capacity.saturating_mul(core::mem::size_of::<ProcessWord>()));
             let reuse_hit = cfg!(feature = "stateless-x-prefix-argument-reuse-experiment")
                 && !zero_arity
                 && exact_vacancy
