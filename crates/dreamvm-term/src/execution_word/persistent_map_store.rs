@@ -23274,7 +23274,7 @@ mod tests {
                 .unwrap();
             drop(source);
             words[usize::try_from(magic_payload_offset).unwrap()] =
-                proof.fragment_magic_lease_id(id.get()).unwrap();
+                proof.fragment_lease_id(id.get()).unwrap();
             let structural = proof.structural_fragment_segment(
                 segment,
                 WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
@@ -23437,7 +23437,7 @@ mod tests {
                 .unwrap();
             drop(source);
             words[usize::try_from(resource_payload_offset).unwrap()] =
-                proof.fragment_resource_lease_id(id.get()).unwrap();
+                proof.fragment_lease_id(id.get()).unwrap();
             let structural = proof.structural_fragment_segment(
                 segment,
                 WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),

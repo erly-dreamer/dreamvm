@@ -1550,7 +1550,7 @@ impl HamtFragmentDomain {
                 WordCount::new(2).unwrap(),
                 vec![
                     proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                    proof.fragment_resource_lease_id(id.get()).unwrap(),
+                    proof.fragment_lease_id(id.get()).unwrap(),
                 ],
                 vec![proof.fragment_object_start(
                     WordOffset::new(0).unwrap(),
@@ -1592,7 +1592,7 @@ impl HamtFragmentDomain {
             .flat_map(|id| {
                 [
                     proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                    proof.fragment_resource_lease_id(id.get()).unwrap(),
+                    proof.fragment_lease_id(id.get()).unwrap(),
                 ]
             })
             .collect();
@@ -1653,7 +1653,7 @@ impl HamtFragmentDomain {
                 WordCount::new(2).unwrap(),
                 vec![
                     proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-                    proof.fragment_magic_lease_id(id.get()).unwrap(),
+                    proof.fragment_lease_id(id.get()).unwrap(),
                 ],
                 vec![proof.fragment_object_start(
                     WordOffset::new(0).unwrap(),
@@ -1711,7 +1711,7 @@ impl HamtFragmentDomain {
                 key,
                 value,
                 proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-                proof.fragment_magic_lease_id(id.get()).unwrap(),
+                proof.fragment_lease_id(id.get()).unwrap(),
             ],
             vec![
                 proof.fragment_object_start(
@@ -1763,7 +1763,7 @@ impl HamtFragmentDomain {
             .flat_map(|id| {
                 [
                     proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-                    proof.fragment_magic_lease_id(id.get()).unwrap(),
+                    proof.fragment_lease_id(id.get()).unwrap(),
                 ]
             })
             .collect();
@@ -1839,11 +1839,11 @@ impl HamtFragmentDomain {
         drop(magic_source);
         let resource_words = [
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-            proof.fragment_resource_lease_id(resource_id.get()).unwrap(),
+            proof.fragment_lease_id(resource_id.get()).unwrap(),
         ];
         let magic_words = [
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-            proof.fragment_magic_lease_id(magic_id.get()).unwrap(),
+            proof.fragment_lease_id(magic_id.get()).unwrap(),
         ];
         let (words, shapes) = if magic_entry_first {
             (
@@ -1930,7 +1930,7 @@ impl HamtFragmentDomain {
             ));
             words.extend([
                 proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-                proof.fragment_magic_lease_id(id.get()).unwrap(),
+                proof.fragment_lease_id(id.get()).unwrap(),
             ]);
         }
         drop(source);
@@ -1996,7 +1996,7 @@ impl HamtFragmentDomain {
             ));
             words.extend([
                 proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                proof.fragment_resource_lease_id(id.get()).unwrap(),
+                proof.fragment_lease_id(id.get()).unwrap(),
             ]);
         }
         drop(source);
@@ -2066,7 +2066,7 @@ impl HamtFragmentDomain {
                 proof.fragment_bigint_limb(0),
                 proof.fragment_bigint_limb(u64::from(binary_id.get().get())),
                 proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                proof.fragment_resource_lease_id(resource_id.get()).unwrap(),
+                proof.fragment_lease_id(resource_id.get()).unwrap(),
             ],
             vec![
                 proof.fragment_object_start(

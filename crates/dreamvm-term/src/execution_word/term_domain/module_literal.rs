@@ -44,11 +44,11 @@ use super::super::persistent_map_store::{
 };
 use super::super::{
     BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, ExecutionWordError, FragmentBigIntSign,
-    FragmentBuildRejection, FragmentNumericPayloadRejection, FragmentObjectShape,
-    FragmentReferenceKind, FragmentResourcePayloadRejection, FragmentRootShape,
-    FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, RegionSetExactImmediate,
-    RegionSetExactProbe, RegionSetTermProjectionRejection, SegmentId, SharedFragmentRoot,
+    FragmentBuildRejection, FragmentLeaseIdRejection, FragmentNumericPayloadRejection,
+    FragmentObjectShape, FragmentReferenceKind, FragmentRootShape, FragmentShareRejection,
+    FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64, LexicalFunctionArityArgument,
+    LexicalTermClass, ObjectKind, RegionSetExactImmediate, RegionSetExactProbe,
+    RegionSetTermProjectionRejection, SegmentId, SharedFragmentRoot,
     StructuralFragmentSealRejection, UniqueFragmentIdentity, WordCount, WordOffset,
     execution_word_proof, prepare_activated_module_literal_hamt_cohort,
 };
@@ -1542,7 +1542,7 @@ pub enum ModuleLiteralActivationRejection<ResolveError> {
     /// A numeric payload violated the canonical Fragment representation.
     Numeric(FragmentNumericPayloadRejection),
     /// A manifest lease ID exceeded the selected representation.
-    ManifestWord(FragmentResourcePayloadRejection),
+    ManifestWord(FragmentLeaseIdRejection),
     /// Structural validation rejected the complete candidate.
     Structural(StructuralFragmentSealRejection),
     /// Fragment lifecycle admission rejected publication.
@@ -2260,7 +2260,7 @@ where
                     self.words[offset + 1] =
                         execution_word_proof().fragment_external_identity_marker();
                     self.words[offset + 2] = execution_word_proof()
-                        .fragment_external_identity_lease_id(lease_id)
+                        .fragment_lease_id(lease_id)
                         .map_err(ModuleLiteralActivationRejection::ManifestWord)?;
                 }
                 NodeSource::Export(fun) => self.encode_export(offset, fun)?,
@@ -2399,7 +2399,7 @@ where
                 self.words[offset + 2] = execution_word_proof().fragment_bigint_limb(bit_len);
                 self.words[offset + 3] = execution_word_proof().fragment_bigint_limb(0);
                 self.words[offset + 4] = execution_word_proof()
-                    .fragment_resource_lease_id(lease_id)
+                    .fragment_lease_id(lease_id)
                     .map_err(ModuleLiteralActivationRejection::ManifestWord)?;
             }
             None => {

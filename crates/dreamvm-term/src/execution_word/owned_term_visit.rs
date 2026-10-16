@@ -2680,7 +2680,7 @@ mod tests {
         let words = vec![
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(1).unwrap())
+                .fragment_lease_id(NonZeroU32::new(1).unwrap())
                 .unwrap(),
         ];
         let structural =
@@ -2865,7 +2865,7 @@ mod tests {
             words.push(proof.fragment_header(ObjectKind::MagicRef, 1).unwrap());
             words.push(
                 proof
-                    .fragment_magic_lease_id(NonZeroU32::new(index as u32 + 1).unwrap())
+                    .fragment_lease_id(NonZeroU32::new(index as u32 + 1).unwrap())
                     .unwrap(),
             );
             starts.push(proof.fragment_object_start(
@@ -2974,7 +2974,7 @@ mod tests {
             ),
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
             proof
-                .fragment_magic_lease_id(NonZeroU32::new(1).unwrap())
+                .fragment_lease_id(NonZeroU32::new(1).unwrap())
                 .unwrap(),
             proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
             proof.fragment_bigint_limb(super::super::BINARY_WINDOW_INLINE),

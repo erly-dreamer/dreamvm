@@ -318,12 +318,14 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::Binary(owner)))
     }
 
+    #[cfg(test)]
     fn resource(owner: impl Into<FragmentBox<ResourceRef>>) -> Self {
         let owner = owner.into();
         assert_eq!(owner.len(), 1, "one Resource locus owns one manifest entry");
         Self(Some(FragmentLeaseOwner::Resource(owner)))
     }
 
+    #[cfg(test)]
     fn magic(owner: impl Into<FragmentBox<FragmentMagicOwner>>) -> Self {
         let owner = owner.into();
         assert_eq!(owner.len(), 1, "one MagicRef locus owns one manifest entry");
@@ -338,10 +340,6 @@ impl ContainedFragmentLeaseOwner {
             "one external identity locus owns one manifest entry"
         );
         Self(Some(FragmentLeaseOwner::ExternalIdentity(owner)))
-    }
-
-    fn persistent_map(owner: Arc<PersistentMapStore>) -> Self {
-        Self(Some(FragmentLeaseOwner::PersistentMap(owner)))
     }
 
     fn binary_owner(&self) -> Option<&BinaryOwnerLease> {
@@ -447,17 +445,9 @@ impl ContainedFragmentLeaseOwner {
 /// Move-only owner plan for one manifest carrier emitted by the RegionSet
 /// detach transaction.
 pub(super) struct RegionSetDetachBinaryManifestEntry {
-    owner: RegionSetDetachManifestOwner,
+    owner: FragmentLeaseOwner,
     segment: SegmentId,
     lease_word_offset: WordOffset,
-}
-
-enum RegionSetDetachManifestOwner {
-    Binary(BinaryOwnerLease),
-    Resource(FragmentBox<ResourceRef>),
-    Magic(FragmentBox<FragmentMagicOwner>),
-    ExternalIdentity(FragmentBox<FragmentExternalIdentityOwner>),
-    PersistentMap(Arc<PersistentMapStore>),
 }
 
 /// Move-only owner plan for one portable module-literal manifest locus.
@@ -547,7 +537,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner: RegionSetDetachManifestOwner::Binary(owner),
+            owner: FragmentLeaseOwner::Binary(owner),
             segment,
             lease_word_offset,
         }
@@ -560,7 +550,7 @@ impl RegionSetDetachBinaryManifestEntry {
     ) -> Result<Self, ResourceRef> {
         exact_resource_owner_box(ContainedResourceRef::new(owner))
             .map(|owner| Self {
-                owner: RegionSetDetachManifestOwner::Resource(owner),
+                owner: FragmentLeaseOwner::Resource(owner),
                 segment,
                 lease_word_offset,
             })
@@ -575,7 +565,7 @@ impl RegionSetDetachBinaryManifestEntry {
     ) -> Result<Self, (Ref, MagicPayload)> {
         exact_magic_owner_box(ContainedFragmentMagicOwner::new(identity, payload))
             .map(|owner| Self {
-                owner: RegionSetDetachManifestOwner::Magic(owner),
+                owner: FragmentLeaseOwner::Magic(owner),
                 segment,
                 lease_word_offset,
             })
@@ -636,7 +626,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Result<Self, FragmentExternalIdentityOwner> {
         exact_external_identity_owner_box(owner).map(|owner| Self {
-            owner: RegionSetDetachManifestOwner::ExternalIdentity(owner),
+            owner: FragmentLeaseOwner::ExternalIdentity(owner),
             segment,
             lease_word_offset,
         })
@@ -648,7 +638,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner: RegionSetDetachManifestOwner::PersistentMap(owner),
+            owner: FragmentLeaseOwner::PersistentMap(owner),
             segment,
             lease_word_offset,
         }
@@ -1091,74 +1081,67 @@ pub(super) enum FragmentManifestAcquireRejection {
     Storage,
 }
 
+type OwnerVec<T> = allocator_api2::vec::Vec<T, dreamvm_alloc::OriginAllocator>;
+
+/// Reserve the one exact-capacity slot of a single-entry owner box.
+///
+/// `injected` is the test fault seam; production passes `false`.
+fn reserve_single_owner<T>(injected: bool) -> Option<OwnerVec<T>> {
+    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
+    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
+        return None;
+    }
+    Some(owners)
+}
+
+/// Fill the reserved slot and freeze the box at exactly one entry.
+fn finish_single_owner<T>(mut owners: OwnerVec<T>, owner: T, locus: &str) -> FragmentBox<T> {
+    owners.push(owner);
+    assert_eq!(owners.len(), 1, "one {locus} locus owns one manifest entry");
+    assert_eq!(owners.capacity(), 1, "exact {locus} owner box stays exact");
+    owners.into_boxed_slice().into()
+}
+
 fn exact_resource_owner_box(
     mut owner: ContainedResourceRef,
 ) -> Result<FragmentBox<ResourceRef>, ContainedResourceRef> {
-    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
     #[cfg(not(test))]
     let injected = false;
-    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
+    let Some(owners) = reserve_single_owner(injected) else {
         return Err(owner);
-    }
-    owners.push(owner.take());
-    assert_eq!(
-        owners.len(),
-        1,
-        "one Resource locus owns one manifest entry"
-    );
-    assert_eq!(owners.capacity(), 1, "exact Resource owner box stays exact");
-    Ok(owners.into_boxed_slice().into())
+    };
+    Ok(finish_single_owner(owners, owner.take(), "Resource"))
 }
 
 fn exact_magic_owner_box(
     mut owner: ContainedFragmentMagicOwner,
 ) -> Result<FragmentBox<FragmentMagicOwner>, ContainedFragmentMagicOwner> {
-    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
     #[cfg(not(test))]
     let injected = false;
-    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
+    let Some(owners) = reserve_single_owner(injected) else {
         return Err(owner);
-    }
-    owners.push(owner.take());
-    assert_eq!(
-        owners.len(),
-        1,
-        "one MagicRef locus owns one manifest entry"
-    );
-    assert_eq!(owners.capacity(), 1, "exact MagicRef owner box stays exact");
-    Ok(owners.into_boxed_slice().into())
+    };
+    Ok(finish_single_owner(owners, owner.take(), "MagicRef"))
 }
 
 fn exact_external_identity_owner_box(
     owner: FragmentExternalIdentityOwner,
 ) -> Result<FragmentBox<FragmentExternalIdentityOwner>, FragmentExternalIdentityOwner> {
-    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
     #[cfg(not(test))]
     let injected = false;
-    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
+    let Some(owners) = reserve_single_owner(injected) else {
         return Err(owner);
-    }
-    owners.push(owner);
-    assert_eq!(
-        owners.len(),
-        1,
-        "one external identity locus owns one manifest entry"
-    );
-    assert_eq!(
-        owners.capacity(),
-        1,
-        "exact external identity owner box stays exact"
-    );
-    Ok(owners.into_boxed_slice().into())
+    };
+    Ok(finish_single_owner(owners, owner, "external identity"))
 }
 
 pub(super) enum JoinedFragmentBinaryProjection<'backing> {
@@ -2269,41 +2252,45 @@ impl FragmentVmDomain {
                         FragmentBuildRejection::GenerationExhausted
                     }
                 })?;
-            let (owner, kind) = match entry.owner {
-                RegionSetDetachManifestOwner::Binary(owner) => (
-                    ContainedFragmentLeaseOwner::binary(owner),
-                    ExternalLeaseKind::Binary,
-                ),
-                RegionSetDetachManifestOwner::Resource(owner) => (
-                    ContainedFragmentLeaseOwner::resource(owner),
-                    ExternalLeaseKind::Resource,
-                ),
-                RegionSetDetachManifestOwner::Magic(mut owner) => {
-                    for carrier in &mut owner {
+            let mut owner = entry.owner;
+            let kind = match &mut owner {
+                FragmentLeaseOwner::Binary(_) => ExternalLeaseKind::Binary,
+                FragmentLeaseOwner::Resource(carriers) => {
+                    assert_eq!(
+                        carriers.len(),
+                        1,
+                        "one Resource locus owns one manifest entry"
+                    );
+                    ExternalLeaseKind::Resource
+                }
+                FragmentLeaseOwner::Magic(carriers) => {
+                    assert_eq!(
+                        carriers.len(),
+                        1,
+                        "one MagicRef locus owns one manifest entry"
+                    );
+                    for carrier in carriers.iter_mut() {
                         carrier.identity = carrier
                             .identity
                             .retained_in(&self.0.vm)
                             .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
                     }
-                    (
-                        ContainedFragmentLeaseOwner::magic(owner),
-                        ExternalLeaseKind::Magic,
-                    )
+                    ExternalLeaseKind::Magic
                 }
-                RegionSetDetachManifestOwner::ExternalIdentity(mut owner) => {
-                    for carrier in &mut owner {
+                FragmentLeaseOwner::ExternalIdentity(carriers) => {
+                    assert_eq!(
+                        carriers.len(),
+                        1,
+                        "one external identity locus owns one manifest entry"
+                    );
+                    for carrier in carriers.iter_mut() {
                         *carrier = carrier.clone_exact().retained_in(&self.0.vm)?;
                     }
-                    (
-                        ContainedFragmentLeaseOwner::external_identity(owner),
-                        ExternalLeaseKind::ExternalIdentity,
-                    )
+                    ExternalLeaseKind::ExternalIdentity
                 }
-                RegionSetDetachManifestOwner::PersistentMap(owner) => (
-                    ContainedFragmentLeaseOwner::persistent_map(owner),
-                    ExternalLeaseKind::PersistentMap,
-                ),
+                FragmentLeaseOwner::PersistentMap(_) => ExternalLeaseKind::PersistentMap,
             };
+            let owner = ContainedFragmentLeaseOwner(Some(owner));
             let carrier = FragmentLeaseCarrier {
                 owner,
                 owner_generation,
@@ -6965,7 +6952,7 @@ mod tests {
         let words = vec![
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(lease_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(lease_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(
@@ -7028,7 +7015,7 @@ mod tests {
             vec![
                 proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
                 proof
-                    .fragment_magic_lease_id(NonZeroU32::new(lease_id).unwrap())
+                    .fragment_lease_id(NonZeroU32::new(lease_id).unwrap())
                     .unwrap(),
             ],
             vec![proof.fragment_object_start(offset, FragmentObjectShape::MagicRef)],
@@ -7048,11 +7035,11 @@ mod tests {
         let words = vec![
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
             proof
-                .fragment_magic_lease_id(NonZeroU32::new(first_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(first_id).unwrap())
                 .unwrap(),
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
             proof
-                .fragment_magic_lease_id(NonZeroU32::new(second_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(second_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(
@@ -7099,7 +7086,7 @@ mod tests {
             proof.fragment_bigint_limb(u64::from(binary_id)),
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
             proof
-                .fragment_magic_lease_id(NonZeroU32::new(magic_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(magic_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(
@@ -7147,11 +7134,11 @@ mod tests {
             proof.fragment_bigint_limb(u64::from(binary_id)),
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(resource_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(resource_id).unwrap())
                 .unwrap(),
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
             proof
-                .fragment_magic_lease_id(NonZeroU32::new(magic_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(magic_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(
@@ -7199,7 +7186,7 @@ mod tests {
             vec![
                 proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
                 proof
-                    .fragment_magic_lease_id(NonZeroU32::new(1).unwrap())
+                    .fragment_lease_id(NonZeroU32::new(1).unwrap())
                     .unwrap(),
             ],
             vec![proof.fragment_object_start(offset, FragmentObjectShape::MagicRef)],
@@ -7222,11 +7209,11 @@ mod tests {
         let words = vec![
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(first_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(first_id).unwrap())
                 .unwrap(),
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(second_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(second_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(
@@ -7269,7 +7256,7 @@ mod tests {
             vec![
                 proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
                 proof
-                    .fragment_resource_lease_id(NonZeroU32::new(1).unwrap())
+                    .fragment_lease_id(NonZeroU32::new(1).unwrap())
                     .unwrap(),
             ],
             vec![proof.fragment_object_start(offset, FragmentObjectShape::Resource)],
@@ -7297,7 +7284,7 @@ mod tests {
             proof.fragment_bigint_limb(u64::from(binary_id)),
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
             proof
-                .fragment_resource_lease_id(NonZeroU32::new(resource_id).unwrap())
+                .fragment_lease_id(NonZeroU32::new(resource_id).unwrap())
                 .unwrap(),
         ];
         let segment = proof.structural_fragment_segment(

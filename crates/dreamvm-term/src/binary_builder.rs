@@ -143,18 +143,6 @@ pub struct BinaryBuilder {
 }
 
 impl BinaryBuilder {
-    /// Whether one complete binary extent is inside the construction limit.
-    ///
-    /// Selected writable construction uses this scalar preflight before it
-    /// copies an activated append source or enters the irreversible append
-    /// transaction. Keeping the limit check here prevents the interpreter
-    /// from duplicating the term crate's representation bound.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn bit_capacity_within_system_limit(bit_capacity: u64) -> bool {
-        bit_capacity <= MAX_BITS
-    }
-
     /// Fallibly reserve the complete byte capacity for a known bit extent.
     ///
     /// `bs_create_bin` sizes every segment before it commits a leading
@@ -163,15 +151,7 @@ impl BinaryBuilder {
     /// the writable source has changed capacity or writer state.
     #[doc(hidden)]
     pub fn try_with_bit_capacity(bit_capacity: usize) -> Result<Self, BuildError> {
-        if u64::try_from(bit_capacity).map_or(true, |bits| bits > MAX_BITS) {
-            return Err(BuildError::SystemLimit);
-        }
-        let mut bytes = Vec::new();
-        with_current_category(AllocationCategory::Binary, || {
-            bytes.try_reserve_exact(bit_capacity.div_ceil(8))
-        })
-        .map_err(|_| BuildError::SystemLimit)?;
-        Ok(Self { bytes, bit_len: 0 })
+        Self::try_with_selected_bit_capacity(bit_capacity).map_err(|_| BuildError::SystemLimit)
     }
 
     /// Fallibly reserve one selected phase-two buffer with typed allocation.

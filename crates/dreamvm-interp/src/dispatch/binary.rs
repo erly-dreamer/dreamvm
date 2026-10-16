@@ -266,7 +266,7 @@ pub(crate) fn writable_initial_capacity_within_system_limit(capacity: usize) -> 
     u64::try_from(capacity)
         .ok()
         .and_then(|bytes| bytes.checked_mul(8))
-        .is_some_and(BinaryBuilder::bit_capacity_within_system_limit)
+        .is_some_and(dreamvm_term::resident_binary_bit_extent_supported)
 }
 
 /// Charge a `bs_create_bin` for the bitstring payload it copied.
@@ -1065,7 +1065,7 @@ pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>
         let full_bits = u64::try_from(total_bits)
             .ok()
             .and_then(|tail_bits| source_bits.checked_add(tail_bits));
-        if !full_bits.is_some_and(BinaryBuilder::bit_capacity_within_system_limit) {
+        if !full_bits.is_some_and(dreamvm_term::resident_binary_bit_extent_supported) {
             process
                 .resident_writable_construction
                 .as_mut()

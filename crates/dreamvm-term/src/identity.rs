@@ -46,6 +46,33 @@ impl IdentityOrigin {
         }
     }
 
+    /// Whether both origins name the same node incarnation on the wire.
+    #[inline]
+    fn wire_equivalent(&self, other: &Self) -> bool {
+        self.same_identity_space(other)
+            || self.with_node_creation(|left_node, left_creation| {
+                other.with_node_creation(|right_node, right_creation| {
+                    left_node == right_node && left_creation == right_creation
+                })
+            })
+    }
+
+    /// OTP term order of the node incarnation, before the numeric parts.
+    #[inline]
+    fn wire_order(&self, other: &Self) -> Ordering {
+        if self.same_identity_space(other) {
+            Ordering::Equal
+        } else {
+            self.with_node_creation(|left_node, left_creation| {
+                other.with_node_creation(|right_node, right_creation| {
+                    left_node
+                        .cmp(right_node)
+                        .then_with(|| left_creation.cmp(&right_creation))
+                })
+            })
+        }
+    }
+
     fn retained_in(&self, domain: &VmIdentityDomain) -> Result<Self, IdentityClassificationError> {
         match self {
             Self::Internal(_) => Ok(self.clone()),
@@ -293,14 +320,7 @@ impl PartialEq for Pid {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.serial == other.serial
-            && (self.origin.same_identity_space(&other.origin)
-                || self.origin.with_node_creation(|left_node, left_creation| {
-                    other
-                        .origin
-                        .with_node_creation(|right_node, right_creation| {
-                            left_node == right_node && left_creation == right_creation
-                        })
-                }))
+            && self.origin.wire_equivalent(&other.origin)
     }
 }
 
@@ -318,21 +338,7 @@ impl Ord for Pid {
         self.serial
             .cmp(&other.serial)
             .then_with(|| self.id.cmp(&other.id))
-            .then_with(|| {
-                if self.origin.same_identity_space(&other.origin) {
-                    Ordering::Equal
-                } else {
-                    self.origin.with_node_creation(|left_node, left_creation| {
-                        other
-                            .origin
-                            .with_node_creation(|right_node, right_creation| {
-                                left_node
-                                    .cmp(right_node)
-                                    .then_with(|| left_creation.cmp(&right_creation))
-                            })
-                    })
-                }
-            })
+            .then_with(|| self.origin.wire_order(&other.origin))
     }
 }
 
@@ -638,14 +644,7 @@ impl fmt::Display for Ref {
 impl PartialEq for Ref {
     fn eq(&self, other: &Self) -> bool {
         self.normalized_ids() == other.normalized_ids()
-            && (self.origin.same_identity_space(&other.origin)
-                || self.origin.with_node_creation(|left_node, left_creation| {
-                    other
-                        .origin
-                        .with_node_creation(|right_node, right_creation| {
-                            left_node == right_node && left_creation == right_creation
-                        })
-                }))
+            && self.origin.wire_equivalent(&other.origin)
     }
 }
 
@@ -659,19 +658,7 @@ impl Hash for Ref {
 
 impl Ord for Ref {
     fn cmp(&self, other: &Self) -> Ordering {
-        let origin_order = if self.origin.same_identity_space(&other.origin) {
-            Ordering::Equal
-        } else {
-            self.origin.with_node_creation(|left_node, left_creation| {
-                other
-                    .origin
-                    .with_node_creation(|right_node, right_creation| {
-                        left_node
-                            .cmp(right_node)
-                            .then_with(|| left_creation.cmp(&right_creation))
-                    })
-            })
-        };
+        let origin_order = self.origin.wire_order(&other.origin);
         origin_order.then_with(|| {
             self.normalized_ids()
                 .len()
@@ -819,15 +806,7 @@ impl fmt::Display for Port {
 
 impl PartialEq for Port {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && (self.origin.same_identity_space(&other.origin)
-                || self.origin.with_node_creation(|left_node, left_creation| {
-                    other
-                        .origin
-                        .with_node_creation(|right_node, right_creation| {
-                            left_node == right_node && left_creation == right_creation
-                        })
-                }))
+        self.id == other.id && self.origin.wire_equivalent(&other.origin)
     }
 }
 
@@ -841,19 +820,7 @@ impl Hash for Port {
 
 impl Ord for Port {
     fn cmp(&self, other: &Self) -> Ordering {
-        let origin_order = if self.origin.same_identity_space(&other.origin) {
-            Ordering::Equal
-        } else {
-            self.origin.with_node_creation(|left_node, left_creation| {
-                other
-                    .origin
-                    .with_node_creation(|right_node, right_creation| {
-                        left_node
-                            .cmp(right_node)
-                            .then_with(|| left_creation.cmp(&right_creation))
-                    })
-            })
-        };
+        let origin_order = self.origin.wire_order(&other.origin);
         origin_order.then_with(|| self.id.cmp(&other.id))
     }
 }

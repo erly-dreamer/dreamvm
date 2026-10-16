@@ -235,10 +235,10 @@ pub use region_set::{
     RegionSetWritableTailFinishRejection,
 };
 pub use structural_fragment::{
-    FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
+    FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign, FragmentLeaseIdRejection,
     FragmentNumericPayloadRejection, FragmentObjectShape, FragmentObjectStart,
-    FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
-    FragmentStorageSealCandidate, StructuralFragmentSealRejection, ValidatedFragmentStorageProof,
+    FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
+    StructuralFragmentSealRejection, ValidatedFragmentStorageProof,
 };
 #[cfg(test)]
 pub use structural_fragment::{StructuralFragmentSealReport, StructuralFragmentSegment};

@@ -21018,9 +21018,6 @@ fn map_fragment_import_scan_rejection(
         B5RelocationRejection::BinaryVHeapAccountingOverflow {
             generation: BinaryLeaseGeneration::Young,
         } => FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow,
-        B5RelocationRejection::BinaryVHeapAccountingOverflow {
-            generation: BinaryLeaseGeneration::Old,
-        } => FragmentHeapCopyRejection::Destination,
         _ => FragmentHeapCopyRejection::Destination,
     }
 }
@@ -22963,20 +22960,16 @@ impl RegionSetOwner {
         }))
     }
 
-    /// Fill the suffix of one unpublished current active-writer result.
+    /// Qualify one stopped owner's current active writer and borrow the exact
+    /// lease descriptor it names, together with the window's bit length.
     ///
-    /// The preceding append transaction already committed capacity, logical
-    /// extent, and the new writer epoch. This method validates that exact
-    /// result again, then performs only the allocation-free suffix copy while
-    /// the process remains stopped. No other window is published before this
-    /// finish returns.
-    #[doc(hidden)]
-    pub fn finish_active_writable_tail(
+    /// Publication already validated the dense directory; this joins only the
+    /// exact current window and lease descriptor.
+    fn active_writable_descriptor(
         &mut self,
         writer: ExecutionWord,
-        tail_start: u64,
-        tail: OwnedBitstringBytes,
-    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+    ) -> Result<(u64, &mut ResidentBinaryLeaseDescriptor), RegionSetWritableTailFinishRejection>
+    {
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
         let DecodedExecutionWord::Direct(reference) = writer
@@ -23022,12 +23015,31 @@ impl RegionSetOwner {
         drop(source);
         // SAFETY: the process is stopped, `record_pointer` joined the exact
         // current RegionSet owner above, and no replacement can occur between
-        // that qualification and this purpose-bound mutation.
+        // that qualification and the purpose-bound mutation the caller performs
+        // through this borrow of the owner.
         let descriptor = unsafe { record.as_mut() };
         if !descriptor.admits_writer_epoch(epoch) {
             return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
         }
-        if tail_start.checked_add(tail.bit_len) != Some(window.bit_len) {
+        Ok((window.bit_len, descriptor))
+    }
+
+    /// Fill the suffix of one unpublished current active-writer result.
+    ///
+    /// The preceding append transaction already committed capacity, logical
+    /// extent, and the new writer epoch. This method validates that exact
+    /// result again, then performs only the allocation-free suffix copy while
+    /// the process remains stopped. No other window is published before this
+    /// finish returns.
+    #[doc(hidden)]
+    pub fn finish_active_writable_tail(
+        &mut self,
+        writer: ExecutionWord,
+        tail_start: u64,
+        tail: OwnedBitstringBytes,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        let (bit_len, descriptor) = self.active_writable_descriptor(writer)?;
+        if tail_start.checked_add(tail.bit_len) != Some(bit_len) {
             return Err(RegionSetWritableTailFinishRejection::TailExtent);
         }
         descriptor
@@ -23050,57 +23062,7 @@ impl RegionSetOwner {
         &mut self,
         writer: ExecutionWord,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        // Publication already validates the dense directory. Like tail filling,
-        // finalization joins only the exact current window and lease descriptor.
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
-        let DecodedExecutionWord::Direct(reference) = writer
-            .decode()
-            .map_err(|_| RegionSetWritableTailFinishRejection::InvalidWriter)?
-        else {
-            return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
-        };
-        let (space, index, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetWritableTailFinishRejection::InvalidWriter)?;
-        if kind != DirectKind::Boxed {
-            return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
-        }
-        let header = match source
-            .word(space, index)
-            .map_err(|_| RegionSetWritableTailFinishRejection::InvalidWriter)?
-            .decode_control()
-            .map_err(|_| RegionSetWritableTailFinishRejection::InvalidWriter)?
-        {
-            ObjectStorageControl::Header(header)
-                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
-            {
-                header
-            }
-            _ => return Err(RegionSetWritableTailFinishRejection::InvalidWriter),
-        };
-        let window = source
-            .validate_binary_window(space, index, header)
-            .map_err(|_| RegionSetWritableTailFinishRejection::InvalidWriter)?;
-        let (Some(epoch), Some(lease), Some(0)) =
-            (window.active_writable_epoch, window.lease, window.bit_start)
-        else {
-            return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
-        };
-        let (_, record_plan, record) = source
-            .record_pointer(lease.slot_index)
-            .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
-        if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
-            return Err(RegionSetWritableTailFinishRejection::OwnerStorageInvariant);
-        }
-        let mut record = record.cast::<ResidentBinaryLeaseDescriptor>();
-        drop(source);
-        // SAFETY: the stopped process owns the exact current descriptor and
-        // no RegionSet replacement occurs across this purpose-bound terminal.
-        let descriptor = unsafe { record.as_mut() };
-        if !descriptor.admits_writer_epoch(epoch) {
-            return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
-        }
+        let (_, descriptor) = self.active_writable_descriptor(writer)?;
         descriptor
             .finalize_fresh_ordinary()
             .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)
@@ -26820,8 +26782,7 @@ impl RegionSetOwner {
     /// Planning starts only at the selected root. Owners reachable solely
     /// from unselected declared roots are not cloned or charged to the
     /// destination and retire with the consumed source backing.
-    #[doc(hidden)]
-    pub fn install_selected_fragment_root(
+    fn install_selected_fragment_root(
         &mut self,
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
@@ -43777,12 +43738,12 @@ impl RegionSetOwner {
             &collection,
             faults,
         )?;
-        let rewritten_all_roots = rewrite_collected_roots(
+        let rewritten_all_roots = rewrite_roots(
             traced_roots,
             &source,
             draft.base(),
             &destination,
-            &collection,
+            Some(&collection),
             faults,
             &mut work,
         )?;
@@ -50475,43 +50436,27 @@ fn rewrite_stopped_roots(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
-    faults.check(RelocationFaultPoint::BeforeRootAllocation)?;
-    let mut rewritten = Vec::new();
-    rewritten
-        .try_reserve_exact(roots.len())
-        .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
-    if !has_exact_capacity(&rewritten, roots.len()) {
-        return Err(B5RelocationRejection::RootAllocationFailure);
-    }
-    for (index, word) in roots.iter().copied().enumerate() {
-        let location = RelocationWordLocation::Root(index);
-        rewritten.push(source.rewrite_execution_word(
-            word,
-            location,
-            destination_base,
-            destination,
-            work,
-        )?);
-        work.roots_rewritten = work
-            .roots_rewritten
-            .checked_add(1)
-            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-        faults.check(RelocationFaultPoint::AfterRootRewrite(index + 1))?;
-    }
-    finish_exact_box(rewritten, roots.len())
-        .map_err(|_| B5RelocationRejection::RootAllocationFailure)
+    rewrite_roots(
+        roots,
+        source,
+        destination_base,
+        destination,
+        None,
+        faults,
+        work,
+    )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "collection root rewriting keeps every authority explicit"
+    reason = "root rewriting keeps every relocation authority explicit"
 )]
-fn rewrite_collected_roots(
+fn rewrite_roots(
     roots: &[ExecutionWord],
     source: &LiveB5Source<'_>,
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
-    collection: &B5CollectionPlan,
+    collection: Option<&B5CollectionPlan>,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
@@ -50525,14 +50470,23 @@ fn rewrite_collected_roots(
     }
     for (index, word) in roots.iter().copied().enumerate() {
         let location = RelocationWordLocation::Root(index);
-        rewritten.push(source.rewrite_collected_execution_word(
-            word,
-            location,
-            destination_base,
-            destination,
-            collection,
-            work,
-        )?);
+        rewritten.push(match collection {
+            None => source.rewrite_execution_word(
+                word,
+                location,
+                destination_base,
+                destination,
+                work,
+            )?,
+            Some(collection) => source.rewrite_collected_execution_word(
+                word,
+                location,
+                destination_base,
+                destination,
+                collection,
+                work,
+            )?,
+        });
         work.roots_rewritten = work
             .roots_rewritten
             .checked_add(1)
@@ -53858,19 +53812,7 @@ fn fragment_copy_roots(
     if !has_exact_capacity(&roots, plan.exported().len()) {
         return Err(FragmentHeapCopyRejection::Allocation);
     }
-    for index in plan.exported() {
-        let object = plan
-            .objects()
-            .get(*index)
-            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-        roots.push(fragment_root_word(
-            plan,
-            object.root,
-            draft.base(),
-            destination,
-        )?);
-        copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(roots.len()))?;
-    }
+    append_fragment_copy_roots(plan, draft, destination, &mut roots, copy_faults)?;
     finish_exact_box(roots, plan.exported().len())
         .map_err(|_| FragmentHeapCopyRejection::Allocation)
 }

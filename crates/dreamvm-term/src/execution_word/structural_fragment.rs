@@ -487,18 +487,10 @@ pub enum FragmentNumericPayloadRejection {
     NonFiniteFloat,
 }
 
-/// Why a proof builder could not encode one Resource lease-ID payload.
+/// Why a proof builder could not encode one manifest lease-ID payload.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FragmentResourcePayloadRejection {
-    /// The nonzero ID exceeds the shared 28-bit external-owner schema.
-    LeaseIdOutsideSchema,
-}
-
-/// Why a proof builder could not encode one MagicRef lease-ID payload.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FragmentMagicPayloadRejection {
+pub enum FragmentLeaseIdRejection {
     /// The nonzero ID exceeds the shared 28-bit external-owner schema.
     LeaseIdOutsideSchema,
 }
@@ -2637,32 +2629,18 @@ impl ExecutionWordProof {
         FragmentStorageWord::scalar_payload(limb)
     }
 
-    /// Encode one exact nonzero Resource manifest lease ID.
+    /// Encode one exact nonzero Resource, MagicRef, or external-identity
+    /// manifest lease ID.
     ///
     /// # Errors
     ///
     /// Rejects IDs outside the shared 28-bit external-owner schema.
-    pub const fn fragment_resource_lease_id(
+    pub const fn fragment_lease_id(
         &self,
         lease_id: NonZeroU32,
-    ) -> Result<FragmentStorageWord, FragmentResourcePayloadRejection> {
+    ) -> Result<FragmentStorageWord, FragmentLeaseIdRejection> {
         if lease_id.get() > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
-            return Err(FragmentResourcePayloadRejection::LeaseIdOutsideSchema);
-        }
-        Ok(FragmentStorageWord::scalar_payload(lease_id.get() as u64))
-    }
-
-    /// Encode one exact nonzero MagicRef manifest lease ID.
-    ///
-    /// # Errors
-    ///
-    /// Rejects IDs outside the shared 28-bit external-owner schema.
-    pub const fn fragment_magic_lease_id(
-        &self,
-        lease_id: NonZeroU32,
-    ) -> Result<FragmentStorageWord, FragmentMagicPayloadRejection> {
-        if lease_id.get() > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
-            return Err(FragmentMagicPayloadRejection::LeaseIdOutsideSchema);
+            return Err(FragmentLeaseIdRejection::LeaseIdOutsideSchema);
         }
         Ok(FragmentStorageWord::scalar_payload(lease_id.get() as u64))
     }
@@ -2671,14 +2649,6 @@ impl ExecutionWordProof {
     #[must_use]
     pub(super) const fn fragment_external_identity_marker(&self) -> FragmentStorageWord {
         FragmentStorageWord::scalar_payload(FRAGMENT_EXTERNAL_IDENTITY_MARKER)
-    }
-
-    /// Encode one exact nonzero external-identity manifest lease ID.
-    pub(super) const fn fragment_external_identity_lease_id(
-        &self,
-        lease_id: NonZeroU32,
-    ) -> Result<FragmentStorageWord, FragmentResourcePayloadRejection> {
-        self.fragment_resource_lease_id(lease_id)
     }
 
     /// Pack one proof-only typed Fragment root location.
@@ -4050,7 +4020,7 @@ mod tests {
     ) -> FragmentStorageSealCandidate {
         let words = vec![
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-            proof.fragment_resource_lease_id(lease_id).unwrap(),
+            proof.fragment_lease_id(lease_id).unwrap(),
         ];
         candidate(
             proof,
@@ -4071,7 +4041,7 @@ mod tests {
     ) -> FragmentStorageSealCandidate {
         let words = vec![
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-            proof.fragment_magic_lease_id(lease_id).unwrap(),
+            proof.fragment_lease_id(lease_id).unwrap(),
         ];
         candidate(
             proof,
@@ -4149,7 +4119,7 @@ mod tests {
         first_words.resize(1025, proof.fragment_nil());
         first_words.extend([
             proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-            proof.fragment_resource_lease_id(lease).unwrap(),
+            proof.fragment_lease_id(lease).unwrap(),
         ]);
         let second_words = vec![
             proof.fragment_nil(),
@@ -4159,7 +4129,7 @@ mod tests {
             proof.fragment_bigint_limb(0),
             proof.fragment_bigint_limb(1),
             proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-            proof.fragment_magic_lease_id(lease).unwrap(),
+            proof.fragment_lease_id(lease).unwrap(),
         ];
         let backing = candidate(
             &proof,
