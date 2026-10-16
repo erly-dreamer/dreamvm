@@ -89,6 +89,11 @@ pub(crate) enum GenServerInboundEvent {
 
 impl GenServerInbound {
     #[cfg(feature = "beam")]
+    pub(crate) fn mailbox(&self) -> &Arc<NativeMailbox> {
+        &self.mailbox
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn cancellation(&self) -> tokio::sync::watch::Receiver<bool> {
         self.cancel_rx.clone()
     }

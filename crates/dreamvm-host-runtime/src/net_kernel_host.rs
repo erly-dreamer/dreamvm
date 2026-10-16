@@ -399,38 +399,86 @@ impl NetKernelChildFactory {
             return;
         }
         if !lifecycle.is_stopping() {
-            let config = NetKernelConfig {
-                node_name: effects.live_node().as_atom().clone(),
-                net_ticktime: self.ticktime,
-                longnames: options.longnames,
-            };
-            let startup_ready = if ready.send(crate::process_tier::InitAck::Ready).is_ok() {
-                tokio::select! {
-                    biased;
-                    _ = lifecycle.cancelled() => false,
-                    _ = cancellation.changed() => {
-                        lifecycle.begin_stop();
-                        false
-                    }
-                    ready = authority.wait_startup_ready() => ready,
-                }
-            } else {
-                false
-            };
-            if startup_ready && !lifecycle.is_stopping() {
-                drive(
-                    NetKernelHostInput::Child {
-                        inbound,
-                        effects: effects.clone(),
+            // OTP start_protos synchronizes auth after set_node and before the
+            // original child startup reply. Use this child's same-PID apply
+            // owner, while its init receipt and acquired transport remain held.
+            let host_effects = crate::RuntimeHostEffects::resident(effects.clone());
+            let synchronized = tokio::select! {
+                biased;
+                _ = lifecycle.cancelled() => Err(dreamvm_messaging::ProcessApplyError::Closed),
+                _ = cancellation.changed() => Err(dreamvm_messaging::ProcessApplyError::Closed),
+                result = inbound.mailbox().apply(
+                    &host_effects,
+                    effects.pid(),
+                    dreamvm_messaging::ProcessApplyTarget::Mfa {
+                        module: Atom::known("auth"),
+                        function: Atom::known("sync_cookie"),
                     },
-                    self.sender.clone(),
-                    authority.pid_generator(),
-                    effects.pid().clone(),
-                    config,
-                    self.connect,
-                    lifecycle.clone(),
-                )
-                .await;
+                    dreamvm_node_substrate::ProcessApplyArguments::Owned(Vec::new()),
+                    false,
+                ) => result,
+            };
+            match synchronized {
+                Ok(result) => {
+                    crate::process_tier::retire_native_home_value(result);
+                    let config = NetKernelConfig {
+                        node_name: effects.live_node().as_atom().clone(),
+                        net_ticktime: self.ticktime,
+                        longnames: options.longnames,
+                    };
+                    let startup_ready = if ready.send(crate::process_tier::InitAck::Ready).is_ok() {
+                        tokio::select! {
+                            biased;
+                            _ = lifecycle.cancelled() => false,
+                            _ = cancellation.changed() => {
+                                lifecycle.begin_stop();
+                                false
+                            }
+                            ready = authority.wait_startup_ready() => ready,
+                        }
+                    } else {
+                        false
+                    };
+                    if startup_ready && !lifecycle.is_stopping() {
+                        drive(
+                            NetKernelHostInput::Child {
+                                inbound,
+                                effects: effects.clone(),
+                            },
+                            self.sender.clone(),
+                            authority.pid_generator(),
+                            effects.pid().clone(),
+                            config,
+                            self.connect,
+                            lifecycle.clone(),
+                        )
+                        .await;
+                    }
+                }
+                Err(failure) => {
+                    lifecycle.begin_stop();
+                    let reason = match failure {
+                        dreamvm_messaging::ProcessApplyError::Exception { reason, .. } => reason,
+                        dreamvm_messaging::ProcessApplyError::Unavailable => {
+                            OwnedTerm::portable_atom(Atom::known("undef"))
+                        }
+                        dreamvm_messaging::ProcessApplyError::Closed => {
+                            OwnedTerm::portable_atom(Atom::known("shutdown"))
+                        }
+                        _ => OwnedTerm::portable_atom(Atom::known("system_limit")),
+                    };
+                    let cleanup = authority.selected_initialization_close_claim().or_else(|| {
+                        authority
+                            .fail_initialization_claim(
+                                dreamvm_node_substrate::SelectedNativeExitSource::from_typed(
+                                    reason,
+                                ),
+                            )
+                            .map_err(crate::retire_selected_native_exit_source)
+                            .ok()
+                    });
+                    let _ = ready.send(crate::process_tier::InitAck::Failed { cleanup });
+                }
             }
         }
         drop(producer);
