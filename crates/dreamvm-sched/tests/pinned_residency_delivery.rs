@@ -194,11 +194,23 @@ fn exact_wake_for_closed_generation_terminalizes_without_action() {
     let (notice_tx, notice_rx) = dreamvm_resources::cross_sched::Channel::new();
     let sibling_sender = schedulers[1].arrival_inbox_sender();
     schedulers[1].install_arrival_cross_sched_outbox(vec![notice_tx, sibling_sender]);
-    assert!(schedulers[1].test_deliver_owned_message(
-        &pid,
-        OwnedTerm::portable_small(99).expect("small retained arrival"),
-    ));
-    let mut notices = notice_rx.drain();
+    schedulers[1]
+        .host_op_sender()
+        .send_selected_system_source(
+            pid.clone(),
+            dreamvm_node_substrate::SelectedHostSendSource::from_owned(
+                OwnedTerm::portable_small(99).expect("small retained arrival"),
+            ),
+        )
+        .unwrap_or_else(|_| panic!("original system-message ingress is admitted"));
+    let mut notices = Vec::new();
+    for _ in 0..16 {
+        let _ = schedulers[1].run_one();
+        notices.extend(notice_rx.drain());
+        if !notices.is_empty() {
+            break;
+        }
+    }
     assert_eq!(
         notices.len(),
         1,
