@@ -3,6 +3,17 @@
 //! Cranelift emits historical ABI field accesses from scalar descriptors.
 //! No finalized function address, executable compiler owner, or runtime
 //! binding escapes from this module.
+//!
+//! ## Module layout
+//!
+//! - `diagnostics`: `JitError` and the opt-in native diagnostic capture.
+//! - `artifact_plan`: artifact module planning and prepared text-artifact builds.
+//! - `artifact_emit`: object emission, ELF inspection, manifest and budget observation.
+//! - `state`: compiler state, frame offsets, and continuation and unwind plumbing.
+//! - `lowering`: `lower_body`, `emit_instrs`, and native-target planning.
+//! - `patterns`, `recursion`, `lattice`, `fixnum`, `helper_call`: shapes and
+//!   emitters the lowerer draws on.
+//! - the integer, term, and prepared-effect-loop text providers.
 
 #![allow(clippy::result_large_err)]
 // Several internal helpers (emit_move, materialize_two, materialize_one)
