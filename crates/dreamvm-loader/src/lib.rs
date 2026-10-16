@@ -316,12 +316,6 @@ impl ModuleRepr {
     }
 }
 
-impl From<&ModuleRepr> for LoadedModuleInfo {
-    fn from(module: &ModuleRepr) -> Self {
-        module.loaded_info()
-    }
-}
-
 /// Errors produced during `.beam` loading or parsing.
 #[derive(Debug, Error)]
 pub enum LoaderError {

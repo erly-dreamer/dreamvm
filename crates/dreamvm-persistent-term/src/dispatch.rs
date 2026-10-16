@@ -16,9 +16,6 @@ pub use dreamvm_bif_traits::BifFn;
 const RUNTIME_INTERCEPT_COST_METADATA: BifCostMetadata =
     BifCostMetadata::explicit(ReductionChargeOwner::RuntimeIntercept, BifSchedule::Normal);
 
-/// Lexical registration entry.
-pub type BifEntry = BifRegistration;
-
 /// Defensive body for calls that bypass the per-VM intercept.
 ///
 /// The stateless callback has no process-owned value adapter and
@@ -60,7 +57,7 @@ submit_selected_registration!("put", 2, 2);
 submit_selected_registration!("put_new", 2, 2);
 
 /// This crate's lexical registrations.
-pub static BIF_REGISTRY: LazyLock<Vec<BifEntry>> = LazyLock::new(|| {
+pub static BIF_REGISTRY: LazyLock<Vec<BifRegistration>> = LazyLock::new(|| {
     let mut entries: Vec<_> = inventory::iter::<BifRegistration>()
         .filter(|entry| {
             entry.native_impl == env!("CARGO_PKG_NAME") && entry.module == "persistent_term"

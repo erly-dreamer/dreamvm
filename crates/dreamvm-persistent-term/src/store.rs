@@ -11,15 +11,7 @@ use dreamvm_term::{
 };
 
 /// Outcome of one `persistent_term:put_new/2` transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResidentPutNewOutcome {
-    /// The key was absent and the value was installed.
-    Inserted,
-    /// The key already held an exactly equal value.
-    AlreadyPresentSame,
-    /// The key already held a different value.
-    AlreadyPresentDifferent,
-}
+pub use dreamvm_term::ResidentPersistentTermPutNewOutcome as ResidentPutNewOutcome;
 
 /// Per-VM persistent-term owner.
 ///
@@ -201,22 +193,14 @@ impl PersistentTermTable {
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
         let mutation = current.put_new(key, value)?;
-        let outcome = match mutation.outcome() {
-            ResidentPersistentTermPutNewOutcome::Inserted => {
-                *current = mutation
-                    .into_version()
-                    .expect("an inserted persistent term prepares one Store version");
-                ResidentPutNewOutcome::Inserted
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
-                debug_assert!(mutation.into_version().is_none());
-                ResidentPutNewOutcome::AlreadyPresentSame
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
-                debug_assert!(mutation.into_version().is_none());
-                ResidentPutNewOutcome::AlreadyPresentDifferent
-            }
-        };
+        let outcome = mutation.outcome();
+        if outcome == ResidentPutNewOutcome::Inserted {
+            *current = mutation
+                .into_version()
+                .expect("an inserted persistent term prepares one Store version");
+        } else {
+            debug_assert!(mutation.into_version().is_none());
+        }
         Ok(outcome)
     }
 
@@ -244,22 +228,14 @@ impl PersistentTermTable {
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
         let mutation = current.put_new_cohort(cohort)?;
-        let outcome = match mutation.outcome() {
-            ResidentPersistentTermPutNewOutcome::Inserted => {
-                *current = mutation
-                    .into_version()
-                    .expect("an inserted persistent-term cohort prepares one Store version");
-                ResidentPutNewOutcome::Inserted
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
-                debug_assert!(mutation.into_version().is_none());
-                ResidentPutNewOutcome::AlreadyPresentSame
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
-                debug_assert!(mutation.into_version().is_none());
-                ResidentPutNewOutcome::AlreadyPresentDifferent
-            }
-        };
+        let outcome = mutation.outcome();
+        if outcome == ResidentPutNewOutcome::Inserted {
+            *current = mutation
+                .into_version()
+                .expect("an inserted persistent-term cohort prepares one Store version");
+        } else {
+            debug_assert!(mutation.into_version().is_none());
+        }
         Ok(outcome)
     }
 

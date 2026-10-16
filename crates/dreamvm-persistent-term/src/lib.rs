@@ -28,5 +28,5 @@
 pub mod dispatch;
 mod store;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
+pub use dispatch::{BIF_REGISTRY, BifFn};
 pub use store::{PersistentTermTable, ResidentPutNewOutcome};
