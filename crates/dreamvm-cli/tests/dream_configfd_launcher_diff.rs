@@ -840,6 +840,14 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
 // No -eval or -boot: this exercises the daemon startup owner rather than
 // implicitly starting kernel through the erl launcher's boot script.
 fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
+    bare_sync_readiness_with_peer(config, expect_ready, false)
+}
+
+fn bare_sync_readiness_with_peer(
+    config: &str,
+    expect_ready: Option<bool>,
+    release_peer: bool,
+) -> Output {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::unix::process::CommandExt;
@@ -891,6 +899,8 @@ fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut observed = None;
     let mut ready = false;
+    let mut peer = None;
+    let mut saw_waiting = false;
     while Instant::now() < deadline {
         if child.try_wait().expect("daemon status").is_some() {
             break;
@@ -910,6 +920,37 @@ fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
                 if stream.read_to_string(&mut response).is_ok() {
                     observed.get_or_insert_with(Instant::now);
                     ready = response.starts_with("HTTP/1.1 200");
+                    if release_peer && response.starts_with("HTTP/1.1 503") {
+                        saw_waiting = true;
+                        if peer.is_none() {
+                            // Start the real peer only after original startup
+                            // is visibly waiting. Its inbound connection emits
+                            // the nodeup consumed by kernel_config.
+                            peer = Some(
+                                Command::new(&otp)
+                                    .args([
+                                        "+S",
+                                        "1:1",
+                                        "-noshell",
+                                        "-name",
+                                        "sync_release_peer@127.0.0.1",
+                                        "-setcookie",
+                                        "testcookie",
+                                        "-eval",
+                                    ])
+                                    .arg(format!(
+                                        "pong=net_adm:ping('{name}'),receive stop -> halt() end."
+                                    ))
+                                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                                    .current_dir(&directory)
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .process_group(0)
+                                    .spawn()
+                                    .expect("start delayed real sync peer"),
+                            );
+                        }
+                    }
                     if ready {
                         break;
                     }
@@ -925,10 +966,21 @@ fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    if let Some(mut peer) = peer {
+        let pid = rustix::process::Pid::from_raw(peer.id() as i32).unwrap();
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        peer.wait().expect("retire delayed sync peer");
+    }
     let exited = child.try_wait().expect("final daemon status").is_some();
     let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     let output = child.wait_with_output().expect("retire bare daemon");
+    if release_peer {
+        assert!(
+            saw_waiting,
+            "bare daemon published readiness before its real peer existed"
+        );
+    }
     if let Some(expected) = expect_ready {
         assert!(
             observed.is_some(),
@@ -1066,4 +1118,17 @@ fn bare_daemon_finite_optional_timeout_reaches_readiness() {
         "[{kernel,[{sync_nodes_timeout,100},{sync_nodes_optional,[missing@localhost]}]}].",
         Some(true),
     );
+}
+
+#[test]
+fn bare_daemon_original_kernel_wait_releases_on_real_peer_nodeup() {
+    for kind in ["mandatory", "optional"] {
+        bare_sync_readiness_with_peer(
+            &format!(
+                "[{{kernel,[{{sync_nodes_timeout,infinity}},{{sync_nodes_{kind},['sync_release_peer@127.0.0.1']}}]}}]."
+            ),
+            Some(true),
+            true,
+        );
+    }
 }
