@@ -1256,6 +1256,10 @@ Only the concrete `gen_server:start_link({local, net_kernel}, net_kernel,
 InitOpts, [])` child binding enters the native transport host. Its original
 child receipt owns registration, parent linkage and initialization readiness;
 transport acquisition must not create another root process or supervisor.
+Direct replies, auxiliary replies and parent-exit preparation use the admitted
+child's original generation-bound resident effects. The static host retains
+its original trusted lane. Queue publication wakes the original transport
+scheduler before the child waits for its startup or stop reply.
 
 The compiled factory retains only the existing distribution queues, connection
 state, tick-time state and effect sender. It retains no whole-VM Arc and does

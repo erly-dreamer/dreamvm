@@ -421,7 +421,7 @@ impl NetKernelChildFactory {
                 drive(
                     NetKernelHostInput::Child {
                         inbound,
-                        effects: crate::RuntimeHostEffects::resident(effects.clone()),
+                        effects: effects.clone(),
                     },
                     self.sender.clone(),
                     authority.pid_generator(),
@@ -582,17 +582,39 @@ enum NetKernelHostInput {
     Static(UnboundedReceiver<PendingMessage<OwnedTerm>>),
     Child {
         inbound: crate::gen_server_host::GenServerInbound,
-        effects: crate::RuntimeHostEffects,
+        effects: dreamvm_node_substrate::ResidentHostEffects,
     },
 }
 
 impl NetKernelHostInput {
+    fn substrate(
+        &self,
+        sender: HostOpSender,
+        pid_gen: Arc<PidGenerator>,
+        pid: DreamPid,
+    ) -> DreamSubstrateTx {
+        match self {
+            Self::Static(_) => DreamSubstrateTx::with_self_pid(sender, pid_gen, pid),
+            Self::Child { effects, .. } => {
+                DreamSubstrateTx::with_resident(effects.clone(), pid_gen)
+            }
+        }
+    }
+
     async fn receive(&mut self, tx: &mut DreamSubstrateTx, pid: &DreamPid) -> Option<OwnedTerm> {
         match self {
             Self::Static(receiver) => receiver.recv().await.map(PendingMessage::into_inner),
             Self::Child { inbound, effects } => {
                 use crate::gen_server_host::GenServerInboundEvent;
-                match inbound.receive(effects, None, false).await.ok()? {
+                match inbound
+                    .receive(
+                        &crate::RuntimeHostEffects::resident(effects.clone()),
+                        None,
+                        false,
+                    )
+                    .await
+                    .ok()?
+                {
                     GenServerInboundEvent::Message(message) => Some(message),
                     GenServerInboundEvent::Exit(reason) => {
                         crate::process_tier::retire_native_home_value(reason);
@@ -629,7 +651,7 @@ async fn drive(
     connect_state: Arc<ConnectState>,
     lifecycle: NetKernelHostLifecycle,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
+    let mut tx = inbound.substrate(
         host_op_tx.clone(),
         Arc::clone(&pid_gen),
         supervisor_pid.clone(),
@@ -674,9 +696,11 @@ async fn drive(
                 match node {
                     Some(node) => spawn_connect_reply(
                         &connect_state,
-                        &host_op_tx,
-                        &pid_gen,
-                        &supervisor_pid,
+                        inbound.substrate(
+                            host_op_tx.clone(),
+                            Arc::clone(&pid_gen),
+                            supervisor_pid.clone(),
+                        ),
                         reply_to,
                         node,
                         &lifecycle,
@@ -700,9 +724,11 @@ async fn drive(
                 };
                 spawn_connect_reply(
                     &connect_state,
-                    &host_op_tx,
-                    &pid_gen,
-                    &supervisor_pid,
+                    inbound.substrate(
+                        host_op_tx.clone(),
+                        Arc::clone(&pid_gen),
+                        supervisor_pid.clone(),
+                    ),
                     reply_to,
                     node,
                     &lifecycle,
@@ -719,9 +745,11 @@ async fn drive(
                 };
                 spawn_net_ticktime_reply(
                     &config.net_ticktime,
-                    &host_op_tx,
-                    &pid_gen,
-                    &supervisor_pid,
+                    inbound.substrate(
+                        host_op_tx.clone(),
+                        Arc::clone(&pid_gen),
+                        supervisor_pid.clone(),
+                    ),
                     reply_to,
                     milliseconds,
                     transition_milliseconds,
@@ -782,12 +810,9 @@ fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
 /// handles). The connect queue is the same one the daemon serve loop drains
 /// (`drain_beam_connect_requests` -> `DreamNode::connect`), so the dial rides
 /// the existing interactive/daemon drain with no new wiring.
-#[allow(clippy::too_many_arguments)]
 fn spawn_connect_reply(
     connect_state: &Arc<ConnectState>,
-    host_op_tx: &HostOpSender,
-    pid_gen: &Arc<PidGenerator>,
-    supervisor_pid: &DreamPid,
+    mut tx: DreamSubstrateTx,
     reply_to: NetKernelReplyTo,
     node: NodeName,
     lifecycle: &NetKernelHostLifecycle,
@@ -803,9 +828,6 @@ fn spawn_connect_reply(
         })),
     ));
 
-    let host_op_tx = host_op_tx.clone();
-    let pid_gen = Arc::clone(pid_gen);
-    let supervisor_pid = supervisor_pid.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
         &Handle::current(),
@@ -823,8 +845,6 @@ fn spawn_connect_reply(
                 () = lifecycle.cancelled() => false,
                 result = orx => result.unwrap_or(false),
             };
-            let mut tx = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
-
             let _ = tx.reply_gen_call(
                 &reply_to,
                 EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" })),
@@ -839,12 +859,9 @@ fn spawn_connect_reply(
 
 /// Queue a live ticktime mutation on the distribution owner and reply when the
 /// owner has applied OTP's rounding/transition admission rules.
-#[allow(clippy::too_many_arguments)]
 fn spawn_net_ticktime_reply(
     state: &Arc<NetTicktimeState>,
-    host_op_tx: &HostOpSender,
-    pid_gen: &Arc<PidGenerator>,
-    supervisor_pid: &DreamPid,
+    mut tx: DreamSubstrateTx,
     reply_to: NetKernelReplyTo,
     milliseconds: u64,
     transition_milliseconds: u64,
@@ -854,9 +871,6 @@ fn spawn_net_ticktime_reply(
         return;
     };
     let receiver = state.request(milliseconds, transition_milliseconds);
-    let host_op_tx = host_op_tx.clone();
-    let pid_gen = Arc::clone(pid_gen);
-    let supervisor_pid = supervisor_pid.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
         &Handle::current(),
@@ -869,8 +883,6 @@ fn spawn_net_ticktime_reply(
                 result = receiver => result.unwrap_or(NetTicktimeReply::SystemLimit),
             };
             let reply = net_ticktime_reply_term(reply);
-
-            let mut tx = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
 
             let _ = tx.reply_gen_call(&reply_to, reply);
         },

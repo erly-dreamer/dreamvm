@@ -540,14 +540,16 @@ VM-wide fence. While waiting, the primary drains capacity for any retained
 final batch, runs a primary slot between drains, and performs the final
 unbounded worker drain. Once no ordinary slot can run, the primary performs
 one final old-incarnation network drive across every outbound operation class.
-`net_kernel:stop/0` then closes and joins the native host's drive and pending
-connect-reply tasks, fans node-down through every scheduler, clears residual
-outbound and other old-incarnation work, terminates the host process, consumes
+`net_kernel:stop/0` uses the original supervisor child shutdown. The native
+child fences its drive and pending connect-reply tasks before requesting
+transport retirement. The transport owner fans node-down through every
+scheduler, clears residual outbound and other old-incarnation work, consumes
 the lifecycle authority to reset the shared `VmIdentityDomain`, releases EPMD,
-and returns the worker owner to `Dormant`. Internal identities follow that
-atomic node-and-creation lifecycle; they are not rewritten during start or
-stop. Only after that complete reset does the trapped caller receive `ok`; a
-later start creates a fresh runtime and host. A statically named live node
+and returns the worker owner to `Dormant`. Its reply lets the original child
+complete its generation-bound terminal and release the waiting supervisor.
+Internal identities follow that atomic node-and-creation lifecycle; they are
+not rewritten during start or stop. The original OTP supervisor returns `ok`
+after child retirement; a later start creates a fresh runtime and child. A statically named live node
 returns `{error, not_allowed}`, while a dormant owner returns
 `{error, not_found}`. At `+S 1:1` no worker bridge exists; the primary performs
 the same lifecycle directly. Static configured boot, embedded named boot, and
