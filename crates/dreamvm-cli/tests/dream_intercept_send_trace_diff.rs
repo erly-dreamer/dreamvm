@@ -232,31 +232,11 @@ fn an_intercepted_port_send_is_traced_and_ordered_like_otp() {
     );
 }
 
-/// A busy port makes OTP re-run the whole send, trace included; DREAM parks on
-/// the write instead and traces once.
+/// A busy port must re-run the original unsent command after drain.
 ///
-/// OTP's `ERTS_PORT_OP_BUSY` means "nothing has been sent": `do_send` suspends
-/// the sender and returns `SEND_YIELD`, which `erl_send` turns into
-/// `ERTS_BIF_PREP_YIELD2(BIF_send_2, p, to, msg)` (`bif.c`). The resumed process
-/// re-enters `send_2` at the top, so it reaches `trace_send` a second time for
-/// the same command -- the event count is one per ATTEMPT, and equals
-/// `commands + suspensions`. Measured on the pinned OTP 29.0.5 over 64
-/// commands: 2-3 suspensions and 66-67 events across runs, the surplus
-/// tracking the suspension count exactly.
-///
-/// DREAM's busy path is the other OTP answer's shape. The command IS written
-/// (the write's own trap is what the sender parks on), which is
-/// `ERTS_PORT_OP_BUSY_SCHEDULED` -> `SEND_YIELD_RETURN` ->
-/// `ERTS_BIF_PREP_YIELD_RETURN`, and that arm yields WITHOUT re-running
-/// `do_send`, so OTP traces it once too. DREAM therefore reports exactly one
-/// event per command however many times it suspends.
-///
-/// Asserted as an invariant rather than as a count, because the number of
-/// suspensions is load-dependent on both engines: OTP's event total is
-/// `commands + suspensions` and DREAM's is `commands`. Registered as a parity
-/// gap; closing it means the busy arm re-running the send from the top rather
-/// than parking on the accepted write, at which point this test's DREAM
-/// expectation becomes OTP's and the row retires.
+/// Pinned OTP's `ERTS_PORT_OP_BUSY` leaves the command unsent. The resumed
+/// `send_2` therefore reaches `trace_send` again. Both engines must report an
+/// actual attempt surplus while preserving the original command count/result.
 #[test]
 fn a_busy_port_send_traces_once_per_do_send_attempt() {
     let Some(otp_root) = otp_root() else {
@@ -280,22 +260,13 @@ fn a_busy_port_send_traces_once_per_do_send_attempt() {
         }
     }
 
-    // The divergence itself. OTP's surplus is its suspension count, so the
-    // assertion is only that there IS a surplus; DREAM's is exactly zero.
-    let otp_surplus = surplus(&otp_text, "OTP");
-    assert!(
-        otp_surplus > 0,
-        "OTP must trace one send per `do_send` attempt, so a suspended sender \
-         adds events beyond its command count\n{otp_text}"
-    );
-    assert_eq!(
-        surplus(&dream_text, "DREAM"),
-        0,
-        "DREAM parks on the accepted write rather than re-running the send, so \
-         it traces once per command. If this now matches OTP's {otp_surplus}, \
-         the busy arm learned to re-run `do_send` -- retire the parity row and \
-         make both sides assert a surplus\n{dream_text}"
-    );
+    for (engine, text) in [("OTP", &otp_text), ("DREAM", &dream_text)] {
+        assert!(
+            surplus(text, engine) > 0,
+            "{engine} must reattempt an unsent busy-port command after drain, \
+             reporting one send trace per actual attempt\n{text}"
+        );
+    }
 }
 
 fn surplus(text: &str, engine: &str) -> i64 {
