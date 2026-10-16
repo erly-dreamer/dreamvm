@@ -2072,20 +2072,22 @@ fn choose_exit2_signal(
     }
 }
 
-/// Late binding for the authentication cookie presented to a dialled peer.
+/// Late binding for the authentication cookie selected for a peer.
 ///
-/// OTP's `net_kernel` asks `auth:get_cookie(Node)` immediately before every
-/// outgoing handshake, so `erlang:set_cookie/{1,2}` takes effect on the *next*
+/// OTP's distribution driver asks `auth:get_cookie(Node)` immediately before every
+/// handshake, so `erlang:set_cookie/{1,2}` takes effect on the *next*
 /// connection without restarting distribution. A [`DistClient`] on its own
 /// knows only the cookie it was constructed with; installing a resolver with
 /// [`DistClient::with_cookie_resolver`] gives it the same late binding.
+/// [`DistServer::with_cookie_resolver`](crate::server::DistServer::with_cookie_resolver)
+/// resolves inbound cookies after the final peer name is known.
 ///
 /// Returning `None` means "no opinion" and falls back to the construction
 /// cookie, which is what a node whose cookie was never changed programmatically
 /// always does.
 pub trait DistCookieResolver: Send + Sync {
-    /// The cookie to authenticate with when dialling `peer_node`, or `None` to
-    /// use the cookie the client was constructed with.
+    /// The cookie to authenticate with for `peer_node`, or `None` to use the
+    /// client or listener's construction cookie.
     fn cookie_for(&self, peer_node: &NodeName) -> Option<String>;
 }
 

@@ -1,11 +1,11 @@
-//! The VM cookie store as a dial-time cookie source.
+//! The VM cookie store as a per-handshake cookie source.
 //!
 //! `erlang:set_cookie/{1,2}` writes into the per-VM
 //! [`CookieStore`](dreamvm_bif_erlang::vm_registries::CookieStore); the
 //! distribution dialer reads its cookie through a
 //! [`DistCookieResolver`]. [`VmCookieResolver`] is the join between the two, so
-//! a cookie changed at runtime authenticates the next outgoing handshake --
-//! OTP's behaviour, where `net_kernel` calls `auth:get_cookie(Node)` right
+//! a cookie changed at runtime authenticates the next incoming or outgoing handshake,
+//! OTP's behaviour, where the handshake calls `auth:get_cookie(Node)` right
 //! before each handshake rather than caching the boot cookie.
 //!
 //! Lookup order matches `auth`'s `handle_call({get_cookie, Node}, ...)`: the
@@ -19,7 +19,7 @@ use dreamvm_bif_erlang::vm_registries::VmRegistries;
 use dreamvm_distribution::client::DistCookieResolver;
 use erly_symbols::NodeName;
 
-/// Resolves outgoing distribution cookies from a VM's cookie store.
+/// Resolves distribution authentication cookies from a VM's cookie store.
 ///
 /// Install with [`DreamNode::with_cookie_resolver`](crate::DreamNode::with_cookie_resolver).
 pub struct VmCookieResolver {

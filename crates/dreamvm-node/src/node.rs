@@ -1298,17 +1298,18 @@ impl DreamNode {
         self.allocation_context.as_ref()
     }
 
-    /// Look the outgoing cookie up per peer at dial time.
+    /// Resolve each peer's authentication cookie from a runtime source.
     ///
-    /// Without a resolver the node authenticates every outbound handshake with
+    /// Without a resolver the node authenticates every handshake with
     /// the cookie distribution was started with, so a later
     /// `erlang:set_cookie/{1,2}` is invisible on the wire. Installing one
-    /// mirrors OTP, where `net_kernel` asks `auth:get_cookie(Node)` immediately
+    /// mirrors OTP, where the handshake asks `auth:get_cookie(Node)` immediately
     /// before each handshake. The resolver may return `None` for a peer, which
     /// keeps the configured cookie.
     ///
-    /// Call before `connect`; it is applied to the dialer and re-applied
-    /// whenever the dialer is rebuilt (`with_tls`).
+    /// Call before `listen` or `connect`. It is applied to each new listener
+    /// and the dialer, including when TLS rebuilds the dialer. Inbound lookup
+    /// uses the validated or assigned peer name at the challenge boundary.
     #[must_use]
     pub fn with_cookie_resolver(mut self, resolver: Arc<dyn DistCookieResolver>) -> Self {
         self.cookie_resolver = Some(Arc::clone(&resolver));
@@ -1797,6 +1798,9 @@ impl DreamNode {
         )?
         .with_io_accounting(Arc::clone(&self.io_accounting))
         .with_net_ticktime(self.net_ticktime);
+        if let Some(resolver) = &self.cookie_resolver {
+            server = server.with_cookie_resolver(Arc::clone(resolver));
+        }
         // TLS-distribution node: the acceptor binds a TLS listener so inbound
         // peers must complete the TLS handshake (mutual-TLS node auth) before
         // the distribution handshake. Plaintext otherwise.
@@ -1983,6 +1987,9 @@ impl DreamNode {
         )?
         .with_io_accounting(Arc::clone(&self.io_accounting))
         .with_net_ticktime(self.net_ticktime);
+        if let Some(resolver) = &self.cookie_resolver {
+            server = server.with_cookie_resolver(Arc::clone(resolver));
+        }
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }

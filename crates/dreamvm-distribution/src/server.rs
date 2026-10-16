@@ -60,7 +60,7 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::NodeName;
 
-use crate::client::{PeerConnection, default_dflags};
+use crate::client::{DistCookieResolver, PeerConnection, default_dflags};
 use crate::error::DistError;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::{DistListenerHandle, DistTransport};
@@ -108,6 +108,9 @@ pub struct DistServer {
     /// The shared cookie for authentication. erly validates the peer's
     /// challenge-reply digest against this on the receiver side.
     cookie: String,
+    /// The original runtime cookie source, resolved by the handshake once the
+    /// accepted peer's full name is known.
+    cookie_resolver: Option<erly_erldist::AcceptCookieResolver>,
     /// EPMD daemon address used by `bind` for the `ALIVE2_REQ` registration.
     ///
     /// Defaults to `127.0.0.1:4369` (the standard EPMD port). Override via
@@ -226,6 +229,7 @@ impl DistServer {
         Ok(Self {
             identity,
             cookie: cookie.to_owned(),
+            cookie_resolver: None,
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
             tls: None,
@@ -241,6 +245,18 @@ impl DistServer {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         self.io_accounting = io_accounting;
+        self
+    }
+
+    /// Select each incoming peer's cookie from a runtime source.
+    ///
+    /// Configure this before binding. The handshake resolves the final peer
+    /// name immediately before its challenge, then retains that cookie for
+    /// reply and ack. `None` uses the construction cookie; an explicit empty
+    /// value still performs ordinary cookie authentication.
+    #[must_use]
+    pub fn with_cookie_resolver(mut self, resolver: Arc<dyn DistCookieResolver>) -> Self {
+        self.cookie_resolver = Some(Arc::new(move |peer| resolver.cookie_for(peer)));
         self
     }
 
@@ -305,6 +321,7 @@ impl DistServer {
         match &self.tls {
             None => {
                 let options = AcceptOptions {
+                    cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     ..AcceptOptions::default()
@@ -314,6 +331,7 @@ impl DistServer {
             }
             Some(tls) => {
                 let options = TlsAcceptOptions {
+                    cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tls: tls.build_server()?,
@@ -353,6 +371,7 @@ impl DistServer {
         match &self.tls {
             None => {
                 let options = AcceptOptions {
+                    cookie_resolver: self.cookie_resolver.clone(),
                     // epmd_address is not used for bind_without_epmd but keep a
                     // coherent value in case AcceptOptions is inspected.
                     epmd_address: self.epmd_addr,
@@ -365,6 +384,7 @@ impl DistServer {
             }
             Some(tls) => {
                 let options = TlsAcceptOptions {
+                    cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tls: tls.build_server()?,

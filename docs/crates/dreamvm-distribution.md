@@ -35,10 +35,12 @@ order; every retained busy notification names that one exact VM-owned controller
 A foreign VM rebind is rejected before mutation, and failed controller admission
 leaves the original queue and connection binding unchanged.
 
-An outgoing cookie resolver's `None` defers to the construction cookie;
+The cookie resolver's `None` defers to the construction cookie;
 `Some("")` is an explicit empty authentication value. Both directions use
-the existing digest handshake, including for empty cookies. Inbound runtime
-cookie changes remain a separate listener limitation.
+the existing digest handshake, including for empty cookies. `DistServer` passes
+the configured source into every plaintext and TLS listener, with or without
+EPMD. The original handshake selects the inbound cookie once after the final
+peer name is known and before its challenge, retaining it for reply and ack.
 
 ## Responsibilities
 
