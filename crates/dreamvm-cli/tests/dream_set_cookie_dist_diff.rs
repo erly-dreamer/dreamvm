@@ -51,6 +51,7 @@
 //! epmd / peer cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -423,6 +424,174 @@ fn wire_eval_src(uname: &str, peer_node: &str, peer_cookie: &str, arm: WireArm) 
 enum WireArm {
     Default,
     PerNode,
+}
+
+#[test]
+fn runtime_default_cookie_changes_authenticate_inbound_peers() {
+    inbound_cookie_changes_match_otp(WireArm::Default);
+}
+
+#[test]
+fn runtime_peer_cookie_changes_authenticate_inbound_peers() {
+    inbound_cookie_changes_match_otp(WireArm::PerNode);
+}
+
+fn inbound_cookie_changes_match_otp(arm: WireArm) {
+    let otp_root = mise_otp_root().expect("pinned OTP inbound-cookie oracle");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private inbound EPMD");
+    let host = Command::new("timeout")
+        .args(["--signal=KILL", "15s"])
+        .arg(otp_root.join("bin/erl"))
+        .args([
+            "+S",
+            "2:2",
+            "-noshell",
+            "-eval",
+            "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
+        ])
+        .output()
+        .expect("read pinned short hostname");
+    assert!(host.status.success(), "pinned hostname probe failed");
+    let host = String::from_utf8(host.stdout).expect("hostname text");
+    let host = host
+        .lines()
+        .find_map(|line| line.strip_prefix("HOST="))
+        .expect("pinned short hostname");
+    let arm_name = match arm {
+        WireArm::Default => "default",
+        WireArm::PerNode => "peer",
+    };
+    let mut transcripts = Vec::new();
+    for (engine, (binary, prefix)) in [
+        (otp_root.join("bin/erl"), &[][..]),
+        (dream_bin(), &["erl"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut transcript = Vec::new();
+        for (case, cookie) in ["inbound_changed_cookie", ""].into_iter().enumerate() {
+            let directory = support::tempdir("inbound-cookie");
+            let target_short = format!(
+                "inbound_target_{}_{arm_name}_{engine}_{case}",
+                std::process::id()
+            );
+            let peer_short = format!(
+                "inbound_peer_{}_{arm_name}_{engine}_{case}",
+                std::process::id()
+            );
+            let target_node = format!("{target_short}@{host}");
+            let peer_node = format!("{peer_short}@{host}");
+            let set = match arm {
+                WireArm::Default => format!("erlang:set_cookie('{cookie}')"),
+                WireArm::PerNode => format!("erlang:set_cookie('{peer_node}','{cookie}')"),
+            };
+            let expression = format!(
+                "true={set}, io:format(\"READY=~p~n\",[erlang:get_cookie('{peer_node}')=:='{cookie}']), \
+                 receive stop -> halt() end."
+            );
+            let stderr_path = directory.join("receiver.stderr");
+            let mut receiver = PeerGuard {
+                peer: Command::new(&binary)
+                    .args(prefix)
+                    .args([
+                        "+S",
+                        "2:2",
+                        "-noshell",
+                        "-sname",
+                        &target_short,
+                        "-setcookie",
+                        "inbound_boot_cookie",
+                        "-eval",
+                        &expression,
+                    ])
+                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                    .env("DREAM_OTP_ROOT", &otp_root)
+                    .env("DREAM_LOG", "off")
+                    .env("RUST_LOG", "off")
+                    .env_remove("ERL_FLAGS")
+                    .env_remove("ERL_AFLAGS")
+                    .current_dir(&*directory)
+                    .stdout(Stdio::piped())
+                    .stderr(std::fs::File::create(&stderr_path).expect("receiver diagnostic"))
+                    .spawn()
+                    .expect("start original inbound receiver"),
+            };
+            let stdout = receiver.peer.stdout.take().expect("receiver stdout");
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let ready = BufReader::new(stdout).lines().find_map(|line| match line {
+                    Ok(line) if line.starts_with("READY=") => Some(line),
+                    Ok(_) => None,
+                    Err(error) => Some(format!("read failed: {error}")),
+                });
+                let _ = ready_tx.send(ready);
+            });
+            let ready = ready_rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "receiver readiness: {error}; stderr={}",
+                        std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                    )
+                });
+            reader.join().expect("receiver readiness reader");
+            assert_eq!(
+                ready.as_deref(),
+                Some("READY=true"),
+                "receiver stderr={}",
+                std::fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+
+            // A failed handshake cannot be hidden by an established connection.
+            // The same fresh peer then changes only its outgoing cookie.
+            let expression = format!(
+                "Wrong=net_adm:ping('{target_node}'), \
+                 true=erlang:set_cookie('{target_node}','{cookie}'), \
+                 Right=net_adm:ping('{target_node}'), \
+                 io:format(\"CK=~p~n\",[{{Wrong,Right,lists:member('{target_node}',nodes())}}]), halt()."
+            );
+            let client = Command::new("timeout")
+                .args(["--signal=KILL", "15s"])
+                .arg(otp_root.join("bin/erl"))
+                .args([
+                    "+S",
+                    "2:2",
+                    "-noshell",
+                    "-sname",
+                    &peer_short,
+                    "-setcookie",
+                    "inbound_wrong_cookie",
+                    "-eval",
+                    &expression,
+                ])
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env_remove("ERL_FLAGS")
+                .env_remove("ERL_AFLAGS")
+                .output()
+                .expect("run original inbound initiator");
+            assert!(
+                client.status.success(),
+                "inbound initiator failed: {:?}; stdout={}; stderr={}",
+                client.status,
+                String::from_utf8_lossy(&client.stdout),
+                String::from_utf8_lossy(&client.stderr)
+            );
+            transcript.extend(ck_lines(&String::from_utf8_lossy(&client.stdout)));
+            drop(receiver);
+        }
+        transcripts.push(transcript);
+    }
+    assert_eq!(
+        transcripts[0],
+        ["{pang,pong,true}", "{pang,pong,true}"],
+        "pinned inbound cookie control"
+    );
+    assert_eq!(
+        transcripts[1], transcripts[0],
+        "inbound runtime-cookie authentication differs"
+    );
 }
 
 /// Run one probe under OTP `erl` and under `dreamvm erl` and return both
