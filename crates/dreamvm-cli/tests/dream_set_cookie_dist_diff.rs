@@ -428,15 +428,26 @@ enum WireArm {
 
 #[test]
 fn runtime_default_cookie_changes_authenticate_inbound_peers() {
-    inbound_cookie_changes_match_otp(WireArm::Default);
+    inbound_cookie_changes_match_otp(InboundCookieChange::Write(WireArm::Default));
 }
 
 #[test]
 fn runtime_peer_cookie_changes_authenticate_inbound_peers() {
-    inbound_cookie_changes_match_otp(WireArm::PerNode);
+    inbound_cookie_changes_match_otp(InboundCookieChange::Write(WireArm::PerNode));
 }
 
-fn inbound_cookie_changes_match_otp(arm: WireArm) {
+#[test]
+fn retired_auth_cookie_controls_inbound_handshakes() {
+    inbound_cookie_changes_match_otp(InboundCookieChange::RetireAuth);
+}
+
+#[derive(Clone, Copy)]
+enum InboundCookieChange {
+    Write(WireArm),
+    RetireAuth,
+}
+
+fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
     let otp_root = mise_otp_root().expect("pinned OTP inbound-cookie oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private inbound EPMD");
@@ -459,8 +470,14 @@ fn inbound_cookie_changes_match_otp(arm: WireArm) {
         .find_map(|line| line.strip_prefix("HOST="))
         .expect("pinned short hostname");
     let arm_name = match arm {
-        WireArm::Default => "default",
-        WireArm::PerNode => "peer",
+        InboundCookieChange::Write(WireArm::Default) => "default",
+        InboundCookieChange::Write(WireArm::PerNode) => "peer",
+        InboundCookieChange::RetireAuth => "retired",
+    };
+    let (cookies, wrong_cookie): (&[&str], &str) = match arm {
+        InboundCookieChange::Write(_) => (&["inbound_changed_cookie", ""], "inbound_wrong_cookie"),
+        // The construction cookie must also be rejected after auth retires.
+        InboundCookieChange::RetireAuth => (&["nocookie"], "inbound_boot_cookie"),
     };
     let mut transcripts = Vec::new();
     for (engine, (binary, prefix)) in [
@@ -471,7 +488,7 @@ fn inbound_cookie_changes_match_otp(arm: WireArm) {
     .enumerate()
     {
         let mut transcript = Vec::new();
-        for (case, cookie) in ["inbound_changed_cookie", ""].into_iter().enumerate() {
+        for (case, cookie) in cookies.iter().enumerate() {
             let directory = support::tempdir("inbound-cookie");
             let target_short = format!(
                 "inbound_target_{}_{arm_name}_{engine}_{case}",
@@ -484,8 +501,15 @@ fn inbound_cookie_changes_match_otp(arm: WireArm) {
             let target_node = format!("{target_short}@{host}");
             let peer_node = format!("{peer_short}@{host}");
             let set = match arm {
-                WireArm::Default => format!("erlang:set_cookie('{cookie}')"),
-                WireArm::PerNode => format!("erlang:set_cookie('{peer_node}','{cookie}')"),
+                InboundCookieChange::Write(WireArm::Default) => {
+                    format!("erlang:set_cookie('{cookie}')")
+                }
+                InboundCookieChange::Write(WireArm::PerNode) => {
+                    format!("erlang:set_cookie('{peer_node}','{cookie}')")
+                }
+                InboundCookieChange::RetireAuth => {
+                    "begin ok=supervisor:terminate_child(net_sup,auth), true end".to_owned()
+                }
             };
             let expression = format!(
                 "true={set}, io:format(\"READY=~p~n\",[erlang:get_cookie('{peer_node}')=:='{cookie}']), \
@@ -562,7 +586,7 @@ fn inbound_cookie_changes_match_otp(arm: WireArm) {
                     "-sname",
                     &peer_short,
                     "-setcookie",
-                    "inbound_wrong_cookie",
+                    wrong_cookie,
                     "-eval",
                     &expression,
                 ])
@@ -585,7 +609,7 @@ fn inbound_cookie_changes_match_otp(arm: WireArm) {
     }
     assert_eq!(
         transcripts[0],
-        ["{pang,pong,true}", "{pang,pong,true}"],
+        vec!["{pang,pong,true}"; cookies.len()],
         "pinned inbound cookie control"
     );
     assert_eq!(
