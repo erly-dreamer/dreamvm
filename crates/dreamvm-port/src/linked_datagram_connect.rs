@@ -27,6 +27,9 @@ impl PreparedLinkedDatagramConnect {
     }
 
     /// Poll the original reconnect body without running a caller continuation.
+    ///
+    /// # Panics
+    /// Panics if the original future is missing from its admitted source.
     pub fn poll_host(&mut self, table: &PortTable) -> Poll<()> {
         if self.result.is_some() {
             return Poll::Ready(());
@@ -61,6 +64,9 @@ impl PreparedLinkedDatagramConnect {
     }
 
     /// Withdraw the already reserved result only after the host body settles.
+    ///
+    /// # Panics
+    /// Panics if no unconsumed settled result exists.
     pub fn take_reply(&mut self) -> Vec<u8> {
         match self.result.take().expect("one settled original reconnect") {
             Ok(()) => self.reply.push(1),

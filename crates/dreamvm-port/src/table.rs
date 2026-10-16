@@ -573,7 +573,9 @@ impl PendingClassicAsyncAccept {
 
 #[derive(Default)]
 struct ClassicPortOperations {
-    io: Option<PendingClassicAsyncIo>,
+    // Fallibly admitted storage for the sole passive IO operation, never a
+    // second queue. Length is at most one; pop preserves retry capacity.
+    io: Vec<PendingClassicAsyncIo>,
     retired_io: Option<inet_async::ClassicIoWait>,
     next_reference: u16,
     operations: Vec<PendingClassicAsyncAccept>,
@@ -1107,7 +1109,7 @@ impl PreparedSelectedTracePortBatch {
                 Some(SelectedTracePortCommitOutcome::uncommitted(entry))
             }
             entry @ PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
-                if let Some((driver, _, _, ..)) = table.inet_drivers.get(&id) {
+                if let Some((driver, ..)) = table.inet_drivers.get(&id) {
                     assert!(
                         driver.selected_profile_output_is_unconnected(),
                         "connected inet profile output needs a prepared driver effect"
@@ -3264,7 +3266,7 @@ impl SelectedPortDriverRetirement {
                     drop(accepts.retired_io)
                 }))
                 .err();
-                if let Some(operation) = accepts.io {
+                for operation in accepts.io {
                     PortTable::retain_first_incident(&mut first, operation.retire());
                 }
                 for source in sources {
@@ -5642,7 +5644,7 @@ impl PortTable {
         accepts: &mut ClassicPortOperations,
         sources: &mut Vec<ClassicAsyncAcceptState>,
     ) {
-        accepts.retired_io = self.close_linked_async_io(accepts.io.take());
+        accepts.retired_io = self.close_linked_async_io(accepts.io.pop());
         let mut index = 0;
         while index < accepts.operations.len() {
             if !accepts.operations[index].caller_is_live() {
@@ -6477,7 +6479,7 @@ impl PortTable {
                     )),
                     Err(()) => Err((SelectedTracePortBatchError::Storage, payload)),
                 }
-            } else if let Some((driver, _, _, ..)) = self.inet_drivers.get(&id) {
+            } else if let Some((driver, ..)) = self.inet_drivers.get(&id) {
                 assert!(
                     driver.selected_profile_output_is_unconnected(),
                     "connected inet profile output needs a prepared driver effect"
@@ -8008,7 +8010,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get(&port_id)
-            .map(|(driver, _, _, ..)| driver.prepare_bind_request(data)))
+            .map(|(driver, ..)| driver.prepare_bind_request(data)))
     }
 
     /// Reserve both runnable-port edges for a BIND or LISTEN callback.
@@ -8027,7 +8029,7 @@ impl PortTable {
         if !self.port_exists(id) {
             return Err(crate::ResidentPortControlError::Badarg);
         }
-        let Some((driver, _, _, ..)) = self.inet_drivers.get(&id) else {
+        let Some((driver, ..)) = self.inet_drivers.get(&id) else {
             return Ok(None);
         };
         let profile_activity = self
@@ -8058,7 +8060,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get_mut(&port_id)
-            .map(|(driver, _, _, ..)| driver.bind_after_admission(request)))
+            .map(|(driver, ..)| driver.bind_after_admission(request)))
     }
 
     /// Parse one linked TCP LISTEN backlog without touching the socket.
@@ -8083,7 +8085,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get(&port_id)
-            .map(|(driver, _, _, ..)| driver.prepare_listen_request(data)))
+            .map(|(driver, ..)| driver.prepare_listen_request(data)))
     }
 
     /// Run one source-free LISTEN request after the scheduler admits its trap.
@@ -8105,7 +8107,7 @@ impl PortTable {
         Ok(self
             .inet_drivers
             .get_mut(&port_id)
-            .map(|(driver, _, _, ..)| driver.listen_after_admission(request)))
+            .map(|(driver, ..)| driver.listen_after_admission(request)))
     }
 
     /// Reserve the one possible selected busy-suspend record before writing.
@@ -8447,14 +8449,14 @@ impl PortTable {
         if let Some(port) = self.ports.values().find(|port| matches(&port.owner_pid)) {
             return Ok(Some(port.id.clone()));
         }
-        if let Some((_, port, _, ..)) = self
+        if let Some((_, port, ..)) = self
             .ram_files
             .values()
             .find(|(_, _, actual, ..)| matches(actual))
         {
             return Ok(Some(port.clone()));
         }
-        if let Some((_, port, _, ..)) = self
+        if let Some((_, port, ..)) = self
             .inet_drivers
             .values()
             .find(|(_, _, actual, ..)| matches(actual))
@@ -8520,7 +8522,7 @@ impl PortTable {
             let (ram, _, _) = self.ram_files.remove(&key).expect("same original RAM seat");
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ram(ram));
-        } else if let Some((_, actual, _, ..)) = self.inet_drivers.get(&key) {
+        } else if let Some((_, actual, ..)) = self.inet_drivers.get(&key) {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
             let (driver, _, _, operation) = self
                 .inet_drivers
@@ -8625,7 +8627,7 @@ impl PortTable {
         if let Some((file, _, _)) = self.ram_files.get(&port_id) {
             return Arc::clone(&file.profile_active_workers);
         }
-        if let Some((driver, _, _, ..)) = self.inet_drivers.get(&port_id) {
+        if let Some((driver, ..)) = self.inet_drivers.get(&port_id) {
             return driver.profile_active_workers();
         }
         if let Some((tracer, _, _, _)) = self.ip_tracers.get(&port_id) {
@@ -9659,7 +9661,7 @@ impl PortTable {
     }
 
     fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
-        self.inet_drivers.values().map(|(_, id, _, ..)| id.clone())
+        self.inet_drivers.values().map(|(_, id, ..)| id.clone())
     }
 
     /// Number of committed ports across the VM's sibling tables.
@@ -9693,7 +9695,7 @@ impl PortTable {
                     ClassicPortSeat::Live { accepts, .. } => {
                         accepts
                             .io
-                            .as_ref()
+                            .first()
                             .is_some_and(PendingClassicAsyncIo::is_nominated)
                             || accepts.operations.iter().any(|operation| {
                                 operation.is_nominated() || !operation.caller_is_live()

@@ -61,16 +61,16 @@ impl PendingClassicAsyncIo {
 
     /// Poll only the accepted host operation, never a caller continuation.
     pub fn poll_host(&mut self) -> Poll<()> {
-        if self.future.is_none() {
+        let Some(future) = self.future.as_mut() else {
             return Poll::Ready(());
-        }
+        };
         if !self.wake.nominated.swap(false, Ordering::AcqRel) {
             return Poll::Pending;
         }
         let _runtime = self.runtime.enter();
         let waker = std::task::Waker::from(Arc::clone(&self.wake));
         let mut context = std::task::Context::from_waker(&waker);
-        let result = Pin::new(self.future.as_mut().expect("same accepted wait")).poll(&mut context);
+        let result = Pin::new(future).poll(&mut context);
         match result {
             Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
@@ -83,6 +83,9 @@ impl PendingClassicAsyncIo {
     }
 
     /// Original recipient, Port identity and driver token.
+    ///
+    /// # Panics
+    /// Panics if called for a synchronous setup without an async token.
     #[must_use]
     pub fn destination(&self) -> (&DreamPid, &DreamPort, u16) {
         (
@@ -100,10 +103,10 @@ impl PendingClassicAsyncIo {
 
     /// Activate only a still-live original Port after destination publication.
     pub fn activate_ready(&mut self, live: bool) {
-        if let Some(prepared) = self.prepared.take() {
-            if live {
-                prepared.activate();
-            }
+        if let Some(prepared) = self.prepared.take()
+            && live
+        {
+            prepared.activate();
         }
     }
 
@@ -120,6 +123,9 @@ impl PendingClassicAsyncIo {
     }
 
     /// Build the retained host result under the original destination builder.
+    ///
+    /// # Errors
+    /// Returns destination preparation refusal or an absent terminal result.
     pub fn build_result<'build>(
         &self,
         builder: &mut dreamvm_term::TermBuilder<'build>,
@@ -149,6 +155,9 @@ impl PendingClassicAsyncIo {
     }
 
     /// Retire every independent source outside table and resident loans.
+    ///
+    /// # Errors
+    /// Returns the first independently contained source retirement incident.
     pub fn retire(self) -> std::thread::Result<()> {
         let Self {
             port,
@@ -242,6 +251,12 @@ impl PreparedLinkedInetControl {
 
     /// Execute this admitted source once at its original canonical table.
     /// Re-entry during activity capture cannot authorize a changed descriptor.
+    ///
+    /// # Errors
+    /// Rejects a changed original Port, descriptor state or operation seat.
+    ///
+    /// # Panics
+    /// Panics if the original admitted source or token inventory is inconsistent.
     pub fn execute(
         &mut self,
         table: &mut PortTable,
@@ -316,7 +331,7 @@ impl PreparedLinkedInetControl {
                     .reference
                     .expect("original prepared receive token");
                 if port != &operation.port
-                    || accepts.io.is_some()
+                    || !accepts.io.is_empty()
                     || accepts.next_reference != reference
                     || self.resource.as_ref().is_none_or(|original| {
                         original.as_ptr() != resource.as_resource_ref().as_ptr()
@@ -326,7 +341,13 @@ impl PreparedLinkedInetControl {
                     return Err(Error::Badarg);
                 }
                 accepts.next_reference = accepts.next_reference.wrapping_add(1);
-                accepts.io = self.operation.take();
+                assert!(
+                    accepts.io.capacity() > 0,
+                    "original receive storage is admitted"
+                );
+                accepts
+                    .io
+                    .push(self.operation.take().expect("original prepared receive"));
                 table.installed_classic_io += 1;
                 self.reply.push(1);
                 self.reply.extend_from_slice(&reference.to_be_bytes());
@@ -447,6 +468,9 @@ impl PreparedLinkedInetControl {
     }
 
     /// Retire each source after its table loan ends, including an active token.
+    ///
+    /// # Errors
+    /// Returns the first independently contained source retirement incident.
     pub fn retire(self) -> std::thread::Result<()> {
         let Self {
             reply,
@@ -661,7 +685,7 @@ impl PortTable {
             accepts,
             resource,
             ..
-        }) = self.classic_ports.get(&key)
+        }) = self.classic_ports.get_mut(&key)
         else {
             return Ok(None);
         };
@@ -678,13 +702,17 @@ impl PortTable {
             return selected_inet_control_reply(Some(InetDriverOpenError::Invalid))
                 .map(|reply| Some(PreparedLinkedInetControl::reply(reply, activity)));
         }
-        if accepts.io.is_some() {
+        if !accepts.io.is_empty() {
             let mut reply = Vec::new();
             reply.try_reserve_exact(9).map_err(|_| Error::SystemLimit)?;
             reply.push(0);
             reply.extend_from_slice(b"ealready");
             return Ok(Some(PreparedLinkedInetControl::reply(reply, activity)));
         }
+        accepts
+            .io
+            .try_reserve_exact(1)
+            .map_err(|_| Error::SystemLimit)?;
         let reference = accepts.next_reference;
         let timeout = u32::from_be_bytes(data[..4].try_into().expect("timeout width"));
         let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
@@ -1065,7 +1093,7 @@ impl PortTable {
         let ready = PendingClassicAsyncIo::is_nominated;
         let nominated = self.inet_drivers.values().any(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
             || self.classic_ports.values().any(|seat| {
-                matches!(seat, ClassicPortSeat::Live { accepts, .. } if accepts.io.as_ref().is_some_and(&ready))
+                matches!(seat, ClassicPortSeat::Live { accepts, .. } if accepts.io.first().is_some_and(&ready))
             });
         if !nominated {
             return;
@@ -1088,14 +1116,14 @@ impl PortTable {
             }
         }
         for (key, seat) in &mut self.classic_ports {
-            if let ClassicPortSeat::Live { accepts, .. } = seat {
-                if accepts.io.as_ref().is_some_and(&ready) {
-                    cohort.push((
-                        *key,
-                        true,
-                        accepts.io.take().expect("same nominated operation"),
-                    ));
-                }
+            if let ClassicPortSeat::Live { accepts, .. } = seat
+                && accepts.io.first().is_some_and(&ready)
+            {
+                cohort.push((
+                    *key,
+                    true,
+                    accepts.io.pop().expect("same nominated operation"),
+                ));
             }
         }
         self.installed_classic_io -= cohort.len();
@@ -1246,9 +1274,14 @@ impl PortTable {
                 unreachable!("poll cannot withdraw the original Port");
             };
             assert!(
-                accepts.io.replace(operation).is_none(),
+                accepts.io.is_empty(),
                 "original operation seat remains exclusive"
             );
+            assert!(
+                accepts.io.capacity() > 0,
+                "original retry capacity remains admitted"
+            );
+            accepts.io.push(operation);
         } else {
             let seat = &mut self
                 .inet_drivers
