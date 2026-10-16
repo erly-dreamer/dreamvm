@@ -2409,7 +2409,9 @@ capability detaches one encoded message and submits a typed NIF-send request
 routed by caller home. The owning scheduler applies the same
 prepare/trace/commit executor as a normal Rustler call, including caller and
 target exit admission, sibling reservation, trace-before-payload ordering,
-undefined message token, and target wakeup. A closed enqueue or reply releases
+undefined message token, and target wakeup. Successful publication completes
+its original admission reply in release as well as debug builds; dropping an
+unfinished reply instead rejects it. A closed enqueue or reply releases
 the waiting worker loudly; no general process effect or table access crosses
 to the worker.
 

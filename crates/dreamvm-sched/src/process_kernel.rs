@@ -29642,7 +29642,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             mut rustler @ crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
                 drop(postpublication_containment);
-                debug_assert!(rustler.complete_rustler_nif());
+                let completed = rustler.complete_rustler_nif();
+                debug_assert!(completed);
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::RustlerNifComplete,
                 )
