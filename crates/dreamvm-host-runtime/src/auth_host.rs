@@ -3,7 +3,10 @@
 use std::sync::{Arc, RwLock};
 
 use dreamvm_bif_erlang::vm_registries::CookieStore;
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{
+    ConvError, Decode, Encode, OwnedTerm, SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind,
+    SelectedTermDocument,
+};
 use dreamvm_sched::{Scheduler, SelectedNativeChildFactoryRefusal};
 use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
@@ -40,54 +43,69 @@ impl AuthChildFactory {
                 kind: dreamvm_sched::SelectedNativeChildFactoryRefusalKind::Badarg,
             });
         }
+        let (arguments, ()) = crate::typed_gen_server::decode_selected_owned::<()>(arguments)
+            .map_err(|arguments| SelectedNativeChildFactoryRefusal {
+                arguments,
+                kind: dreamvm_sched::SelectedNativeChildFactoryRefusalKind::Badarg,
+            })?;
         drop(arguments);
         let cookies = Arc::clone(&self.cookies);
         let identity = self.identity.clone();
-        Ok(
-            ServiceSpec::typed_async(move |context| {
-                let cookies = Arc::clone(&cookies);
-                let identity = identity.clone();
-                Box::pin(async move {
-                    let seeded = cookies
-                        .read()
-                        .expect("cookie store poisoned")
-                        .default_cookie
-                        .is_some();
-                    if !seeded {
-                        // Run the pinned initializer only before the canonical
-                        // store exists. Its temporary table retires in BEAM before
-                        // this result can become ready or enter the store.
-                        let result = context
-                            .apply(
-                                Atom::known("dreamvm_boot_driver"),
-                                Atom::known("seed_auth_cookie"),
-                                vec![],
-                            )
-                            .await
-                            .map_err(|_| Atom::known("nodistribution"))?;
-                        let (source, (cookie, peers)) =
+        Ok(ServiceSpec::typed_async(move |context| {
+            let cookies = Arc::clone(&cookies);
+            let identity = identity.clone();
+            Box::pin(async move {
+                let seeded = cookies
+                    .read()
+                    .expect("cookie store poisoned")
+                    .default_cookie
+                    .is_some();
+                if !seeded {
+                    // Run the pinned initializer only before the canonical
+                    // store exists. Its temporary table retires in BEAM before
+                    // this result can become ready or enter the store.
+                    let result = context
+                        .apply(
+                            Atom::known("dreamvm_boot_driver"),
+                            Atom::known("seed_auth_cookie"),
+                            vec![],
+                        )
+                        .await
+                        .map_err(|failure| match failure {
+                            dreamvm_messaging::ProcessApplyError::Exception { reason, .. } => {
+                                reason
+                            }
+                            dreamvm_messaging::ProcessApplyError::Unavailable => {
+                                OwnedTerm::portable_atom(Atom::known("undef"))
+                            }
+                            dreamvm_messaging::ProcessApplyError::Closed => {
+                                OwnedTerm::portable_atom(Atom::known("noproc"))
+                            }
+                            _ => OwnedTerm::portable_atom(Atom::known("system_limit")),
+                        })?;
+                    let (source, (cookie, peers)) =
                             crate::typed_gen_server::decode_selected_owned::<(
                                 Atom,
                                 Vec<(Atom, Atom)>,
                             )>(result)
-                            .map_err(|_| Atom::known("system_limit"))?;
-                        drop(source);
-                        let mut store = cookies.write().expect("cookie store poisoned");
-                        if store.default_cookie.is_none() {
-                            store.default_cookie = Some(cookie.as_str().to_owned());
-                            for (node, cookie) in peers {
-                                store
-                                    .per_node
-                                    .insert(node.as_str().to_owned(), cookie.as_str().to_owned());
-                            }
+                            .map_err(|_| OwnedTerm::portable_atom(Atom::known("system_limit")))?;
+                    drop(source);
+                    let mut store = cookies.write().expect("cookie store poisoned");
+                    if store.default_cookie.is_none() {
+                        store.default_cookie = Some(cookie.as_str().to_owned());
+                        for (node, cookie) in peers {
+                            store
+                                .per_node
+                                .entry(node.as_str().to_owned())
+                                .or_insert_with(|| cookie.as_str().to_owned());
                         }
                     }
-                    Ok::<_, Atom>(Auth { cookies, identity })
-                })
+                }
+                Ok::<_, OwnedTerm>(Auth { cookies, identity })
             })
-            .registered(name)
-            .start(runtime),
-        )
+        })
+        .registered(name)
+        .start(runtime))
     }
 }
 
@@ -107,51 +125,67 @@ enum AuthRequest {
     Echo,
 }
 
-#[derive(Decode)]
-enum AuthCast {
-    Print(OwnedTerm, OwnedTerm),
+// Only the legacy badcookie envelope needs discrimination. Arbitrary info
+// remains owned by the original foreign callback and is otherwise ignored.
+struct AuthInfo(bool);
+
+impl Decode for AuthInfo {
+    type State = Option<bool>;
+
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        let legacy = matches!(document.kind(node), Some(SelectedNodeKind::Tuple { arity: 4 }))
+            && document.child_at(node, 1).is_some_and(|tag| {
+                matches!(document.kind(tag), Some(SelectedNodeKind::Atom(atom)) if atom.as_str() == "badcookie")
+            });
+        Ok(Some(legacy))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        if work_budget == 0 {
+            return SelectedDecodeProgress::Pending { work_charged: 0 };
+        }
+        SelectedDecodeProgress::Ready {
+            value: Self(state.take().unwrap_or(false)),
+            work_charged: 1,
+        }
+    }
 }
 
 impl TypedGenServer for Auth {
     type Calls = AuthRequest;
-    type Cast = AuthCast;
-    type Info = OwnedTerm;
+    type Cast = crate::NoMessage;
+    type Info = AuthInfo;
 
-    fn handle_cast(&mut self, message: AuthCast, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        let AuthCast::Print(format, arguments) = message;
+    fn handle_foreign_cast(
+        &mut self,
+        message: OwnedTerm,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        // The pinned callback consumes the exact print envelope and ignores its
+        // state argument. Keep arbitrary format and argument terms on this PID.
         TypedAction::apply(
-            Atom::known("error_logger"),
-            Atom::known("error_msg"),
-            vec![format, arguments],
+            Atom::known("dreamvm_boot_driver"),
+            Atom::known("auth_cast"),
+            vec![message],
             |_, _, _| TypedAction::Continue,
         )
     }
 
-    fn handle_foreign_cast(
-        &mut self,
-        _: OwnedTerm,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedAction<Self> {
-        TypedAction::stop(OwnedTerm::portable_atom(Atom::known("badarg")))
-    }
-
-    fn handle_info(&mut self, message: OwnedTerm, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        // Auth ignores ordinary info and EXIT messages. Legacy badcookie
-        // envelopes are distinct from verified distribution ingress; do not
-        // silently pretend to have executed their callback protocol.
-        if let Ok((source, (_, tag, _, _))) = crate::typed_gen_server::decode_selected_owned::<(
-            OwnedTerm,
-            Atom,
-            OwnedTerm,
-            OwnedTerm,
-        )>(message)
-        {
-            drop(source);
-            if tag.as_str() == "badcookie" {
-                return TypedAction::stop(OwnedTerm::portable_atom(Atom::known("not_supported")));
-            }
+    fn handle_info(&mut self, message: AuthInfo, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        if message.0 {
+            // Verified distribution ingress does not use these historical
+            // envelopes. Their separate callback protocol remains unqualified.
+            TypedAction::stop(OwnedTerm::portable_atom(Atom::known("not_supported")))
+        } else {
+            TypedAction::Continue
         }
-        TypedAction::Continue
     }
 }
 
@@ -194,9 +228,9 @@ impl HandleCall<AuthRequest> for Auth {
         match value {
             Some(cookie) => match Atom::from_utf8(cookie.as_bytes()) {
                 Ok(cookie) => TypedCallReply::Reply(cookie),
-                Err(_) => {
-                    TypedCallReply::stop(OwnedTerm::portable_atom(Atom::known("system_limit")))
-                }
+                Err(_) => TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
+                    "system_limit",
+                ))),
             },
             None => TypedCallReply::Reply(Atom::known("nocookie")),
         }

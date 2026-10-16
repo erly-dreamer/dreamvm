@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -81,6 +81,10 @@ seed_auth_cookie() ->
     try {Cookie, ets:tab2list(Table)}
     after ets:delete(Table)
     end.
+
+auth_cast(Message) ->
+    {noreply, undefined} = auth:handle_cast(Message, undefined),
+    ok.
 
 run(Script) ->
     process_flag(trap_exit, true),
