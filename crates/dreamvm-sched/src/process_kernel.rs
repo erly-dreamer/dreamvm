@@ -103518,12 +103518,13 @@ mod tests {
             builder.select_result(message)
         })
         .expect("the test message has a valid detached binary plan");
-        let (large_message, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-            scheduler.kernel.state.term_domain_lease(),
-            plan,
-            |atom| scheduler.atom_table().intern(atom.as_str()),
-        )
-        .expect("the large trace message is owned by this VM");
+        let (large_message, retirement_incident) =
+            dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                scheduler.kernel.state.term_domain_lease(),
+                plan,
+                |atom| scheduler.atom_table().intern(atom.as_str()),
+            )
+            .expect("the large trace message is owned by this VM");
         assert!(!retirement_incident);
 
         let first = dreamvm_process::ResidentSendTraceRecipe::new(
@@ -103571,12 +103572,21 @@ mod tests {
         let Trace::Port(event) = &ordinary[1] else {
             panic!("the large Port trace retains its unfinished source")
         };
-        assert!(event.encoding.is_some(), "the Port encoder retains its cursor");
-        assert!(event.role(0).is_some(), "the original trace message stays rooted");
+        assert!(
+            event.encoding.is_some(),
+            "the Port encoder retains its cursor"
+        );
+        assert!(
+            event.role(0).is_some(),
+            "the original trace message stays rooted"
+        );
 
-        let mut pending =
-            transfer_and_restore_under_owner_lease(&mut scheduler, &owner, pending);
-        assert_eq!(cursor(&pending), 1, "owner transfer preserves the retry index");
+        let mut pending = transfer_and_restore_under_owner_lease(&mut scheduler, &owner, pending);
+        assert_eq!(
+            cursor(&pending),
+            1,
+            "owner transfer preserves the retry index"
+        );
         let PendingResidentSend::Prepared { ordinary, .. } = &pending else {
             unreachable!()
         };
@@ -103597,12 +103607,8 @@ mod tests {
                 unreachable!()
             };
             assert!(matches!(&ordinary[0], Trace::Ready(_)));
-            largest_flattened_prefix = largest_flattened_prefix.max(
-                ordinary
-                    .get(1)
-                    .and_then(flatten_bytes)
-                    .unwrap_or_default(),
-            );
+            largest_flattened_prefix = largest_flattened_prefix
+                .max(ordinary.get(1).and_then(flatten_bytes).unwrap_or_default());
             if ordinary.next_to_advance() == 2 {
                 assert!(matches!(&ordinary[1], Trace::PortBatch { .. }));
                 suffix_reached_batch = true;
@@ -103611,8 +103617,14 @@ mod tests {
             assert_eq!(ordinary.next_to_advance(), 1);
             pending = next;
         }
-        assert!(suffix_reached_batch, "the retained suffix finishes its bounded encoding");
-        assert!(retries >= 4, "the large Port event spans bounded retry turns");
+        assert!(
+            suffix_reached_batch,
+            "the retained suffix finishes its bounded encoding"
+        );
+        assert!(
+            retries >= 4,
+            "the large Port event spans bounded retry turns"
+        );
         assert!(
             largest_flattened_prefix > 4_096,
             "the resumed Port source advances through multiple output slices"
