@@ -11,6 +11,8 @@
          run_forced_signal/0, signal_outer/0, nested_signal_bridge/0, signal_wait/0,
          init_uncaught_worker/0,
          run_neighbours/0, run_cross_home_neighbours/0,
+         run_foreign_neighbours/1, crash_with_foreign_neighbour/0,
+         await_neighbour_wait/1,
          crash_with_neighbour/0, crash_with_cross_home_neighbour/0, neighbour_wait/1,
          run_neighbour_bound/0, crash_with_neighbour_chain/0, chain_neighbour_wait/2,
          run_neighbour_metadata/0, crash_with_neighbour_metadata/0,
@@ -65,6 +67,7 @@ snapshot() ->
 handle_call(probe, _, State) -> {reply, probe(), State};
 handle_call(crash, _, _) -> convergence_mixed_target:nested_error_inner();
 handle_call(crash_neighbours, _, _) -> crash_with_neighbour();
+handle_call(crash_foreign_neighbours, _, _) -> crash_with_foreign_neighbour();
 handle_call(crash_cross_home_neighbours, _, _) -> crash_with_cross_home_neighbour();
 handle_call(crash_neighbour_chain, _, _) -> crash_with_neighbour_chain();
 handle_call(crash_neighbour_metadata, _, _) -> crash_with_neighbour_metadata();
@@ -92,6 +95,46 @@ run_neighbours() ->
 
 run_cross_home_neighbours() ->
     run_neighbours(crash_cross_home_neighbours).
+
+run_foreign_neighbours(Peer) ->
+    pong = net_adm:ping(Peer),
+    true = lists:member(Peer, nodes()),
+    {module, rpc} = code:ensure_loaded(rpc),
+    1 = erlang:trace_pattern({rpc, call, 4}, true, [local]),
+    Original = whereis(hosted_report_policy),
+    1 = erlang:trace(Original, true, [call, {tracer, self()}]),
+    try
+        ok = application:set_env(convergence_hosted_application, neighbour_node, Peer),
+        {true, true, true} = run_neighbours(crash_foreign_neighbours),
+        Delivered = erlang:trace_delivered(Original),
+        receive {trace_delivered, Original, Delivered} -> ok
+        after 5000 -> error(foreign_report_trace_not_delivered) end,
+        true = foreign_report_calls(Original, Peer, 0) > 0,
+        {true, true, true, true}
+    after
+        erlang:trace_pattern({rpc, call, 4}, false, [local])
+    end.
+
+foreign_report_calls(Original, Peer, Count) ->
+    receive
+        {trace, Original, call,
+         {rpc, call, [Peer, erlang, process_info, [Target, _Item]]}}
+          when node(Target) =:= Peer ->
+            foreign_report_calls(Original, Peer, Count + 1);
+        {trace, Original, call, Other} -> error({unexpected_report_rpc, Other})
+    after 0 -> Count
+    end.
+
+crash_with_foreign_neighbour() ->
+    {ok, Peer} = application:get_env(convergence_hosted_application, neighbour_node),
+    Neighbour = spawn_link(Peer, ?MODULE, neighbour_wait, [self()]),
+    receive {neighbour_ready, Neighbour, _} -> ok
+    after 5000 -> error(foreign_neighbour_not_ready) end,
+    ok = rpc:call(Peer, ?MODULE, await_neighbour_wait, [Neighbour]),
+    convergence_mixed_target:nested_error_inner().
+
+await_neighbour_wait(Neighbour) ->
+    await_signal_wait(Neighbour, erlang:monotonic_time(millisecond) + 5000).
 
 run_neighbour_bound() ->
     run_neighbours(crash_neighbour_chain).
@@ -139,7 +182,7 @@ neighbour_wait(Argument) ->
     put('$initial_call', Initial),
     put('$ancestors', [Parent]),
     put('$process_label', hosted_crash_neighbour),
-    hosted_neighbour_observer ! {hosted_neighbour, self()},
+    {hosted_neighbour_observer, node(Parent)} ! {hosted_neighbour, self()},
     Parent ! {neighbour_ready, self(), erlang:system_info(scheduler_id)},
     receive unexpected_neighbour_resume -> error(neighbour_resumed) end.
 
@@ -267,7 +310,9 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
             receive {hosted_neighbour_chain, Chain} -> {chain, Chain}
             after 5000 -> error(missing_neighbour_chain)
             end;
-        Request when Request =:= crash_neighbours; Request =:= crash_cross_home_neighbours ->
+        Request when Request =:= crash_neighbours;
+                     Request =:= crash_cross_home_neighbours;
+                     Request =:= crash_foreign_neighbours ->
             receive {hosted_neighbour, N} -> N
             after 5000 -> error(missing_neighbour_identity)
             end;

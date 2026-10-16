@@ -469,3 +469,209 @@ fn application_callback_observes_named_identity_during_start() -> Result<(), Box
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
+
+#[cfg(unix)]
+mod foreign_crash_reports {
+    use super::*;
+    use dreamvm_host_runtime::{
+        NoMessage, ServiceContext, ServiceSpec, TypedCallReply, TypedGenServer,
+    };
+    use dreamvm_term::OwnedTerm;
+    use erly_etf::Term;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static POLICY_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct Policy;
+    impl Drop for Policy {
+        fn drop(&mut self) {
+            POLICY_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl TypedGenServer for Policy {
+        type Calls = NoMessage;
+        type Cast = NoMessage;
+        type Info = NoMessage;
+
+        fn handle_foreign_call(
+            &mut self,
+            request: OwnedTerm,
+            context: &mut ServiceContext<'_>,
+        ) -> TypedCallReply<OwnedTerm, Self> {
+            assert_eq!(context.resource_owner().pid(), *context.self_pid());
+            let Term::Atom(request) = dreamvm_etf::owned_to_etf(request).unwrap() else {
+                panic!("the hosted report fixture sends an atom request");
+            };
+            let function = match request.as_str() {
+                "probe" => "probe",
+                "crash_foreign_neighbours" => "crash_with_foreign_neighbour",
+                _ => panic!("unexpected hosted report request {request}"),
+            };
+            TypedCallReply::apply(
+                Atom::known("convergence_hosted_application"),
+                Atom::known(function),
+                vec![],
+                |_, result, _| TypedCallReply::Reply(result.expect("normal report policy result")),
+            )
+        }
+    }
+
+    fn prepare_policy(
+        arguments: OwnedTerm,
+        name: Atom,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<dreamvm_host_runtime::PlannedChild, dreamvm_sched::SelectedNativeChildFactoryRefusal>
+    {
+        drop(arguments);
+        Ok(ServiceSpec::typed_async(|_| Box::pin(async { Policy }))
+            .registered(name)
+            .start(runtime))
+    }
+    dreamvm_host_runtime::inventory::submit! {
+        dreamvm_host_runtime::CompiledNativeChildRegistration {
+            name: "hosted_report_policy",
+            prepare: prepare_policy,
+        }
+    }
+
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn native_crash_report_queries_visible_foreign_neighbour_as_original_caller() {
+        let _serial = serial_test();
+        POLICY_DROPS.store(0, Ordering::SeqCst);
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let scratch = tempfile::tempdir().unwrap();
+        let ebin = scratch.path().join("convergence_hosted_application-1/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        for name in ["convergence_hosted_application", "convergence_mixed_target"] {
+            std::fs::write(
+                ebin.join(format!("{name}.beam")),
+                dreamvm_test_fixtures::fixture_bytes(name),
+            )
+            .unwrap();
+        }
+        std::fs::write(ebin.join("convergence_hosted_application.app"), b"{application,convergence_hosted_application,[{vsn,\"1\"},{modules,[convergence_hosted_application,convergence_mixed_target]},{applications,[kernel,stdlib]},{mod,{convergence_hosted_application,[]}}]}.").unwrap();
+        let epmd = dreamvm_test_epmd::EpmdGuard::start();
+        let peer_name = format!("report_peer_{}@127.0.0.1", std::process::id());
+        let peer_stdout = scratch.path().join("peer.stdout");
+        let peer_stderr = scratch.path().join("peer.stderr");
+        let mut peer = Peer(
+            Command::new(otp.executable("erl").unwrap())
+                .env("ERL_EPMD_PORT", epmd.addr().port().to_string())
+                .args([
+                    "+S",
+                    "1:1",
+                    "-noshell",
+                    "-noinput",
+                    "-no_dot_erlang",
+                    "-name",
+                    &peer_name,
+                    "-setcookie",
+                    COOKIE,
+                    "-pa",
+                ])
+                .arg(&ebin)
+                .args([
+                    "-eval",
+                    "io:format(\"FOREIGN_READY~n\"), receive after infinity -> ok end.",
+                ])
+                .stdout(std::fs::File::create(&peer_stdout).unwrap())
+                .stderr(std::fs::File::create(&peer_stderr).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let ready = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(&peer_stdout)
+            .unwrap()
+            .contains("FOREIGN_READY")
+        {
+            assert!(
+                peer.0.try_wait().unwrap().is_none(),
+                "foreign peer exited: {}",
+                std::fs::read_to_string(&peer_stderr).unwrap()
+            );
+            assert!(
+                Instant::now() < ready,
+                "foreign peer did not enter its original receive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stock_name = format!("report_stock_{}@127.0.0.1", std::process::id());
+        let expression = format!(
+            r#"{{ok,_}}=application:ensure_all_started(convergence_hosted_application), io:format("FOREIGN_REPORT=~w~n",[convergence_hosted_application:run_foreign_neighbours('{peer_name}')]), halt()."#
+        );
+        let stock = Command::new("timeout")
+            .arg("20s")
+            .arg(otp.executable("erl").unwrap())
+            .env("ERL_EPMD_PORT", epmd.addr().port().to_string())
+            .args([
+                "+S",
+                "2:2",
+                "-noshell",
+                "-noinput",
+                "-no_dot_erlang",
+                "-name",
+                &stock_name,
+                "-setcookie",
+                COOKIE,
+                "-pa",
+            ])
+            .arg(&ebin)
+            .args(["-eval", &expression])
+            .output()
+            .unwrap();
+        assert!(
+            stock.status.success(),
+            "OTP foreign report: stdout={} stderr={}",
+            String::from_utf8_lossy(&stock.stdout),
+            String::from_utf8_lossy(&stock.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stock.stdout)
+                .lines()
+                .any(|line| line == "FOREIGN_REPORT={true,true,true,true}"),
+            "OTP full report and original RPC caller: {}",
+            String::from_utf8_lossy(&stock.stdout)
+        );
+        let name = format!("report_native_{}@127.0.0.1", std::process::id());
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .library_dirs([otp.root().join("lib"), scratch.path().to_path_buf()])
+                .named_node(
+                    NamedNodeConfig::new(NodeName::parse(&name).unwrap(), COOKIE)
+                        .epmd(EpmdStrategy::External, epmd.addr())
+                        .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                )
+                .start_application("convergence_hosted_application"),
+        )
+        .expect("named VM starts its original application service");
+        let report = vm.node().eval_selected_sources_blocking(
+            "convergence_hosted_application",
+            "run_foreign_neighbours",
+            vec![OwnedTerm::portable_atom(
+                Atom::from_utf8(peer_name.as_bytes()).unwrap(),
+            )],
+            Duration::from_secs(20),
+        );
+        let policy_drops = POLICY_DROPS.load(Ordering::SeqCst);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        let report = report.expect("actual native foreign report and original caller trace");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(report).unwrap(),
+            Term::Tuple(vec![Term::Atom(Atom::known("true")); 4])
+        );
+        assert_eq!(
+            policy_drops, 2,
+            "failed original and stopped replacement retire before VM close"
+        );
+    }
+}
