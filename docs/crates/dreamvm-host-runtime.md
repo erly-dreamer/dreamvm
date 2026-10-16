@@ -1269,7 +1269,7 @@ stop remain on the existing distribution request queues. A stopped child
 first quiesces its original host producers, then joins transport retirement
 before its generation-bound terminal completion releases the supervisor.
 The factory retains the immutable command-line or runtime startup origin for
-`get_state().started`, separately from node-name type. Startup uses
+`get_state().started`, separately from the fixed node-name type. Startup uses
 the child's original mailbox apply to synchronize auth before its ready reply.
 
 The actual `net_sup` auth child uses the existing typed asynchronous factory
