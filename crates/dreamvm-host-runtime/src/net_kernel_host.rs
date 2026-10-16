@@ -401,10 +401,20 @@ impl NetKernelChildFactory {
                 net_ticktime: self.ticktime,
                 longnames: options.longnames,
             };
-            if ready.send(crate::process_tier::InitAck::Ready).is_ok()
-                && authority.wait_startup_ready().await
-                && !lifecycle.is_stopping()
-            {
+            let startup_ready = if ready.send(crate::process_tier::InitAck::Ready).is_ok() {
+                tokio::select! {
+                    biased;
+                    _ = lifecycle.cancelled() => false,
+                    _ = cancellation.changed() => {
+                        lifecycle.begin_stop();
+                        false
+                    }
+                    ready = authority.wait_startup_ready() => ready,
+                }
+            } else {
+                false
+            };
+            if startup_ready && !lifecycle.is_stopping() {
                 drive(
                     NetKernelHostInput::Child {
                         inbound,

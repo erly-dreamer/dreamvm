@@ -65,9 +65,9 @@ start_net_kernel({local, net_kernel}, net_kernel,
                  #{name := Name, name_domain := Domain,
                    net_ticktime := Ticktime, net_tickintensity := Intensity,
                    dist_listen := Listen, hidden := Hidden}, []) ->
-    dreamvm:spawn_native(dreamvm_net_kernel, net_kernel,
+    dreamvm:spawn_native(dreamvm_net_kernel,
                          {Name, Domain, Ticktime, Intensity, Listen, Hidden,
-                          net_kernel:epmd_module()}).
+                          net_kernel:epmd_module()}, net_kernel).
 
 run(Script) ->
     process_flag(trap_exit, true),
