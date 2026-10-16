@@ -3013,9 +3013,23 @@ impl DreamNode {
             }
         }
         if let Some(ingress) = self.selected_dist_spawn_ingress.take() {
-            for request in ingress.pending {
+            for request in ingress {
                 let _ = SelectedDistSpawnHead::new(request).fail_noconnection(scheduler);
             }
+        }
+    }
+
+    /// Reject a detached unpublished spawn batch at the original stop owner.
+    ///
+    /// This consumes the existing queued requests without installing a second
+    /// FIFO head or displacing an installed frame from its node-down owner.
+    pub fn fail_unpublished_dist_spawn_requests(
+        &mut self,
+        pending: Vec<PendingDistSpawnRequest>,
+        scheduler: &mut Scheduler,
+    ) {
+        for request in pending {
+            let _ = SelectedDistSpawnHead::new(request).fail_noconnection(scheduler);
         }
     }
 
