@@ -20,7 +20,7 @@
 %%     ERTS_MON_TYPE_SUSPEND demonitor handling,
 %%     erts_proc_sig_handle_incoming, execute_sys_tasks
 -module(waiting_suspend).
--export([run/0, timer_refs_run/0, remaining_timer_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
+-export([run/0, timer_refs_run/0, remaining_timer_run/0, moved_timer_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, token_receiver/0]).
 
 run() ->
     Parent = self(),
@@ -255,3 +255,43 @@ remaining(Release) ->
     P ! stop,
     Down = receive {'DOWN',Watch,process,P,Reason} -> Reason after 5000 -> missing end,
     {Held,Partial,Result,Remaining,Down}.
+
+%% Binding moves a recipient after its original timer is armed. The readable
+%% reference still names its old wheel, while suspension is handled at the
+%% new home. One scheduler exercises the same source without a physical move.
+moved_timer_run() ->
+    Parent = self(),
+    Destination = erlang:min(2, erlang:system_info(schedulers_online)),
+    P = spawn(fun() ->
+        _ = erlang:process_flag(scheduler, 1),
+        Parent ! {move_ready, self()},
+        receive fired -> Parent ! {fired, self()} end,
+        receive move -> ok end,
+        _ = erlang:process_flag(scheduler, Destination),
+        Parent ! {moved, self()},
+        receive during_hold -> Parent ! {moved_delivery, self()} end,
+        receive stop -> ok end
+    end),
+    receive {move_ready, P} -> ok after 5000 -> error(no_ready) end,
+    Fired = erlang:send_after(0, P, fired),
+    receive {fired, P} -> ok after 5000 -> error(no_fire) end,
+    Canceled = erlang:send_after(60000, P, canceled),
+    true = is_integer(erlang:cancel_timer(Canceled)),
+    Old = erlang:start_timer(60000, P, old_home),
+    P ! move,
+    receive {moved, P} -> ok after 5000 -> error(no_move) end,
+    true = erlang:suspend_process(P),
+    InvalidOld = erlang:read_timer(Old) =:= false,
+    InvalidFired = erlang:read_timer(Fired) =:= false,
+    InvalidCanceled = erlang:read_timer(Canceled) =:= false,
+    Held = erlang:send_after(0, P, during_hold),
+    InvalidHeld = erlang:read_timer(Held) =:= false,
+    true = erlang:resume_process(P),
+    Delivery = receive {moved_delivery, P} -> delivered after 5000 -> missing end,
+    StillInvalid = erlang:read_timer(Old) =:= false,
+    {messages, Messages} = erlang:process_info(P, messages),
+    NoRevived = not lists:member(fired, Messages)
+        andalso not lists:member(canceled, Messages),
+    exit(P, kill),
+    {InvalidOld, InvalidFired, InvalidCanceled, InvalidHeld, Delivery,
+     StillInvalid, NoRevived}.

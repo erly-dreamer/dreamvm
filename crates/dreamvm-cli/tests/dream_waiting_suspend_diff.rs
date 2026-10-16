@@ -81,10 +81,22 @@ fn canonical_otp() -> Option<OtpInstallation> {
     Some(otp)
 }
 
-fn otp_command(otp: &OtpInstallation, fixture_dir: &Path, entry: &str) -> Command {
+fn otp_command(
+    otp: &OtpInstallation,
+    fixture_dir: &Path,
+    entry: &str,
+    schedulers: &str,
+) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     command
-        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .args([
+            "+S",
+            schedulers,
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-pz",
+        ])
         .arg(fixture_dir)
         .arg("-eval")
         .arg(format!(
@@ -136,7 +148,7 @@ fn parked_receive_suspend_matches_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "run"));
+    let oracle = run_bounded(otp_command(&otp, fixture_dir, "run", "1:1"));
     assert_run(&oracle, "C BEAM", EXPECTED);
 
     for schedulers in ["1", "2"] {
@@ -159,7 +171,7 @@ fn suspended_recipient_timer_refs_match_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected = "{true,true,true,true,true,suspended,true,true,delivered,true,delivered}";
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "timer_refs_run"));
+    let oracle = run_bounded(otp_command(&otp, fixture_dir, "timer_refs_run", "1:1"));
     assert_run(&oracle, "C BEAM timer refs", expected);
     for schedulers in ["1", "2"] {
         let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "timer_refs_run"));
@@ -178,14 +190,40 @@ fn suspended_receive_remaining_duration_matches_canonical_otp() {
     };
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
-    let expected = "{{held,suspended,continued,true,normal},{held,suspended,continued,true,normal}}";
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "remaining_timer_run"));
+    let expected =
+        "{{held,suspended,continued,true,normal},{held,suspended,continued,true,normal}}";
+    let oracle = run_bounded(otp_command(&otp, fixture_dir, "remaining_timer_run", "1:1"));
     assert_run(&oracle, "C BEAM remaining receive", expected);
     for schedulers in ["1", "2"] {
-        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "remaining_timer_run"));
+        let dream = run_bounded(dream_command(
+            &otp,
+            &fixture,
+            schedulers,
+            "remaining_timer_run",
+        ));
         assert_run(
             &dream,
             &format!("DREAM remaining receive with {schedulers} schedulers"),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn moved_recipient_timer_refs_match_canonical_otp() {
+    let Some(otp) = canonical_otp() else {
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
+    let expected = "{true,true,true,true,delivered,true,true}";
+    let oracle = run_bounded(otp_command(&otp, fixture_dir, "moved_timer_run", "2:2"));
+    assert_run(&oracle, "C BEAM moved recipient", expected);
+    for schedulers in ["1", "2"] {
+        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "moved_timer_run"));
+        assert_run(
+            &dream,
+            &format!("DREAM moved recipient with {schedulers} schedulers"),
             expected,
         );
     }
