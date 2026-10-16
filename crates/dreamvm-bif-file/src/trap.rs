@@ -7,11 +7,13 @@
 
 use dreamvm_error::{
     FilenameWarning, PrimFileListDirReturnPlan, ResumeContext, ResumeDisposition, ResumeFailure,
-    ResumeRecipe,
+    ResumeRecipe, YieldingBifStep, YieldingResumeContext, YieldingResumeFailure,
 };
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
+
+use crate::handles::SelectedHandleFailure;
 
 /// Process-independent semantic graph for one selected file reply.
 ///
@@ -327,4 +329,47 @@ pub(crate) fn raise_badmatch(
         let reason = builder.tuple(&[tag, value])?;
         builder.select_result(reason)
     })
+}
+
+pub(crate) const BYTE_SLICE: usize = 64 * 1024;
+pub(crate) const LIST_SLICE: usize = 256;
+
+pub(crate) fn finish_reply(
+    context: &mut YieldingResumeContext<'_>,
+    reply: FileReply,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    context.return_term(&[], move |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let result = reply.build(builder)?;
+        builder.select_result(result)
+    })?;
+    Ok(YieldingBifStep::Complete { reductions: 1 })
+}
+
+pub(crate) fn finish_function_clause(
+    context: &mut YieldingResumeContext<'_>,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    context.raise_error(&[], |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let reason = builder.atom(Atom::known("function_clause"))?;
+        builder.select_result(reason)
+    })?;
+    Ok(YieldingBifStep::Complete { reductions: 1 })
+}
+
+pub(crate) fn handle_failure(
+    context: &mut YieldingResumeContext<'_>,
+    failure: SelectedHandleFailure,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    match failure {
+        SelectedHandleFailure::FunctionClause => finish_function_clause(context),
+        SelectedHandleFailure::NotController => {
+            context.raise_error(&[], |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(Atom::known("not_on_controlling_process"))?;
+                builder.select_result(reason)
+            })?;
+            Ok(YieldingBifStep::Complete { reductions: 1 })
+        }
+    }
 }

@@ -24,10 +24,10 @@ use crate::pread_pwrite::{
     SelectedListTerminal, SelectedPosition, SelectedPositionedRequest, SelectedPositionedTerminal,
     run_selected_positioned,
 };
-use crate::trap::{FileReply, FileTrapTerminal, admit_blocking_trap, file_resume_recipe};
-
-const BYTE_SLICE: usize = 64 * 1024;
-const LIST_SLICE: usize = 256;
+use crate::trap::{
+    BYTE_SLICE, FileReply, FileTrapTerminal, LIST_SLICE, admit_blocking_trap, file_resume_recipe,
+    finish_function_clause, finish_reply, handle_failure,
+};
 
 struct ListDirSeed {
     caller: Pid,
@@ -1966,46 +1966,6 @@ impl DescriptorDecoder {
         Ok(DescriptorDecoded::Terminal(YieldingBifStep::Complete {
             reductions: 1,
         }))
-    }
-}
-
-fn finish_reply(
-    context: &mut YieldingResumeContext<'_>,
-    reply: FileReply,
-) -> Result<YieldingBifStep, YieldingResumeFailure> {
-    context.return_term(&[], move |builder, roots| {
-        debug_assert!(roots.is_empty());
-        let result = reply.build(builder)?;
-        builder.select_result(result)
-    })?;
-    Ok(YieldingBifStep::Complete { reductions: 1 })
-}
-
-fn finish_function_clause(
-    context: &mut YieldingResumeContext<'_>,
-) -> Result<YieldingBifStep, YieldingResumeFailure> {
-    context.raise_error(&[], |builder, roots| {
-        debug_assert!(roots.is_empty());
-        let reason = builder.atom(Atom::known("function_clause"))?;
-        builder.select_result(reason)
-    })?;
-    Ok(YieldingBifStep::Complete { reductions: 1 })
-}
-
-fn handle_failure(
-    context: &mut YieldingResumeContext<'_>,
-    failure: SelectedHandleFailure,
-) -> Result<YieldingBifStep, YieldingResumeFailure> {
-    match failure {
-        SelectedHandleFailure::FunctionClause => finish_function_clause(context),
-        SelectedHandleFailure::NotController => {
-            context.raise_error(&[], |builder, roots| {
-                debug_assert!(roots.is_empty());
-                let reason = builder.atom(Atom::known("not_on_controlling_process"))?;
-                builder.select_result(reason)
-            })?;
-            Ok(YieldingBifStep::Complete { reductions: 1 })
-        }
     }
 }
 
