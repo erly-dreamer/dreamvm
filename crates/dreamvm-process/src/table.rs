@@ -14650,7 +14650,7 @@ impl ProcessTable {
     ///
     /// Compatibility routing uses this form because its caller owns the peer
     /// connection and can bind the connection table directly. Scheduler-side
-    /// routing uses [`Self::bind_inbound_dist_name_monitor`] to queue that
+    /// routing uses [`ProcessState::bind_inbound_dist_name_monitor`] to queue that
     /// second step for the daemon.
     pub fn remember_inbound_dist_name_monitor(
         &mut self,

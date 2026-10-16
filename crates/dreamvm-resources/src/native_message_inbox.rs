@@ -21,7 +21,7 @@
 //! Each VM environment owns one [`NativeMessageInbox`] shared by its scheduler
 //! siblings. A BIF captures that `Arc` before starting an asynchronous task;
 //! the completed task pushes to the captured inbox. Each scheduler drains only
-//! messages for pids it owns through [`drain_where`], leaving the rest for a
+//! messages for pids it owns through [`NativeMessageInbox::drain_where`], leaving the rest for a
 //! sibling. Different VMs never share an inbox, even when their local pid
 //! numbers happen to match.
 //!
@@ -163,8 +163,8 @@ impl NativeMessageInbox {
     }
 
     /// Drain only the completions whose destination satisfies `keep`, leaving
-    /// the rest queued for another scheduler's slot. See the [`drain_where`]
-    /// free function for the multi-scheduler rationale.
+    /// the rest queued for another scheduler's slot (see the module docs for the
+    /// multi-scheduler rationale).
     pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
         if self.queued.load(Ordering::Relaxed) == 0 {
             return Vec::new();

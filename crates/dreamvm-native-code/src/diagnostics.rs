@@ -1118,8 +1118,8 @@ impl NativeDiagnosticRecord {
     ///
     /// # Errors
     ///
-    /// Every error [`Self::decode_with_limits`] can return, under
-    /// [`NativeDiagnosticDecodeLimits::default`].
+    /// Returns [`NativeDiagnosticError`] when `bytes` is not one well-formed
+    /// record within the default decode bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, NativeDiagnosticError> {
         Self::decode_with_limits(bytes, NativeDiagnosticDecodeLimits::default())
     }

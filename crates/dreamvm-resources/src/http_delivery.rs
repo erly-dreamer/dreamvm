@@ -366,7 +366,7 @@ pub fn prepare_selected_http_passive_plan(
 ///
 /// The parser bytes and resource identity remain process independent. Only
 /// `built` and `current` are resident roots, and one pass adds at most
-/// [`HTTP_CHARLIST_CELLS_PER_SLICE`] cons cells before yielding.
+/// `HTTP_CHARLIST_CELLS_PER_SLICE` cons cells before yielding.
 /// Each field preserves its original bytes and order across continuation slices.
 pub struct SelectedDeferredHttpMessageBuilder {
     parsed: HttpParsed,

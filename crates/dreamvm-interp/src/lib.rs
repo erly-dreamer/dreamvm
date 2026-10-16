@@ -727,7 +727,7 @@ pub struct CurrentProcessSlot<'a> {
 /// scheduler after `run_one`.
 ///
 /// `preflipped` carries the classified-wake hint from the resident-local fast
-/// send ([`dreamvm_process::FastSend`]): when the delivering path already found
+/// send: when the delivering path already found
 /// the target parked in `receive`, flipped it to `Runnable`, and read its
 /// scheduler priority, it records `Some(prio)` here so the scheduler enqueues it
 /// without re-entering resident state. `None` means every non-fast wake producer
