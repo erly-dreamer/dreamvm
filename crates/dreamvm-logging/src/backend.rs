@@ -26,9 +26,6 @@ pub struct Backend {
     filter: ArcSwap<FilterConfig>,
     /// Serializes rare filter snapshot replacements.
     filter_writer: Mutex<()>,
-    /// Compatibility-only handler configuration used by VM isolation tests.
-    /// OTP's real handler configuration lives in `logger.beam`.
-    handler_configs: RwLock<Vec<(String, Threshold)>>,
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
     /// Rust-side additional handlers attached to this VM.
@@ -42,7 +39,6 @@ impl Backend {
         Backend {
             filter: ArcSwap::from_pointee(FilterConfig::default()),
             filter_writer: Mutex::new(()),
-            handler_configs: RwLock::new(Vec::new()),
             ring: Mutex::new(RingBuffer::with_capacity(capacity)),
             handlers: RwLock::new(Vec::new()),
         }
@@ -79,59 +75,6 @@ impl Backend {
         self.update_filter(|filter| {
             filter.module_levels.insert(module.to_string(), level);
         });
-    }
-
-    /// Register or replace a BEAM handler configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
-    /// another thread holding it panicked earlier. This method never
-    /// panics while holding the lock itself.
-    pub fn register_handler_config(&self, id: &str, level: Threshold) {
-        let mut handlers = self
-            .handler_configs
-            .write()
-            .expect("logger handler-configs lock poisoned");
-        if let Some(entry) = handlers.iter_mut().find(|(name, _)| name == id) {
-            entry.1 = level;
-        } else {
-            handlers.push((id.to_string(), level));
-        }
-    }
-
-    /// Return a BEAM handler's configured threshold.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
-    /// another thread holding it panicked earlier. This method never
-    /// panics while holding the lock itself.
-    #[must_use]
-    pub fn handler_config(&self, id: &str) -> Option<Threshold> {
-        self.handler_configs
-            .read()
-            .expect("logger handler-configs lock poisoned")
-            .iter()
-            .find(|(name, _)| name == id)
-            .map(|(_, threshold)| *threshold)
-    }
-
-    /// Remove a BEAM handler configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
-    /// another thread holding it panicked earlier. This method never
-    /// panics while holding the lock itself.
-    pub fn unregister_handler_config(&self, id: &str) -> bool {
-        let mut handlers = self
-            .handler_configs
-            .write()
-            .expect("logger handler-configs lock poisoned");
-        let before = handlers.len();
-        handlers.retain(|(name, _)| name != id);
-        handlers.len() != before
     }
 
     /// Return whether `level` passes this VM's effective threshold.
@@ -309,24 +252,6 @@ pub fn set_module_level(module: &str, level: Threshold) {
     with_backend(|backend| backend.set_module_level(module, level));
 }
 
-/// Register or replace compatibility-only handler state.
-///
-/// This is not `logger:add_handler/3`; BEAM handler registration is owned by
-/// OTP. New code should not build a second handler model on this API.
-pub fn register_handler_config(id: &str, level: Threshold) {
-    with_backend(|backend| backend.register_handler_config(id, level));
-}
-
-/// Look up compatibility-only handler state.
-pub fn handler_config(id: &str) -> Option<Threshold> {
-    with_backend(|backend| backend.handler_config(id))
-}
-
-/// Remove compatibility-only handler state.
-pub fn unregister_handler_config(id: &str) -> bool {
-    with_backend(|backend| backend.unregister_handler_config(id))
-}
-
 /// The `logger:allow/2` hot-gate.
 ///
 /// Returns `true` iff an event at `level` from `module` would pass the
@@ -469,24 +394,6 @@ mod tests {
         for index in 0..MODULES {
             assert!(backend.allow(Level::Debug, Some(&format!("module_{index}"))));
         }
-    }
-
-    #[test]
-    fn handler_config_register_query_unregister() {
-        // Unique id so this does not collide with fallback-backend tests.
-        let id = "backend-unit-handler-cfg";
-        assert!(handler_config(id).is_none(), "absent handler has no config");
-        register_handler_config(id, Threshold::Level(Level::Warning));
-        assert_eq!(handler_config(id), Some(Threshold::Level(Level::Warning)));
-        // Re-register replaces the level (add_handler re-add semantics).
-        register_handler_config(id, Threshold::All);
-        assert_eq!(handler_config(id), Some(Threshold::All));
-        assert!(unregister_handler_config(id), "present handler is removed");
-        assert!(
-            !unregister_handler_config(id),
-            "second removal reports absent"
-        );
-        assert!(handler_config(id).is_none());
     }
 
     #[test]

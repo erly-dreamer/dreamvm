@@ -210,10 +210,6 @@ Run `cargo nextest run -p dreamvm-logging` and
 `cargo test -p dreamvm-logging --doc` for the crate. Workspace changes also
 need `just gate`.
 
-The Rust backend's compatibility-only handler-config storage has no production
-consumer. Remove it when the scheduler isolation test no longer needs the
-duplicate state; do not grow it into a parallel OTP configuration model.
-
 The runtime system-information memory formatter shares the crashdump
 `MemoryStats` optional-value contract. It omits unknown byte totals and
 omits unavailable allocated-area rows. Its allocator

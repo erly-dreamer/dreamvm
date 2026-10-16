@@ -49,17 +49,9 @@ fn two_vms_isolate_thresholds_handlers_rings_and_recreation() {
     backend_a.configure(8, Threshold::Level(Level::Error));
     backend_b.configure(8, Threshold::Level(Level::Debug));
     backend_a.set_module_level("special", Threshold::Level(Level::Debug));
-    backend_a.register_handler_config("beam-a", Threshold::Level(Level::Warning));
-    backend_b.register_handler_config("beam-b", Threshold::All);
     assert!(backend_a.allow(Level::Debug, Some("special")));
     assert!(!backend_a.allow(Level::Info, None));
     assert!(backend_b.allow(Level::Info, None));
-    assert_eq!(
-        backend_a.handler_config("beam-a"),
-        Some(Threshold::Level(Level::Warning))
-    );
-    assert_eq!(backend_a.handler_config("beam-b"), None);
-    assert_eq!(backend_b.handler_config("beam-b"), Some(Threshold::All));
 
     let count_a = Arc::new(AtomicUsize::new(0));
     let count_b = Arc::new(AtomicUsize::new(0));
@@ -112,5 +104,4 @@ fn two_vms_isolate_thresholds_handlers_rings_and_recreation() {
     assert_eq!(backend_c.primary_level(), Threshold::default());
     assert!(backend_c.recent_events().is_empty());
     assert_eq!(backend_c.handler_count(), 0);
-    assert_eq!(backend_c.handler_config("beam-a"), None);
 }
