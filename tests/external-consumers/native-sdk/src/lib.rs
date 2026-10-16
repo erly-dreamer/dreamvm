@@ -10,8 +10,8 @@ use sdk::process::raw::Context as Ctx;
 
 use sdk::bif::register_nif_interception;
 use sdk::bif::{
-    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, TermRefListItem,
-    TermRefListVisit, bif,
+    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, RegionSetIntegerSignMagnitude,
+    RegionSetListVisit, TermRefListItem, bif,
 };
 use sdk::codec::{
     BeamException, BuiltTerm, ConvError, RegionSetTermBuildRejection, SelectedDecodeProgress,
@@ -243,7 +243,7 @@ fn echo<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutc
 )]
 fn increment<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     let value = match args.with_term_ref(0, |term| term.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => value,
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => value,
         Ok(Ok(_)) => return call.raise(ExceptionSpec::Badarg).expect("one terminal"),
         _ => return call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     };
@@ -275,14 +275,14 @@ fn list_size<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nativ
             valid = match item {
                 TermRefListItem::Element(item) => matches!(
                     item.integer_sign_magnitude(),
-                    Ok(TermIntegerSignMagnitude::Nonnegative(_))
+                    Ok(RegionSetIntegerSignMagnitude::Nonnegative(_))
                 ),
                 TermRefListItem::ImproperTail(_) => false,
             };
             valid
         });
         visited.map(|visited| match visited {
-            TermRefListVisit::Proper { elements } if valid => Some(elements),
+            RegionSetListVisit::Proper { elements } if valid => Some(elements),
             _ => None,
         })
     });

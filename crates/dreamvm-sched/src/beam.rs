@@ -9073,7 +9073,7 @@ mod tests {
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Arc<dreamvm_bif_traits::NifCallTermDocument> {
         use dreamvm_bif_traits::{
-            NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument, NifLoadTermDocumentParts,
+            NifLoadFunHeader, FunKind, NifLoadTermDocument, NifLoadTermDocumentParts,
             NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
         };
 
@@ -9082,7 +9082,7 @@ mod tests {
                 nodes: vec![
                     NifLoadTermNode {
                         kind: NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                            kind: NifLoadFunKind::Local,
+                            kind: FunKind::Local,
                             module: erly_symbols::Atom::known("callback_fun"),
                             function: erly_symbols::Atom::known("callback_fun"),
                             arity: 1,

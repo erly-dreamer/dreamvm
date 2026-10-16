@@ -5,8 +5,8 @@
 //! reports enabled Rust global allocation options, without invented counters.
 
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome, TermRefListItem,
-    TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    RegionSetListVisit, TermRefListItem,
 };
 use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
@@ -126,7 +126,7 @@ pub(crate) fn selected<'call>(
                 if let Some(error) = failure.take() {
                     return Err(error);
                 }
-                if !matches!(walk, TermRefListVisit::Proper { .. }) {
+                if !matches!(walk, RegionSetListVisit::Proper { .. }) {
                     return Err(ExceptionSpec::Badarg);
                 }
                 Ok(())
@@ -203,7 +203,7 @@ pub(crate) fn selected<'call>(
                 if let Some(error) = failure {
                     return Err(error);
                 }
-                if !matches!(walk, TermRefListVisit::Proper { .. }) {
+                if !matches!(walk, RegionSetListVisit::Proper { .. }) {
                     return Err(ExceptionSpec::Badarg);
                 }
                 Ok(Request::List { names, len, sizes })

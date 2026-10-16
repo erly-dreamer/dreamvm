@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude,
+    NativeOutcome, RegionSetIntegerSignMagnitude,
 };
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
@@ -1285,8 +1285,8 @@ fn run_metadata_operation(
 #[cfg(unix)]
 fn metadata_integer(args: &BifArgs<'_>, index: usize) -> Result<Option<i64>, ExceptionSpec> {
     match args.with_term_ref(index, |term| term.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => Ok(i64::try_from(value).ok()),
-        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => Ok(if value == (1_u64 << 63) {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => Ok(i64::try_from(value).ok()),
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => Ok(if value == (1_u64 << 63) {
             Some(i64::MIN)
         } else {
             i64::try_from(value).ok().and_then(i64::checked_neg)
@@ -2839,10 +2839,10 @@ pub fn prim_file_get_device_cwd_nif_selected<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     let in_c_int_range = match args.with_term_ref(0, |drive| drive.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
             value <= std::ffi::c_int::MAX as u64
         }
-        Ok(Ok(TermIntegerSignMagnitude::Negative(magnitude))) => {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(magnitude))) => {
             magnitude <= u64::from(std::ffi::c_int::MAX as u32) + 1
         }
         Ok(Ok(_)) => false,

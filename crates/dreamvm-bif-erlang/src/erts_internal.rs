@@ -59,8 +59,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome, TermRefListItem,
-    TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    RegionSetListVisit, TermRefListItem,
 };
 
 use dreamvm_error::{
@@ -982,7 +982,7 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
                 false
             }
         })?;
-        Ok((valid && matches!(walk, TermRefListVisit::Proper { elements: 4 })).then_some(id))
+        Ok((valid && matches!(walk, RegionSetListVisit::Proper { elements: 4 })).then_some(id))
     }) {
         Ok(Ok(Some(id))) => id,
         Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),

@@ -93,8 +93,8 @@ mod socket_setopt_host_selected;
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
     NativeBuilt, NativeCall, NativeCallInstallRejection, RegionSetBoundedMapProjection,
-    TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl,
-    TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    RegionSetIntegerSignMagnitude, RegionSetListVisit, RegionSetTermWalkControl,
+    RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef, TermRefListItem, TermRefWalkEvent,
 };
 
 #[cfg(test)]
@@ -3254,15 +3254,16 @@ pub fn bif_ps_nif_open_4_selected<'call>(
         return selected_socket_raise(call, ExceptionSpec::SystemLimit);
     };
     let protocol = match args.with_term_ref(2, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
             i32::try_from(value).map_err(|_| ())
         }
-        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
             .ok()
             .and_then(|value| i32::try_from(-value).ok())
             .ok_or(()),
         Ok(Ok(
-            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+            RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
         )) => {
             return selected_socket_integer_range(call, args, 2);
         }
@@ -3709,12 +3710,13 @@ pub fn bif_ps_nif_listen_2_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let backlog = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => i32::try_from(value).ok(),
-        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => i32::try_from(value).ok(),
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
             .ok()
             .and_then(|value| i32::try_from(-value).ok()),
         Ok(Ok(
-            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+            RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
         )) => None,
         Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -4302,11 +4304,11 @@ fn selected_connect_address_arg(
             return Err(failure);
         }
         match visited {
-            TermRefListVisit::Proper { .. } => Ok(SelectedConnectAddress::List),
-            TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. } => {
+            RegionSetListVisit::Proper { .. } => Ok(SelectedConnectAddress::List),
+            RegionSetListVisit::Improper { .. } | RegionSetListVisit::Cycle { .. } => {
                 Ok(SelectedConnectAddress::Invalid)
             }
-            TermRefListVisit::Limit { .. } | TermRefListVisit::Stopped { .. } => {
+            RegionSetListVisit::Limit { .. } | RegionSetListVisit::Stopped { .. } => {
                 Err(ExceptionSpec::RustPanic)
             }
         }
@@ -4960,12 +4962,13 @@ fn selected_socket_option_number(
     ordinal: usize,
 ) -> Result<Option<i32>, ExceptionSpec> {
     match args.with_term_ref(ordinal, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => Ok(i32::try_from(value).ok()),
-        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => Ok(i64::try_from(value)
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => Ok(i32::try_from(value).ok()),
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => Ok(i64::try_from(value)
             .ok()
             .and_then(|value| i32::try_from(-value).ok())),
         Ok(Ok(
-            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+            RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
         )) => Ok(None),
         Ok(Ok(_)) => Err(ExceptionSpec::Badarg),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -4997,7 +5000,9 @@ fn selected_rcvbuf_size(value: TermRef<'_>) -> Result<Option<usize>, ExceptionSp
         .integer_sign_magnitude()
         .map_err(selected_option_projection_failure)?
     {
-        TermIntegerSignMagnitude::Nonnegative(size) if size > 0 => Ok(usize::try_from(size).ok()),
+        RegionSetIntegerSignMagnitude::Nonnegative(size) if size > 0 => {
+            Ok(usize::try_from(size).ok())
+        }
         _ => Ok(None),
     }
 }
@@ -5020,10 +5025,12 @@ fn selected_rcvbuf_value(value: TermRef<'_>) -> Result<Option<(u32, usize)>, Exc
         return Ok(None);
     };
     let reads = match reads.map_err(selected_option_projection_failure)? {
-        TermIntegerSignMagnitude::Nonnegative(reads) if reads > 0 => match u32::try_from(reads) {
-            Ok(reads) => reads,
-            Err(_) => return Ok(None),
-        },
+        RegionSetIntegerSignMagnitude::Nonnegative(reads) if reads > 0 => {
+            match u32::try_from(reads) {
+                Ok(reads) => reads,
+                Err(_) => return Ok(None),
+            }
+        }
         _ => return Ok(None),
     };
     let Some(size) = value
@@ -5234,7 +5241,7 @@ fn selected_option_string(
         })
         .map_err(selected_option_projection_failure)?;
     Ok(
-        if !invalid && bytes.len() < max && matches!(visited, TermRefListVisit::Proper { .. }) {
+        if !invalid && bytes.len() < max && matches!(visited, RegionSetListVisit::Proper { .. }) {
             Some(bytes)
         } else {
             None
@@ -5260,8 +5267,8 @@ fn selected_option_payload(
             .integer_sign_magnitude()
             .map_err(selected_option_projection_failure)?
         {
-            TermIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
-            TermIntegerSignMagnitude::Negative(value) => {
+            RegionSetIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+            RegionSetIntegerSignMagnitude::Negative(value) => {
                 i64::try_from(value).ok().and_then(i64::checked_neg)
             }
             _ => None,
@@ -6187,7 +6194,7 @@ fn selected_ipv4_option_address(value: TermRef<'_>) -> Result<Option<[u8; 4]>, E
         else {
             return Ok(None);
         };
-        let TermIntegerSignMagnitude::Nonnegative(integer) =
+        let RegionSetIntegerSignMagnitude::Nonnegative(integer) =
             integer.map_err(selected_option_projection_failure)?
         else {
             return Ok(None);
@@ -6445,8 +6452,8 @@ fn selected_named_int_payload(
         .integer_sign_magnitude()
         .map_err(selected_option_projection_failure)?
     {
-        TermIntegerSignMagnitude::Nonnegative(value) => i32::try_from(value).ok(),
-        TermIntegerSignMagnitude::Negative(value) => i64::try_from(value)
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => i32::try_from(value).ok(),
+        RegionSetIntegerSignMagnitude::Negative(value) => i64::try_from(value)
             .ok()
             .and_then(i64::checked_neg)
             .and_then(|value| i32::try_from(value).ok()),
@@ -6606,7 +6613,7 @@ fn selected_native_binary(value: TermRef<'_>) -> Result<Option<Vec<u8>>, Excepti
     let visit = value
         .walk_selected(|event| {
             let TermRefWalkEvent::Enter { edge, value } = event else {
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             };
             let binary = value.with_binary_bytes(|part| {
                 bytes
@@ -6616,42 +6623,42 @@ fn selected_native_binary(value: TermRef<'_>) -> Result<Option<Vec<u8>>, Excepti
                 Ok::<(), ExceptionSpec>(())
             });
             match binary {
-                Ok(Some(Ok(()))) => return TermRefWalkControl::Skip,
+                Ok(Some(Ok(()))) => return RegionSetTermWalkControl::Skip,
                 Ok(Some(Err(error))) => failure = Some(error),
                 Err(error) => failure = Some(selected_option_projection_failure(error)),
                 Ok(None) => {
                     if value.is_nil() {
-                        return TermRefWalkControl::Skip;
+                        return RegionSetTermWalkControl::Skip;
                     }
                     if let Some(byte) = value.as_small() {
-                        if matches!(edge, TermRefWalkEdge::ListHead)
+                        if matches!(edge, RegionSetTermWalkEdge::ListHead)
                             && let Ok(byte) = u8::try_from(byte)
                         {
                             if bytes.try_reserve(1).is_err() {
                                 failure = Some(ExceptionSpec::SystemLimit);
                             } else {
                                 bytes.push(byte);
-                                return TermRefWalkControl::Skip;
+                                return RegionSetTermWalkControl::Skip;
                             }
                         } else {
                             invalid = true;
                         }
                     } else {
                         match value.with_cons(|_, _| ()) {
-                            Ok(Some(())) => return TermRefWalkControl::ListCell,
+                            Ok(Some(())) => return RegionSetTermWalkControl::ListCell,
                             Ok(None) => invalid = true,
                             Err(error) => failure = Some(selected_option_projection_failure(error)),
                         }
                     }
                 }
             }
-            TermRefWalkControl::Stop
+            RegionSetTermWalkControl::Stop
         })
         .map_err(selected_option_projection_failure)?;
     if let Some(error) = failure {
         return Err(error);
     }
-    if invalid || !matches!(visit, TermRefWalkVisit::Complete { .. }) {
+    if invalid || !matches!(visit, RegionSetTermWalkVisit::Complete { .. }) {
         return Ok(None);
     }
     Ok(Some(bytes))
@@ -6717,8 +6724,8 @@ fn selected_native_read_spec(
         .integer_sign_magnitude()
         .map_err(selected_option_projection_failure)?
     {
-        TermIntegerSignMagnitude::Nonnegative(size) => i32::try_from(size).ok(),
-        TermIntegerSignMagnitude::Negative(size) => i64::try_from(size)
+        RegionSetIntegerSignMagnitude::Nonnegative(size) => i32::try_from(size).ok(),
+        RegionSetIntegerSignMagnitude::Negative(size) => i64::try_from(size)
             .ok()
             .and_then(i64::checked_neg)
             .and_then(|size| i32::try_from(size).ok()),
@@ -7004,20 +7011,20 @@ fn selected_send_vector_arg(
             return Err(SelectedSendVectorRejection::Invalid);
         }
         match visited {
-            Ok(TermRefListVisit::Proper { .. }) => Ok(SelectedSendVector {
+            Ok(RegionSetListVisit::Proper { .. }) => Ok(SelectedSendVector {
                 chunks,
                 byte_len,
                 has_tail: false,
             }),
-            Ok(TermRefListVisit::Limit { .. }) => Ok(SelectedSendVector {
+            Ok(RegionSetListVisit::Limit { .. }) => Ok(SelectedSendVector {
                 chunks,
                 byte_len,
                 has_tail: true,
             }),
-            Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. }) => {
+            Ok(RegionSetListVisit::Improper { .. } | RegionSetListVisit::Cycle { .. }) => {
                 Err(SelectedSendVectorRejection::Invalid)
             }
-            Ok(TermRefListVisit::Stopped { .. }) => Err(SelectedSendVectorRejection::Exception(
+            Ok(RegionSetListVisit::Stopped { .. }) => Err(SelectedSendVectorRejection::Exception(
                 ExceptionSpec::RustPanic,
             )),
             Err(RegionSetTermProjectionRejection::Allocation) => Err(
@@ -8231,9 +8238,9 @@ fn selected_sendmsg_vector(
             return Err(failure);
         }
         match visited {
-            Ok(TermRefListVisit::Proper { .. }) => Ok(vector),
-            Ok(TermRefListVisit::Stopped { .. }) if vector.has_tail => Ok(vector),
-            Ok(TermRefListVisit::Improper { .. }) if inspected_tail_cell => {
+            Ok(RegionSetListVisit::Proper { .. }) => Ok(vector),
+            Ok(RegionSetListVisit::Stopped { .. }) if vector.has_tail => Ok(vector),
+            Ok(RegionSetListVisit::Improper { .. }) if inspected_tail_cell => {
                 vector.has_tail = true;
                 Ok(vector)
             }
@@ -8616,14 +8623,15 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         Err(exception) => return selected_socket_raise(call, exception),
     };
     let length = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(length))) => match isize::try_from(length) {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(length))) => match isize::try_from(length)
+        {
             Ok(length) => length as usize,
             Err(_) => return selected_socket_integer_range(call, args, 1),
         },
         Ok(Ok(
-            TermIntegerSignMagnitude::Negative(_)
-            | TermIntegerSignMagnitude::PositiveOverflow
-            | TermIntegerSignMagnitude::NegativeOverflow,
+            RegionSetIntegerSignMagnitude::Negative(_)
+            | RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
         )) => {
             return selected_socket_integer_range(call, args, 1);
         }
@@ -9048,7 +9056,7 @@ fn selected_ioctl_request(
     // `prim_socket.erl` has already mapped the public request name through
     // its boot-time table. The private NIF accepts only an unsigned long.
     let number = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
             libc::c_ulong::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
         }
         Ok(Ok(_)) => return Err(ExceptionSpec::Badarg),
@@ -9115,12 +9123,12 @@ fn selected_ioctl_interface_name(value: TermRef<'_>) -> Result<Vec<u8>, Exceptio
         return Err(rejection);
     }
     match visit {
-        Ok(TermRefListVisit::Proper { .. }) => Ok(bytes),
-        Ok(TermRefListVisit::Limit { .. }) => Err(ExceptionSpec::SystemLimit),
+        Ok(RegionSetListVisit::Proper { .. }) => Ok(bytes),
+        Ok(RegionSetListVisit::Limit { .. }) => Err(ExceptionSpec::SystemLimit),
         Ok(
-            TermRefListVisit::Improper { .. }
-            | TermRefListVisit::Cycle { .. }
-            | TermRefListVisit::Stopped { .. },
+            RegionSetListVisit::Improper { .. }
+            | RegionSetListVisit::Cycle { .. }
+            | RegionSetListVisit::Stopped { .. },
         ) => Err(ExceptionSpec::Badarg),
         Err(RegionSetTermProjectionRejection::Allocation) => Err(ExceptionSpec::SystemLimit),
         Err(_) => Err(ExceptionSpec::RustPanic),

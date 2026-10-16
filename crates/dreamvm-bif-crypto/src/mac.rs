@@ -9,7 +9,8 @@ use blake2::{Blake2b512, Blake2s256};
 use cmac::{Cmac, Mac as CmacTrait};
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    NativeOutcome, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
+    TermRefWalkEvent,
 };
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
@@ -84,33 +85,33 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
         let mut failure = None;
         let visit = root.walk_selected(|event| {
             let TermRefWalkEvent::Enter { edge, value } = event else {
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             };
             let class = match value.class() {
                 Ok(class) => class,
                 Err(error) => {
                     failure = Some(projection_error(error));
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 }
             };
             match class {
-                LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
-                LexicalTermClass::Nil => TermRefWalkControl::Skip,
-                LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+                LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
+                LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
+                LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
                     match value.as_small() {
                         Some(byte @ 0..=255) => {
                             if bytes.try_reserve(1).is_err() {
                                 failure = Some(MacFailure::Allocation);
-                                return TermRefWalkControl::Stop;
+                                return RegionSetTermWalkControl::Stop;
                             }
                             bytes.push(byte as u8);
                         }
                         _ => {
                             failure = Some(MacFailure::Badarg);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                     }
-                    TermRefWalkControl::Skip
+                    RegionSetTermWalkControl::Skip
                 }
                 LexicalTermClass::Binary { .. } => {
                     match value.with_binary_bytes(|chunk| {
@@ -123,22 +124,22 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
                         Ok(Some(Ok(()))) => {}
                         Ok(Some(Err(error))) => {
                             failure = Some(error);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         Ok(None) => {
                             failure = Some(MacFailure::Badarg);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         Err(error) => {
                             failure = Some(projection_error(error));
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                     }
-                    TermRefWalkControl::Skip
+                    RegionSetTermWalkControl::Skip
                 }
                 _ => {
                     failure = Some(MacFailure::Badarg);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         });
@@ -146,8 +147,8 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
             return Err(failure);
         }
         match visit {
-            Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
-            Ok(TermRefWalkVisit::Stopped { .. } | TermRefWalkVisit::Cycle { .. }) => {
+            Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
+            Ok(RegionSetTermWalkVisit::Stopped { .. } | RegionSetTermWalkVisit::Cycle { .. }) => {
                 Err(MacFailure::Badarg)
             }
             Err(error) => Err(projection_error(error)),

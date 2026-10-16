@@ -46,8 +46,8 @@
 use dreamvm_bif_macro::bif;
 
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, TermRef,
-    TermRefListItem, TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome,
+    RegionSetListVisit, TermRef, TermRefListItem,
 };
 
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
@@ -201,11 +201,11 @@ fn selected_parse_options(value: TermRef<'_>, ptype: PacketType) -> Result<Optio
         return Err(failure);
     }
     match walk {
-        TermRefListVisit::Proper { .. } => Ok(out),
-        TermRefListVisit::Improper { .. }
-        | TermRefListVisit::Stopped { .. }
-        | TermRefListVisit::Limit { .. }
-        | TermRefListVisit::Cycle { .. } => Err(ExceptionSpec::Badarg),
+        RegionSetListVisit::Proper { .. } => Ok(out),
+        RegionSetListVisit::Improper { .. }
+        | RegionSetListVisit::Stopped { .. }
+        | RegionSetListVisit::Limit { .. }
+        | RegionSetListVisit::Cycle { .. } => Err(ExceptionSpec::Badarg),
     }
 }
 

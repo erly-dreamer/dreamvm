@@ -38,7 +38,7 @@ use dreamvm_bif_macro::bif;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec,
-    NativeCall, TermRef, TermRefListItem, TermRefListVisit,
+    NativeCall, RegionSetListVisit, TermRef, TermRefListItem,
 };
 use dreamvm_bif_traits::{
     BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, ResolvedBifCostProvenance,
@@ -677,7 +677,7 @@ fn selected_identity_bytes(args: BifArgs<'_>, limit: usize) -> Result<Vec<u8>, E
                 true
             })
             .map_err(|_| ExceptionSpec::RustPanic)?;
-        if invalid || !matches!(visit, TermRefListVisit::Proper { .. }) {
+        if invalid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
             return Err(ExceptionSpec::Badarg);
         }
         // OTP parses a C string after copying the entire bounded proper list.
@@ -1093,13 +1093,13 @@ fn selected_spawn_projection_failure(
     }
 }
 
-fn selected_spawn_list_end(end: TermRefListVisit) -> Result<usize, SelectedSpawnParseFailure> {
+fn selected_spawn_list_end(end: RegionSetListVisit) -> Result<usize, SelectedSpawnParseFailure> {
     match end {
-        TermRefListVisit::Proper { elements } => Ok(elements),
-        TermRefListVisit::Improper { .. }
-        | TermRefListVisit::Stopped { .. }
-        | TermRefListVisit::Limit { .. }
-        | TermRefListVisit::Cycle { .. } => Err(SelectedSpawnParseFailure::Badarg),
+        RegionSetListVisit::Proper { elements } => Ok(elements),
+        RegionSetListVisit::Improper { .. }
+        | RegionSetListVisit::Stopped { .. }
+        | RegionSetListVisit::Limit { .. }
+        | RegionSetListVisit::Cycle { .. } => Err(SelectedSpawnParseFailure::Badarg),
     }
 }
 
@@ -1953,7 +1953,7 @@ fn selected_exit_signal_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if !matches!(end, TermRefListVisit::Proper { .. }) {
+    if !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::BadOption);
     }
     Ok(priority)
@@ -2360,7 +2360,7 @@ fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), Excepti
     if let Some(failure) = projection_failure {
         return Err(failure);
     }
-    if invalid || !matches!(visited, TermRefListVisit::Proper { .. }) {
+    if invalid || !matches!(visited, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::Badarg);
     }
     Ok((flush, info))
@@ -2482,7 +2482,7 @@ fn selected_monitor_node_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpe
     if let Some(rejection) = rejection {
         return Err(rejection);
     }
-    if invalid || !matches!(visited, TermRefListVisit::Proper { .. }) {
+    if invalid || !matches!(visited, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::BadOption);
     }
     Ok(passive)
@@ -3074,7 +3074,7 @@ fn selected_process_info_request(args: BifArgs<'_>) -> Result<SelectedIntrospect
                 }
             })
             .map_err(|_| ())?;
-        if projection_failed || !valid || !matches!(visit, TermRefListVisit::Proper { .. }) {
+        if projection_failed || !valid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
             return Err(());
         }
         Ok(SelectedIntrospectRequest::KeyList {
@@ -3775,21 +3775,21 @@ fn selected_timer_options(
     if let Some(error) = failure {
         return Err(error);
     }
-    if !matches!(end, TermRefListVisit::Proper { .. }) {
+    if !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::BadOption);
     }
     Ok(absolute)
 }
 
 fn selected_timer_deadline(args: BifArgs<'_>, absolute: bool) -> Result<u64, ExceptionSpec> {
-    use dreamvm_bif_traits::TermIntegerSignMagnitude;
+    use dreamvm_bif_traits::RegionSetIntegerSignMagnitude;
     let integer = args
         .with_term_ref(0, |time| time.integer_sign_magnitude())
         .map_err(crate::arith::selected_access_exception)?
         .map_err(crate::arith::selected_projection_exception)?;
     let time = match integer {
-        TermIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
-        TermIntegerSignMagnitude::Negative(value) => i64::try_from(-(i128::from(value))).ok(),
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+        RegionSetIntegerSignMagnitude::Negative(value) => i64::try_from(-(i128::from(value))).ok(),
         _ => None,
     }
     .ok_or(ExceptionSpec::TimerTime)?;
@@ -5386,7 +5386,7 @@ fn selected_suspend_options(options: TermRef<'_>) -> Result<SelectedSuspendOptio
     if let Some(error) = failure {
         return Err(error);
     }
-    if !matches!(visit, TermRefListVisit::Proper { .. }) {
+    if !matches!(visit, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::Badarg);
     }
     Ok(parsed)
@@ -5818,7 +5818,7 @@ fn selected_alias_options(args: BifArgs<'_>) -> Result<(bool, bool), ExceptionSp
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if !matches!(end, TermRefListVisit::Proper { .. }) {
+    if !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::Badarg);
     }
     Ok((priority, reply))

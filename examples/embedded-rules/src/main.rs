@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::bif::{
-    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, bif,
+    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, RegionSetIntegerSignMagnitude, bif,
 };
 use dreamvm_native::codec::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 use dreamvm_native::process::{ProcessApplyError, ProcessSpec};
@@ -55,7 +55,7 @@ struct Quote {
 #[bif(module = "order_rules", name = "service_fee", arity = 1, cost = 1)]
 fn service_fee<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     let net = match args.with_term_ref(0, |term| term.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(net))) => net,
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(net))) => net,
         Ok(Ok(_)) => {
             return call
                 .raise(ExceptionSpec::Badarg)

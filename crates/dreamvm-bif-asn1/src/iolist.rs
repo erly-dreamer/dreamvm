@@ -14,8 +14,8 @@
 //! the caller surfaces.
 
 use dreamvm_bif_traits::{
-    TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
-    TermRefWalkEvent, TermRefWalkVisit,
+    RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
+    TermRef, TermRefListItem, TermRefWalkEvent,
 };
 
 use dreamvm_term::RegionSetTermProjectionRejection;
@@ -39,64 +39,67 @@ pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedI
     let visit = term
         .walk_selected(|event| {
             if failure.is_some() {
-                return TermRefWalkControl::Stop;
+                return RegionSetTermWalkControl::Stop;
             }
             let TermRefWalkEvent::Enter { edge, value } = event else {
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             };
             match value.as_binary_bytes() {
                 Ok(Some(bytes)) => {
                     if out.try_reserve(bytes.len()).is_err() {
                         failure = Some(SelectedIolistFailure::Allocation);
-                        return TermRefWalkControl::Stop;
+                        return RegionSetTermWalkControl::Stop;
                     }
                     out.extend_from_slice(&bytes);
-                    TermRefWalkControl::Skip
+                    RegionSetTermWalkControl::Skip
                 }
-                Ok(None) if value.is_nil() => TermRefWalkControl::Skip,
+                Ok(None) if value.is_nil() => RegionSetTermWalkControl::Skip,
                 Ok(None) => {
                     if let Some(byte) = value.as_small() {
-                        if !matches!(edge, TermRefWalkEdge::ListHead) {
+                        if !matches!(edge, RegionSetTermWalkEdge::ListHead) {
                             failure = Some(SelectedIolistFailure::Invalid);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         let Ok(byte) = u8::try_from(byte) else {
                             failure = Some(SelectedIolistFailure::Invalid);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         };
                         if out.try_reserve(1).is_err() {
                             failure = Some(SelectedIolistFailure::Allocation);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         out.push(byte);
-                        return TermRefWalkControl::Skip;
+                        return RegionSetTermWalkControl::Skip;
                     }
                     match value.with_cons(|_, _| ()) {
                         Ok(Some(())) => {
-                            if matches!(edge, TermRefWalkEdge::Root | TermRefWalkEdge::ListHead) {
+                            if matches!(
+                                edge,
+                                RegionSetTermWalkEdge::Root | RegionSetTermWalkEdge::ListHead
+                            ) {
                                 match prevalidate_iolist_spine(value) {
                                     Ok(()) => {}
                                     Err(error) => {
                                         failure = Some(error);
-                                        return TermRefWalkControl::Stop;
+                                        return RegionSetTermWalkControl::Stop;
                                     }
                                 }
                             }
-                            TermRefWalkControl::ListCell
+                            RegionSetTermWalkControl::ListCell
                         }
                         Ok(None) => {
                             failure = Some(SelectedIolistFailure::Invalid);
-                            TermRefWalkControl::Stop
+                            RegionSetTermWalkControl::Stop
                         }
                         Err(rejection) => {
                             failure = Some(SelectedIolistFailure::Projection(rejection));
-                            TermRefWalkControl::Stop
+                            RegionSetTermWalkControl::Stop
                         }
                     }
                 }
                 Err(rejection) => {
                     failure = Some(SelectedIolistFailure::Projection(rejection));
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         })
@@ -105,8 +108,8 @@ pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedI
         return Err(failure);
     }
     match visit {
-        TermRefWalkVisit::Complete { .. } => Ok(out),
-        TermRefWalkVisit::Stopped { .. } | TermRefWalkVisit::Cycle { .. } => {
+        RegionSetTermWalkVisit::Complete { .. } => Ok(out),
+        RegionSetTermWalkVisit::Stopped { .. } | RegionSetTermWalkVisit::Cycle { .. } => {
             Err(SelectedIolistFailure::Invalid)
         }
     }
@@ -134,10 +137,10 @@ fn prevalidate_iolist_spine(term: TermRef<'_>) -> Result<(), SelectedIolistFailu
         return Err(failure);
     }
     match visit {
-        TermRefListVisit::Proper { .. } | TermRefListVisit::Improper { .. } => Ok(()),
-        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+        RegionSetListVisit::Proper { .. } | RegionSetListVisit::Improper { .. } => Ok(()),
+        RegionSetListVisit::Stopped { .. } | RegionSetListVisit::Cycle { .. } => {
             Err(SelectedIolistFailure::Invalid)
         }
-        TermRefListVisit::Limit { .. } => Err(SelectedIolistFailure::Allocation),
+        RegionSetListVisit::Limit { .. } => Err(SelectedIolistFailure::Allocation),
     }
 }

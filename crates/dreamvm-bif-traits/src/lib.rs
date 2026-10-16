@@ -31,7 +31,7 @@ pub use kernel::{KernelMask, Sig};
 pub use nif_load_process::{NifCallOutcome, NifLoadProcessEnv, ProcessIndependentNifEnv};
 #[doc(hidden)]
 pub use nif_load_term::{
-    NifCallFlatList, NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind,
+    FragmentBigIntSign, FunKind, NifCallFlatList, NifCallTermDocument, NifLoadFunHeader,
     NifLoadTermDocument, NifLoadTermDocumentCapacityFailure, NifLoadTermDocumentCapacityRequest,
     NifLoadTermDocumentParts, NifLoadTermDocumentProgress, NifLoadTermDocumentRejection,
     NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection, NifLoadTermNode,
@@ -44,10 +44,10 @@ pub use selected::{
     NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBackendRejection,
     NativeCallBrand, NativeCallInstallRejection, NativeCallRetirementIncidentRejection,
     NativeExitBuild, NativeOutcome, NativePinned, RegionSetBoundedMapProjection,
-    RegionTermRefPairVisitor, RegionTermRefVisitor, RegisterCause, ResolvedBifCost,
-    TermIntegerSignMagnitude, TermNumber, TermRef, TermRefListItem, TermRefListVisit,
-    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit, TermScope,
-    TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
+    RegionSetIntegerSignMagnitude, RegionSetListVisit, RegionSetTermWalkControl,
+    RegionSetTermWalkEdge, RegionSetTermWalkVisit, RegionTermRefPairVisitor, RegionTermRefVisitor,
+    RegisterCause, ResolvedBifCost, TermNumber, TermRef, TermRefListItem, TermRefWalkEvent,
+    TermScope, TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
 };
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.

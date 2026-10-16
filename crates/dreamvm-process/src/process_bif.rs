@@ -3449,7 +3449,7 @@ mod selected_atom_intern_tests {
 pub fn selected_link_priority(
     args: BifArgs<'_>,
 ) -> Result<bool, dreamvm_bif_traits::ExceptionSpec> {
-    use dreamvm_bif_traits::{BifArgAccessRejection, TermRefListItem, TermRefListVisit};
+    use dreamvm_bif_traits::{BifArgAccessRejection, RegionSetListVisit, TermRefListItem};
     use dreamvm_term::RegionSetTermProjectionRejection as Projection;
     fn projection_exception(error: Projection) -> dreamvm_bif_traits::ExceptionSpec {
         match error {
@@ -3498,7 +3498,7 @@ pub fn selected_link_priority(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if !matches!(end, TermRefListVisit::Proper { .. }) {
+    if !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Err(ExceptionSpec::BadOption);
     }
     Ok(priority)

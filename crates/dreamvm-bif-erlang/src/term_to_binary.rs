@@ -17,7 +17,7 @@ use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::ExportLookup;
 
 use dreamvm_bif_traits::{
-    BifArgs, NativeCall, NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind,
+    BifArgs, FragmentBigIntSign, FunKind, NativeCall, NifCallTermDocument, NifLoadFunHeader,
     NifLoadTermDocument, NifLoadTermDocumentParts, NifLoadTermNode, NifLoadTermNodeId,
     NifLoadTermNodeKind, NifLoadTermRange,
 };
@@ -2872,9 +2872,9 @@ fn build_nif_call_document(
                     parts.limbs.extend(limbs);
                     NifLoadTermNodeKind::BigInt {
                         sign: if sign == num_bigint::Sign::Minus {
-                            NifLoadBigIntSign::Negative
+                            FragmentBigIntSign::Negative
                         } else {
-                            NifLoadBigIntSign::Positive
+                            FragmentBigIntSign::Positive
                         },
                         limbs: NifLoadTermRange::new(start, parts.limbs.len()),
                     }
@@ -2948,7 +2948,7 @@ fn build_nif_call_document(
                 function,
                 arity,
             } => NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                kind: NifLoadFunKind::External,
+                kind: FunKind::External,
                 module: module.clone(),
                 function: function.clone(),
                 arity: *arity,
@@ -2972,7 +2972,7 @@ fn build_nif_call_document(
             } => {
                 children = *environment_count;
                 NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                    kind: NifLoadFunKind::Local,
+                    kind: FunKind::Local,
                     module: module.clone(),
                     function: module.clone(),
                     arity: *arity,

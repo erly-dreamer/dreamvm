@@ -48,8 +48,8 @@ use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit,
+    NativeCallInstallRejection, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef,
+    TermRefListItem,
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -169,7 +169,7 @@ fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, Excepti
             return Ok(Err(ExceptionSpec::Badarg));
         }
         match end? {
-            TermRefListVisit::Proper { .. } => {
+            RegionSetListVisit::Proper { .. } => {
                 if let Some(nul) = bytes.iter().position(|&byte| byte == 0) {
                     bytes.truncate(nul);
                 }
@@ -179,10 +179,10 @@ fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, Excepti
                 bytes.push(0);
                 Ok(CString::from_vec_with_nul(bytes).map_err(|_| ExceptionSpec::Badarg))
             }
-            TermRefListVisit::Improper { .. } | TermRefListVisit::Stopped { .. } => {
+            RegionSetListVisit::Improper { .. } | RegionSetListVisit::Stopped { .. } => {
                 Ok(Err(ExceptionSpec::Badarg))
             }
-            TermRefListVisit::Limit { .. } | TermRefListVisit::Cycle { .. } => {
+            RegionSetListVisit::Limit { .. } | RegionSetListVisit::Cycle { .. } => {
                 Ok(Err(ExceptionSpec::RustPanic))
             }
         }
@@ -791,14 +791,14 @@ fn selected_service_port(args: BifArgs<'_>) -> Result<Option<u32>, ExceptionSpec
         Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
     };
     match magnitude {
-        TermIntegerSignMagnitude::Nonnegative(value) if value <= u64::from(u32::MAX) => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) if value <= u64::from(u32::MAX) => {
             Ok(Some(value as u32))
         }
-        TermIntegerSignMagnitude::Nonnegative(_)
-        | TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow => Ok(None),
-        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+        RegionSetIntegerSignMagnitude::Nonnegative(_)
+        | RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => Ok(None),
+        RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger => {
             Err(ExceptionSpec::FunctionClause)
         }
     }
@@ -1015,13 +1015,13 @@ fn selected_cstring(value: TermRef<'_>, capacity: usize) -> SelectedCString {
         return SelectedCString::Einval;
     }
     match end {
-        Ok(TermRefListVisit::Proper { .. }) => CString::new(bytes)
+        Ok(RegionSetListVisit::Proper { .. }) => CString::new(bytes)
             .map(SelectedCString::Name)
             .unwrap_or(SelectedCString::Einval),
-        Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Stopped { .. }) => {
+        Ok(RegionSetListVisit::Improper { .. } | RegionSetListVisit::Stopped { .. }) => {
             SelectedCString::Einval
         }
-        Ok(TermRefListVisit::Limit { .. } | TermRefListVisit::Cycle { .. }) => {
+        Ok(RegionSetListVisit::Limit { .. } | RegionSetListVisit::Cycle { .. }) => {
             SelectedCString::Corrupt
         }
         Err(RegionSetTermProjectionRejection::Allocation) => SelectedCString::SystemLimit,

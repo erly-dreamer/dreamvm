@@ -68,8 +68,9 @@ use std::time::Duration;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    NativeCallInstallRejection, RegionSetIntegerSignMagnitude, RegionSetListVisit,
+    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef,
+    TermRefListItem, TermRefWalkEvent,
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -702,8 +703,8 @@ fn selected_ip_bytes(term: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
         return Err(failure);
     }
     match visit {
-        TermRefListVisit::Proper { .. } => Ok(bytes),
-        TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+        RegionSetListVisit::Proper { .. } => Ok(bytes),
+        RegionSetListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
         _ => Err(ExceptionSpec::Badarg),
     }
 }
@@ -886,8 +887,8 @@ fn selected_open_options(term: TermRef<'_>, opts: &mut OpenOpts) -> Result<(), E
         return Err(failure);
     }
     match visit {
-        TermRefListVisit::Proper { .. } => Ok(()),
-        TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+        RegionSetListVisit::Proper { .. } => Ok(()),
+        RegionSetListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
         _ => Err(ExceptionSpec::Badarg),
     }
 }
@@ -949,8 +950,8 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
             return Err(failure);
         }
         match visit {
-            TermRefListVisit::Proper { .. } => Ok(flags),
-            TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+            RegionSetListVisit::Proper { .. } => Ok(flags),
+            RegionSetListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
             _ => Err(ExceptionSpec::Badarg),
         }
     })?;
@@ -1052,8 +1053,8 @@ fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<(), SelectedSctpInfoF
         return Err(SelectedSctpInfoFailure::RecordField(4));
     }
     match visit {
-        TermRefListVisit::Proper { .. } => Ok(()),
-        TermRefListVisit::Limit { .. } => Err(SelectedSctpInfoFailure::Exception(
+        RegionSetListVisit::Proper { .. } => Ok(()),
+        RegionSetListVisit::Limit { .. } => Err(SelectedSctpInfoFailure::Exception(
             ExceptionSpec::SystemLimit,
         )),
         _ => Err(SelectedSctpInfoFailure::Exception(
@@ -1099,13 +1100,15 @@ fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
     let mut bytes = Vec::new();
     let mut failure = None;
     let walk = selected_projection(value.walk_selected(|event| match event {
-        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
         TermRefWalkEvent::Enter { edge, value } => {
             let step = match value.class() {
-                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
-                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(RegionSetTermWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => {
+                    Ok(RegionSetTermWalkControl::ListCell)
+                }
                 Ok(dreamvm_term::LexicalTermClass::Integer)
-                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                    if matches!(edge, RegionSetTermWalkEdge::ListHead) =>
                 {
                     match value
                         .as_small()
@@ -1116,7 +1119,7 @@ fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                             .map_err(|_| ExceptionSpec::SystemLimit)
                             .map(|()| {
                                 bytes.push(byte);
-                                TermRefWalkControl::Skip
+                                RegionSetTermWalkControl::Skip
                             }),
                         None => Err(ExceptionSpec::Badarg),
                     }
@@ -1132,7 +1135,7 @@ fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                     copied.and_then(|copied| {
                         copied
                             .ok_or(ExceptionSpec::Badarg)?
-                            .map(|()| TermRefWalkControl::Skip)
+                            .map(|()| RegionSetTermWalkControl::Skip)
                     })
                 }
                 Ok(_) => Err(ExceptionSpec::Badarg),
@@ -1145,7 +1148,7 @@ fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                 Ok(control) => control,
                 Err(error) => {
                     failure = Some(error);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         }
@@ -1154,8 +1157,8 @@ fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
         return Err(failure);
     }
     match walk {
-        TermRefWalkVisit::Complete { .. } => Ok(bytes),
-        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+        RegionSetTermWalkVisit::Complete { .. } => Ok(bytes),
+        RegionSetTermWalkVisit::Cycle { .. } | RegionSetTermWalkVisit::Stopped { .. } => {
             Err(ExceptionSpec::Badarg)
         }
     }
@@ -2466,8 +2469,8 @@ fn selected_sctp_connect_options(
         return Err(failure);
     }
     match visit {
-        TermRefListVisit::Proper { .. } => Ok(output),
-        TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+        RegionSetListVisit::Proper { .. } => Ok(output),
+        RegionSetListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
         _ => Err(ExceptionSpec::Badarg),
     }
 }
@@ -3340,15 +3343,15 @@ pub fn bif_sctp_error_string_1_selected<'call>(
         Ok(Err(_)) | Err(_) => return selected_sctp_error_raise(call, ExceptionSpec::RustPanic),
     };
     let result = match code {
-        TermIntegerSignMagnitude::Nonnegative(0) => Some("ok"),
-        TermIntegerSignMagnitude::Nonnegative(number) => usize::try_from(number)
+        RegionSetIntegerSignMagnitude::Nonnegative(0) => Some("ok"),
+        RegionSetIntegerSignMagnitude::Nonnegative(number) => usize::try_from(number)
             .ok()
             .and_then(|index| ERROR_STRINGS.get(index))
             .copied(),
-        TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow => None,
-        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => None,
+        RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger => {
             return selected_sctp_error_raise(call, ExceptionSpec::Badarg);
         }
     };

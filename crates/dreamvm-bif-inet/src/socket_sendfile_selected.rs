@@ -312,7 +312,10 @@ fn sendfile_now(
     }
 }
 
-fn integer(args: BifArgs<'_>, ordinal: usize) -> Result<TermIntegerSignMagnitude, ExceptionSpec> {
+fn integer(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<RegionSetIntegerSignMagnitude, ExceptionSpec> {
     match args.with_term_ref(ordinal, |term| term.integer_sign_magnitude()) {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -354,18 +357,23 @@ fn range(args: BifArgs<'_>) -> Result<(i64, usize), Result<usize, ExceptionSpec>
     let count = integer(args, 3).map_err(Err)?;
     if matches!(
         offset,
-        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
     ) || matches!(
         count,
-        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
     ) {
         return Err(Err(ExceptionSpec::Badarg));
     }
     let offset = match offset {
-        TermIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).map_err(|_| Ok(2))?,
-        TermIntegerSignMagnitude::Negative(value) if value == 1_u64 << 63 => i64::MIN,
-        TermIntegerSignMagnitude::Negative(value) => -i64::try_from(value).map_err(|_| Ok(2))?,
-        TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => {
+            i64::try_from(value).map_err(|_| Ok(2))?
+        }
+        RegionSetIntegerSignMagnitude::Negative(value) if value == 1_u64 << 63 => i64::MIN,
+        RegionSetIntegerSignMagnitude::Negative(value) => {
+            -i64::try_from(value).map_err(|_| Ok(2))?
+        }
+        RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => {
             return Err(Ok(2));
         }
         _ => return Err(Err(ExceptionSpec::Badarg)),
@@ -377,12 +385,12 @@ fn range(args: BifArgs<'_>) -> Result<(i64, usize), Result<usize, ExceptionSpec>
         return Err(Ok(2));
     }
     let count = match count {
-        TermIntegerSignMagnitude::Nonnegative(value) => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => {
             usize::try_from(value).map_err(|_| Ok(3))?
         }
-        TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow => return Err(Ok(3)),
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => return Err(Ok(3)),
         _ => return Err(Err(ExceptionSpec::Badarg)),
     };
     Ok((offset, count))

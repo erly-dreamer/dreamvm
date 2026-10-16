@@ -5,7 +5,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermNumber, TermRefListItem, TermRefListVisit,
+    NativeOutcome, RegionSetListVisit, TermNumber, TermRefListItem,
 };
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
@@ -179,7 +179,7 @@ fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint),
             return Err(error);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { elements: 2 }) => {
+            Ok(RegionSetListVisit::Proper { elements: 2 }) => {
                 let generator = values.pop().expect("two validated DH values");
                 let prime = values.pop().expect("two validated DH values");
                 Ok((prime, generator))

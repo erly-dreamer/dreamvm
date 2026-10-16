@@ -1,7 +1,7 @@
 //! Wire serialization and portable hashing of the retained call document.
 
 use dreamvm_bif_traits::{
-    NifCallTermDocument as Call, NifLoadBigIntSign, NifLoadFunKind, NifLoadTermDocument,
+    FragmentBigIntSign, FunKind, NifCallTermDocument as Call, NifLoadTermDocument,
     NifLoadTermNodeId, NifLoadTermNodeKind as Kind,
 };
 use erly_etf::{BitBinary, EtfFloat, Term as Wire};
@@ -136,7 +136,7 @@ impl<'a> Node<'a> {
                             digits.pop();
                         }
                         Wire::BigInt(erly_etf::BigInt {
-                            sign: if matches!(sign, NifLoadBigIntSign::Negative) {
+                            sign: if matches!(sign, FragmentBigIntSign::Negative) {
                                 erly_etf::Sign::Negative
                             } else {
                                 erly_etf::Sign::Positive
@@ -157,7 +157,7 @@ impl<'a> Node<'a> {
                     Kind::Fun(header) => {
                         let arity = u8::try_from(header.arity).map_err(|_| Error::BadArg)?;
                         match header.kind {
-                            NifLoadFunKind::External => {
+                            FunKind::External => {
                                 if !children.is_empty() {
                                     return Err(Error::BadArg);
                                 }
@@ -167,7 +167,7 @@ impl<'a> Node<'a> {
                                     arity,
                                 })
                             }
-                            NifLoadFunKind::Local => Wire::new_fun(erly_etf::NewFun {
+                            FunKind::Local => Wire::new_fun(erly_etf::NewFun {
                                 size: 0,
                                 arity,
                                 uniq: header.new_uniq.ok_or(Error::BadArg)?,
@@ -580,7 +580,7 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
                         magnitude.extend_from_slice(&limb.to_le_bytes());
                     }
                     View::BigInteger(BigInteger {
-                        negative: matches!(sign, NifLoadBigIntSign::Negative),
+                        negative: matches!(sign, FragmentBigIntSign::Negative),
                         magnitude_le: Cow::Owned(magnitude),
                     })
                 }
@@ -602,12 +602,12 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
                     size: self.pairs(node).ok_or_else(hash_invalid)?.len(),
                 },
                 Kind::Fun(header) => match header.kind {
-                    NifLoadFunKind::External => View::ExternalFun {
+                    FunKind::External => View::ExternalFun {
                         module: header.module.as_str().as_bytes(),
                         function: header.function.as_str().as_bytes(),
                         arity: header.arity,
                     },
-                    NifLoadFunKind::Local => View::LocalFun {
+                    FunKind::Local => View::LocalFun {
                         module: header.module.as_str().as_bytes(),
                         index: header.index,
                         old_uniq: header.old_uniq,

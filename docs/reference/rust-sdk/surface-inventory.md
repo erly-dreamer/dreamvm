@@ -150,11 +150,11 @@ The named modules below remain the complete facade.
 | `NativeOutcome` | `dreamvm-bif-traits` |
 | `ProcessApplyResult` | `dreamvm-messaging` |
 | `ProcessBifContext` | `dreamvm-process` |
+| `RegionSetIntegerSignMagnitude` | `dreamvm-bif-traits` |
+| `RegionSetListVisit` | `dreamvm-bif-traits` |
 | `ResumeRecipe` | `dreamvm-error` |
-| `TermIntegerSignMagnitude` | `dreamvm-bif-traits` |
 | `TermRef` | `dreamvm-bif-traits` |
 | `TermRefListItem` | `dreamvm-bif-traits` |
-| `TermRefListVisit` | `dreamvm-bif-traits` |
 | `bif` | `dreamvm-bif-macro` |
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-code-server` |

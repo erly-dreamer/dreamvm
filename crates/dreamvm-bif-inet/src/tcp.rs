@@ -48,8 +48,8 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
-    TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
-    TermRefWalkEvent, TermRefWalkVisit,
+    RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
+    TermRef, TermRefListItem, TermRefWalkEvent,
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -1357,7 +1357,7 @@ fn selected_tcp_bytes(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if matches!(end, TermRefListVisit::Proper { .. }) {
+    if matches!(end, RegionSetListVisit::Proper { .. }) {
         Ok(bytes)
     } else {
         Err(ExceptionSpec::ExitBadarg)
@@ -1728,7 +1728,7 @@ fn selected_tcp_listen_options(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if matches!(end, TermRefListVisit::Proper { .. }) {
+    if matches!(end, RegionSetListVisit::Proper { .. }) {
         Ok(config)
     } else {
         Err(ExceptionSpec::ExitBadarg)
@@ -3035,13 +3035,15 @@ fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
     let mut bytes = Vec::new();
     let mut failure = None;
     let walk = selected_tcp_projection(value.walk_selected(|event| match event {
-        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
         TermRefWalkEvent::Enter { edge, value } => {
             let step = match value.class() {
-                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
-                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(RegionSetTermWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => {
+                    Ok(RegionSetTermWalkControl::ListCell)
+                }
                 Ok(dreamvm_term::LexicalTermClass::Integer)
-                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                    if matches!(edge, RegionSetTermWalkEdge::ListHead) =>
                 {
                     match value
                         .as_small()
@@ -3052,7 +3054,7 @@ fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                             .map_err(|_| ExceptionSpec::SystemLimit)
                             .map(|()| {
                                 bytes.push(byte);
-                                TermRefWalkControl::Skip
+                                RegionSetTermWalkControl::Skip
                             }),
                         None => Err(ExceptionSpec::Badarg),
                     }
@@ -3068,7 +3070,7 @@ fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                     copied.and_then(|copied| {
                         copied
                             .ok_or(ExceptionSpec::Badarg)?
-                            .map(|()| TermRefWalkControl::Skip)
+                            .map(|()| RegionSetTermWalkControl::Skip)
                     })
                 }
                 Ok(_) => Err(ExceptionSpec::Badarg),
@@ -3083,7 +3085,7 @@ fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
                 Ok(control) => control,
                 Err(error) => {
                     failure = Some(error);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         }
@@ -3092,8 +3094,8 @@ fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
         return Err(failure);
     }
     match walk {
-        TermRefWalkVisit::Complete { .. } => Ok(bytes),
-        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+        RegionSetTermWalkVisit::Complete { .. } => Ok(bytes),
+        RegionSetTermWalkVisit::Cycle { .. } | RegionSetTermWalkVisit::Stopped { .. } => {
             Err(ExceptionSpec::Badarg)
         }
     }
@@ -4536,7 +4538,7 @@ fn selected_inet_setopts_list(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    if matches!(end, TermRefListVisit::Proper { .. }) {
+    if matches!(end, RegionSetListVisit::Proper { .. }) {
         Ok(entries)
     } else {
         Err(ExceptionSpec::FunctionClause)

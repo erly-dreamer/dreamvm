@@ -1,6 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
-pub use dreamvm_term::{FragmentBigIntSign as NifLoadBigIntSign, FunKind as NifLoadFunKind};
+pub use dreamvm_term::{FragmentBigIntSign, FunKind};
 use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, RetainedBinaryRange};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
@@ -524,7 +524,7 @@ impl NifLoadTermRange {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NifLoadFunHeader {
     /// Local closure or external export.
-    pub kind: NifLoadFunKind,
+    pub kind: FunKind,
     /// Defining module.
     pub module: Atom,
     /// Function name retained by the VM representation.
@@ -561,7 +561,7 @@ pub enum NifLoadTermNodeKind {
     /// Signed-magnitude bignum.
     BigInt {
         /// Magnitude sign.
-        sign: NifLoadBigIntSign,
+        sign: FragmentBigIntSign,
         /// Range in the document's limb storage.
         limbs: NifLoadTermRange,
     },
@@ -1092,12 +1092,12 @@ impl Iterator for NifCallMapPairs<'_> {
 impl ExactSizeIterator for NifCallMapPairs<'_> {}
 
 /// Assemble one signed integer from little-endian 64-bit limbs.
-fn bigint_from_limbs(sign: NifLoadBigIntSign, limbs: &[u64]) -> BigInt {
+fn bigint_from_limbs(sign: FragmentBigIntSign, limbs: &[u64]) -> BigInt {
     let mut value = BigInt::from(0_u8);
     for limb in limbs.iter().rev() {
         value = (value << 64) + BigInt::from(*limb);
     }
-    if matches!(sign, NifLoadBigIntSign::Negative) {
+    if matches!(sign, FragmentBigIntSign::Negative) {
         value = -value;
     }
     value
@@ -1538,22 +1538,21 @@ fn compare_nif_call_semantics(
                         NifCallSemanticKind::Fun(right_header),
                     ) => {
                         let ordering = match (left_header.kind, right_header.kind) {
-                            (NifLoadFunKind::Local, NifLoadFunKind::Local) => left_header
+                            (FunKind::Local, FunKind::Local) => left_header
                                 .module
                                 .cmp(&right_header.module)
                                 .then_with(|| left_header.index.cmp(&right_header.index))
                                 .then_with(|| left_header.old_uniq.cmp(&right_header.old_uniq))
                                 .then_with(|| left_header.env_len.cmp(&right_header.env_len)),
-                            (NifLoadFunKind::External, NifLoadFunKind::External) => left_header
+                            (FunKind::External, FunKind::External) => left_header
                                 .module
                                 .cmp(&right_header.module)
                                 .then_with(|| left_header.function.cmp(&right_header.function))
                                 .then_with(|| left_header.arity.cmp(&right_header.arity)),
-                            (NifLoadFunKind::Local, NifLoadFunKind::External) => Ordering::Less,
-                            (NifLoadFunKind::External, NifLoadFunKind::Local) => Ordering::Greater,
+                            (FunKind::Local, FunKind::External) => Ordering::Less,
+                            (FunKind::External, FunKind::Local) => Ordering::Greater,
                         };
-                        if ordering == Ordering::Equal && left_header.kind == NifLoadFunKind::Local
-                        {
+                        if ordering == Ordering::Equal && left_header.kind == FunKind::Local {
                             pending.push(NifCallCompareTask::children(
                                 left,
                                 right,
@@ -1785,7 +1784,7 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                 NifCallSemanticKind::Fun(header) => {
                     13u8.hash(state);
                     match header.kind {
-                        NifLoadFunKind::Local => {
+                        FunKind::Local => {
                             0u8.hash(state);
                             header.module.hash(state);
                             header.index.hash(state);
@@ -1793,7 +1792,7 @@ fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut 
                             header.env_len.hash(state);
                             pending.push(NifCallHashTask::children(source, header.env_len));
                         }
-                        NifLoadFunKind::External => {
+                        FunKind::External => {
                             1u8.hash(state);
                             header.module.hash(state);
                             header.function.hash(state);
@@ -2924,7 +2923,7 @@ mod call_document_tests {
     #[test]
     fn local_fun_semantics_ignore_representation_only_header_fields() {
         let header = NifLoadFunHeader {
-            kind: NifLoadFunKind::Local,
+            kind: FunKind::Local,
             module: Atom::known("callback_fun"),
             function: Atom::known("first_name"),
             arity: 2,

@@ -388,8 +388,8 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_bif_traits::{
         BifArgs, ExceptionSpec, MapLookupRejection, MapValueRef, NativeBuild, NativeBuilt,
-        NativeCall, NativeOutcome, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-        TermRefListVisit,
+        NativeCall, NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef,
+        TermRefListItem,
     };
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_error::{ResumeRecipe, resume};

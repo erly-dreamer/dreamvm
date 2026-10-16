@@ -24,7 +24,7 @@
 //! implementations. DREAM uses `crc32fast` for CRC32 and implements Adler-32
 //! directly (matching zlib's algorithm exactly).
 
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, RegionSetIntegerSignMagnitude};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
@@ -826,14 +826,14 @@ fn selected_u32_argument(args: BifArgs<'_>, index: usize) -> Result<u32, Excepti
         Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
     };
     match value {
-        TermIntegerSignMagnitude::Nonnegative(value) => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => {
             u32::try_from(value).map_err(|_| ExceptionSpec::Badarg)
         }
-        TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow
-        | TermIntegerSignMagnitude::Float
-        | TermIntegerSignMagnitude::NotInteger => Err(ExceptionSpec::Badarg),
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow
+        | RegionSetIntegerSignMagnitude::Float
+        | RegionSetIntegerSignMagnitude::NotInteger => Err(ExceptionSpec::Badarg),
     }
 }
 

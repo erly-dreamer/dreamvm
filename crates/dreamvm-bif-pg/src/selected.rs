@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRefListItem, TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, RegionSetListVisit, TermRefListItem,
 };
 use dreamvm_error::{
     Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe,
@@ -467,12 +467,12 @@ fn selected_pids<'call>(
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { .. }) => Ok(pids),
+            Ok(RegionSetListVisit::Proper { .. }) => Ok(pids),
             Ok(
-                TermRefListVisit::Improper { .. }
-                | TermRefListVisit::Stopped { .. }
-                | TermRefListVisit::Limit { .. }
-                | TermRefListVisit::Cycle { .. },
+                RegionSetListVisit::Improper { .. }
+                | RegionSetListVisit::Stopped { .. }
+                | RegionSetListVisit::Limit { .. }
+                | RegionSetListVisit::Cycle { .. },
             ) => Err(raise(call, ExceptionSpec::FunctionClause)),
             Err(_) => Err(raise(call, ExceptionSpec::RustPanic)),
         }

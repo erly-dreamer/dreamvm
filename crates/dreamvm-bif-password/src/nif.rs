@@ -33,8 +33,8 @@
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::Engine;
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, TermRef,
-    TermRefListItem, TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome,
+    RegionSetListVisit, TermRef, TermRefListItem,
 };
 use dreamvm_error::{
     Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, ResumeContext,
@@ -361,7 +361,7 @@ fn fixed_c_string(
     if !valid
         || !matches!(
             visited,
-            TermRefListVisit::Proper { .. } | TermRefListVisit::Stopped { .. }
+            RegionSetListVisit::Proper { .. } | RegionSetListVisit::Stopped { .. }
         )
     {
         return Ok(None);

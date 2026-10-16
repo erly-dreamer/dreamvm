@@ -9,19 +9,16 @@ use dreamvm_error::{Class, TrapFuture, YieldingBifStart};
 use dreamvm_term::{
     BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
     PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
-    Ref, RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm,
-    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
-    RegionSetTermRefRejection, RegionSetTermWalkEvent, ResourceRef, TermBuildRootCohort,
-    TermBuilder,
+    Ref, RegionSetListItem, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    RegionSetTermWalkEvent, ResourceRef, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 
 pub use dreamvm_term::{
-    LexicalBoundedMapField, RegionSetBoundedMapProjection,
-    RegionSetIntegerSignMagnitude as TermIntegerSignMagnitude,
-    RegionSetListVisit as TermRefListVisit, RegionSetTermWalkControl as TermRefWalkControl,
-    RegionSetTermWalkEdge as TermRefWalkEdge, RegionSetTermWalkVisit as TermRefWalkVisit,
+    LexicalBoundedMapField, RegionSetBoundedMapProjection, RegionSetIntegerSignMagnitude,
+    RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
 };
 
 /// Why one lexical BIF argument could not be projected.
@@ -283,14 +280,14 @@ pub enum TermRefWalkEvent<'view> {
     /// A value is entering the active path.
     Enter {
         /// Structural role from its parent.
-        edge: TermRefWalkEdge,
+        edge: RegionSetTermWalkEdge,
         /// Value lent only for this callback invocation.
         value: TermRef<'view>,
     },
     /// A descended value and its selected children have completed.
     Leave {
         /// Structural role from its parent.
-        edge: TermRefWalkEdge,
+        edge: RegionSetTermWalkEdge,
     },
 }
 
@@ -535,7 +532,7 @@ impl<'view> TermRef<'view> {
     /// Returns a projection rejection for malformed resident storage.
     pub fn integer_sign_magnitude(
         self,
-    ) -> Result<TermIntegerSignMagnitude, RegionSetTermProjectionRejection> {
+    ) -> Result<RegionSetIntegerSignMagnitude, RegionSetTermProjectionRejection> {
         self.joined.integer_sign_magnitude()
     }
 
@@ -1064,7 +1061,7 @@ impl<'view> TermRef<'view> {
         self,
         element_limit: usize,
         mut visit: impl for<'child> FnMut(TermRefListItem<'child>) -> bool,
-    ) -> Result<TermRefListVisit, RegionSetTermProjectionRejection> {
+    ) -> Result<RegionSetListVisit, RegionSetTermProjectionRejection> {
         self.joined.visit_list(element_limit, |item| match item {
             RegionSetListItem::Element(value) => visit(TermRefListItem::Element(TermRef {
                 original_argument: None,
@@ -1089,7 +1086,7 @@ impl<'view> TermRef<'view> {
     /// The owner, work stack, active-path coordinates, and execution words
     /// remain below this facade. Shared acyclic descendants may be visited on
     /// more than one completed path; an actual active-path repeat reports
-    /// [`TermRefWalkVisit::Cycle`].
+    /// [`RegionSetTermWalkVisit::Cycle`].
     ///
     /// # Errors
     ///
@@ -1098,8 +1095,8 @@ impl<'view> TermRef<'view> {
     /// match the current value.
     pub fn walk_selected(
         self,
-        mut visit: impl for<'child> FnMut(TermRefWalkEvent<'child>) -> TermRefWalkControl,
-    ) -> Result<TermRefWalkVisit, RegionSetTermProjectionRejection> {
+        mut visit: impl for<'child> FnMut(TermRefWalkEvent<'child>) -> RegionSetTermWalkControl,
+    ) -> Result<RegionSetTermWalkVisit, RegionSetTermProjectionRejection> {
         self.joined.walk_selected(|event| match event {
             RegionSetTermWalkEvent::Enter { edge, value } => visit(TermRefWalkEvent::Enter {
                 edge,
@@ -3620,7 +3617,7 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        assert_eq!(visit, TermRefListVisit::Proper { elements: DEEP });
+        assert_eq!(visit, RegionSetListVisit::Proper { elements: DEEP });
         assert_eq!(expected, DEEP);
 
         let resident = resident_list(4, Some(99));
@@ -3638,14 +3635,14 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        assert_eq!(visit, TermRefListVisit::Improper { elements: 4 });
+        assert_eq!(visit, RegionSetListVisit::Improper { elements: 4 });
         assert_eq!(tail, Some(99));
 
         let visit = args
             .with_term_ref(0, |list| list.visit_list(2, |_| true))
             .unwrap()
             .unwrap();
-        assert_eq!(visit, TermRefListVisit::Limit { elements: 2 });
+        assert_eq!(visit, RegionSetListVisit::Limit { elements: 2 });
     }
 
     #[test]
@@ -3659,19 +3656,19 @@ mod tests {
                 list.walk_selected(|event| match event {
                     TermRefWalkEvent::Enter { value, .. } => {
                         if value.with_cons(|_, _| ()).unwrap().is_some() {
-                            TermRefWalkControl::ListCell
+                            RegionSetTermWalkControl::ListCell
                         } else {
-                            TermRefWalkControl::Skip
+                            RegionSetTermWalkControl::Skip
                         }
                     }
-                    TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+                    TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
                 })
             })
             .unwrap()
             .unwrap();
         assert_eq!(
             walk,
-            TermRefWalkVisit::Complete {
+            RegionSetTermWalkVisit::Complete {
                 entered: DEEP * 2 + 1
             }
         );

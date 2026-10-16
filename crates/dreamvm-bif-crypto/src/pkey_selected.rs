@@ -6,8 +6,8 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
-    TermRefWalkEvent, TermRefWalkVisit,
+    NativeOutcome, RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge,
+    RegionSetTermWalkVisit, TermRef, TermRefListItem, TermRefWalkEvent,
 };
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -140,40 +140,40 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, PkeyFailure> {
     let mut failure = None;
     let visit = root.walk_selected(|event| {
         let TermRefWalkEvent::Enter { edge, value } = event else {
-            return TermRefWalkControl::Skip;
+            return RegionSetTermWalkControl::Skip;
         };
         let class = match value.class() {
             Ok(class) => class,
             Err(error) => {
                 failure = Some(projection_failure(error));
-                return TermRefWalkControl::Stop;
+                return RegionSetTermWalkControl::Stop;
             }
         };
         match class {
-            LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
-            LexicalTermClass::Nil => TermRefWalkControl::Skip,
-            LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+            LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
+            LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
+            LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
                 match value.as_small() {
                     Some(byte @ 0..=255) => {
                         if bytes.try_reserve(1).is_err() {
                             failure = Some(PkeyFailure::Allocation);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         bytes.push(byte as u8);
                     }
                     _ => {
                         failure = Some(PkeyFailure::Badarg);
-                        return TermRefWalkControl::Stop;
+                        return RegionSetTermWalkControl::Stop;
                     }
                 }
-                TermRefWalkControl::Skip
+                RegionSetTermWalkControl::Skip
             }
             LexicalTermClass::Binary { .. } => {
                 match value.as_binary_bytes() {
                     Ok(Some(chunk)) => {
                         if bytes.try_reserve(chunk.len()).is_err() {
                             failure = Some(PkeyFailure::Allocation);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         bytes.extend_from_slice(&chunk);
                     }
@@ -181,14 +181,14 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, PkeyFailure> {
                     Err(error) => failure = Some(projection_failure(error)),
                 }
                 if failure.is_some() {
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 } else {
-                    TermRefWalkControl::Skip
+                    RegionSetTermWalkControl::Skip
                 }
             }
             _ => {
                 failure = Some(PkeyFailure::Badarg);
-                TermRefWalkControl::Stop
+                RegionSetTermWalkControl::Stop
             }
         }
     });
@@ -196,7 +196,7 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, PkeyFailure> {
         return Err(failure);
     }
     match visit {
-        Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
+        Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
         Ok(_) => Err(PkeyFailure::Badarg),
         Err(error) => Err(projection_failure(error)),
     }
@@ -269,7 +269,7 @@ fn read_binary_list(
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { elements }) if elements <= max => Ok(parts),
+            Ok(RegionSetListVisit::Proper { elements }) if elements <= max => Ok(parts),
             Ok(_) => Err(PkeyFailure::Badarg),
             Err(error) => Err(projection_failure(error)),
         }
@@ -440,7 +440,7 @@ fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), 
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { elements: 2 }) => Ok((
+            Ok(RegionSetListVisit::Proper { elements: 2 }) => Ok((
                 curve.ok_or(PkeyFailure::Badarg)?,
                 key.ok_or(PkeyFailure::Badarg)?,
             )),
@@ -756,7 +756,7 @@ fn read_options(
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { .. }) => {}
+            Ok(RegionSetListVisit::Proper { .. }) => {}
             Ok(_) => return Err(PkeyFailure::Badarg),
             Err(error) => return Err(projection_failure(error)),
         }

@@ -3,7 +3,7 @@
 
 use super::decode_nif_external_term_selected;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{ExportLookup, NifCallTermDocument, NifLoadFunKind, NifLoadTermNodeKind};
+use dreamvm_bif_traits::{ExportLookup, FunKind, NifCallTermDocument, NifLoadTermNodeKind};
 use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 use std::sync::{Arc, Mutex};
@@ -60,7 +60,7 @@ fn assert_export(value: &Arc<NifCallTermDocument>, module: &str, function: &str,
     let Some(NifLoadTermNodeKind::Fun(header)) = document.kind(*node) else {
         panic!("EXPORT_EXT retains a fun header")
     };
-    assert_eq!(header.kind, NifLoadFunKind::External);
+    assert_eq!(header.kind, FunKind::External);
     assert_eq!(header.module.as_str(), module);
     assert_eq!(header.function.as_str(), function);
     assert_eq!(header.arity, arity);

@@ -72697,7 +72697,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        use dreamvm_bif_traits::{TermRefListItem, TermRefListVisit};
+        use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
 
         if module_name != "erlang" || func_name != "demonitor" || !(arity == 1 || arity == 2) {
             return None;
@@ -72750,7 +72750,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     })
                     .ok()?
                     .ok()?;
-                if invalid || !matches!(visit, TermRefListVisit::Proper { .. }) {
+                if invalid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
                     return Some(Err(ResidentStatelessBifFailure::Dispatch));
                 }
             }
@@ -77847,7 +77847,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         });
         let needs_flush = demonitor
             && (|| {
-                use dreamvm_bif_traits::{TermRefListItem, TermRefListVisit};
+                use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
                 let ctx = self.proc_ctx.as_deref_mut()?;
                 let context = ctx.term_context?;
                 let arguments = self.process.x_regs.get(..2)?;
@@ -77898,7 +77898,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     })
                     .ok()?
                     .ok()?;
-                Some(flush && !invalid && matches!(visit, TermRefListVisit::Proper { .. }))
+                Some(flush && !invalid && matches!(visit, RegionSetListVisit::Proper { .. }))
             })()
             .unwrap_or(false);
         if needs_flush {

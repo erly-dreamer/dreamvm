@@ -306,7 +306,8 @@ macro_rules! impl_base_integer {
                                 for limb in limbs.iter().rev() {
                                     value = (value << 64) + TermBigInt::from(*limb);
                                 }
-                                if matches!(sign, dreamvm_bif_traits::NifLoadBigIntSign::Negative) {
+                                if matches!(sign, dreamvm_bif_traits::FragmentBigIntSign::Negative)
+                                {
                                     value = -value;
                                 }
                                 value.$to().ok_or(Error::BadArg)

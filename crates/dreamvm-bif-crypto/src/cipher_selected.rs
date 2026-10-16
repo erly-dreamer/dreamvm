@@ -10,8 +10,8 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
-    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, RegionSetTermWalkControl,
+    RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef, TermRefListItem, TermRefWalkEvent,
 };
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
@@ -1711,33 +1711,33 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
     let mut failure = None;
     let visit = root.walk_selected(|event| {
         let TermRefWalkEvent::Enter { edge, value } = event else {
-            return TermRefWalkControl::Skip;
+            return RegionSetTermWalkControl::Skip;
         };
         let class = match value.class() {
             Ok(class) => class,
             Err(error) => {
                 failure = Some(projection_failure(error));
-                return TermRefWalkControl::Stop;
+                return RegionSetTermWalkControl::Stop;
             }
         };
         match class {
-            LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
-            LexicalTermClass::Nil => TermRefWalkControl::Skip,
-            LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+            LexicalTermClass::ListCell => RegionSetTermWalkControl::ListCell,
+            LexicalTermClass::Nil => RegionSetTermWalkControl::Skip,
+            LexicalTermClass::Integer if edge == RegionSetTermWalkEdge::ListHead => {
                 match value.as_small() {
                     Some(byte @ 0..=255) => {
                         if bytes.try_reserve(1).is_err() {
                             failure = Some(CipherFailure::Allocation);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         bytes.push(byte as u8);
                     }
                     _ => {
                         failure = Some(CipherFailure::Badarg);
-                        return TermRefWalkControl::Stop;
+                        return RegionSetTermWalkControl::Stop;
                     }
                 }
-                TermRefWalkControl::Skip
+                RegionSetTermWalkControl::Skip
             }
             LexicalTermClass::Binary { .. } => {
                 match value.with_binary_bytes(|chunk| {
@@ -1753,14 +1753,14 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
                     Err(error) => failure = Some(projection_failure(error)),
                 }
                 if failure.is_some() {
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 } else {
-                    TermRefWalkControl::Skip
+                    RegionSetTermWalkControl::Skip
                 }
             }
             _ => {
                 failure = Some(CipherFailure::Badarg);
-                TermRefWalkControl::Stop
+                RegionSetTermWalkControl::Stop
             }
         }
     });
@@ -1768,7 +1768,7 @@ fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
         return Err(failure);
     }
     match visit {
-        Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
+        Ok(RegionSetTermWalkVisit::Complete { .. }) => Ok(bytes),
         Ok(_) => Err(CipherFailure::Badarg),
         Err(error) => Err(projection_failure(error)),
     }
@@ -1904,7 +1904,7 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
     if !matches!(
         root.visit_list(usize::MAX, |_| true)
             .map_err(projection_failure)?,
-        TermRefListVisit::Proper { .. }
+        RegionSetListVisit::Proper { .. }
     ) {
         return Err(api_badarg(
             122,
@@ -1993,7 +1993,7 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
         return Err(failure);
     }
     match visit {
-        Ok(TermRefListVisit::Proper { .. }) => Ok(options),
+        Ok(RegionSetListVisit::Proper { .. }) => Ok(options),
         Ok(_) => Err(CipherFailure::Invariant),
         Err(error) => Err(projection_failure(error)),
     }
@@ -3086,7 +3086,7 @@ fn read_unsigned(args: BifArgs<'_>, index: usize) -> Result<Option<u32>, CipherF
         .map_err(access_failure)?
         .map_err(projection_failure)?
     {
-        TermIntegerSignMagnitude::Nonnegative(value) => Ok(u32::try_from(value).ok()),
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => Ok(u32::try_from(value).ok()),
         _ => Ok(None),
     }
 }

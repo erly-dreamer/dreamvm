@@ -6,7 +6,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, NativePinned, TermRef, TermRefListItem, TermRefListVisit,
+    NativeOutcome, NativePinned, RegionSetListVisit, TermRef, TermRefListItem,
 };
 
 use dreamvm_error::Class;
@@ -85,7 +85,7 @@ fn selected_error_info_index(
     if let Some(failure) = row_failure {
         return Err(failure);
     }
-    Ok(matches!(visit, TermRefListVisit::Proper { .. })
+    Ok(matches!(visit, RegionSetListVisit::Proper { .. })
         .then_some(last)
         .flatten())
 }
@@ -151,7 +151,7 @@ pub fn bif_error_3_selected<'call>(
             })
         });
         match (scan, captured) {
-            (Ok(Ok(TermRefListVisit::Stopped { .. })), Some(Ok(Some(Ok(pin))))) => Some(pin),
+            (Ok(Ok(RegionSetListVisit::Stopped { .. })), Some(Ok(Some(Ok(pin))))) => Some(pin),
             (Ok(Err(RegionSetTermProjectionRejection::Allocation)), _)
             | (
                 Err(BifArgAccessRejection::Projection(

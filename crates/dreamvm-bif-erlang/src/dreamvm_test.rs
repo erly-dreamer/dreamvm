@@ -19,7 +19,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude,
+    NativeOutcome, RegionSetIntegerSignMagnitude,
 };
 
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
@@ -114,7 +114,7 @@ pub fn advance_selected<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     let milliseconds = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => match i64::try_from(value) {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => match i64::try_from(value) {
             Ok(value) => value as u64,
             Err(_) => return selected_failure(call, ExceptionSpec::Badarg),
         },

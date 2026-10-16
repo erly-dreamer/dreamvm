@@ -609,7 +609,7 @@ fn encode_nif_call_term<'build>(
     context: &mut SelectedEncodeContext<'build, '_>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     use dreamvm_bif_traits::{
-        NifCallTermDocument as CallDocument, NifLoadBigIntSign, NifLoadFunKind,
+        FragmentBigIntSign, FunKind, NifCallTermDocument as CallDocument,
         NifLoadTermNodeKind as Kind,
     };
 
@@ -687,7 +687,7 @@ fn encode_nif_call_term<'build>(
                                 {
                                     value = (value << 64) + BigInt::from(*limb);
                                 }
-                                if matches!(sign, NifLoadBigIntSign::Negative) {
+                                if matches!(sign, FragmentBigIntSign::Negative) {
                                     value = -value;
                                 }
                                 context.bigint(value)?
@@ -794,13 +794,12 @@ fn encode_nif_call_term<'build>(
                             )?
                         }
                         Kind::Fun(header) => match header.kind {
-                            NifLoadFunKind::External if children.is_empty() => context
-                                .external_fun(
-                                    header.module.clone(),
-                                    header.function.clone(),
-                                    header.arity,
-                                )?,
-                            NifLoadFunKind::Local => context.local_fun(
+                            FunKind::External if children.is_empty() => context.external_fun(
+                                header.module.clone(),
+                                header.function.clone(),
+                                header.arity,
+                            )?,
+                            FunKind::Local => context.local_fun(
                                 header.module.clone(),
                                 header.function.clone(),
                                 header
@@ -815,7 +814,7 @@ fn encode_nif_call_term<'build>(
                                 header.new_uniq,
                                 &children,
                             )?,
-                            NifLoadFunKind::External => {
+                            FunKind::External => {
                                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                             }
                         },
@@ -2366,7 +2365,7 @@ where
                 };
             };
             let magnitude = i128::from(*limb);
-            if matches!(sign, dreamvm_bif_traits::NifLoadBigIntSign::Negative) {
+            if matches!(sign, dreamvm_bif_traits::FragmentBigIntSign::Negative) {
                 -magnitude
             } else {
                 magnitude
@@ -3835,7 +3834,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use dreamvm_bif_traits::{
-        NifCallTermDocument, NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument,
+        FunKind, NifCallTermDocument, NifLoadFunHeader, NifLoadTermDocument,
         NifLoadTermDocumentParts, NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
     };
     use dreamvm_gc::{ProcessHeap, Rootset};
@@ -4207,7 +4206,7 @@ mod tests {
         }
         nodes.push(NifLoadTermNode {
             kind: NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                kind: NifLoadFunKind::Local,
+                kind: FunKind::Local,
                 module: Atom::known("callback_fun"),
                 function: Atom::known("callback_fun"),
                 arity: 1,
@@ -4258,7 +4257,7 @@ mod tests {
         let SelectedNodeKind::Fun(header) = projected.kind(node).expect("local fun node") else {
             panic!("materialized callback node must remain a local fun")
         };
-        assert_eq!(header.kind, NifLoadFunKind::Local);
+        assert_eq!(header.kind, FunKind::Local);
         assert_eq!(header.module.as_str(), "callback_fun");
         assert_eq!(header.function.as_str(), "callback_fun");
         assert_eq!(header.arity, 1);

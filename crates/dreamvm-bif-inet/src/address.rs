@@ -31,7 +31,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
+    NativeCallInstallRejection, RegionSetListVisit, TermRef, TermRefListItem,
 };
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -108,15 +108,15 @@ fn classify_arg(value: TermRef<'_>) -> Result<ArgShape, AddressFailure> {
         return Err(AddressFailure::SystemLimit);
     }
     match end {
-        TermRefListVisit::Improper { .. } => Ok(ArgShape::Improper),
-        TermRefListVisit::Proper { .. } if all_bytes => Ok(match String::from_utf8(bytes) {
+        RegionSetListVisit::Improper { .. } => Ok(ArgShape::Improper),
+        RegionSetListVisit::Proper { .. } if all_bytes => Ok(match String::from_utf8(bytes) {
             Ok(text) => ArgShape::String(text),
             Err(_) => ArgShape::ProperListFails,
         }),
-        TermRefListVisit::Proper { .. } => Ok(ArgShape::ProperListFails),
-        TermRefListVisit::Stopped { .. }
-        | TermRefListVisit::Limit { .. }
-        | TermRefListVisit::Cycle { .. } => Err(AddressFailure::Corrupt),
+        RegionSetListVisit::Proper { .. } => Ok(ArgShape::ProperListFails),
+        RegionSetListVisit::Stopped { .. }
+        | RegionSetListVisit::Limit { .. }
+        | RegionSetListVisit::Cycle { .. } => Err(AddressFailure::Corrupt),
     }
 }
 

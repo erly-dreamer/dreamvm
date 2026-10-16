@@ -503,10 +503,10 @@ fn receive_kind<'call>(
         for ordinal in 1..=4 {
             match args.with_term_ref(ordinal, |term| term.integer_sign_magnitude()) {
                 Ok(Ok(
-                    TermIntegerSignMagnitude::Nonnegative(_)
-                    | TermIntegerSignMagnitude::Negative(_)
-                    | TermIntegerSignMagnitude::PositiveOverflow
-                    | TermIntegerSignMagnitude::NegativeOverflow,
+                    RegionSetIntegerSignMagnitude::Nonnegative(_)
+                    | RegionSetIntegerSignMagnitude::Negative(_)
+                    | RegionSetIntegerSignMagnitude::PositiveOverflow
+                    | RegionSetIntegerSignMagnitude::NegativeOverflow,
                 )) => {}
                 Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
                 Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -565,14 +565,16 @@ fn receive_kind<'call>(
             Err(error) => return selected_socket_raise(call, error),
         };
         let length = match args.with_term_ref(1, |term| term.integer_sign_magnitude()) {
-            Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => match isize::try_from(value) {
-                Ok(value) => value as usize,
-                Err(_) => return selected_socket_integer_range(call, args, 1),
-            },
+            Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
+                match isize::try_from(value) {
+                    Ok(value) => value as usize,
+                    Err(_) => return selected_socket_integer_range(call, args, 1),
+                }
+            }
             Ok(Ok(
-                TermIntegerSignMagnitude::Negative(_)
-                | TermIntegerSignMagnitude::PositiveOverflow
-                | TermIntegerSignMagnitude::NegativeOverflow,
+                RegionSetIntegerSignMagnitude::Negative(_)
+                | RegionSetIntegerSignMagnitude::PositiveOverflow
+                | RegionSetIntegerSignMagnitude::NegativeOverflow,
             )) => return selected_socket_integer_range(call, args, 1),
             Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
             Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -808,13 +810,13 @@ enum SizeFailure {
 }
 fn receive_size(args: BifArgs<'_>, ordinal: usize) -> Result<usize, SizeFailure> {
     match args.with_term_ref(ordinal, |term| term.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => isize::try_from(value)
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => isize::try_from(value)
             .map(|value| value as usize)
             .map_err(|_| SizeFailure::Range),
         Ok(Ok(
-            TermIntegerSignMagnitude::Negative(_)
-            | TermIntegerSignMagnitude::PositiveOverflow
-            | TermIntegerSignMagnitude::NegativeOverflow,
+            RegionSetIntegerSignMagnitude::Negative(_)
+            | RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
         )) => Err(SizeFailure::Range),
         Ok(Ok(_)) => Err(SizeFailure::Exception(ExceptionSpec::Badarg)),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))

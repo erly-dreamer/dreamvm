@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude, TermRef,
+    NativeOutcome, RegionSetIntegerSignMagnitude, TermRef,
 };
 use dreamvm_term::{LocalRefIdentityKey, MagicPayload, MagicReferenceRecovery, Ref};
 use erly_symbols::Atom;
@@ -549,12 +549,14 @@ fn selected_integer(
         .map_err(selected_access_rejection)?
         .map_err(selected_projection_rejection)?;
     Ok(match value {
-        TermIntegerSignMagnitude::Nonnegative(value) => IntegerSignMagnitude::Nonnegative(value),
-        TermIntegerSignMagnitude::Negative(value) => IntegerSignMagnitude::Negative(value),
-        TermIntegerSignMagnitude::PositiveOverflow => IntegerSignMagnitude::PositiveOverflow,
-        TermIntegerSignMagnitude::NegativeOverflow => IntegerSignMagnitude::NegativeOverflow,
-        TermIntegerSignMagnitude::Float => IntegerSignMagnitude::Float,
-        TermIntegerSignMagnitude::NotInteger => IntegerSignMagnitude::NotInteger,
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => {
+            IntegerSignMagnitude::Nonnegative(value)
+        }
+        RegionSetIntegerSignMagnitude::Negative(value) => IntegerSignMagnitude::Negative(value),
+        RegionSetIntegerSignMagnitude::PositiveOverflow => IntegerSignMagnitude::PositiveOverflow,
+        RegionSetIntegerSignMagnitude::NegativeOverflow => IntegerSignMagnitude::NegativeOverflow,
+        RegionSetIntegerSignMagnitude::Float => IntegerSignMagnitude::Float,
+        RegionSetIntegerSignMagnitude::NotInteger => IntegerSignMagnitude::NotInteger,
     })
 }
 

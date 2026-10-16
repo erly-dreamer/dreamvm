@@ -49,8 +49,8 @@ use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit,
+    NativeCallInstallRejection, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef,
+    TermRefListItem,
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -216,7 +216,7 @@ fn selected_forward_host(
     if allocation_failed {
         return Err(SelectedReverseAddressFailure::SystemLimit);
     }
-    if invalid || !matches!(end, TermRefListVisit::Proper { .. }) {
+    if invalid || !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Ok(SelectedForwardHost::Invalid);
     }
     Ok(SelectedForwardHost::Name(
@@ -556,7 +556,7 @@ fn selected_reverse_address(
     if allocation_failed {
         return Err(SelectedReverseAddressFailure::SystemLimit);
     }
-    if invalid || !matches!(end, TermRefListVisit::Proper { .. }) {
+    if invalid || !matches!(end, RegionSetListVisit::Proper { .. }) {
         return Ok(None);
     }
     Ok(std::str::from_utf8(&bytes)
@@ -616,7 +616,7 @@ fn selected_reverse_bif<'call>(
             }
             Ok(matches!(
                 value.integer_sign_magnitude()?,
-                TermIntegerSignMagnitude::Nonnegative(milliseconds)
+                RegionSetIntegerSignMagnitude::Nonnegative(milliseconds)
                     if milliseconds <= remaining
             ))
         }) {

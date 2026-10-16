@@ -29,8 +29,8 @@ use aho_corasick::Anchored;
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeCall, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef,
+    TermRefListItem,
 };
 
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
@@ -560,8 +560,8 @@ fn selected_split_options(
         return Err(error);
     }
     match visit {
-        TermRefListVisit::Proper { .. } => Ok(parsed),
-        TermRefListVisit::Improper { elements } if elements > 0 => Ok(parsed),
+        RegionSetListVisit::Proper { .. } => Ok(parsed),
+        RegionSetListVisit::Improper { elements } if elements > 0 => Ok(parsed),
         _ => Err(ExceptionSpec::Badarg),
     }
 }
@@ -878,14 +878,14 @@ fn selected_match_scope_item(option: TermRef<'_>) -> Result<(u64, i64), Exceptio
         .map_err(crate::arith::selected_projection_exception)?
         .ok_or(ExceptionSpec::Badarg)
         .and_then(|(start, length)| {
-            let TermIntegerSignMagnitude::Nonnegative(start) = start else {
+            let RegionSetIntegerSignMagnitude::Nonnegative(start) = start else {
                 return Err(ExceptionSpec::Badarg);
             };
             let length = match length {
-                TermIntegerSignMagnitude::Nonnegative(value) => {
+                RegionSetIntegerSignMagnitude::Nonnegative(value) => {
                     i64::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
                 }
-                TermIntegerSignMagnitude::Negative(value) => {
+                RegionSetIntegerSignMagnitude::Negative(value) => {
                     -i64::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
                 }
                 _ => return Err(ExceptionSpec::Badarg),
@@ -924,8 +924,8 @@ fn selected_match_scope(
         return Err(error);
     }
     match visit {
-        TermRefListVisit::Proper { .. } => {}
-        TermRefListVisit::Improper { elements } if elements > 0 => {}
+        RegionSetListVisit::Proper { .. } => {}
+        RegionSetListVisit::Improper { elements } if elements > 0 => {}
         _ => return Err(ExceptionSpec::Badarg),
     }
     let Some((start, length)) = scope else {
@@ -1048,7 +1048,7 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<CompiledPattern, Excep
     if let Some(error) = failure {
         return Err(error);
     }
-    if !matches!(visit, TermRefListVisit::Proper { .. }) || patterns.is_empty() {
+    if !matches!(visit, RegionSetListVisit::Proper { .. }) || patterns.is_empty() {
         return Err(ExceptionSpec::Badarg);
     }
     let tag = if patterns.len() == 1 { "bm" } else { "ac" };
@@ -1759,7 +1759,7 @@ fn selected_copy_body<'call>(
                 .map_err(crate::arith::selected_access_exception)?
                 .map_err(crate::arith::selected_projection_exception)?
             {
-                TermIntegerSignMagnitude::Nonnegative(count) => count,
+                RegionSetIntegerSignMagnitude::Nonnegative(count) => count,
                 _ => return Err(ExceptionSpec::Badarg),
             }
         } else {
@@ -1908,7 +1908,9 @@ pub fn bif_binary_at_2_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let position = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(position))) => usize::try_from(position).ok(),
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(position))) => {
+            usize::try_from(position).ok()
+        }
         Ok(Ok(_)) => None,
         Ok(Err(rejection)) => {
             return call

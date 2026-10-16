@@ -20,7 +20,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude, TermNumber,
+    NativeOutcome, RegionSetIntegerSignMagnitude, TermNumber,
 };
 
 use dreamvm_term::{
@@ -469,18 +469,19 @@ fn selected_shift<'call>(
         let right_class = right.integer_sign_magnitude()?;
         if matches!(
             left_class,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) || matches!(
             right_class,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) {
             return Ok(SelectedShiftPlan::Badarith);
         }
 
-        let left_is_zero = left_class == TermIntegerSignMagnitude::Nonnegative(0);
+        let left_is_zero = left_class == RegionSetIntegerSignMagnitude::Nonnegative(0);
         let left_is_negative = matches!(
             left_class,
-            TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow
+            RegionSetIntegerSignMagnitude::Negative(_)
+                | RegionSetIntegerSignMagnitude::NegativeOverflow
         );
         let count = selected_otp_shift_count(right_class);
         if matches!(
@@ -602,21 +603,19 @@ fn selected_shift<'call>(
     }
 }
 
-fn selected_otp_shift_count(class: TermIntegerSignMagnitude) -> OtpShiftCount {
+fn selected_otp_shift_count(class: RegionSetIntegerSignMagnitude) -> OtpShiftCount {
     match class {
-        TermIntegerSignMagnitude::Nonnegative(value) if value <= OTP_SMALL_MAX as u64 => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) if value <= OTP_SMALL_MAX as u64 => {
             OtpShiftCount::Small(value as i64)
         }
-        TermIntegerSignMagnitude::Negative(value) if value <= OTP_SMALL_MIN.unsigned_abs() => {
+        RegionSetIntegerSignMagnitude::Negative(value) if value <= OTP_SMALL_MIN.unsigned_abs() => {
             OtpShiftCount::Small(-(value as i64))
         }
-        TermIntegerSignMagnitude::Nonnegative(_) | TermIntegerSignMagnitude::PositiveOverflow => {
-            OtpShiftCount::PositiveBig
-        }
-        TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow => {
-            OtpShiftCount::NegativeBig
-        }
-        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+        RegionSetIntegerSignMagnitude::Nonnegative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow => OtpShiftCount::PositiveBig,
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => OtpShiftCount::NegativeBig,
+        RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger => {
             unreachable!("the selected shift caller validates both integer operands")
         }
     }

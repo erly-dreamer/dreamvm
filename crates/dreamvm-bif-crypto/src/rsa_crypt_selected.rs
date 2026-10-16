@@ -7,7 +7,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermRefListItem, TermRefListVisit,
+    NativeOutcome, RegionSetListVisit, TermRefListItem,
 };
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
@@ -137,7 +137,7 @@ fn read_key_parts(args: BifArgs<'_>, private: bool) -> Result<Vec<Vec<u8>>, Cryp
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { elements }) if elements <= 16 => Ok(parts),
+            Ok(RegionSetListVisit::Proper { elements }) if elements <= 16 => Ok(parts),
             Ok(_) => Err(key_error(private)),
             Err(error) => Err(projection_failure(error)),
         }
@@ -387,8 +387,9 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
             return Err(failure);
         }
         match visit {
-            Ok(TermRefListVisit::Proper { elements } | TermRefListVisit::Improper { elements })
-                if elements <= 1024 => {}
+            Ok(
+                RegionSetListVisit::Proper { elements } | RegionSetListVisit::Improper { elements },
+            ) if elements <= 1024 => {}
             Ok(_) => return Err(nif_badarg(1185, 3, "Expected a list")),
             Err(error) => return Err(projection_failure(error)),
         }

@@ -23,9 +23,9 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
-    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermNumber, TermRef,
-    TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent,
-    TermRefWalkVisit,
+    NativeCallInstallRejection, NativePinned, RegionSetIntegerSignMagnitude, RegionSetListVisit,
+    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermNumber, TermRef,
+    TermRefListItem, TermRefWalkEvent,
 };
 
 use dreamvm_error::Class;
@@ -1220,10 +1220,10 @@ pub fn bif_make_tuple3_selected<'call>(
             return selected_make_tuple_exception(call, ExceptionSpec::RustPanic);
         }
     };
-    if bad_pair || matches!(first, TermRefListVisit::Improper { .. }) {
+    if bad_pair || matches!(first, RegionSetListVisit::Improper { .. }) {
         return selected_make_tuple_exception(call, ExceptionSpec::Badarg);
     }
-    let TermRefListVisit::Proper { elements } = first else {
+    let RegionSetListVisit::Proper { elements } = first else {
         return selected_make_tuple_exception(call, ExceptionSpec::RustPanic);
     };
 
@@ -1279,7 +1279,7 @@ pub fn bif_make_tuple3_selected<'call>(
         return selected_make_tuple_install_failure(call, failure);
     }
     match second {
-        Ok(Ok(TermRefListVisit::Proper {
+        Ok(Ok(RegionSetListVisit::Proper {
             elements: second_elements,
         })) if second_elements == elements => {}
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -2036,7 +2036,7 @@ fn selected_raise_stacktrace_syntax(
         return Err(failure);
     }
     Ok(match visited {
-        TermRefListVisit::Proper { elements } if valid => Some((elements, has_legacy_frames)),
+        RegionSetListVisit::Proper { elements } if valid => Some((elements, has_legacy_frames)),
         _ => None,
     })
 }
@@ -2622,7 +2622,7 @@ fn selected_system_flag_plan(
             || selected_system_flag_projection(value.as_atom())?.ok_or(ExceptionSpec::Badarg);
         let nonnegative = || match selected_system_flag_projection(value.integer_sign_magnitude())?
         {
-            TermIntegerSignMagnitude::Nonnegative(n) if n <= i64::MAX as u64 => Ok(n as usize),
+            RegionSetIntegerSignMagnitude::Nonnegative(n) if n <= i64::MAX as u64 => Ok(n as usize),
             _ => Err(ExceptionSpec::Badarg),
         };
         let small = || match value.as_small() {
@@ -3721,14 +3721,16 @@ pub fn bif_erlang_posixtime_to_universaltime_1_selected<'call>(
     crate::time_calendar::selected_datetime_result(call, args, selected_posix_utc_fields(seconds))
 }
 
-fn selected_posix_seconds(value: TermIntegerSignMagnitude) -> Option<i64> {
+fn selected_posix_seconds(value: RegionSetIntegerSignMagnitude) -> Option<i64> {
     match value {
-        TermIntegerSignMagnitude::Nonnegative(magnitude) => i64::try_from(magnitude).ok(),
-        TermIntegerSignMagnitude::Negative(magnitude) => i64::try_from(-i128::from(magnitude)).ok(),
-        TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow
-        | TermIntegerSignMagnitude::Float
-        | TermIntegerSignMagnitude::NotInteger => None,
+        RegionSetIntegerSignMagnitude::Nonnegative(magnitude) => i64::try_from(magnitude).ok(),
+        RegionSetIntegerSignMagnitude::Negative(magnitude) => {
+            i64::try_from(-i128::from(magnitude)).ok()
+        }
+        RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow
+        | RegionSetIntegerSignMagnitude::Float
+        | RegionSetIntegerSignMagnitude::NotInteger => None,
     }
 }
 
@@ -3778,11 +3780,11 @@ mod selected_posix_time_tests {
     #[test]
     fn signed_range_and_extreme_calendar_match_pinned_otp() {
         assert_eq!(
-            selected_posix_seconds(TermIntegerSignMagnitude::Negative(1_u64 << 63)),
+            selected_posix_seconds(RegionSetIntegerSignMagnitude::Negative(1_u64 << 63)),
             Some(i64::MIN)
         );
         assert_eq!(
-            selected_posix_seconds(TermIntegerSignMagnitude::Nonnegative(1_u64 << 63)),
+            selected_posix_seconds(RegionSetIntegerSignMagnitude::Nonnegative(1_u64 << 63)),
             None
         );
         assert_eq!(
@@ -5322,13 +5324,13 @@ pub fn bif_list_to_tuple_selected<'call>(
         return selected_list_to_tuple_install_failure(call, failure);
     }
     match list_visit {
-        TermRefListVisit::Proper { elements } if elements == pins.len() => {}
-        TermRefListVisit::Improper { .. } | TermRefListVisit::Limit { .. } => {
+        RegionSetListVisit::Proper { elements } if elements == pins.len() => {}
+        RegionSetListVisit::Improper { .. } | RegionSetListVisit::Limit { .. } => {
             return selected_list_to_tuple_exception(call, ExceptionSpec::Badarg);
         }
-        TermRefListVisit::Proper { .. }
-        | TermRefListVisit::Stopped { .. }
-        | TermRefListVisit::Cycle { .. } => {
+        RegionSetListVisit::Proper { .. }
+        | RegionSetListVisit::Stopped { .. }
+        | RegionSetListVisit::Cycle { .. } => {
             return selected_list_to_tuple_exception(call, ExceptionSpec::RustPanic);
         }
     }
@@ -5789,18 +5791,18 @@ fn selected_list_to_atom<'call>(
         }
     };
     if let Some(exception) = stopped_by {
-        return if matches!(list_visit, TermRefListVisit::Stopped { .. }) {
+        return if matches!(list_visit, RegionSetListVisit::Stopped { .. }) {
             selected_list_to_atom_exception(call, exception)
         } else {
             selected_list_to_atom_exception(call, ExceptionSpec::RustPanic)
         };
     }
     match list_visit {
-        TermRefListVisit::Proper { .. } => {}
-        TermRefListVisit::Improper { .. } => {
+        RegionSetListVisit::Proper { .. } => {}
+        RegionSetListVisit::Improper { .. } => {
             return selected_list_to_atom_exception(call, ExceptionSpec::Badarg);
         }
-        TermRefListVisit::Limit { .. } => {
+        RegionSetListVisit::Limit { .. } => {
             let exception = if existing_only {
                 ExceptionSpec::Badarg
             } else {
@@ -5808,7 +5810,7 @@ fn selected_list_to_atom<'call>(
             };
             return selected_list_to_atom_exception(call, exception);
         }
-        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+        RegionSetListVisit::Stopped { .. } | RegionSetListVisit::Cycle { .. } => {
             return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic);
         }
     }
@@ -5894,7 +5896,7 @@ fn selected_integer_text(
 ) -> Result<String, ExceptionSpec> {
     let radix = if let Some(index) = radix_argument {
         match args.with_term_ref(index, |value| value.integer_sign_magnitude()) {
-            Ok(Ok(TermIntegerSignMagnitude::Nonnegative(radix @ 2..=36))) => radix as u32,
+            Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(radix @ 2..=36))) => radix as u32,
             Ok(Ok(_)) => return Err(ExceptionSpec::Badarg),
             Ok(Err(rejection)) => {
                 return Err(crate::arith::selected_projection_exception(rejection));
@@ -6232,17 +6234,17 @@ fn selected_float_options(args: BifArgs<'_>) -> Result<SelectedFloatOptions, Exc
         .map_err(crate::arith::selected_access_exception)?
         .map_err(crate::arith::selected_projection_exception)?;
     if let Some(exception) = stopped_by {
-        return if matches!(visited, TermRefListVisit::Stopped { .. }) {
+        return if matches!(visited, RegionSetListVisit::Stopped { .. }) {
             Err(exception)
         } else {
             Err(ExceptionSpec::RustPanic)
         };
     }
     match visited {
-        TermRefListVisit::Proper { .. } => Ok(options),
-        TermRefListVisit::Improper { .. } => Err(ExceptionSpec::Badarg),
-        TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
-        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+        RegionSetListVisit::Proper { .. } => Ok(options),
+        RegionSetListVisit::Improper { .. } => Err(ExceptionSpec::Badarg),
+        RegionSetListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+        RegionSetListVisit::Stopped { .. } | RegionSetListVisit::Cycle { .. } => {
             Err(ExceptionSpec::RustPanic)
         }
     }
@@ -6494,15 +6496,15 @@ pub fn bif_list_to_float_1_selected<'call>(
     };
     if let Some(exception) = stopped_by {
         return call
-            .raise(if matches!(visited, TermRefListVisit::Stopped { .. }) {
+            .raise(if matches!(visited, RegionSetListVisit::Stopped { .. }) {
                 exception
             } else {
                 ExceptionSpec::RustPanic
             })
             .expect("one float call installs one terminal");
     }
-    if !matches!(visited, TermRefListVisit::Proper { .. }) {
-        let exception = if matches!(visited, TermRefListVisit::Improper { .. }) {
+    if !matches!(visited, RegionSetListVisit::Proper { .. }) {
+        let exception = if matches!(visited, RegionSetListVisit::Improper { .. }) {
             ExceptionSpec::Badarg
         } else {
             ExceptionSpec::RustPanic
@@ -8257,8 +8259,8 @@ pub fn bif_binary_to_list_3_selected<'call>(
             args.with_term_ref(2, |value| value.integer_sign_magnitude()),
         )?;
         let (
-            TermIntegerSignMagnitude::Nonnegative(start),
-            TermIntegerSignMagnitude::Nonnegative(stop),
+            RegionSetIntegerSignMagnitude::Nonnegative(start),
+            RegionSetIntegerSignMagnitude::Nonnegative(stop),
         ) = (start, stop)
         else {
             return Err(ExceptionSpec::Badarg);
@@ -9100,45 +9102,45 @@ fn selected_env_string_arg(
     let walk = args.with_term_ref(index, |root| {
         root.walk_selected(|event| {
             let TermRefWalkEvent::Enter { edge, value } = event else {
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             };
             if value.is_nil() {
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             }
             if let Some(codepoint) = value.as_small() {
-                if !matches!(edge, TermRefWalkEdge::ListHead) {
+                if !matches!(edge, RegionSetTermWalkEdge::ListHead) {
                     rejected = Some(ExceptionSpec::Badarg);
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 }
                 let character = u32::try_from(codepoint).ok().and_then(char::from_u32);
                 let Some(character) = character else {
                     rejected = Some(ExceptionSpec::Badarg);
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 };
                 if character == '\0' || (reject_eq && character == '=') {
                     rejected = Some(ExceptionSpec::Badarg);
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 }
                 if text.try_reserve(character.len_utf8()).is_err() {
                     rejected = Some(ExceptionSpec::SystemLimit);
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 }
                 text.push(character);
-                return TermRefWalkControl::Skip;
+                return RegionSetTermWalkControl::Skip;
             }
             match value.class() {
-                Ok(LexicalTermClass::ListCell) => TermRefWalkControl::ListCell,
+                Ok(LexicalTermClass::ListCell) => RegionSetTermWalkControl::ListCell,
                 Ok(_) => {
                     rejected = Some(ExceptionSpec::Badarg);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
                 Err(RegionSetTermProjectionRejection::Allocation) => {
                     rejected = Some(ExceptionSpec::SystemLimit);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
                 Err(_) => {
                     rejected = Some(ExceptionSpec::RustPanic);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         })
@@ -9154,7 +9156,7 @@ fn selected_env_string_arg(
     if let Some(exception) = rejected {
         return Err(exception);
     }
-    if !matches!(visited, TermRefWalkVisit::Complete { .. }) {
+    if !matches!(visited, RegionSetTermWalkVisit::Complete { .. }) {
         return Err(ExceptionSpec::Badarg);
     }
     Ok(text)
@@ -9996,7 +9998,7 @@ fn selected_binary_part_access<T>(
 fn selected_binary_part_tuple_integer(
     args: BifArgs<'_>,
     index: usize,
-) -> Result<TermIntegerSignMagnitude, ExceptionSpec> {
+) -> Result<RegionSetIntegerSignMagnitude, ExceptionSpec> {
     match args.with_term_ref(1, |pos_len| {
         pos_len.with_tuple_element(index, |value| value.integer_sign_magnitude())
     }) {
@@ -10032,17 +10034,19 @@ fn selected_binary_part_projection_failure(
 fn selected_binary_part_range(
     subject_bit_len: u64,
     mut byte_start: u64,
-    length: TermIntegerSignMagnitude,
+    length: RegionSetIntegerSignMagnitude,
 ) -> Option<(u64, u64)> {
     let (byte_len, negative) = match length {
-        TermIntegerSignMagnitude::Nonnegative(value) if value <= i64::MAX as u64 => (value, false),
-        TermIntegerSignMagnitude::Negative(value) if value <= i64::MAX as u64 => (value, true),
-        TermIntegerSignMagnitude::Nonnegative(_)
-        | TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow
-        | TermIntegerSignMagnitude::Float
-        | TermIntegerSignMagnitude::NotInteger => return None,
+        RegionSetIntegerSignMagnitude::Nonnegative(value) if value <= i64::MAX as u64 => {
+            (value, false)
+        }
+        RegionSetIntegerSignMagnitude::Negative(value) if value <= i64::MAX as u64 => (value, true),
+        RegionSetIntegerSignMagnitude::Nonnegative(_)
+        | RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow
+        | RegionSetIntegerSignMagnitude::Float
+        | RegionSetIntegerSignMagnitude::NotInteger => return None,
     };
     if negative {
         if byte_len > byte_start {
@@ -10060,14 +10064,14 @@ fn selected_binary_part_range(
     Some((byte_start, byte_len))
 }
 
-fn selected_binary_part_start(start: TermIntegerSignMagnitude) -> Option<u64> {
+fn selected_binary_part_start(start: RegionSetIntegerSignMagnitude) -> Option<u64> {
     match start {
-        TermIntegerSignMagnitude::Nonnegative(value) => Some(value),
-        TermIntegerSignMagnitude::Negative(_)
-        | TermIntegerSignMagnitude::PositiveOverflow
-        | TermIntegerSignMagnitude::NegativeOverflow
-        | TermIntegerSignMagnitude::Float
-        | TermIntegerSignMagnitude::NotInteger => None,
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => Some(value),
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow
+        | RegionSetIntegerSignMagnitude::NegativeOverflow
+        | RegionSetIntegerSignMagnitude::Float
+        | RegionSetIntegerSignMagnitude::NotInteger => None,
     }
 }
 

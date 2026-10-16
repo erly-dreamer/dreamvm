@@ -79,7 +79,7 @@ use std::sync::Mutex;
 
 use dreamvm_bif_macro::bif;
 
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, RegionSetIntegerSignMagnitude};
 
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 
@@ -906,7 +906,7 @@ fn selected_net_ticktime_u64(args: BifArgs<'_>, index: usize) -> Result<u64, Exc
         .map_err(crate::arith::selected_access_exception)?
         .map_err(crate::arith::selected_projection_exception)?
     {
-        TermIntegerSignMagnitude::Nonnegative(value) => Ok(value),
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => Ok(value),
         _ => Err(ExceptionSpec::Badarg),
     }
 }

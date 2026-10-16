@@ -3,7 +3,7 @@
 use super::{AtomicsMode, AtomicsResource};
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude,
+    NativeOutcome, RegionSetIntegerSignMagnitude,
 };
 use dreamvm_term::RegionSetTermProjectionRejection;
 use erly_symbols::Atom;
@@ -39,7 +39,10 @@ fn install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     }
 }
 
-fn integer(args: BifArgs<'_>, index: usize) -> Result<TermIntegerSignMagnitude, ExceptionSpec> {
+fn integer(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<RegionSetIntegerSignMagnitude, ExceptionSpec> {
     args.with_term_ref(index, |value| value.integer_sign_magnitude())
         .map_err(access_exception)?
         .map_err(projection_exception)
@@ -53,15 +56,15 @@ pub fn bif_erts_internal_atomics_new_selected<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     let size = match integer(args, 0) {
-        Ok(TermIntegerSignMagnitude::Nonnegative(size)) if size > 0 => size,
-        Ok(TermIntegerSignMagnitude::PositiveOverflow) => {
+        Ok(RegionSetIntegerSignMagnitude::Nonnegative(size)) if size > 0 => size,
+        Ok(RegionSetIntegerSignMagnitude::PositiveOverflow) => {
             return raise(call, ExceptionSpec::SystemLimit);
         }
         Ok(_) => return raise(call, ExceptionSpec::Badarg),
         Err(exception) => return raise(call, exception),
     };
     let opts = match integer(args, 1) {
-        Ok(TermIntegerSignMagnitude::Nonnegative(opts)) => opts,
+        Ok(RegionSetIntegerSignMagnitude::Nonnegative(opts)) => opts,
         Ok(_) => return raise(call, ExceptionSpec::Badarg),
         Err(exception) => return raise(call, exception),
     };
@@ -114,8 +117,8 @@ fn with_atomics<R>(
     .ok_or(ExceptionSpec::Badarg)?
 }
 
-fn cell_index(value: TermIntegerSignMagnitude, len: usize) -> Result<usize, ExceptionSpec> {
-    let TermIntegerSignMagnitude::Nonnegative(value) = value else {
+fn cell_index(value: RegionSetIntegerSignMagnitude, len: usize) -> Result<usize, ExceptionSpec> {
+    let RegionSetIntegerSignMagnitude::Nonnegative(value) = value else {
         return Err(ExceptionSpec::Badarg);
     };
     let index = usize::try_from(value)
@@ -125,27 +128,32 @@ fn cell_index(value: TermIntegerSignMagnitude, len: usize) -> Result<usize, Exce
     (index < len).then_some(index).ok_or(ExceptionSpec::Badarg)
 }
 
-fn value_bits(mode: AtomicsMode, value: TermIntegerSignMagnitude) -> Result<i64, ExceptionSpec> {
+fn value_bits(
+    mode: AtomicsMode,
+    value: RegionSetIntegerSignMagnitude,
+) -> Result<i64, ExceptionSpec> {
     match (mode, value) {
-        (AtomicsMode::Signed, TermIntegerSignMagnitude::Nonnegative(value))
+        (AtomicsMode::Signed, RegionSetIntegerSignMagnitude::Nonnegative(value))
             if value <= i64::MAX as u64 =>
         {
             Ok(value as i64)
         }
-        (AtomicsMode::Signed, TermIntegerSignMagnitude::Negative(magnitude))
+        (AtomicsMode::Signed, RegionSetIntegerSignMagnitude::Negative(magnitude))
             if magnitude <= (1_u64 << 63) =>
         {
             Ok(magnitude.wrapping_neg() as i64)
         }
-        (AtomicsMode::Unsigned, TermIntegerSignMagnitude::Nonnegative(value)) => Ok(value as i64),
+        (AtomicsMode::Unsigned, RegionSetIntegerSignMagnitude::Nonnegative(value)) => {
+            Ok(value as i64)
+        }
         _ => Err(ExceptionSpec::Badarg),
     }
 }
 
-fn increment_bits(value: TermIntegerSignMagnitude) -> Result<i64, ExceptionSpec> {
+fn increment_bits(value: RegionSetIntegerSignMagnitude) -> Result<i64, ExceptionSpec> {
     match value {
-        TermIntegerSignMagnitude::Nonnegative(value) => Ok(value as i64),
-        TermIntegerSignMagnitude::Negative(magnitude) if magnitude <= (1_u64 << 63) => {
+        RegionSetIntegerSignMagnitude::Nonnegative(value) => Ok(value as i64),
+        RegionSetIntegerSignMagnitude::Negative(magnitude) if magnitude <= (1_u64 << 63) => {
             Ok(magnitude.wrapping_neg() as i64)
         }
         _ => Err(ExceptionSpec::Badarg),

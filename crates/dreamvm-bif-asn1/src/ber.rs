@@ -42,8 +42,8 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeCall,
-    NativeCallInstallRejection, NativeOutcome, TermRef, TermRefListVisit, TermRefWalkControl,
-    TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    NativeCallInstallRejection, NativeOutcome, RegionSetListVisit, RegionSetTermWalkControl,
+    RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRef, TermRefWalkEvent,
 };
 
 use dreamvm_error::{
@@ -270,23 +270,23 @@ impl SelectedEncodePlan {
         let visit = root
             .walk_selected(|event| {
                 if failure.is_some() {
-                    return TermRefWalkControl::Stop;
+                    return RegionSetTermWalkControl::Stop;
                 }
                 match event {
                     TermRefWalkEvent::Enter {
-                        edge: TermRefWalkEdge::Root | TermRefWalkEdge::ListHead,
+                        edge: RegionSetTermWalkEdge::Root | RegionSetTermWalkEdge::ListHead,
                         value,
                     } => {
                         let tag = match selected_tlv_tag(value) {
                             Ok(tag) => tag,
                             Err(error) => {
                                 failure = Some(error);
-                                return TermRefWalkControl::Stop;
+                                return RegionSetTermWalkControl::Stop;
                             }
                         };
                         if nodes.try_reserve(1).is_err() || open.try_reserve(1).is_err() {
                             failure = Some(SelectedEncodeFailure::Allocation);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         }
                         let index = nodes.len();
                         nodes.push(SelectedEncodeNode {
@@ -295,82 +295,84 @@ impl SelectedEncodePlan {
                             value: SelectedPlannedValue::Constructed,
                         });
                         open.push(index);
-                        TermRefWalkControl::TupleElement { index: 1 }
+                        RegionSetTermWalkControl::TupleElement { index: 1 }
                     }
                     TermRefWalkEvent::Enter {
-                        edge: TermRefWalkEdge::TupleElement { index: 1 },
+                        edge: RegionSetTermWalkEdge::TupleElement { index: 1 },
                         value,
                     } => {
                         let Some(&node_index) = open.last() else {
                             failure = Some(SelectedEncodeFailure::Invalid);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         };
                         match value.as_binary_bytes() {
                             Ok(Some(bytes)) => {
                                 nodes[node_index].content_len = bytes.len();
                                 nodes[node_index].value = SelectedPlannedValue::Primitive(bytes);
-                                TermRefWalkControl::Skip
+                                RegionSetTermWalkControl::Skip
                             }
-                            Ok(None) if value.is_nil() => TermRefWalkControl::Skip,
+                            Ok(None) if value.is_nil() => RegionSetTermWalkControl::Skip,
                             Ok(None) => {
                                 let spine = match value.visit_list(usize::MAX, |_| true) {
                                     Ok(spine) => spine,
                                     Err(error) => {
                                         failure = Some(SelectedEncodeFailure::Projection(error));
-                                        return TermRefWalkControl::Stop;
+                                        return RegionSetTermWalkControl::Stop;
                                     }
                                 };
                                 match spine {
-                                    TermRefListVisit::Proper { .. } => TermRefWalkControl::ListCell,
-                                    TermRefListVisit::Improper { .. }
-                                    | TermRefListVisit::Stopped { .. }
-                                    | TermRefListVisit::Cycle { .. } => {
-                                        failure = Some(SelectedEncodeFailure::Invalid);
-                                        TermRefWalkControl::Stop
+                                    RegionSetListVisit::Proper { .. } => {
+                                        RegionSetTermWalkControl::ListCell
                                     }
-                                    TermRefListVisit::Limit { .. } => {
+                                    RegionSetListVisit::Improper { .. }
+                                    | RegionSetListVisit::Stopped { .. }
+                                    | RegionSetListVisit::Cycle { .. } => {
+                                        failure = Some(SelectedEncodeFailure::Invalid);
+                                        RegionSetTermWalkControl::Stop
+                                    }
+                                    RegionSetListVisit::Limit { .. } => {
                                         failure = Some(SelectedEncodeFailure::Capacity);
-                                        TermRefWalkControl::Stop
+                                        RegionSetTermWalkControl::Stop
                                     }
                                 }
                             }
                             Err(error) => {
                                 failure = Some(SelectedEncodeFailure::Projection(error));
-                                TermRefWalkControl::Stop
+                                RegionSetTermWalkControl::Stop
                             }
                         }
                     }
                     TermRefWalkEvent::Enter {
-                        edge: TermRefWalkEdge::ListTail,
+                        edge: RegionSetTermWalkEdge::ListTail,
                         value,
-                    } if value.is_nil() => TermRefWalkControl::Skip,
+                    } if value.is_nil() => RegionSetTermWalkControl::Skip,
                     TermRefWalkEvent::Enter {
-                        edge: TermRefWalkEdge::ListTail,
+                        edge: RegionSetTermWalkEdge::ListTail,
                         value,
                     } => match value.with_cons(|_, _| ()) {
-                        Ok(Some(())) => TermRefWalkControl::ListCell,
+                        Ok(Some(())) => RegionSetTermWalkControl::ListCell,
                         Ok(None) => {
                             failure = Some(SelectedEncodeFailure::Invalid);
-                            TermRefWalkControl::Stop
+                            RegionSetTermWalkControl::Stop
                         }
                         Err(error) => {
                             failure = Some(SelectedEncodeFailure::Projection(error));
-                            TermRefWalkControl::Stop
+                            RegionSetTermWalkControl::Stop
                         }
                     },
                     TermRefWalkEvent::Leave {
-                        edge: TermRefWalkEdge::Root | TermRefWalkEdge::ListHead,
+                        edge: RegionSetTermWalkEdge::Root | RegionSetTermWalkEdge::ListHead,
                     } => {
                         let Some(node_index) = open.pop() else {
                             failure = Some(SelectedEncodeFailure::Invalid);
-                            return TermRefWalkControl::Stop;
+                            return RegionSetTermWalkControl::Stop;
                         };
                         let node = &nodes[node_index];
                         let node_len = match encoded_tlv_len(node.tag, node.content_len) {
                             Ok(length) => length,
                             Err(()) => {
                                 failure = Some(SelectedEncodeFailure::Capacity);
-                                return TermRefWalkControl::Stop;
+                                return RegionSetTermWalkControl::Stop;
                             }
                         };
                         if let Some(&parent_index) = open.last() {
@@ -378,18 +380,18 @@ impl SelectedEncodePlan {
                                 nodes[parent_index].content_len.checked_add(node_len)
                             else {
                                 failure = Some(SelectedEncodeFailure::Capacity);
-                                return TermRefWalkControl::Stop;
+                                return RegionSetTermWalkControl::Stop;
                             };
                             nodes[parent_index].content_len = content_len;
                         } else {
                             encoded_len = Some(node_len);
                         }
-                        TermRefWalkControl::Skip
+                        RegionSetTermWalkControl::Skip
                     }
-                    TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+                    TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
                     TermRefWalkEvent::Enter { .. } => {
                         failure = Some(SelectedEncodeFailure::Invalid);
-                        TermRefWalkControl::Stop
+                        RegionSetTermWalkControl::Stop
                     }
                 }
             })
@@ -398,14 +400,14 @@ impl SelectedEncodePlan {
             return Err(failure);
         }
         match visit {
-            TermRefWalkVisit::Complete { .. } if open.is_empty() => Ok(Self {
+            RegionSetTermWalkVisit::Complete { .. } if open.is_empty() => Ok(Self {
                 nodes,
                 encoded_len: encoded_len.ok_or(SelectedEncodeFailure::Invalid)?,
             }),
-            TermRefWalkVisit::Complete { .. } | TermRefWalkVisit::Stopped { .. } => {
+            RegionSetTermWalkVisit::Complete { .. } | RegionSetTermWalkVisit::Stopped { .. } => {
                 Err(SelectedEncodeFailure::Invalid)
             }
-            TermRefWalkVisit::Cycle { .. } => Err(SelectedEncodeFailure::Invalid),
+            RegionSetTermWalkVisit::Cycle { .. } => Err(SelectedEncodeFailure::Invalid),
         }
     }
 

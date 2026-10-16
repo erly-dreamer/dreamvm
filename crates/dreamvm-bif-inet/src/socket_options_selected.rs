@@ -309,7 +309,7 @@ fn control_size(value: TermRef<'_>, default: usize) -> Result<Option<usize>, Exc
         .integer_sign_magnitude()
         .map_err(selected_option_projection_failure)?
     {
-        TermIntegerSignMagnitude::Nonnegative(size) if size > 0 => {
+        RegionSetIntegerSignMagnitude::Nonnegative(size) if size > 0 => {
             if libc::c_ulong::try_from(size).is_err() {
                 return Ok(None);
             }

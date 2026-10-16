@@ -23,7 +23,7 @@
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude, TermNumber,
+    NativeOutcome, RegionSetIntegerSignMagnitude, TermNumber,
 };
 
 use dreamvm_term::{
@@ -886,12 +886,12 @@ pub fn bif_div_selected<'call>(
 ) -> NativeOutcome<'call> {
     let operands = args.with_term_ref_pair(0, 1, |left, right| {
         let right_classification = right.integer_sign_magnitude()?;
-        if right_classification == TermIntegerSignMagnitude::Nonnegative(0) {
+        if right_classification == RegionSetIntegerSignMagnitude::Nonnegative(0) {
             return Ok(SelectedDivOperands::Badarith);
         }
         if matches!(
             right_classification,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) {
             return Ok(SelectedDivOperands::Badarith);
         }
@@ -899,7 +899,7 @@ pub fn bif_div_selected<'call>(
         let left_classification = left.integer_sign_magnitude()?;
         if matches!(
             left_classification,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) {
             return Ok(SelectedDivOperands::Badarith);
         }
@@ -1002,12 +1002,12 @@ pub fn bif_rem_selected<'call>(
 ) -> NativeOutcome<'call> {
     let operands = args.with_term_ref_pair(0, 1, |left, right| {
         let right_classification = right.integer_sign_magnitude()?;
-        if right_classification == TermIntegerSignMagnitude::Nonnegative(0) {
+        if right_classification == RegionSetIntegerSignMagnitude::Nonnegative(0) {
             return Ok(SelectedRemOperands::Badarith);
         }
         if matches!(
             right_classification,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) {
             return Ok(SelectedRemOperands::Badarith);
         }
@@ -1015,7 +1015,7 @@ pub fn bif_rem_selected<'call>(
         let left_classification = left.integer_sign_magnitude()?;
         if matches!(
             left_classification,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+            RegionSetIntegerSignMagnitude::Float | RegionSetIntegerSignMagnitude::NotInteger
         ) {
             return Ok(SelectedRemOperands::Badarith);
         }
@@ -1120,10 +1120,12 @@ pub fn bif_abs_selected<'call>(
     };
 
     match classification {
-        TermIntegerSignMagnitude::Nonnegative(_) | TermIntegerSignMagnitude::PositiveOverflow => {
+        RegionSetIntegerSignMagnitude::Nonnegative(_)
+        | RegionSetIntegerSignMagnitude::PositiveOverflow => {
             selected_abs_return_argument(call, args)
         }
-        TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow => {
+        RegionSetIntegerSignMagnitude::Negative(_)
+        | RegionSetIntegerSignMagnitude::NegativeOverflow => {
             let number = selected_abs_number(call, args);
             let number = match number {
                 Ok(number) => number,
@@ -1142,7 +1144,7 @@ pub fn bif_abs_selected<'call>(
             };
             selected_abs_return_built(call, args, TermNumber::Integer(-value))
         }
-        TermIntegerSignMagnitude::Float => {
+        RegionSetIntegerSignMagnitude::Float => {
             let number = selected_abs_number(call, args);
             let SelectedUnaryNumber::Float(value) = (match number {
                 Ok(number) => number,
@@ -1156,7 +1158,9 @@ pub fn bif_abs_selected<'call>(
                 selected_abs_return_built(call, args, TermNumber::Float(value.abs()))
             }
         }
-        TermIntegerSignMagnitude::NotInteger => selected_abs_exception(call, ExceptionSpec::Badarg),
+        RegionSetIntegerSignMagnitude::NotInteger => {
+            selected_abs_exception(call, ExceptionSpec::Badarg)
+        }
     }
 }
 

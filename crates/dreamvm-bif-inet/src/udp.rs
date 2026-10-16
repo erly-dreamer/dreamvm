@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
-    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit, TermRefWalkEvent,
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -2013,7 +2013,7 @@ fn selected_udp_bytes(
         return Err(failure);
     }
     match end {
-        dreamvm_bif_traits::TermRefListVisit::Proper { .. } => Ok(bytes),
+        dreamvm_bif_traits::RegionSetListVisit::Proper { .. } => Ok(bytes),
         _ => Err(SelectedUdpOpenParseFailure::Badarg),
     }
 }
@@ -2243,7 +2243,7 @@ fn selected_udp_open_options(
         return Err(failure);
     }
     match end {
-        dreamvm_bif_traits::TermRefListVisit::Proper { .. } => Ok(options),
+        dreamvm_bif_traits::RegionSetListVisit::Proper { .. } => Ok(options),
         _ => Err(SelectedUdpOpenParseFailure::Badarg),
     }
 }
@@ -2707,12 +2707,12 @@ pub fn bif_udp_send_4_selected<'call>(
             };
             if pair {
                 match args.with_term_ref(2, |value| value.integer_sign_magnitude()) {
-                    Ok(Ok(dreamvm_bif_traits::TermIntegerSignMagnitude::Nonnegative(0))) => {}
+                    Ok(Ok(dreamvm_bif_traits::RegionSetIntegerSignMagnitude::Nonnegative(0))) => {}
                     Ok(Ok(
-                        dreamvm_bif_traits::TermIntegerSignMagnitude::Nonnegative(_)
-                        | dreamvm_bif_traits::TermIntegerSignMagnitude::Negative(_)
-                        | dreamvm_bif_traits::TermIntegerSignMagnitude::PositiveOverflow
-                        | dreamvm_bif_traits::TermIntegerSignMagnitude::NegativeOverflow,
+                        dreamvm_bif_traits::RegionSetIntegerSignMagnitude::Nonnegative(_)
+                        | dreamvm_bif_traits::RegionSetIntegerSignMagnitude::Negative(_)
+                        | dreamvm_bif_traits::RegionSetIntegerSignMagnitude::PositiveOverflow
+                        | dreamvm_bif_traits::RegionSetIntegerSignMagnitude::NegativeOverflow,
                     )) => return selected_udp_error_terminal(call, args, atom_einval()),
                     Ok(Ok(_)) => match args.with_term_ref(2, |value| value.class()) {
                         Ok(Ok(
@@ -3964,13 +3964,15 @@ fn selected_udp_send_iodata(
     let mut bytes = Vec::new();
     let mut failure = None;
     let walk = selected_udp_projection(value.walk_selected(|event| match event {
-        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
         TermRefWalkEvent::Enter { edge, value } => {
             let step = match value.class() {
-                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
-                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(RegionSetTermWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => {
+                    Ok(RegionSetTermWalkControl::ListCell)
+                }
                 Ok(dreamvm_term::LexicalTermClass::Integer)
-                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                    if matches!(edge, RegionSetTermWalkEdge::ListHead) =>
                 {
                     match value
                         .as_small()
@@ -3981,7 +3983,7 @@ fn selected_udp_send_iodata(
                             .map_err(|_| SelectedUdpOpenParseFailure::SystemLimit)
                             .map(|()| {
                                 bytes.push(byte);
-                                TermRefWalkControl::Skip
+                                RegionSetTermWalkControl::Skip
                             }),
                         None => Err(SelectedUdpOpenParseFailure::Badarg),
                     }
@@ -3997,7 +3999,7 @@ fn selected_udp_send_iodata(
                     copied.and_then(|copied| {
                         copied
                             .ok_or(SelectedUdpOpenParseFailure::Badarg)?
-                            .map(|()| TermRefWalkControl::Skip)
+                            .map(|()| RegionSetTermWalkControl::Skip)
                     })
                 }
                 Ok(_) => Err(SelectedUdpOpenParseFailure::Badarg),
@@ -4012,7 +4014,7 @@ fn selected_udp_send_iodata(
                 Ok(control) => control,
                 Err(error) => {
                     failure = Some(error);
-                    TermRefWalkControl::Stop
+                    RegionSetTermWalkControl::Stop
                 }
             }
         }
@@ -4021,8 +4023,8 @@ fn selected_udp_send_iodata(
         return Err(failure);
     }
     match walk {
-        TermRefWalkVisit::Complete { .. } => Ok(bytes),
-        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+        RegionSetTermWalkVisit::Complete { .. } => Ok(bytes),
+        RegionSetTermWalkVisit::Cycle { .. } | RegionSetTermWalkVisit::Stopped { .. } => {
             Err(SelectedUdpOpenParseFailure::Badarg)
         }
     }
@@ -4204,11 +4206,13 @@ fn selected_udp_send_ancillary(
         return Err(failure);
     }
     match end {
-        dreamvm_bif_traits::TermRefListVisit::Proper { .. } => Ok((!invalid).then_some(ancillary)),
-        dreamvm_bif_traits::TermRefListVisit::Improper { .. }
-        | dreamvm_bif_traits::TermRefListVisit::Stopped { .. }
-        | dreamvm_bif_traits::TermRefListVisit::Limit { .. }
-        | dreamvm_bif_traits::TermRefListVisit::Cycle { .. } => {
+        dreamvm_bif_traits::RegionSetListVisit::Proper { .. } => {
+            Ok((!invalid).then_some(ancillary))
+        }
+        dreamvm_bif_traits::RegionSetListVisit::Improper { .. }
+        | dreamvm_bif_traits::RegionSetListVisit::Stopped { .. }
+        | dreamvm_bif_traits::RegionSetListVisit::Limit { .. }
+        | dreamvm_bif_traits::RegionSetListVisit::Cycle { .. } => {
             Err(SelectedUdpOpenParseFailure::Badarg)
         }
     }
