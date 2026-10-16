@@ -24,4 +24,5 @@
 pub mod pki;
 pub mod port;
 pub mod prerequisite;
+pub mod ws;
 pub mod ws_load;

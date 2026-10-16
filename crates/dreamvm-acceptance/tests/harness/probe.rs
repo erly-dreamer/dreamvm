@@ -19,7 +19,6 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// The outcome of a `cluster ping`.
 #[derive(Debug, PartialEq, Eq)]
@@ -53,38 +52,5 @@ pub fn ping(bin: &Path, peer: &str, cookie: &str) -> Pong {
             }
         }
         Err(_) => Pong::Unreachable,
-    }
-}
-
-/// Poll `ping` until it returns `Reachable` or the deadline elapses. Returns
-/// `true` if the peer became reachable. Used to wait out daemon startup
-/// (EPMD-register + listen are async after spawn).
-pub fn wait_reachable(bin: &Path, peer: &str, cookie: &str, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if ping(bin, peer, cookie) == Pong::Reachable {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-}
-
-/// Poll `ping` until it returns `Unreachable` or the deadline elapses. Returns
-/// `true` if the peer became unreachable. Used to confirm a `kill -9`'d daemon
-/// drops out of the cluster (the survivors' view of nodedown, observed from a
-/// fresh prober's vantage: the dead node no longer answers in EPMD).
-pub fn wait_unreachable(bin: &Path, peer: &str, cookie: &str, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if ping(bin, peer, cookie) == Pong::Unreachable {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(150));
     }
 }

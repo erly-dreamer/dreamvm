@@ -868,41 +868,10 @@ impl ClusterLab {
         }
     }
 
-    /// The node names the fixed `cluster nodes <node>` verb enumerates: one
-    /// name per output line.
-    ///
-    /// NOTE: this is the TRANSIENT prober's vantage, not `node`'s. The prober
-    /// dials `node` and reports the set IT ends up connected to (always just
-    /// `[node]`); it never learns `node`'s other peers. To ask whether `node`
-    /// itself is connected to some `peer`, use [`Self::peer_connected`] (which
-    /// queries `node`'s own `erlang:nodes()`).
-    pub fn nodes(&self, node: &str) -> Vec<String> {
-        let probe_name = transient_probe_name();
-        let out = Command::new(&self.bin)
-            .arg("cluster")
-            .arg("nodes")
-            .arg(node)
-            .arg("--name")
-            .arg(probe_name)
-            .arg("--cookie")
-            .arg(COOKIE)
-            .arg("--epmd-address")
-            .arg(&self.epmd_addr)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim().to_owned())
-                .filter(|l| !l.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
     /// Whether `node`'s OWN dist connection set -- its authoritative
     /// `erlang:nodes()`, queried via `cluster rpc` -- currently lists `peer`.
     ///
-    /// This is the node's own vantage, NOT [`Self::nodes`]. `cluster nodes`
+    /// This is the node's own vantage. `cluster nodes`
     /// reports the TRANSIENT prober's connection pool: the prober dials the
     /// target and never learns the target's other peers, so its set is always
     /// just `[target]` -- it can never witness a DREAM-daemon <-> C-BEAM link.

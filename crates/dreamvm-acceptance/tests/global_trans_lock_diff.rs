@@ -63,32 +63,6 @@ use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec, compile_fixture};
 
-/// A throwaway directory removed on drop. Holds the compiled probe ebin for
-/// the nodes' whole life, so it must outlive the [`ClusterLab`].
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("dreamvm-{tag}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create probe temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Compile the committed probe source with the pinned `erlc`. `None` means the
 /// toolchain is absent and the caller self-skips.
 fn probe_ebin(dir: &Path) -> Option<PathBuf> {
@@ -205,7 +179,7 @@ fn global_lock_contention_matches_c_beam() {
     let dream_b = "gtl2@127.0.0.1";
     let cbeam = "gtlc@127.0.0.1";
 
-    let dir = TempDir::new("global-trans-probe");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(ebin) = probe_ebin(dir.path()) else {
         return; // compile_fixture printed the skip reason (no pinned erlc).
     };
@@ -317,7 +291,7 @@ fn global_lock_released_when_holder_node_dies() {
     let survivor = "gtd1@127.0.0.1";
     let doomed = "gtd2@127.0.0.1";
 
-    let dir = TempDir::new("global-trans-death");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(ebin) = probe_ebin(dir.path()) else {
         return;
     };

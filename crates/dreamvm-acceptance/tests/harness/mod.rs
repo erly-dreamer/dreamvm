@@ -117,6 +117,31 @@ pub fn otp_executable(otp: &OtpInstallation, program: &str) -> PathBuf {
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// Materialise the `r5_dist_app` ebin under `dir` from the committed `.beam`
+/// fixtures plus a generated `.app`, the same shape the C BEAM oracle escripts
+/// build. `description` lands in the `.app` resource. Returns the ebin dir.
+pub fn build_dist_app_ebin(dir: &Path, description: &str) -> PathBuf {
+    let ebin = dir.join("r5_dist_app").join("ebin");
+    std::fs::create_dir_all(&ebin).expect("create app ebin");
+    for stem in ["r5_dist_app", "r5_dist_app_sup", "r5_dist_app_server"] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(stem);
+        std::fs::write(ebin.join(format!("{stem}.beam")), bytes).expect("write app .beam");
+    }
+    let app_resource = format!(
+        "\
+{{application, r5_dist_app,
+ [{{description, \"{description}\"}},
+  {{vsn, \"1.0.0\"}},
+  {{modules, [r5_dist_app, r5_dist_app_sup, r5_dist_app_server]}},
+  {{registered, [r5_dist_app_sup, r5_dist_app_server]}},
+  {{applications, [kernel, stdlib]}},
+  {{mod, {{r5_dist_app, []}}}}]}}.
+"
+    );
+    std::fs::write(ebin.join("r5_dist_app.app"), app_resource).expect("write .app");
+    ebin
+}
+
 /// Whether `epmd` can be selected for this run.
 pub fn epmd_available() -> bool {
     let Some(otp) = require_otp("epmd prerequisite") else {
@@ -361,19 +386,6 @@ pub fn tcp_connectable(port: u16, timeout: Duration) -> bool {
 // Daemon guard
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct DaemonLaunch {
-    args: Vec<OsString>,
-}
-
-impl DaemonLaunch {
-    fn command(&self, executable: &Path) -> Command {
-        let mut command = Command::new(executable);
-        command.args(&self.args);
-        command
-    }
-}
-
 /// One running `dreamvm daemon` child, SIGTERM'd (then killed) on drop.
 pub struct DaemonGuard {
     /// The node name this daemon registered.
@@ -384,7 +396,6 @@ pub struct DaemonGuard {
     /// `None` for a distribution-only cluster.
     pub endpoint_port: Option<u16>,
     child: Option<Child>,
-    launch: Option<DaemonLaunch>,
 }
 
 impl DaemonGuard {
@@ -449,48 +460,6 @@ impl DaemonGuard {
             let _ = child.wait();
         }
         self.child = None;
-    }
-
-    /// Start this stopped node from another assembled DREAM executable.
-    ///
-    /// The original public daemon arguments are reused, including the node
-    /// name, distribution and endpoint ports, TLS material, and boot config.
-    /// This models a process-level native rollout: Rust code is part of the
-    /// executable image, so replacing a node means starting the updated image
-    /// rather than dynamically loading a library into the old process.
-    pub fn restart_with(&mut self, executable: &Path) -> Result<(), String> {
-        if self.child.is_some() {
-            return Err(format!("node {} is still running", self.node));
-        }
-        let launch = self
-            .launch
-            .as_ref()
-            .ok_or_else(|| format!("node {} has no restartable launch", self.node))?;
-
-        let check = launch
-            .command(executable)
-            .arg("--check")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| format!("could not check {}: {error}", executable.display()))?;
-        if !check.success() {
-            return Err(format!(
-                "{} rejected the saved launch for {} with {check}",
-                executable.display(),
-                self.node
-            ));
-        }
-
-        let child = launch
-            .command(executable)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|error| format!("could not restart {}: {error}", self.node))?;
-        self.child = Some(child);
-        Ok(())
     }
 }
 
@@ -734,7 +703,6 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
             dist_port: 0,
             endpoint_port: Some(https_port),
             child: Some(child),
-            launch: None,
         },
         pki,
         _dir: dir,
@@ -834,7 +802,6 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
             dist_port: 0,
             endpoint_port: Some(https_port),
             child: Some(child),
-            launch: None,
         },
         pki,
         _dir: dir,
@@ -963,7 +930,6 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
             dist_port: 0,
             endpoint_port: Some(https_port),
             child: Some(child),
-            launch: None,
         },
         pki,
         _dir: dir,
@@ -1232,13 +1198,12 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
             None
         };
 
-        let launch = DaemonLaunch { args: launch_args };
         dist_reservation.release();
         if let Some(reservation) = endpoint_reservation {
             reservation.release();
         }
-        let child = launch
-            .command(&bin)
+        let child = Command::new(&bin)
+            .args(&launch_args)
             .stdin(Stdio::null())
             // Inherit stdout/stderr so a failing daemon's banner/error is
             // visible in the test output (it is dev tooling; loud is good).
@@ -1251,7 +1216,6 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
             dist_port,
             endpoint_port,
             child: Some(child),
-            launch: Some(launch),
         };
         if !tcp_connectable(dist_port, Duration::from_secs(60)) {
             unavailable(format!(

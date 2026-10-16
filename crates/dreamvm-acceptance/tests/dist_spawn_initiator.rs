@@ -224,30 +224,6 @@ await_down(ReqId, ChildPid) ->
 // Must outlive the ClusterLab (the daemons keep the ebin on their code path).
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("dreamvm-dsi-{tag}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create dsi temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Write the test-local driver `.erl` and compile it with `erlc` into an `ebin`
 /// dir, returning that dir (to be put on each daemon's code path via
 /// `extra_ebins`). This is the runtime-`erlc` path: nothing lands in the shared
@@ -290,7 +266,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
     };
     let erlc = otp_executable(&otp, "erlc");
 
-    let dir = TempDir::new("cluster");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
         return; // build_driver_ebin already logged the skip reason
     };

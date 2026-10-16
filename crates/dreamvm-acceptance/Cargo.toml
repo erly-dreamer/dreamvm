@@ -69,16 +69,9 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-# The HTTPS client-driver scaffolding (G1b seam): a raw TLS client that connects
-# to a node's client-facing port. Uses the same rustls provider the dist TLS
-# path links (ring) so the harness and the VM agree on crypto backends.
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 # The in-process `DreamNode` scenarios (dynamic_member / multi_peer_remote_
 # monitor / partition_heal) drive pg-scope convergence + remote-monitor +
 # nodeup/nodedown assertions alongside the TLS-dist mesh. Same dev-dep stance as

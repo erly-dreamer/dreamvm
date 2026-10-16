@@ -50,16 +50,16 @@
 //! throughput, labelled as such. PubSub fan-out and Presence churn are driven
 //! as the separate sub-workloads above.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
+
+use crate::ws::{self, WsClient};
 
 /// Configuration for one load run.
 #[derive(Clone)]
@@ -1778,8 +1778,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// TLS + WebSocket (RFC 6455) -- a minimal client, same shape as the test
-// harness's `tls_client.rs` but library-resident so the binary can reach it.
+// TLS client configuration; framing lives in [`crate::ws`].
 // ---------------------------------------------------------------------------
 
 fn build_client_config(
@@ -1808,47 +1807,6 @@ fn build_client_config(
     Some(Arc::new(config))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WsOpcode {
-    Text,
-    Close,
-    Ping,
-    Pong,
-    Other,
-}
-
-impl WsOpcode {
-    fn from_byte(b: u8) -> Self {
-        match b & 0x0F {
-            0x1 => Self::Text,
-            0x8 => Self::Close,
-            0x9 => Self::Ping,
-            0xA => Self::Pong,
-            _ => Self::Other,
-        }
-    }
-    fn to_byte(self) -> u8 {
-        match self {
-            Self::Text => 0x1,
-            Self::Close => 0x8,
-            Self::Ping => 0x9,
-            Self::Pong => 0xA,
-            Self::Other => 0x0,
-        }
-    }
-}
-
-struct WsFrame {
-    opcode: WsOpcode,
-    payload: Vec<u8>,
-}
-
-impl WsFrame {
-    fn text(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(&self.payload)
-    }
-}
-
 fn phoenix_message_ref(text: &str) -> Option<u64> {
     text.split('"').nth(3)?.parse().ok()
 }
@@ -1860,222 +1818,30 @@ fn contains_quoted_u64(text: &str, expected: u64) -> bool {
         .any(|field| field.parse() == Ok(expected))
 }
 
-struct WsClient {
-    stream: BufReader<TlsStream<tokio::net::TcpStream>>,
-    masked_payload: Vec<u8>,
-}
-
-impl WsClient {
-    async fn send_text(&mut self, payload: &str) -> Result<(), String> {
-        self.send_frame(WsOpcode::Text, payload.as_bytes()).await
-    }
-
-    async fn send_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), String> {
-        let mut header = [0u8; 14];
-        header[0] = 0x80 | opcode.to_byte();
-        let mask_bit = 0x80;
-        let len = payload.len();
-        let header_len = if len < 126 {
-            header[1] = mask_bit | len as u8;
-            2
-        } else if len <= u16::MAX as usize {
-            header[1] = mask_bit | 126;
-            header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-            4
-        } else {
-            header[1] = mask_bit | 127;
-            header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
-            10
-        };
-        let mask: [u8; 4] = [0xA5, 0x5A, 0x3C, 0xC3];
-        header[header_len..header_len + mask.len()].copy_from_slice(&mask);
-        self.stream
-            .write_all(&header[..header_len + mask.len()])
-            .await
-            .map_err(|e| format!("ws write header: {e}"))?;
-        self.masked_payload.clear();
-        self.masked_payload.extend_from_slice(payload);
-        for (i, byte) in self.masked_payload.iter_mut().enumerate() {
-            *byte ^= mask[i & 3];
-        }
-        self.stream
-            .write_all(&self.masked_payload)
-            .await
-            .map_err(|e| format!("ws write payload: {e}"))?;
-        self.stream
-            .flush()
-            .await
-            .map_err(|e| format!("ws flush: {e}"))?;
-        Ok(())
-    }
-
-    async fn read_frame(&mut self, timeout: Duration) -> Result<WsFrame, String> {
-        let attempt = async {
-            loop {
-                let frame = self.read_frame_raw().await?;
-                if frame.opcode == WsOpcode::Ping {
-                    self.send_frame(WsOpcode::Pong, &frame.payload).await?;
-                    continue;
-                }
-                return Ok::<WsFrame, String>(frame);
-            }
-        };
-        match tokio::time::timeout(timeout, attempt).await {
-            Ok(res) => res,
-            Err(_) => Err("timed out waiting for WS frame".to_string()),
-        }
-    }
-
-    async fn read_frame_raw(&mut self) -> Result<WsFrame, String> {
-        let mut hdr = [0u8; 2];
-        self.stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| format!("ws read header: {e}"))?;
-        let opcode = WsOpcode::from_byte(hdr[0]);
-        let masked = hdr[1] & 0x80 != 0;
-        let mut len = (hdr[1] & 0x7F) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            self.stream
-                .read_exact(&mut ext)
-                .await
-                .map_err(|e| format!("ws read len16: {e}"))?;
-            len = u16::from_be_bytes(ext) as usize;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            self.stream
-                .read_exact(&mut ext)
-                .await
-                .map_err(|e| format!("ws read len64: {e}"))?;
-            len = u64::from_be_bytes(ext) as usize;
-        }
-        let mask: Option<[u8; 4]> = if masked {
-            let mut m = [0u8; 4];
-            self.stream
-                .read_exact(&mut m)
-                .await
-                .map_err(|e| format!("ws read mask: {e}"))?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|e| format!("ws read payload: {e}"))?;
-            if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
-                }
-            }
-        }
-        Ok(WsFrame { opcode, payload })
-    }
-
-    async fn close(&mut self) -> Result<(), String> {
-        let _ = self.send_frame(WsOpcode::Close, &[]).await;
-        let _ = self.stream.shutdown().await;
-        Ok(())
-    }
-}
-
 async fn ws_connect(
     port: u16,
     path: &str,
     query: &str,
     tls: Arc<ClientConfig>,
 ) -> Result<WsClient, String> {
-    let attempt = async {
-        let connector = TlsConnector::from(tls);
-        let server_name =
-            ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("tcp connect: {e}"))?;
-        let mut stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("tls handshake: {e}"))?;
-
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let request_path = if query.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{query}")
-        };
-        let request = format!(
-            "GET {request_path} HTTP/1.1\r\n\
-             Host: localhost\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key}\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Protocol: phoenix\r\n\
-             User-Agent: dreamvm-ws-load/0.1\r\n\
-             \r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| format!("ws upgrade write: {e}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| format!("ws upgrade flush: {e}"))?;
-
-        let mut stream = BufReader::new(stream);
-        let header = read_until_double_crlf(&mut stream).await?;
-        let header_str = std::str::from_utf8(&header)
-            .map_err(|e| format!("ws upgrade non-utf8 headers: {e}"))?;
-        let status_line = header_str.split("\r\n").next().unwrap_or("");
-        if !status_line.contains(" 101 ") {
-            return Err(format!("ws upgrade not accepted: {status_line:?}"));
-        }
-        Ok::<WsClient, String>(WsClient {
-            stream,
-            masked_payload: Vec::new(),
-        })
-    };
-    match tokio::time::timeout(Duration::from_secs(15), attempt).await {
-        Ok(res) => res,
-        Err(_) => Err("timed out on WS upgrade".to_string()),
-    }
-}
-
-async fn read_until_double_crlf(
-    stream: &mut BufReader<TlsStream<tokio::net::TcpStream>>,
-) -> Result<Vec<u8>, String> {
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    loop {
-        let available = stream
-            .fill_buf()
-            .await
-            .map_err(|e| format!("ws upgrade header read: {e}"))?;
-        if available.is_empty() {
-            return Err("server closed TLS stream during WS upgrade".to_string());
-        }
-        let mut consumed = 0;
-        let mut complete = false;
-        for byte in available {
-            buf.push(*byte);
-            consumed += 1;
-            if buf.ends_with(b"\r\n\r\n") {
-                complete = true;
-                break;
-            }
-            if buf.len() > 16 * 1024 {
-                return Err("ws upgrade headers too large".to_string());
-            }
-        }
-        stream.consume(consumed);
-        if complete {
-            buf.truncate(buf.len() - 4);
-            return Ok(buf);
-        }
-    }
+    let connector = TlsConnector::from(tls);
+    let server_name =
+        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    let stream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("tls handshake: {e}"))?;
+    ws::upgrade(
+        stream,
+        path,
+        query,
+        "dreamvm-ws-load/0.1",
+        Duration::from_secs(15),
+    )
+    .await
 }
 
 // ===========================================================================
@@ -2087,6 +1853,8 @@ async fn read_until_double_crlf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::{WsFrame, WsOpcode};
+    use std::borrow::Cow;
 
     #[test]
     fn fixed_saturation_limit_never_sends_more_than_target() {

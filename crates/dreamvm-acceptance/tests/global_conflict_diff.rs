@@ -133,32 +133,6 @@ count_name(Name) ->
 // path).
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-gconfdiff-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create gconfdiff temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Write + compile the driver `.erl` into an `ebin` dir. Returns the ebin dir,
 /// or `None` (caller self-skips) if the compile fails for an environment reason.
 fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
@@ -291,7 +265,7 @@ fn global_name_conflict_matches_c_beam() {
     let erlc = otp_executable(&otp, "erlc");
     let escript = otp_executable(&otp, "escript");
 
-    let dir = TempDir::new("cluster");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
         return; // build_driver_ebin logged the skip reason
     };

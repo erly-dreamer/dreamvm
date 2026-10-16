@@ -313,6 +313,43 @@ tuple, and update the ~70 implementors (host-runtime hosts, `dreamvm-test`,
 trait and most crates in one change, so land it as one commit with no other
 lane editing `dreamvm-sched` tests at the same time.
 
+### Consolidate `dreamvm-acceptance` test scaffolding
+
+The OS-process and in-process acceptance tests still carry per-file copies of
+shared scaffolding. Each item below needs an acceptance run to prove
+behaviour-preservation, so none was done blind:
+
+- Daemon spawn: the release-binary locator (`DREAM_CLI_BIN` plus fallback) is
+  stated in eight places, `DaemonGuard` exists in `harness/mod.rs`,
+  `harness/cluster_lab.rs`, `dist_exit_link_e2e.rs`, and
+  `dist_disconnect_node_diff.rs`, and the config writers, readiness polls,
+  `epmd_has` probes, and SKIP-and-return starters repeat in
+  `interactive_dist_connect_diff.rs`, `slave_start_diff.rs`,
+  `inbound_ping_diff.rs`, and `dist_startup_ordering_diff.rs`. One harness API
+  should serve all of them; `dist_disconnect_node_diff.rs` is then a scenario
+  over the exit-link scaffold instead of a 236-line copy.
+- Battery-diff template (driver compile, OTP oracle, two-daemon lab,
+  parse-and-diff): `decode_charlist` is byte-identical in seven files. Move
+  driver staging, dual compile, and the diff loop into
+  `tests/harness/battery_diff.rs`.
+- Four private in-process mutual-TLS mesh harnesses (`tls_mesh.rs`,
+  `partition_heal.rs`, `multi_peer_remote_monitor.rs`, `dynamic_member.rs`)
+  become one parameterized mesh-node harness module.
+- `ClusterLab` client helpers (drive-with-retry, await_ping, mesh-wait, boot_lab
+  wrappers) are re-declared in about nine test files; make them methods.
+- The single-daemon boot/runtime/cert preamble (about 20 lines, 18 sites in
+  `liveview_deep_wire.rs`, `channels.rs`, `http2.rs`, `phoenix_features.rs`,
+  `live_dashboard_os_data.rs`, `perf.rs`, `serving_saturation_pinned.rs`,
+  `liveview_wire.rs`) becomes one `boot_single_daemon` helper.
+- The LiveView scrape/join/await-reply protocol is implemented in
+  `ws_load.rs`, `cluster.rs`, `liveview_wire.rs`, and `liveview_deep_wire.rs`;
+  keep one driver in the library on top of `dreamvm_acceptance::ws`.
+- `ws_load.rs` result reporting: seven near-identical result structs with
+  hand-written `to_json`, a renaming `run_mix_class`, and inline percentile
+  closures beside `percentile_fn`. One report schema and one renderer.
+- `ws_load::build_client_config` rebuilds the rustls config per call while the
+  harness caches it in `https_client_config`; share one cached builder.
+
 ### Rename the "Rustler" vocabulary on the NIF call document
 
 `NifLoadTermDocument`, `NifCallTermDocument`, and their `NifLoad*` companions in

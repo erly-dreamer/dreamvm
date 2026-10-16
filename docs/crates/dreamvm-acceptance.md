@@ -79,17 +79,22 @@ Real C BEAM peers keep their own startup path.
 
 The main groups are:
 
-- `cluster.rs`, `channels.rs`, and the Phoenix tests: spawned applications and
-  client-visible behavior;
-- `tls_mesh.rs`, `dynamic_member.rs`, and `partition_heal.rs`: local clusters
-  using real node and distribution machinery;
-- `dist_*` tests: protocol behavior against DREAM or erly peers;
-- `ports.rs` and `system_cmd.rs`: external programs and Elixir command
-  behavior;
-- `rust_process.rs` and `native_*` tests: Rust processes interacting with BEAM
-  code;
-- `tokenboard_rollout.rs`: three assembled application nodes surviving node
-  loss and replacing one process with an updated native component; and
+- `cluster.rs`, `channels.rs`, `http2.rs`, `perf.rs`, `serving_saturation_pinned.rs`,
+  `phoenix_*.rs`, `liveview_*.rs`, `live_dashboard_os_data.rs`, and
+  `sasl_multinode_route.rs`: spawned applications and client-visible behavior;
+- `tls_mesh.rs`, `dynamic_member.rs`, `multi_peer_remote_monitor.rs`, and
+  `partition_heal.rs`: local clusters using real node and distribution
+  machinery;
+- `dist_*`, `cross_node_*`, `beam_triggered_connect_diff.rs`,
+  `inbound_ping_diff.rs`, `interactive_dist_connect_diff.rs`,
+  `slave_start_diff.rs`, `peer_*_diff.rs`, `r5b_*`, `r6_*`, `r7_*`, `mnesia_dist.rs`,
+  and `epmd_guard_lifecycle.rs`: distribution protocol and application
+  behavior against DREAM, erly, or C BEAM peers;
+- `global_*`, `net_adm_global_group_diff.rs`, `pg_cross_node_multiscope_diff.rs`,
+  `rpc_*_diff.rs`, and `remote_group_leader_*_diff.rs`: differential batteries
+  over `global`, `pg`, `rpc`/`erpc`, and group-leader I/O;
+- `cluster_lab_smoke.rs`, `subprocess_lifecycle.rs`, and
+  `tls_client_config_cache.rs`: the harness's own lifecycle contracts; and
 - `perf.rs` plus `ws-load-client`: measurements used by the performance
   harnesses.
 

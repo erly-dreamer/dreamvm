@@ -70,7 +70,7 @@
 //! `reply_tag` (OTP `erts_internal_dist_spawn_request_4` `send_error:` path), so
 //! the `erpc:multicall` collection completes and returns
 //! `[{ok, pong}, {error, {erpc, noconnection}}]`. `erpc_multicall_noconn` is now
-//! in the STRICT diff (`KNOWN_DIVERGENT_NOCONN_MC` is empty); it regresses
+//! in the strict diff; it regresses
 //! loudly if the synthesis breaks.
 //!
 //! # No remaining carved-out divergences
@@ -110,16 +110,6 @@ const REMOTE_FUN_PROBES: &[&str] = &[
     "erpc_mc_exit",
     "erpc_mc_throw",
 ];
-
-/// Previously: the probe key whose `erpc:multicall` collection HANGED when one
-/// target node was never connected. FIXED -- the unreachable-node spawn_request
-/// now synthesises `{Tag, Ref, error, noconnection}` using the request's custom
-/// `reply_tag` (OTP `erts_internal_dist_spawn_request_4` `send_error:` ->
-/// `erts_send_local_spawn_reply(..., tag, ...)`), so the collection
-/// `receive {T, ReqId, error, Reason}` completes and `erpc:multicall` returns
-/// `[{ok, pong}, {error, {erpc, noconnection}}]` matching C BEAM. The probe is
-/// now in the STRICT diff (this set is empty); it flips loudly if it regresses.
-const KNOWN_DIVERGENT_NOCONN_MC: &[&str] = &[];
 
 const DRIVER_SOURCE: &str = r#"%% Differential driver for the full rpc + erpc surface. Compiled at test time
 %% (NOT a committed fixture). Loaded on BOTH nodes of a 2-node cluster; the
@@ -355,32 +345,6 @@ strip_loc(X) -> X.
 // path).
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-rpcsweep-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create rpcsweep temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Write + compile the driver `.erl` into an `ebin` dir. Returns the ebin dir,
 /// or `None` (caller self-skips) if the compile fails for an environment reason.
 fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
@@ -498,7 +462,7 @@ fn rpc_erpc_full_surface_matches_c_beam() {
     let erlc = otp_executable(&otp, "erlc");
     let escript = otp_executable(&otp, "escript");
 
-    let dir = TempDir::new("cluster");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
         return; // build_driver_ebin logged the skip reason
     };
@@ -562,19 +526,11 @@ fn rpc_erpc_full_surface_matches_c_beam() {
         .unwrap_or_else(|| panic!("DREAM run/1 reply was not a decodable charlist: {rendered}"));
     let dream = parse_battery(&dream_str);
 
-    // 4. Diff every probe the oracle produced, skipping the documented-divergent
-    //    keys. A divergence on ANY other probe FAILS (a real rpc/erpc bug). The
-    //    remote-fun probes are NO LONGER carved -- they are diffed strictly
-    //    (the wire-decoded-fun resolution fix); only the noconnection-multicall
-    //    hang stays carved out (owned by the dist multicall-collection lane).
-    let carved: Vec<&str> = KNOWN_DIVERGENT_NOCONN_MC.to_vec();
-
+    // 4. Diff every probe the oracle produced. A divergence on ANY probe FAILS
+    //    (a real rpc/erpc bug).
     let mut mismatches: Vec<String> = Vec::new();
     let mut matched = 0usize;
     for (key, want) in &oracle {
-        if carved.contains(&key.as_str()) {
-            continue;
-        }
         match dream.get(key) {
             Some(got) if got == want => matched += 1,
             Some(got) => mismatches.push(format!("  {key}: OTP={want:?}  DREAM={got:?}")),
@@ -612,10 +568,5 @@ fn rpc_erpc_full_surface_matches_c_beam() {
         );
     }
 
-    println!(
-        "rpc/erpc surface diff: {matched} probes match C BEAM (OTP 29.0.5); \
-         {} known-divergent probe(s) carved out (filed): {}",
-        carved.len(),
-        carved.join(", ")
-    );
+    println!("rpc/erpc surface diff: {matched} probes match C BEAM (OTP 29.0.5)");
 }

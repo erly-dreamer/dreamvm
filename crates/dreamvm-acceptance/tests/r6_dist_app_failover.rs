@@ -53,60 +53,10 @@
 
 mod harness;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
-
-// ---------------------------------------------------------------------------
-// Fixture ebin materialisation (shared shape with R5b; not boot scaffolding)
-// ---------------------------------------------------------------------------
-
-/// A throwaway directory removed on drop. Holds the materialised app ebin for
-/// the daemons' whole life, so it must outlive the [`ClusterLab`].
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("dreamvm-r6-{tag}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create r6 temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn build_app_ebin(dir: &Path) -> PathBuf {
-    let ebin = dir.join("r5_dist_app").join("ebin");
-    std::fs::create_dir_all(&ebin).expect("create app ebin");
-    for stem in ["r5_dist_app", "r5_dist_app_sup", "r5_dist_app_server"] {
-        let bytes = dreamvm_test_fixtures::fixture_bytes(stem);
-        std::fs::write(ebin.join(format!("{stem}.beam")), bytes).expect("write app .beam");
-    }
-    let app_resource = "\
-{application, r5_dist_app,
- [{description, \"R5b distributed-app placement fixture\"},
-  {vsn, \"1.0.0\"},
-  {modules, [r5_dist_app, r5_dist_app_sup, r5_dist_app_server]},
-  {registered, [r5_dist_app_sup, r5_dist_app_server]},
-  {applications, [kernel, stdlib]},
-  {mod, {r5_dist_app, []}}]}.
-";
-    std::fs::write(ebin.join("r5_dist_app.app"), app_resource).expect("write .app");
-    ebin
-}
 
 /// The per-node distributed-app placement + sync_nodes barrier sys.config (the
 /// IDENTICAL shape R5b + the C BEAM oracle use). `peer` is THIS node's mandatory
@@ -179,8 +129,9 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
     );
     let takeover = std::panic::catch_unwind(|| oracle_step("takeover")).ok();
 
-    let dir = TempDir::new("cluster");
-    let app_ebin_root = build_app_ebin(dir.path());
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let app_ebin_root =
+        harness::build_dist_app_ebin(dir.path(), "R6 distributed-app failover fixture");
 
     let n1 = "n1@127.0.0.1";
     let n2 = "n2@127.0.0.1";

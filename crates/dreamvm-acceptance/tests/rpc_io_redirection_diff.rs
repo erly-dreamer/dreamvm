@@ -108,32 +108,6 @@ b(false) -> "false".
 // Throwaway temp dir (driver source + compiled ebin + oracle escript).
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-rpcgl-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create rpcgl temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
     let src = dir.join(format!("{DRIVER_MODULE}.erl"));
     std::fs::write(&src, DRIVER_SOURCE).expect("write driver .erl");
@@ -251,7 +225,7 @@ fn rpc_group_leader_redirection_matches_c_beam() {
     let erlc = otp_executable(&otp, "erlc");
     let escript = otp_executable(&otp, "escript");
 
-    let dir = TempDir::new("cluster");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
         return;
     };

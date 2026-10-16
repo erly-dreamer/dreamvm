@@ -88,7 +88,7 @@ async fn read_until(
             .unwrap_or_else(|e| panic!("{label}: WS read frame failed: {e}"));
         let text = frame.text();
         if pred(&text) {
-            return text;
+            return text.into_owned();
         }
         eprintln!("{label}: skipped frame: {text}");
     }

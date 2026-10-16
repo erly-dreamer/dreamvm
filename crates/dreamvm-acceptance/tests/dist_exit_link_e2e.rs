@@ -133,30 +133,6 @@ fn wait_tcp(port: u16, timeout: Duration) -> bool {
 // Fixture ebin materialisation + per-node config.
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("dreamvm-delx-{tag}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create delx temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Materialise the driver ebin from the committed `.beam` fixture. The oracle
 /// escript compiles the SAME `dist_exit_link_drv.erl` source, so the DREAM run
 /// and the C BEAM reference share one fixture provenance.
@@ -397,7 +373,7 @@ fn oracle_step(step: &str) -> String {
 /// A booted 2-daemon cluster with live RPC clients to each node, and a guard on
 /// n2 so a probe can `kill -9` it for the nodedown scenario.
 struct Cluster {
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
     _d1: DaemonGuard,
     d2: DaemonGuard,
     c1: DaemonClient,
@@ -409,7 +385,7 @@ struct Cluster {
 /// nodes, and start the coordinator on each. Returns `None` (caller self-skips
 /// green) when the toolchain / binary is absent or the cluster never forms.
 fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
-    let dir = TempDir::new("cluster");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let drv_ebin = build_drv_ebin(dir.path());
     let mut code_paths = otp_ebins.to_vec();
     code_paths.push(drv_ebin);

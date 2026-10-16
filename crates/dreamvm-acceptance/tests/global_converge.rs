@@ -54,10 +54,6 @@ use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec, ProbeOutcome};
 
-/// Full register/sync/whereis/registered_names convergence is required. A
-/// divergent probe is now a regression in the live OTP `global` path.
-const EXPECT_CONVERGENCE: bool = true;
-
 #[test]
 #[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
@@ -153,29 +149,18 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
          RPC churn (wedge + SIGSEGV fixes hold)."
     );
 
-    if EXPECT_CONVERGENCE {
-        assert!(
-            divergent_rounds.is_empty(),
-            "EXPECT_CONVERGENCE is set but `global` diverged in reachable \
-             rounds {divergent_rounds:?}; register_name/sync/whereis_name did \
-             not agree."
-        );
-        assert!(
-            converged_rounds > 0,
-            "EXPECT_CONVERGENCE is set but no reachable round converged"
-        );
-        println!(
-            "global_converge: OTP `global` registry CONVERGED across \
-             {converged_rounds} reachable round(s)."
-        );
-    } else if converged_rounds > 0 {
-        // Convergence landed while the flag still says we don't expect it:
-        // surface it loudly so the flag and backlog get updated.
-        panic!(
-            "global CONVERGED but EXPECT_CONVERGENCE is false, update the \
-             live convergence gate and backlog."
-        );
-    }
+    // Full register/sync/whereis/registered_names convergence is required. A
+    // divergent probe is a regression in the live OTP `global` path.
+    assert!(
+        divergent_rounds.is_empty(),
+        "`global` diverged in reachable rounds {divergent_rounds:?}; \
+         register_name/sync/whereis_name did not agree."
+    );
+    assert!(converged_rounds > 0, "no reachable round converged");
+    println!(
+        "global_converge: OTP `global` registry CONVERGED across \
+         {converged_rounds} reachable round(s)."
+    );
 }
 
 /// Heavier dist-churn survival: CONCURRENT inbound RPC churn from multiple
