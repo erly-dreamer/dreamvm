@@ -10,9 +10,10 @@
 //! The first scenario pins the refused-then-successful verdict sequence, the
 //! current-PC reduction charge, and the absence of legacy introspection roots.
 //! The second routes a real cross-scheduler exit to a `trap_exit` caller while
-//! its purge scan is parked. The signal must remain behind that barrier, become
-//! observable before the caller resumes, and must not replay either the purge
-//! body or the sibling scan. These checks make the fixture a differential
+//! its purge scan is parked. The original trap and scan retain their reply
+//! barrier while the trapped EXIT converts before the caller resumes. Neither
+//! the purge body nor the sibling scan may replay. These checks make the
+//! fixture a differential
 //! guard for selected transport, accounting, and trap lifecycle rather than a
 //! scheduler-local mock of the purge answer.
 
