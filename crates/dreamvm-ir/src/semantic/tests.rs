@@ -3,6 +3,13 @@ use std::cell::Cell;
 use erly_symbols::Atom;
 
 use super::*;
+use crate::{BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+
+use super::collector_safety::{
+    CollectorSafetyKnown, CollectorSafetyState, CollectorSafetyWorkspace, ExceptionMarker, bit,
+    collector_safety_entry_state, collector_safety_is_needed, consume_collector_safety_work,
+    merge_collector_safety_state, set_collector_register_safe, transfer_collector_safety,
+};
 
 fn literal_int(value: i64) -> Operand {
     Operand::Literal(Box::new(crate::ModuleValue::Small(value)))
