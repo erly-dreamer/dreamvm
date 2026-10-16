@@ -237,7 +237,7 @@ fn quiet_peer_does_not_park_traps_or_receive_timers() {
     };
     let installation = OtpInstallation::from_root(&otp_root)
         .expect("support::otp_root returned an incomplete OTP installation");
-    let (_epmd, epmd_port) = SpawnedEpmd::start_on_free_port(&installation, 8, false)
+    let (_epmd, epmd_port) = SpawnedEpmd::start_on_free_port(&installation, 8)
         .expect("start a private pinned-OTP EPMD");
     let cookie = "quiet_peer_latency_cookie";
     let peer_short_name = "quietpeer";

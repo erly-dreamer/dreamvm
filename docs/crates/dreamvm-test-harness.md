@@ -65,7 +65,7 @@ predicate used by the interpreter oracle generator and consumer.
 
 ## Term notation
 
-`parse_term_notation` and its explicit alias `parse_etf_term_notation` return
+`parse_term_notation` returns
 `erly_etf::Term`. The parser accepts integers, bignums, finite floats, atoms,
 proper and improper lists, tuples, maps with last duplicate key winning,
 byte binaries, and canonical final partial-bit segments. It shares BEAM map

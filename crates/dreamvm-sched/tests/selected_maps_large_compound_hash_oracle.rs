@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use dreamvm_test_harness::{Harness, parse_etf_term_notation};
+use dreamvm_test_harness::{Harness, parse_term_notation};
 use erly_etf::Term;
 
 const FIXTURE: &str = "map_large_iteration";
@@ -35,7 +35,7 @@ fn run_pinned_otp() -> Term {
         String::from_utf8_lossy(&output.stderr),
     );
     let notation = String::from_utf8(output.stdout).expect("OTP output is UTF-8");
-    parse_etf_term_notation(notation.trim()).unwrap_or_else(|error| {
+    parse_term_notation(notation.trim()).unwrap_or_else(|error| {
         panic!("cannot parse OTP compound iteration result {notation:?}: {error}")
     })
 }

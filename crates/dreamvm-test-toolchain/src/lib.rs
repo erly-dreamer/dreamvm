@@ -756,16 +756,6 @@ impl SpawnedEpmd {
         Self::spawn(otp.executable("epmd")?, port, false)
     }
 
-    /// Also pass `-relaxed_command_check`, which lets a test unregister names
-    /// and stop the daemon over the protocol.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::start`].
-    pub fn start_relaxed(otp_root: &std::path::Path, port: u16) -> Result<Self, OtpToolchainError> {
-        Self::spawn(otp_root.join("bin").join("epmd"), port, true)
-    }
-
     /// Start a private `epmd` on a port this call picks, retrying if the port
     /// is taken between choosing it and binding it.
     ///
@@ -786,17 +776,11 @@ impl SpawnedEpmd {
     pub fn start_on_free_port(
         otp: &OtpInstallation,
         attempts: usize,
-        relaxed: bool,
     ) -> Result<(Self, u16), OtpToolchainError> {
         let mut last = None;
         for _ in 0..attempts.max(1) {
             let port = free_port();
-            let started = if relaxed {
-                Self::from_installation_relaxed(otp, port)
-            } else {
-                Self::from_installation(otp, port)
-            };
-            match started {
+            match Self::from_installation(otp, port) {
                 Ok(guard) => return Ok((guard, port)),
                 Err(error) => last = Some(error),
             }
@@ -804,7 +788,9 @@ impl SpawnedEpmd {
         Err(last.expect("at least one attempt"))
     }
 
-    /// [`Self::start_relaxed`] from a resolved [`OtpInstallation`].
+    /// Like [`Self::from_installation`], but also pass
+    /// `-relaxed_command_check`, which lets a test unregister names and stop
+    /// the daemon over the protocol.
     ///
     /// # Errors
     ///

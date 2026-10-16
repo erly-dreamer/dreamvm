@@ -16,13 +16,13 @@
 //! the `g2_order_preserved` probe. The `kv_zip_*` probes assert the specified
 //! contract that `keys`/`values`/`to_list` agree with each other on order.
 
-use dreamvm_test_harness::{Harness, parse_etf_term_notation};
+use dreamvm_test_harness::{Harness, parse_term_notation};
 use erly_etf::Term;
 
 /// The expected `{Tag, ExpectedTermNotation}` pairs, captured from OTP 29.0.5
 /// by driving `maps_advanced_diff:run/0` through the pinned escript.
 ///
-/// Each `ExpectedTermNotation` is parsed via `parse_etf_term_notation`, so the
+/// Each `ExpectedTermNotation` is parsed via `parse_term_notation`, so the
 /// strings are in DREAM's term notation (which matches OTP `~w` output for the
 /// shapes used here). The one map-valued expectation (`g2_order_preserved`)
 /// has no notation form and is checked separately in the test body.
@@ -141,7 +141,7 @@ fn maps_advanced_diff_matches_otp_29() {
 
     for (tag, expected_str) in OTP_EXPECTED {
         let got = lookup(tag);
-        let expected = parse_etf_term_notation(expected_str).unwrap_or_else(|e| {
+        let expected = parse_term_notation(expected_str).unwrap_or_else(|e| {
             panic!("probe {tag:?}: cannot parse expected {expected_str:?}: {e}")
         });
         assert_eq!(
@@ -170,10 +170,10 @@ fn assert_single_group(groups: &Term, expected_list: &str) {
     let (key, group_list) = &pairs[0];
     assert_eq!(
         key,
-        &parse_etf_term_notation("k").unwrap(),
+        &parse_term_notation("k").unwrap(),
         "group key must be the atom `k`"
     );
-    let expected = parse_etf_term_notation(expected_list).unwrap();
+    let expected = parse_term_notation(expected_list).unwrap();
     assert_eq!(
         group_list, &expected,
         "groups_from_list must preserve element insertion order within a group \

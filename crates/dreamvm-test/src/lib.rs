@@ -176,7 +176,7 @@ pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
 /// Atom and node-name identities used by the test facade.
-pub use erly_symbols::{Atom, NodeName, Pid as ErlPid};
+pub use erly_symbols::{Atom, NodeName};
 /// A persistent VM for process and message tests.
 pub use live::LiveVm;
 /// A module compiled from inline Erlang source.
@@ -1005,7 +1005,7 @@ pub fn replay(
     for entry in &oracle.entries {
         let mut args: Vec<erly_etf::Term> = Vec::with_capacity(entry.args.len());
         for raw in &entry.args {
-            let term = dreamvm_test_harness::parse_etf_term_notation(raw).map_err(|e| {
+            let term = dreamvm_test_harness::parse_term_notation(raw).map_err(|e| {
                 TestVmError::OracleArg {
                     entry: entry.name.clone(),
                     arg: raw.clone(),

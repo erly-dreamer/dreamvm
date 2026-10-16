@@ -164,8 +164,8 @@ fn with_otp_lazy_loads_an_otp_callee_or_skips() {
     // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7]. Compare against the parsed
     // literal (the same harness parser replay uses) rather than building
     // cons cells by hand.
-    let expected = dreamvm_test_harness::parse_etf_term_notation("[2, 3, 5, 7]")
-        .expect("literal list must parse");
+    let expected =
+        dreamvm_test_harness::parse_term_notation("[2, 3, 5, 7]").expect("literal list must parse");
     assert_eq!(
         dreamvm_etf::owned_to_etf(got).unwrap(),
         expected,

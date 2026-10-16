@@ -13,22 +13,11 @@
 
 use std::time::{Duration, Instant};
 
+mod common;
+
 use dreamvm_test::{
     Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, LiveVm, OwnedTerm, TestVmError, Vm,
 };
-
-/// A compiled monitor: announce `armed` (so the test can fence on it), then park
-/// on a 30-second `receive ... after` and report the timeout. The announce and
-/// the arm sit in one uninterrupted slot, so observing `armed` proves the timer
-/// is parked at its virtual deadline. Compiled bytecode, because only a bytecode
-/// `receive ... after` reads virtual time (an `erl_eval` one does not).
-const HEARTBEAT_MONITOR: &str = "-module(heartbeat_monitor).\n\
--export([start/1]).\n\
-start(Sink) ->\n\
-    spawn(fun() ->\n\
-        Sink ! armed,\n\
-        receive after 30000 -> Sink ! {heartbeat_timeout, 1} end\n\
-    end).\n";
 
 #[test]
 fn dreamvm_test_module_is_absent_on_a_production_vm() {
@@ -93,7 +82,7 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
     };
     vm.load_beam(CLOCK_COMPANION_BEAM)
         .expect("load the DreamVM.Test.Clock companion");
-    vm.load_erl(HEARTBEAT_MONITOR)
+    vm.load_erl(common::HEARTBEAT_MONITOR)
         .expect("compile the heartbeat monitor");
     let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
     let sink = vm.sink();

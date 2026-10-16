@@ -735,7 +735,7 @@ pub fn parse_term_notation(s: &str) -> Result<Term, ParseError> {
 /// Returns [`ParseError`] for the same reasons as [`parse_term_notation`],
 /// and when a `Pid(N)` or `Ref(N)` index is out of range for `bindings`.
 pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term, ParseError> {
-    let mut parser: Parser<'_, Term> = Parser::new(s, bindings);
+    let mut parser = Parser::new(s, bindings);
     let term = parser.parse_term()?;
     parser.skip_ws();
     if parser.pos < parser.input.len() {
@@ -748,115 +748,65 @@ pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term
     Ok(term)
 }
 
-/// Parse oracle term notation into a portable ETF value.
-///
-/// This name is retained for selected callers that spell the representation
-/// explicitly. It has the same grammar and error positions as
-/// [`parse_term_notation`].
-///
-/// # Errors
-///
-/// Returns [`ParseError`] on unrecognised or malformed input.
-pub fn parse_etf_term_notation(s: &str) -> Result<Term, ParseError> {
-    parse_term_notation(s)
-}
-
 // ---------------------------------------------------------------------------
 // Parser internals
 // ---------------------------------------------------------------------------
 
-/// Recursive-descent parser for DREAM term notation.
-///
-/// Operates on a `&str` with a byte-position cursor.  All methods advance
-/// `self.pos` on success; they leave `self.pos` unchanged on error (the
-/// caller decides whether to propagate or try another branch).
-trait NotationTerm: Sized {
-    fn integer(value: i64) -> Self;
-    fn bigint(value: num_bigint::BigInt) -> Self;
-    fn float(value: f64) -> Result<Self, ParseError>;
-    fn atom(name: &str) -> Result<Self, ParseError>;
-    fn nil() -> Self;
-    fn list(elements: Vec<Self>, tail: Self) -> Self;
-    fn tuple(elements: Vec<Self>) -> Self;
-    fn map(pairs: Vec<(Self, Self)>) -> Self;
-    fn binary(bytes: Vec<u8>) -> Self;
-    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self;
-    fn pid(value: dreamvm_term::Pid) -> Self;
-    fn reference(value: dreamvm_term::Ref) -> Self;
+fn integer_term(value: i64) -> Term {
+    if let Ok(small) = u8::try_from(value) {
+        Term::SmallInteger(small)
+    } else if let Ok(integer) = i32::try_from(value) {
+        Term::Integer(integer)
+    } else {
+        bigint_term(value.into())
+    }
 }
 
-impl NotationTerm for erly_etf::Term {
-    fn integer(value: i64) -> Self {
-        if let Ok(small) = u8::try_from(value) {
-            Self::SmallInteger(small)
-        } else if let Ok(integer) = i32::try_from(value) {
-            Self::Integer(integer)
+fn bigint_term(value: num_bigint::BigInt) -> Term {
+    use num_bigint::Sign;
+    let (sign, digits) = value.to_bytes_le();
+    Term::BigInt(erly_etf::BigInt {
+        sign: if sign == Sign::Minus {
+            erly_etf::Sign::Negative
         } else {
-            Self::bigint(value.into())
+            erly_etf::Sign::Positive
+        },
+        digits,
+    })
+}
+
+fn float_term(value: f64) -> Result<Term, ParseError> {
+    erly_etf::EtfFloat::try_from(value)
+        .map(Term::Float)
+        .map_err(|_| ParseError("non-finite float literal".to_string()))
+}
+
+/// Build a list, folding a list tail into the elements so `[a | [b]]` and
+/// `[a, b]` produce the same term.
+fn list_term(mut elements: Vec<Term>, mut tail: Term) -> Term {
+    if let Term::List {
+        elements: rest,
+        tail: rest_tail,
+    } = &mut tail
+    {
+        elements.append(rest);
+        let terminal = std::mem::replace(rest_tail, Box::new(Term::Nil));
+        Term::List {
+            elements,
+            tail: terminal,
+        }
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(tail),
         }
     }
-    fn bigint(value: num_bigint::BigInt) -> Self {
-        use num_bigint::Sign;
-        let (sign, digits) = value.to_bytes_le();
-        Self::BigInt(erly_etf::BigInt {
-            sign: if sign == Sign::Minus {
-                erly_etf::Sign::Negative
-            } else {
-                erly_etf::Sign::Positive
-            },
-            digits,
-        })
-    }
-    fn float(value: f64) -> Result<Self, ParseError> {
-        erly_etf::EtfFloat::try_from(value)
-            .map(Self::Float)
-            .map_err(|_| ParseError("non-finite float literal".to_string()))
-    }
-    fn atom(name: &str) -> Result<Self, ParseError> {
-        parse_atom(name).map(Self::Atom)
-    }
-    fn nil() -> Self {
-        Self::Nil
-    }
-    fn list(mut elements: Vec<Self>, mut tail: Self) -> Self {
-        if let Self::List {
-            elements: rest,
-            tail: rest_tail,
-        } = &mut tail
-        {
-            elements.append(rest);
-            let terminal = std::mem::replace(rest_tail, Box::new(Self::Nil));
-            Self::List {
-                elements,
-                tail: terminal,
-            }
-        } else {
-            Self::List {
-                elements,
-                tail: Box::new(tail),
-            }
-        }
-    }
-    fn tuple(elements: Vec<Self>) -> Self {
-        Self::Tuple(elements)
-    }
-    fn map(pairs: Vec<(Self, Self)>) -> Self {
-        Self::Map(canonical_etf_map(pairs))
-    }
-    fn binary(bytes: Vec<u8>) -> Self {
-        Self::Binary(bytes)
-    }
-    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self {
-        Self::BitBinary(
-            erly_etf::BitBinary::new(bytes, bits).expect("parser validates partial-bit tail"),
-        )
-    }
-    fn pid(value: dreamvm_term::Pid) -> Self {
-        Self::Pid(value.to_erly())
-    }
-    fn reference(value: dreamvm_term::Ref) -> Self {
-        Self::Reference(value.to_erly())
-    }
+}
+
+fn bit_binary_term(bytes: Vec<u8>, bits: u8) -> Term {
+    Term::BitBinary(
+        erly_etf::BitBinary::new(bytes, bits).expect("parser validates partial-bit tail"),
+    )
 }
 
 fn canonical_etf_map(
@@ -922,20 +872,23 @@ fn compare_etf_map_keys(left: &erly_etf::Term, right: &erly_etf::Term) -> std::c
     }
 }
 
-struct Parser<'a, T: NotationTerm> {
+/// Recursive-descent parser for DREAM term notation.
+///
+/// Operates on a `&str` with a byte-position cursor.  All methods advance
+/// `self.pos` on success; they leave `self.pos` unchanged on error (the
+/// caller decides whether to propagate or try another branch).
+struct Parser<'a> {
     input: &'a str,
     pos: usize,
     bindings: &'a TermBindings,
-    output: std::marker::PhantomData<T>,
 }
 
-impl<'a, T: NotationTerm> Parser<'a, T> {
+impl<'a> Parser<'a> {
     fn new(input: &'a str, bindings: &'a TermBindings) -> Self {
         Self {
             input: input.trim(),
             pos: 0,
             bindings,
-            output: std::marker::PhantomData,
         }
     }
 
@@ -978,7 +931,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     }
 
     /// Parse the next term (dispatches on the first non-whitespace character).
-    fn parse_term(&mut self) -> Result<T, ParseError> {
+    fn parse_term(&mut self) -> Result<Term, ParseError> {
         self.skip_ws();
         match self.peek() {
             None => Err(ParseError("unexpected end of input".to_string())),
@@ -1023,7 +976,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     // Integer
     // -----------------------------------------------------------------------
 
-    fn parse_integer(&mut self) -> Result<T, ParseError> {
+    fn parse_integer(&mut self) -> Result<Term, ParseError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -1071,17 +1024,17 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
             let value = s
                 .parse::<f64>()
                 .map_err(|_| ParseError(format!("malformed float literal {s:?}")))?;
-            return T::float(value);
+            return float_term(value);
         }
 
         let s = &self.input[start..self.pos];
         // Values in i64 use ETF's ordinary integer encoding; larger values
         // use the ETF bignum encoding.
         if let Ok(i) = s.parse::<i64>() {
-            return Ok(T::integer(i));
+            return Ok(integer_term(i));
         }
         s.parse::<num_bigint::BigInt>()
-            .map(T::bigint)
+            .map(bigint_term)
             .map_err(|_| ParseError(format!("malformed integer literal {s:?}")))
     }
 
@@ -1090,7 +1043,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     // -----------------------------------------------------------------------
 
     /// Parse a bare atom: `[a-z_][a-zA-Z0-9_@]*`.
-    fn parse_bare_atom(&mut self) -> Result<T, ParseError> {
+    fn parse_bare_atom(&mut self) -> Result<Term, ParseError> {
         let start = self.pos;
         while self.pos < self.input.len() && is_atom_char(self.input.as_bytes()[self.pos]) {
             self.pos += 1;
@@ -1099,7 +1052,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
             return Err(ParseError(format!("expected atom at column {start}")));
         }
         let name = &self.input[start..self.pos];
-        T::atom(name)
+        parse_atom(name).map(Term::Atom)
     }
 
     /// Parse a single-quoted atom: `'...'`.
@@ -1110,7 +1063,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     /// UTF-8 multi-byte sequences are decoded correctly: the parser operates
     /// over `char`s for the body of the quoted atom so that e.g. `'café'`
     /// produces a 4-character atom name, not 5 Latin-1 surrogates.
-    fn parse_quoted_atom(&mut self) -> Result<T, ParseError> {
+    fn parse_quoted_atom(&mut self) -> Result<Term, ParseError> {
         // consume the opening quote (ASCII, so one byte)
         self.advance(); // b'\''
         let mut name = String::new();
@@ -1137,7 +1090,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                 other => name.push(other),
             }
         }
-        T::atom(&name)
+        parse_atom(&name).map(Term::Atom)
     }
 
     // -----------------------------------------------------------------------
@@ -1261,7 +1214,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     // Placeholders: Pid(N) and Ref(N)
     // -----------------------------------------------------------------------
 
-    fn parse_placeholder(&mut self) -> Result<T, ParseError> {
+    fn parse_placeholder(&mut self) -> Result<Term, ParseError> {
         // Read the identifier (all ASCII alphanumeric).
         let start = self.pos;
         while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_alphanumeric()
@@ -1298,7 +1251,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                         self.bindings.pids.len()
                     ))
                 })?;
-                Ok(T::pid(pid.clone()))
+                Ok(Term::Pid(pid.clone().to_erly()))
             }
             "Ref" => {
                 let r = self.bindings.refs.get(idx).ok_or_else(|| {
@@ -1307,7 +1260,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                         self.bindings.refs.len()
                     ))
                 })?;
-                Ok(T::reference(r.clone()))
+                Ok(Term::Reference(r.clone().to_erly()))
             }
             other => Err(ParseError(format!(
                 "unknown placeholder type {other:?} at column {start}"
@@ -1319,16 +1272,16 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     // List: `[elem, elem, ...]`, `[elem | tail]`, or `[]`
     // -----------------------------------------------------------------------
 
-    fn parse_list(&mut self) -> Result<T, ParseError> {
+    fn parse_list(&mut self) -> Result<Term, ParseError> {
         self.expect_byte(b'[')?;
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(T::nil());
+            return Ok(Term::Nil);
         }
         // Parse a comma-separated sequence of heads and an optional explicit
         // tail, then build the cons cells from back to front.
-        let mut elems: Vec<T> = Vec::new();
+        let mut elems: Vec<Term> = Vec::new();
         let tail = loop {
             elems.push(self.parse_term()?);
             self.skip_ws();
@@ -1345,7 +1298,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    break T::nil();
+                    break Term::Nil;
                 }
                 Some(b) => {
                     return Err(ParseError(format!(
@@ -1356,21 +1309,21 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                 None => return Err(ParseError("unterminated list: expected ']'".to_string())),
             }
         };
-        Ok(T::list(elems, tail))
+        Ok(list_term(elems, tail))
     }
 
     // -----------------------------------------------------------------------
     // Tuple: `{elem, elem, ...}` or `{}`
     // -----------------------------------------------------------------------
 
-    fn parse_tuple(&mut self) -> Result<T, ParseError> {
+    fn parse_tuple(&mut self) -> Result<Term, ParseError> {
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(T::tuple(Vec::new()));
+            return Ok(Term::Tuple(Vec::new()));
         }
-        let mut elems: Vec<T> = Vec::new();
+        let mut elems: Vec<Term> = Vec::new();
         loop {
             elems.push(self.parse_term()?);
             self.skip_ws();
@@ -1391,7 +1344,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                 None => return Err(ParseError("unterminated tuple: expected '}'".to_string())),
             }
         }
-        Ok(T::tuple(elems))
+        Ok(Term::Tuple(elems))
     }
 
     // -----------------------------------------------------------------------
@@ -1402,15 +1355,15 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     ///
     /// Keys are sorted into BEAM term
     /// order and lets a later duplicate key win, matching `maps:from_list/1`.
-    fn parse_map(&mut self) -> Result<T, ParseError> {
+    fn parse_map(&mut self) -> Result<Term, ParseError> {
         self.expect_byte(b'#')?;
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(T::map(Vec::new()));
+            return Ok(Term::Map(Vec::new()));
         }
-        let mut pairs: Vec<(T, T)> = Vec::new();
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
         loop {
             let key = self.parse_term()?;
             self.skip_ws();
@@ -1438,7 +1391,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
                 None => return Err(ParseError("unterminated map: expected '}'".to_string())),
             }
         }
-        Ok(T::map(pairs))
+        Ok(Term::Map(canonical_etf_map(pairs)))
     }
 
     // -----------------------------------------------------------------------
@@ -1451,7 +1404,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
     /// double-quoted string literals (each character contributing its UTF-8
     /// bytes). The final segment may use the canonical formatter's partial-bit
     /// form `Value:Bits`, where `Bits` is `1..=7` and `Value` fits that width.
-    fn parse_binary(&mut self) -> Result<T, ParseError> {
+    fn parse_binary(&mut self) -> Result<Term, ParseError> {
         // Consume the opening `<<`.
         self.expect_byte(b'<')?;
         self.expect_byte(b'<')?;
@@ -1464,7 +1417,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
         if self.peek() == Some(b'>') {
             self.expect_byte(b'>')?;
             self.expect_byte(b'>')?;
-            return Ok(T::binary(bytes));
+            return Ok(Term::Binary(bytes));
         }
 
         loop {
@@ -1596,8 +1549,8 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
             }
         }
         match partial_bits {
-            Some(bits) => Ok(T::bit_binary(bytes, bits)),
-            None => Ok(T::binary(bytes)),
+            Some(bits) => Ok(bit_binary_term(bytes, bits)),
+            None => Ok(Term::Binary(bytes)),
         }
     }
 }
@@ -1728,9 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_parser_name_uses_same_representation() {
-        let source = "#{a => [1, <<2:2>>]}";
-        assert_eq!(parse_etf_term_notation(source), parse_term_notation(source));
+    fn json_decode_unicode_fixture_requires_otp_json() {
         assert!(gen_oracle_input::interp_fixture_requires_otp_json(
             "json_decode_unicode"
         ));

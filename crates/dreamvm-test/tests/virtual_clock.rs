@@ -11,26 +11,13 @@
 
 use std::time::{Duration, Instant};
 
+mod common;
+
 use dreamvm_test::{LiveVm, OwnedTerm, TestVmError, Vm};
 
 /// A 30-second heartbeat timeout, fired deterministically by advancing virtual
 /// time rather than by sleeping.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A monitor whose spawned body announces `armed` and then parks on a
-/// 30-second `receive ... after`. The `Sink ! armed` send and the `receive`
-/// compile to consecutive ops in one scheduler slot, so observing `armed`
-/// proves the receive-after timer is already armed at its virtual deadline --
-/// a message handshake rather than a wall-clock settle. Real compiled bytecode:
-/// a bytecode `receive ... after` reads virtual time, where an interpreted
-/// `erl_eval` receive-after does not.
-const HEARTBEAT_MONITOR: &str = "-module(heartbeat_monitor).\n\
--export([start/1]).\n\
-start(Sink) ->\n\
-    spawn(fun() ->\n\
-        Sink ! armed,\n\
-        receive after 30000 -> Sink ! {heartbeat_timeout, 1} end\n\
-    end).\n";
 
 /// The number of retry attempts the compression dogfood's worker makes.
 const RETRY_ATTEMPTS: i64 = 10;
@@ -63,7 +50,7 @@ fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
         }
         Err(e) => panic!("{e}"),
     };
-    vm.load_erl(HEARTBEAT_MONITOR)
+    vm.load_erl(common::HEARTBEAT_MONITOR)
         .expect("compile the heartbeat monitor");
     let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
     let clock = vm.clock().expect("VM started virtual-clock capable");
