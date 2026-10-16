@@ -857,6 +857,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
     let certs = generate_test_certs();
     let acceptor_id = acceptor_identity("server@127.0.0.1");
     let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |addr| TlsAcceptOptions {
+        cookie_resolver: None,
         epmd_address: addr,
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
@@ -1069,6 +1070,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
     let certs = generate_test_certs();
     let acceptor_id = acceptor_identity("server@127.0.0.1");
     let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |addr| TlsAcceptOptions {
+        cookie_resolver: None,
         epmd_address: addr,
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
