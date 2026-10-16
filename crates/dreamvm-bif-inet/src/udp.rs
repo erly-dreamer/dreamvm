@@ -3159,7 +3159,7 @@ impl ClassicDatagramRecvResult {
                     if error.kind() == std::io::ErrorKind::TimedOut {
                         atom_timeout()
                     } else {
-                        crate::classic_error::classic_error_atom(error)
+                        classic_error_atom(error)
                     },
                 );
             }
