@@ -103522,7 +103522,7 @@ mod tests {
             dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
                 scheduler.kernel.state.term_domain_lease(),
                 plan,
-                |atom| scheduler.atom_table().intern(atom.as_str()),
+                |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
             )
             .expect("the large trace message is owned by this VM");
         assert!(!retirement_incident);
