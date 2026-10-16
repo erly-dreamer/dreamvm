@@ -367,3 +367,57 @@ fn exported_regex_literals_load_on_the_other_engine() {
         assert_eq!(consumed, expected, "producer DREAM={dream_producer}");
     }
 }
+
+const IMPORT_VALIDATION_SRC: &str = r#"#!/usr/bin/env escript
+main(_) ->
+    {ok,E} = re:compile(<<"abc">>,[export,caseless]),
+    H = element(2,E),
+    <<Title:8/binary,Crc:32,Version,Unicode,Rest/binary>> = H,
+    Try = fun(P) ->
+        try re:run(<<"AbC">>,re:import(P))
+        catch error:badarg -> badarg end
+    end,
+    Unknown = fun(V) ->
+        setelement(5,setelement(2,E,
+            <<Title/binary,Crc:32,V,Unicode,Rest/binary>>),ignored)
+    end,
+    Cases = [{original,E},
+             {unknown_zero,Unknown(0)},
+             {unknown_future,Unknown(255)},
+             {extra_header,setelement(2,E,<<H/binary,17>>)},
+             {bad_header_type,setelement(2,E,[])},
+             {short_header,setelement(2,E,<<"re-PCRE2">>)},
+             {bad_title,setelement(2,E,
+                <<"badtitle",Crc:32,Version,Unicode>>)},
+             {bad_encoded_type,setelement(5,setelement(2,E,
+                <<Title/binary,Crc:32,1,Unicode>>),ignored)},
+             {bad_crc,setelement(2,E,
+                <<Title/binary,(Crc bxor 1):32,1,Unicode>>)}],
+    lists:foreach(fun({Name,P}) -> io:format("~w=~w~n",[Name,Try(P)]) end,Cases).
+"#;
+
+#[test]
+fn regex_import_validates_headers_before_fallback_compilation() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("re-import-validation");
+    let script = dir.join("probe.escript");
+    std::fs::write(&script, IMPORT_VALIDATION_SRC).expect("write import validation probe");
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    for expected in [
+        "original={match,[{0,3}]}",
+        "unknown_zero={match,[{0,3}]}",
+        "unknown_future={match,[{0,3}]}",
+        "extra_header={match,[{0,3}]}",
+        "bad_header_type=badarg",
+        "short_header=badarg",
+        "bad_title=badarg",
+        "bad_encoded_type=badarg",
+        "bad_crc=badarg",
+    ] {
+        assert!(otp.contains(expected), "OTP omitted {expected:?}: {otp}");
+    }
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    assert_eq!(dream, otp);
+}
