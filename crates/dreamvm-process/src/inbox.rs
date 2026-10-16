@@ -14469,6 +14469,38 @@ impl Inbox {
             .count()
     }
 
+    /// Remove every queued signal `select` accepts, in arrival order, handing
+    /// each to `sink`. Keeps the signal count, receive cursor, and signal floor
+    /// consistent with the removals.
+    fn remove_signals_where(
+        &mut self,
+        mut select: impl FnMut(&Signal) -> bool,
+        mut sink: impl FnMut(Signal),
+    ) {
+        let mut index = 0;
+        while index < self.entries.len() {
+            if !matches!(&self.entries[index], InboxEntry::Signal(signal) if select(signal)) {
+                index += 1;
+                continue;
+            }
+            let InboxEntry::Signal(signal) =
+                self.entries.remove(index).expect("index remains valid")
+            else {
+                unreachable!("the selected entry is a signal");
+            };
+            sink(*signal);
+            self.signal_count -= 1;
+            if index < self.save_ptr {
+                self.save_ptr -= 1;
+            }
+        }
+        self.signal_floor = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
+            .unwrap_or(self.entries.len());
+    }
+
     pub(crate) fn commit_selected_exit_trace_changes(
         &mut self,
         expected: usize,
@@ -14479,40 +14511,20 @@ impl Inbox {
             retired.capacity().saturating_sub(initial) >= expected,
             "trace-change retirement capacity is prepared before exit"
         );
-        let mut index = 0;
-        while index < self.entries.len() {
-            if !matches!(
-                &self.entries[index],
-                InboxEntry::Signal(signal)
-                    if matches!(&**signal, Signal::SelectedTraceChange { .. })
-            ) {
-                index += 1;
-                continue;
-            }
-            let InboxEntry::Signal(signal) =
-                self.entries.remove(index).expect("trace-change exit index")
-            else {
-                unreachable!("trace-change preflight selected one signal");
-            };
-            let Signal::SelectedTraceChange { request } = *signal else {
-                unreachable!("trace-change preflight selected its exact request");
-            };
-            retired.push(request);
-            self.signal_count -= 1;
-            if index < self.save_ptr {
-                self.save_ptr -= 1;
-            }
-        }
+        self.remove_signals_where(
+            |signal| matches!(signal, Signal::SelectedTraceChange { .. }),
+            |signal| {
+                let Signal::SelectedTraceChange { request } = signal else {
+                    unreachable!("trace-change preflight selected its exact request");
+                };
+                retired.push(request);
+            },
+        );
         assert_eq!(
             retired.len() - initial,
             expected,
             "trace-change exit census remains exact"
         );
-        self.signal_floor = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
-            .unwrap_or(self.entries.len());
     }
 
     /// Count queued ordered introspection requests before owner exit mutates
@@ -14529,41 +14541,24 @@ impl Inbox {
         expected: &[SelectedQueuedExitRelationship],
     ) {
         let mut observed = 0usize;
-        let mut index = 0usize;
-        while index < self.entries.len() {
-            let relationship = match &self.entries[index] {
-                InboxEntry::Signal(signal) => SelectedQueuedExitRelationship::from_signal(signal),
-                InboxEntry::Message { .. } => None,
-            };
-            let Some(relationship) = relationship else {
-                index += 1;
-                continue;
-            };
-            assert_eq!(
-                expected.get(observed),
-                Some(&relationship),
-                "selected exit commits the exact preflighted relationship order"
-            );
-            let InboxEntry::Signal(_) = self.entries.remove(index).expect("index remains valid")
-            else {
-                unreachable!("relationship preflight selected one signal")
-            };
-            self.signal_count -= 1;
-            if index < self.save_ptr {
-                self.save_ptr -= 1;
-            }
-            observed += 1;
-        }
+        self.remove_signals_where(
+            |signal| SelectedQueuedExitRelationship::from_signal(signal).is_some(),
+            |signal| {
+                let relationship = SelectedQueuedExitRelationship::from_signal(&signal)
+                    .expect("relationship preflight selected one signal");
+                assert_eq!(
+                    expected.get(observed),
+                    Some(&relationship),
+                    "selected exit commits the exact preflighted relationship order"
+                );
+                observed += 1;
+            },
+        );
         assert_eq!(
             observed,
             expected.len(),
             "selected exit removes every preflighted relationship exactly once"
         );
-        self.signal_floor = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
-            .unwrap_or(self.entries.len());
     }
 
     /// Remove the exact preflighted queued system tasks without allocating.
@@ -14572,41 +14567,24 @@ impl Inbox {
         expected: &[SelectedQueuedExitSystemTask],
     ) {
         let mut observed = 0usize;
-        let mut index = 0usize;
-        while index < self.entries.len() {
-            let task = match &self.entries[index] {
-                InboxEntry::Signal(signal) => SelectedQueuedExitSystemTask::from_signal(signal),
-                InboxEntry::Message { .. } => None,
-            };
-            let Some(task) = task else {
-                index += 1;
-                continue;
-            };
-            assert_eq!(
-                expected.get(observed),
-                Some(&task),
-                "selected exit commits the exact queued system-task order"
-            );
-            let InboxEntry::Signal(_) = self.entries.remove(index).expect("index remains valid")
-            else {
-                unreachable!("system-task preflight selected one signal")
-            };
-            self.signal_count -= 1;
-            if index < self.save_ptr {
-                self.save_ptr -= 1;
-            }
-            observed += 1;
-        }
+        self.remove_signals_where(
+            |signal| SelectedQueuedExitSystemTask::from_signal(signal).is_some(),
+            |signal| {
+                let task = SelectedQueuedExitSystemTask::from_signal(&signal)
+                    .expect("system-task preflight selected one signal");
+                assert_eq!(
+                    expected.get(observed),
+                    Some(&task),
+                    "selected exit commits the exact queued system-task order"
+                );
+                observed += 1;
+            },
+        );
         assert_eq!(
             observed,
             expected.len(),
             "selected exit removes every queued system task exactly once"
         );
-        self.signal_floor = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
-            .unwrap_or(self.entries.len());
     }
 
     /// Remove the exact preflighted liveness requests into prepared replies.
@@ -14620,57 +14598,44 @@ impl Inbox {
             replies.capacity().saturating_sub(initial) >= expected,
             "selected exit preallocates the exact liveness reply capacity"
         );
-        let mut index = 0usize;
-        while index < self.entries.len() {
-            let is_request = matches!(
-                &self.entries[index],
-                InboxEntry::Signal(signal)
-                    if matches!(
-                        &**signal,
-                        Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ProcessFlagRequest { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
-                    )
-            );
-            if !is_request {
-                index += 1;
-                continue;
-            }
-            let InboxEntry::Signal(signal) =
-                self.entries.remove(index).expect("index remains valid")
-            else {
-                unreachable!("liveness preflight selected one signal")
-            };
-            let reply = match *signal {
-                Signal::ProcessSuspensionRequest {
-                    reply, tag_reply, ..
-                } => {
-                    if let Some(tag) = tag_reply {
-                        replies.push(tag);
+        self.remove_signals_where(
+            |signal| {
+                matches!(
+                    signal,
+                    Signal::GroupLeaderRequest { .. }
+                        | Signal::ProcessBooleanQuery { .. }
+                        | Signal::ProcessFlagRequest { .. }
+                        | Signal::ResetSeqTrace { .. }
+                        | Signal::NativeInfoRequest { .. }
+                        | Signal::InternalSystemTask { .. }
+                        | Signal::ProcessSuspensionRequest { .. }
+                )
+            },
+            |signal| {
+                let reply = match signal {
+                    Signal::ProcessSuspensionRequest {
+                        reply, tag_reply, ..
+                    } => {
+                        if let Some(tag) = tag_reply {
+                            replies.push(tag);
+                        }
+                        reply
                     }
-                    reply
-                }
-                Signal::ProcessBooleanQuery { reply, .. }
-                | Signal::ProcessFlagRequest { reply, .. }
-                | Signal::ResetSeqTrace { reply }
-                | Signal::NativeInfoRequest { reply }
-                | Signal::InternalSystemTask { reply, .. } => reply,
-                _ => unreachable!("boolean request preflight selected its exact request"),
-            };
-            replies.push(reply);
-            self.signal_count -= 1;
-            if index < self.save_ptr {
-                self.save_ptr -= 1;
-            }
-        }
+                    Signal::ProcessBooleanQuery { reply, .. }
+                    | Signal::ProcessFlagRequest { reply, .. }
+                    | Signal::ResetSeqTrace { reply }
+                    | Signal::NativeInfoRequest { reply }
+                    | Signal::InternalSystemTask { reply, .. } => reply,
+                    _ => unreachable!("boolean request preflight selected its exact request"),
+                };
+                replies.push(reply);
+            },
+        );
         assert_eq!(
             replies.len() - initial,
             expected,
             "selected exit removes every preflighted liveness request exactly once"
         );
-        self.signal_floor = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
-            .unwrap_or(self.entries.len());
     }
 
     /// Remove the exact preflighted introspection requests into their
@@ -14685,46 +14650,25 @@ impl Inbox {
             retired.capacity().saturating_sub(initial) >= expected,
             "selected exit preallocates the exact introspection retirement capacity"
         );
-        let mut index = 0usize;
-        while index < self.entries.len() {
-            let is_request = matches!(
-                &self.entries[index],
-                InboxEntry::Signal(signal)
-                    if matches!(&**signal, Signal::IntrospectRequest { .. })
-            );
-            if !is_request {
-                index += 1;
-                continue;
-            }
-            let InboxEntry::Signal(signal) =
-                self.entries.remove(index).expect("index remains valid")
-            else {
-                unreachable!("introspection preflight selected one signal")
-            };
-            let Signal::IntrospectRequest {
-                items,
-                reply,
-                observe_self_as_running: _,
-            } = *signal
-            else {
-                unreachable!("introspection preflight selected its exact request")
-            };
-            retired.push(RetiredSelectedIntrospectRequest::new(reply, items));
-            self.signal_count -= 1;
-            if index < self.save_ptr {
-                self.save_ptr -= 1;
-            }
-        }
+        self.remove_signals_where(
+            |signal| matches!(signal, Signal::IntrospectRequest { .. }),
+            |signal| {
+                let Signal::IntrospectRequest {
+                    items,
+                    reply,
+                    observe_self_as_running: _,
+                } = signal
+                else {
+                    unreachable!("introspection preflight selected its exact request")
+                };
+                retired.push(RetiredSelectedIntrospectRequest::new(reply, items));
+            },
+        );
         assert_eq!(
             retired.len() - initial,
             expected,
             "selected exit removes every preflighted introspection request exactly once"
         );
-        self.signal_floor = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, InboxEntry::Signal(_)))
-            .unwrap_or(self.entries.len());
     }
 
     // -- internal helpers ---------------------------------------------------
