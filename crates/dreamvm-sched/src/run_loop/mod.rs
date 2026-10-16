@@ -13409,6 +13409,103 @@ mod suspended_signal_service_tests {
         );
     }
 
+    /// The parked collection owner publishes a completed GC reply itself.
+    /// VM accounting must already include that collection when it returns,
+    /// before a sibling requester can consume the successful reply.
+    #[test]
+    fn parked_gc_owner_records_accounting_before_reply_completion() {
+        on_beam_stack(parked_gc_owner_records_accounting_before_reply_completion_on_stack);
+    }
+
+    fn parked_gc_owner_records_accounting_before_reply_completion_on_stack() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "accounted_gc_target");
+        let requester = sched.test_admit_resident(SpawnOpts::default());
+        let route = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .expect("the current target route reserves")
+            .expect("the parked target remains live");
+        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+            .expect("the request identifier role reserves");
+        roles.push(dreamvm_term::OwnedTerm::portable_small(42).unwrap());
+        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
+            .expect("the exact request role is sealed");
+        let delivery = route
+            .prepare_system_task(
+                roles,
+                requester.clone(),
+                SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+                None,
+            )
+            .expect("the current producer binds the task to its target");
+        let queued = sched
+            .kernel
+            .with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            })
+            .expect("the task publishes without a retirement incident");
+        assert!(queued, "a live parked target accepts the system task");
+
+        let _ = sched.kernel.drain_selected_signals_with_progress(
+            &target,
+            &mut sched.io.port_table,
+            &sched.env.socket_delivery_registry,
+            &mut false,
+        );
+        assert!(
+            sched
+                .kernel
+                .with_resident(&target, |process| {
+                    process.has_pending_system_gc()
+                        && process.flags.gc_request == Some(GcRequest::Major)
+                })
+                .unwrap()
+        );
+        let before = sched.env.vm_registries.gc_accounting.totals().0;
+        let outcome = sched
+            .kernel
+            .collect_parked_beam_process(&target, GcRequest::Major)
+            .expect("the original parked BEAM owner admits collection")
+            .expect("the accepted system GC completes");
+        assert!(!outcome.2, "this collection must not kill its target");
+        assert!(
+            outcome.3.is_none(),
+            "collection and reply have no retirement incident"
+        );
+        assert_eq!(
+            sched.env.vm_registries.gc_accounting.totals().0,
+            before + 1,
+            "the reply-publishing owner records its completed collection"
+        );
+        let reply = take_mailbox(&mut sched, &requester)
+            .expect("the original requester receives the completed GC reply");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reply).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                erly_etf::Term::SmallInteger(42),
+                erly_etf::Term::Atom(Atom::known("true")),
+            ])
+        );
+        assert!(
+            sched
+                .kernel
+                .collect_parked_beam_process(&target, GcRequest::Major)
+                .expect("the parked owner remains available")
+                .is_none()
+        );
+        assert_eq!(
+            sched.env.vm_registries.gc_accounting.totals().0,
+            before + 1,
+            "a consumed collection must not be counted twice"
+        );
+        assert!(take_mailbox(&mut sched, &requester).is_none());
+    }
+
     /// An untrappable exit reaching a suspended parked process tears it down
     /// immediately: no resume, no bytecode, task and table entry both gone.
     #[test]
