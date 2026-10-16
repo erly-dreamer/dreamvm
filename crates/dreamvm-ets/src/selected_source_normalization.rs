@@ -33,8 +33,8 @@ pub(super) struct SourceNormalization {
     atoms: Vec<(u32, Atom)>,
     map: Option<Arc<Vec<(u32, Atom)>>>,
     stage: Stage,
-    builder: Option<LiteralBuild>,
-    plan: Option<PreparedTermBuildPlan>,
+    builder: Option<literal::LiteralBuildTransfer>,
+    plan: Option<dreamvm_term::PreparedTermBuildPlanTransfer>,
     plan_taken: bool,
 }
 
@@ -65,14 +65,14 @@ impl SourceNormalization {
     pub fn take_build(&mut self) -> Option<PreparedTermBuildPlan> {
         let plan = self.plan.take()?;
         self.plan_taken = true;
-        Some(plan)
+        Some(plan.restore())
     }
 
     pub fn restore_build(&mut self, plan: PreparedTermBuildPlan) -> Result<(), Rejection> {
         if !matches!(self.stage, Stage::AwaitBuild) || !self.plan_taken {
             return Err(Rejection::Terminal);
         }
-        self.plan = Some(plan);
+        self.plan = Some(plan.into_transfer());
         self.plan_taken = false;
         Ok(())
     }
@@ -146,27 +146,36 @@ impl SourceNormalization {
                             *next += 1;
                         } else {
                             let atoms = Arc::new(std::mem::take(&mut self.atoms));
-                            self.builder = Some(LiteralBuild::for_source_rewrite(
-                                SelectedTraceProgramLiteralCursor::from_source(
-                                    self.original.clone(),
-                                    0,
-                                ),
-                                atoms.clone(),
-                            ));
+                            self.builder = Some(
+                                LiteralBuild::for_source_rewrite(
+                                    SelectedTraceProgramLiteralCursor::from_source(
+                                        self.original.clone(),
+                                        0,
+                                    ),
+                                    atoms.clone(),
+                                )
+                                .into_transfer(),
+                            );
                             self.map = Some(atoms);
                             self.stage = Stage::Build;
                         }
                     }
                     Stage::Build => {
-                        let builder = self.builder.as_mut().ok_or(Rejection::SourceProjection)?;
-                        match builder.resume(budget - charged) {
+                        let mut builder = self
+                            .builder
+                            .take()
+                            .ok_or(Rejection::SourceProjection)?
+                            .restore();
+                        let progress = builder.resume(budget - charged);
+                        self.builder = Some(builder.into_transfer());
+                        match progress {
                             Ok(literal::Progress::Pending { work_charged }) => {
                                 return Ok(SourceNormalizationProgress::Pending {
                                     work_charged: charged + work_charged,
                                 });
                             }
                             Ok(literal::Progress::Ready { work_charged, plan }) => {
-                                self.plan = Some(plan);
+                                self.plan = Some(plan.into_transfer());
                                 self.builder = None;
                                 self.stage = Stage::AwaitBuild;
                                 return Ok(SourceNormalizationProgress::NeedBuild {

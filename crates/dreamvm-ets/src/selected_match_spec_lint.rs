@@ -8,8 +8,9 @@ use super::{
     EventSlot, MAX_SELECTED_TRACE_PATTERN_NODES, MAX_SELECTED_TRACE_VARIABLES,
     SelectedTraceCallOpcode, SelectedTraceExpressionScope, SelectedTraceMatchCompileCapacity,
     SelectedTraceMatchCompileRejection, SourceIndexBuilder, SourceNodeId, SourceNodeKind,
-    bounded_event_begins_node, parse_dollar_var, parse_ets_dollar_var, selected_table_call_allowed,
-    selected_trace_call_allowed_in_scope, selected_trace_call_opcode,
+    SourceNormalization, SourceNormalizationProgress, bounded_event_begins_node,
+    parse_ets_dollar_var, selected_table_call_allowed, selected_trace_call_allowed_in_scope,
+    selected_trace_call_opcode,
 };
 use dreamvm_bif_traits::TraceMatchSpecTarget;
 use dreamvm_term::{
@@ -21,7 +22,9 @@ use dreamvm_term::{
 // Pinned OTP 29 erl_map.h MAP_SMALL_MAP_LIMIT. `dmc_map` visits only the
 // values of a flatmap, in reverse key-seat order.
 const OTP_FLATMAP_PAIR_LIMIT: usize = 32;
+use erly_symbols::Atom;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The dialect passed as the third argument of `erlang:match_spec_test/3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +73,7 @@ pub struct SelectedMatchSpecLintReport {
     /// Outer syntax failed before the match compiler could start.
     pub precheck_failed: bool,
     index: SourceIndexBuilder,
+    original_source: Option<OwnedTerm>,
 }
 
 /// Ordered lint metadata after its original source moves to the compiler.
@@ -90,6 +94,7 @@ impl SelectedMatchSpecLintIndexedDiagnostics {
             diagnostics: self.diagnostics,
             precheck_failed: self.precheck_failed,
             index: self.index,
+            original_source: None,
         }
     }
 
@@ -126,6 +131,10 @@ impl SelectedMatchSpecLintReport {
             },
             terminal: false,
         })
+    }
+
+    pub(super) fn take_original_source(&mut self) -> Option<OwnedTerm> {
+        self.original_source.take()
     }
 
     /// Move the sole original source to the selected compiler, retaining only
@@ -325,6 +334,16 @@ pub enum SelectedMatchSpecLintProgress {
         /// Required host-only capacities.
         required: SelectedTraceMatchCompileCapacity,
     },
+    /// Build the normalized execution source under the original caller.
+    NeedSourceBuild {
+        /// Exact work charged before yielding the prepared build.
+        work_charged: usize,
+    },
+    /// Source preparation rejected after consuming work.
+    Rejected {
+        /// Typed rejection and its original preparation debit.
+        failure: super::SelectedTraceMatchCompileFailure,
+    },
     /// The caller now owns the original source and ordered diagnostics.
     Ready {
         /// Work charged by this resume call.
@@ -402,6 +421,10 @@ pub struct SelectedMatchSpecLintWorkspace {
     trace_head_original: Option<SourceNodeId>,
     next_clause: usize,
     phase: LintPhase,
+    original_source: Option<OwnedTerm>,
+    normalization: Option<SourceNormalization>,
+    normalization_done: bool,
+    variable_translation: Option<Arc<Vec<(u32, Atom)>>>,
 }
 
 impl SelectedMatchSpecLintWorkspace {
@@ -427,13 +450,71 @@ impl SelectedMatchSpecLintWorkspace {
             trace_head_original: None,
             next_clause: 0,
             phase: LintPhase::Reading,
+            original_source: None,
+            normalization: None,
+            normalization_done: false,
+            variable_translation: None,
         }
     }
 
     /// Recover the unchanged source after a rejected or cancelled lint pass.
     #[must_use]
     pub fn recover_source(mut self) -> Option<OwnedTerm> {
-        self.cursor.take().map(OwnedTermVisitCursor::into_source)
+        self.cursor
+            .take()
+            .map(OwnedTermVisitCursor::into_source)
+            .or_else(|| {
+                self.normalization
+                    .as_ref()
+                    .map(SourceNormalization::original)
+            })
+    }
+
+    pub(super) fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {
+        self.normalization.as_mut()?.take_build()
+    }
+
+    pub(super) fn restore_source_build(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        self.normalization
+            .as_mut()
+            .ok_or(SelectedTraceMatchCompileRejection::Terminal)?
+            .restore_build(plan)
+    }
+
+    pub(super) fn finish_source_build(
+        &mut self,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        let normalized = self
+            .normalization
+            .take()
+            .ok_or(SelectedTraceMatchCompileRejection::Terminal)?
+            .finish(source)?;
+        self.original_source = Some(normalized.original);
+        self.variable_translation = Some(normalized.atoms);
+        self.normalization_done = true;
+        self.cursor = Some(OwnedTermVisitCursor::new(normalized.source));
+        self.cursor_ready = false;
+        self.event.0 = None;
+        self.event.1 = None;
+        self.index.reset();
+        self.tasks.clear();
+        self.diagnostics.clear();
+        self.bound_variables.clear();
+        self.bound_generation = 0;
+        self.bound_count = 0;
+        self.reverse_children.clear();
+        self.clauses.clear();
+        self.outer_cursor = None;
+        self.outer_list_prechecked = false;
+        self.trace_head_cursor = None;
+        self.trace_head_original = None;
+        self.next_clause = 0;
+        self.phase = LintPhase::Reading;
+        Ok(())
     }
 
     /// Reserve host-only capacities requested by `resume`.
@@ -518,7 +599,12 @@ impl SelectedMatchSpecLintWorkspace {
             severity: SelectedMatchSpecLintSeverity::Error,
             template,
             source_node: None,
-            number: Some(number),
+            number: Some(
+                self.variable_translation
+                    .as_ref()
+                    .and_then(|labels| labels.get(number as usize))
+                    .map_or(number, |(original, _)| *original),
+            ),
         });
         Ok(())
     }
@@ -569,7 +655,7 @@ impl SelectedMatchSpecLintWorkspace {
         name: &str,
     ) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
         match self.dialect {
-            SelectedMatchSpecLintDialect::Trace => parse_dollar_var(name),
+            SelectedMatchSpecLintDialect::Trace => parse_ets_dollar_var(name),
             SelectedMatchSpecLintDialect::Table => parse_ets_dollar_var(name),
         }
     }
@@ -866,7 +952,7 @@ impl SelectedMatchSpecLintWorkspace {
                         self.push_error("Underscore found in map key.")?;
                         return Ok(());
                     }
-                    if self.parse_variable(atom.as_str())?.is_some() {
+                    if parse_ets_dollar_var(atom.as_str())?.is_some() {
                         self.push_error("Variable found in map key.")?;
                         return Ok(());
                     }
@@ -880,10 +966,12 @@ impl SelectedMatchSpecLintWorkspace {
                     map_pairs,
                     map_key: map_pairs && !map_key,
                 });
-                self.tasks.push(LintTask::Head {
-                    node: child,
-                    root: false,
-                });
+                if !map_pairs || !map_key {
+                    self.tasks.push(LintTask::Head {
+                        node: child,
+                        root: false,
+                    });
+                }
             }
             LintTask::Guards(node, saw_expression) => {
                 let kind = &self
@@ -1254,6 +1342,25 @@ impl SelectedMatchSpecLintWorkspace {
         }
         let mut charged = 0;
         while charged < work_budget {
+            if let Some(normalization) = self.normalization.as_mut() {
+                return match normalization.resume(&self.index, work_budget - charged) {
+                    Ok(SourceNormalizationProgress::Pending { work_charged }) => {
+                        Ok(SelectedMatchSpecLintProgress::Pending {
+                            work_charged: charged + work_charged,
+                        })
+                    }
+                    Ok(SourceNormalizationProgress::NeedBuild { work_charged }) => {
+                        Ok(SelectedMatchSpecLintProgress::NeedSourceBuild {
+                            work_charged: charged + work_charged,
+                        })
+                    }
+                    Err(mut failure) => {
+                        failure.work_charged += charged;
+                        self.phase = LintPhase::Complete;
+                        Ok(SelectedMatchSpecLintProgress::Rejected { failure })
+                    }
+                };
+            }
             match self.phase {
                 LintPhase::Reading => {
                     if let Some(event) = self.event.0.take() {
@@ -1466,6 +1573,7 @@ impl SelectedMatchSpecLintWorkspace {
                             work_charged: charged,
                             report: SelectedMatchSpecLintReport {
                                 source,
+                                original_source: self.original_source.take(),
                                 precheck_failed: self.next_clause == 0
                                     && !self.diagnostics.is_empty(),
                                 diagnostics: std::mem::take(&mut self.diagnostics),
@@ -1477,6 +1585,23 @@ impl SelectedMatchSpecLintWorkspace {
                         });
                     }
                     let task = self.tasks.pop().expect("nonempty lint work stack");
+                    if !self.normalization_done
+                        && let LintTask::Head { node, .. } = task
+                        && let Some(super::SourceNode {
+                            kind: SourceNodeKind::Atom(atom),
+                            ..
+                        }) = self.index.node(node)
+                        && parse_ets_dollar_var(atom.as_str())?.is_some_and(|label| label >= 25)
+                    {
+                        let source = self
+                            .cursor
+                            .take()
+                            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                            .into_source();
+                        self.normalization = Some(SourceNormalization::new(source));
+                        charged += 1;
+                        continue;
+                    }
                     let prior_diagnostics = self.diagnostics.len();
                     if let Err(rejection) = self.step(task) {
                         self.tasks.push(task);

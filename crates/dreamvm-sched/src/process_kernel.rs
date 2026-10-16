@@ -19402,6 +19402,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedTracePatternSourceFailure as Failure;
 
+        match task.interp.take_trace_pattern_source_build(&request) {
+            Ok(Some(plan)) => {
+                let atom_table = self.context.state.arc_atom_table();
+                let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.context.state.term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                );
+                task.interp.charge_reductions(1);
+                return match built {
+                    Ok((source, false)) => match task
+                        .interp
+                        .finish_trace_pattern_source_build(&request, source)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    },
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) if owned.is_empty() => {
+                        match task
+                            .interp
+                            .restore_trace_pattern_source_build(&request, plan)
+                        {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        }
+                    }
+                    _ => RunningResidentMaterialization::Fatal(Failure::Detach),
+                };
+            }
+            Ok(None) => {}
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        }
         let module = match task.interp.selected_trace_pattern_pending_module(&request) {
             Ok(module) => module,
             Err(failure) => return RunningResidentMaterialization::Fatal(failure),
@@ -24710,6 +24746,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningSelectedMatchSpecDetachFailure as Failure,
             RunningSelectedTracePatternDetachOutcome as Outcome,
         };
+        if let Some(plan) = task.interp.take_match_spec_source_build(request)? {
+            let atom_table = self.context.state.arc_atom_table();
+            let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                Vec::new(),
+                plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            );
+            task.interp.charge_reductions(1);
+            return match built {
+                Ok((source, false)) => {
+                    task.interp
+                        .finish_match_spec_source_build(request, source)?;
+                    Ok(None)
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan })
+                    if owned.is_empty() =>
+                {
+                    task.interp.restore_match_spec_source_build(request, plan)?;
+                    Ok(Some(true))
+                }
+                _ => Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection),
+            };
+        }
         if task.interp.selected_match_spec_terminal_pending(request)? {
             return self.settle_running_selected_match_spec_terminal(task, heap_scope, request);
         }
@@ -36392,6 +36452,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::AdvanceMatchPatternCompile => {
+                match task.interp.take_ets_match_source_build(&request) {
+                    Ok(Some(plan)) => {
+                        let atom_table = self.context.state.arc_atom_table();
+                        let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                            self.context.state.term_domain_lease(),
+                            Vec::new(),
+                            plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        );
+                        task.interp.charge_reductions(1);
+                        return match built {
+                            Ok((source, false)) => {
+                                match task.interp.finish_ets_match_source_build(&request, source) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                                owned,
+                                plan,
+                            }) if owned.is_empty() => {
+                                match task.interp.restore_ets_match_source_build(&request, plan) {
+                                    Ok(()) => RunningResidentMaterialization::Retry(request),
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            _ => abort(task, request, Failure::Projection),
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(failure) => return abort(task, request, failure),
+                }
                 match task.interp.advance_ets_match_pattern_compile(&request) {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(Failure::Allocation | Failure::RootInventory) => {

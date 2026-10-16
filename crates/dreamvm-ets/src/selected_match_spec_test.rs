@@ -32,6 +32,11 @@ pub enum SelectedMatchSpecTestProgress {
         /// Exact host scratch required by the lint or compile stage.
         required: SelectedTraceMatchCompileCapacity,
     },
+    /// Build the retained normalized source through the original term owner.
+    NeedSourceBuild {
+        /// Units consumed before requesting materialization.
+        work_charged: usize,
+    },
     /// The evaluator needs host scratch.
     NeedEvaluationCapacity {
         /// Units consumed before the capacity request.
@@ -157,6 +162,48 @@ impl SelectedMatchSpecTestWorkspace {
         }
     }
 
+    /// Withdraw the prepared execution-source build from its current stage.
+    #[doc(hidden)]
+    pub fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {
+        match &mut self.stage {
+            Stage::Lint(workspace) => workspace.take_source_build(),
+            Stage::Compile { workspace, .. } => workspace.take_source_build(),
+            _ => None,
+        }
+    }
+
+    /// Restore the exact refused execution-source build.
+    ///
+    /// # Errors
+    /// Rejects restoration outside the lint or compile stage.
+    #[doc(hidden)]
+    pub fn restore_source_build(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        match &mut self.stage {
+            Stage::Lint(workspace) => workspace.restore_source_build(plan),
+            Stage::Compile { workspace, .. } => workspace.restore_source_build(plan),
+            _ => Err(SelectedTraceMatchCompileRejection::Terminal),
+        }
+    }
+
+    /// Accept materialization under the original process request authority.
+    ///
+    /// # Errors
+    /// Rejects completion outside the pending lint or compile build.
+    #[doc(hidden)]
+    pub fn finish_source_build(
+        &mut self,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        match &mut self.stage {
+            Stage::Lint(workspace) => workspace.finish_source_build(source),
+            Stage::Compile { workspace, .. } => workspace.finish_source_build(source),
+            _ => Err(SelectedTraceMatchCompileRejection::Terminal),
+        }
+    }
+
     /// Grow only evaluator scratch requested by the current evaluation stage.
     ///
     /// # Errors
@@ -197,6 +244,15 @@ impl SelectedMatchSpecTestWorkspace {
                             work_charged: charged + work_charged,
                         });
                     }
+                    Ok(SelectedMatchSpecLintProgress::NeedSourceBuild { work_charged }) => {
+                        return Ok(SelectedMatchSpecTestProgress::NeedSourceBuild {
+                            work_charged: charged + work_charged,
+                        });
+                    }
+                    Ok(SelectedMatchSpecLintProgress::Rejected { mut failure }) => {
+                        failure.work_charged += charged;
+                        return Err(SelectedMatchSpecTestFailure::Compile(failure));
+                    }
                     Ok(SelectedMatchSpecLintProgress::NeedCapacity {
                         work_charged,
                         required,
@@ -208,7 +264,7 @@ impl SelectedMatchSpecTestWorkspace {
                     }
                     Ok(SelectedMatchSpecLintProgress::Ready {
                         work_charged,
-                        report,
+                        mut report,
                     }) => {
                         if report.precheck_failed {
                             self.stage = Stage::Terminal;
@@ -220,8 +276,9 @@ impl SelectedMatchSpecTestWorkspace {
                                 report,
                             });
                         }
+                        let original = report.take_original_source();
                         let (source, diagnostics) = report.into_compiler_source();
-                        let workspace = match self.dialect {
+                        let mut workspace = match self.dialect {
                             SelectedMatchSpecLintDialect::Trace => {
                                 SelectedTraceMatchCompileWorkspace::with_backtrace_depth(
                                     source,
@@ -233,6 +290,7 @@ impl SelectedMatchSpecTestWorkspace {
                                 SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
                             }
                         };
+                        workspace.retain_original_source(original);
                         self.stage = Stage::Compile {
                             workspace,
                             diagnostics: Some(diagnostics),
@@ -254,6 +312,11 @@ impl SelectedMatchSpecTestWorkspace {
                 } => match workspace.resume(work_budget - charged) {
                     Ok(SelectedTraceMatchCompileProgress::Pending { work_charged }) => {
                         return Ok(SelectedMatchSpecTestProgress::Pending {
+                            work_charged: charged + work_charged,
+                        });
+                    }
+                    Ok(SelectedTraceMatchCompileProgress::NeedSourceBuild { work_charged }) => {
+                        return Ok(SelectedMatchSpecTestProgress::NeedSourceBuild {
                             work_charged: charged + work_charged,
                         });
                     }

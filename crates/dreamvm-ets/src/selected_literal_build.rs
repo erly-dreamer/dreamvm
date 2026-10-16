@@ -464,7 +464,7 @@ impl LiteralBuild {
                             let ordinal = atoms
                                 .binary_search_by_key(&label, |(original, _)| *original)
                                 .map_err(|_| Failure::Semantic)?;
-                            atoms[ordinal].1.clone()
+                            &atoms[ordinal].1
                         }
                         None => atom,
                     }

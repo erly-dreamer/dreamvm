@@ -252,20 +252,31 @@ fn sparse_match_variables_rewrite_the_complete_execution_source_like_otp() {
         return;
     };
     let otp = run_nesting_fixture(installation.root(), false, "sparse");
+    let mut expected = vec![
+        "sparse_24|{['$4294967296'],{ok,'$4294967296',[],[]},{ok,'$4294967296',[],[]}}".to_owned(),
+        "sparse_25|{['$0'],{ok,'$0',[],[]},{ok,'$0',[],[]}}".to_owned(),
+        "sparse_guard_24|[]".to_owned(),
+        "sparse_guard_25|[yes]".to_owned(),
+        "sparse_literal|[{'$0',['$025','$2147483648'],#{'$0' => '$1'}}]".to_owned(),
+        "sparse_clauses|[{'$1','$0'}]".to_owned(),
+        "sparse_readback|true".to_owned(),
+        "sparse_trace|{ok,{'$0',['$025','$2147483648'],#{'$0' => '$1'}},[],[]}".to_owned(),
+        "sparse_lint|{error,[{error,\"Variable $99 is unbound.\"}]}".to_owned(),
+        "sparse_term_diagnostic|{error,[{error,\"{'$1',{const,'$0'}} is neither a function call, nor a tuple (tuples are written {{ ... }}).\"}]}".to_owned(),
+        "sparse_map_key_literal|{[{value,'$4294967296'}],{ok,{value,'$4294967296'},[],[]}}".to_owned(),
+        "sparse_map_key_rewritten|{['$0'],{ok,'$0',[],[]}}".to_owned(),
+    ];
+    let labels = (0..=300)
+        .map(|label| format!("'${label}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    expected.push(format!(
+        "sparse_many_labels|{{[{{value,[{labels}]}}],{{ok,{{value,[{labels}]}},[],[]}}}}"
+    ));
     assert_eq!(
         otp.lines().collect::<Vec<_>>(),
-        [
-            "sparse_24|{['$4294967296'],{ok,'$4294967296',[],[]},{ok,'$4294967296',[],[]}}",
-            "sparse_25|{['$0'],{ok,'$0',[],[]},{ok,'$0',[],[]}}",
-            "sparse_guard_24|[]",
-            "sparse_guard_25|[yes]",
-            "sparse_literal|[{'$0',['$025','$2147483648'],#{'$0' => '$1'}}]",
-            "sparse_clauses|[{'$1','$0'}]",
-            "sparse_readback|true",
-            "sparse_trace|{ok,{'$0',['$025','$2147483648'],#{'$0' => '$1'}},[],[]}",
-            "sparse_lint|{error,[{error,\"Variable $99 is unbound.\"}]}",
-        ],
-        "pinned OTP sparse rewrite baseline changed: {otp}",
+        expected,
+        "pinned OTP sparse rewrite baseline changed: {otp}"
     );
     let dream = run_nesting_fixture(installation.root(), true, "sparse");
     assert_eq!(dream, otp, "complete sparse match-spec source diverged");

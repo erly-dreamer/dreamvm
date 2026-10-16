@@ -26007,6 +26007,55 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Withdraw a normalization plan from the exact retained ETS compiler.
+    #[doc(hidden)]
+    pub fn take_ets_match_source_build(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<Option<PreparedTermBuildPlan>, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if !matches!(holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        Ok(holder
+            .match_compile
+            .as_mut()
+            .and_then(|workspace| workspace.take_source_build()))
+    }
+
+    /// Restore a refused build to its original ETS compiler.
+    #[doc(hidden)]
+    pub fn restore_ets_match_source_build(
+        &mut self,
+        request: &ResidentEtsRequest,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        self.resident_ets
+            .as_mut()
+            .and_then(|holder| holder.match_compile.as_mut())
+            .ok_or(ResidentEtsFailure::StaleRequest)?
+            .restore_source_build(plan)
+            .map_err(|_| ResidentEtsFailure::Projection)
+    }
+
+    /// Install the canonical execution source without replacing its compiler.
+    #[doc(hidden)]
+    pub fn finish_ets_match_source_build(
+        &mut self,
+        request: &ResidentEtsRequest,
+        source: OwnedTerm,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        self.resident_ets
+            .as_mut()
+            .and_then(|holder| holder.match_compile.as_mut())
+            .ok_or(ResidentEtsFailure::StaleRequest)?
+            .finish_source_build(source)
+            .map_err(|_| ResidentEtsFailure::Projection)
+    }
+
     /// Charge bounded pattern validation before taking a table snapshot.
     #[doc(hidden)]
     pub fn advance_ets_match_pattern_compile(
@@ -26040,6 +26089,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             })
+            | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild {
+                work_charged,
+            })
             | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { work_charged, .. }) => {
                 *work_charged
             }
@@ -26049,7 +26101,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .fcalls
             .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
         match progress {
-            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }) => Ok(()),
+            Ok(
+                dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }
+                | dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild { .. },
+            ) => Ok(()),
             Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
                 required, ..
             }) => workspace
@@ -29454,6 +29509,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 })
+                | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild {
+                    work_charged,
+                })
                 | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready {
                     work_charged, ..
                 }) => *work_charged,
@@ -29463,6 +29521,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .fcalls
                 .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
             match progress {
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild { .. }) => {
+                    return Err(ResidentEtsFailure::Projection);
+                }
                 Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }) => {}
                 Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
                     required,
@@ -42769,6 +42830,68 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.state,
             SelectedTracePatternCompileState::Detaching(_)
         ))
+    }
+
+    /// Withdraw a plan from the exact trace-pattern compilation stage.
+    #[doc(hidden)]
+    pub fn take_trace_pattern_source_build(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+    ) -> Result<Option<PreparedTermBuildPlan>, SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        match &mut self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated holder")
+            .state
+        {
+            SelectedTracePatternCompileState::Compiling(workspace) => {
+                Ok(workspace.take_source_build())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Restore a refused trace-pattern normalization plan.
+    #[doc(hidden)]
+    pub fn restore_trace_pattern_source_build(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        match &mut self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated holder")
+            .state
+        {
+            SelectedTracePatternCompileState::Compiling(workspace) => workspace
+                .restore_source_build(plan)
+                .map_err(|_| SelectedTracePatternSourceFailure::Detach),
+            _ => Err(SelectedTracePatternSourceFailure::StaleRequest),
+        }
+    }
+
+    /// Install the normalized source in its original trace-pattern compiler.
+    #[doc(hidden)]
+    pub fn finish_trace_pattern_source_build(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        match &mut self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated holder")
+            .state
+        {
+            SelectedTracePatternCompileState::Compiling(workspace) => workspace
+                .finish_source_build(source)
+                .map_err(|_| SelectedTracePatternSourceFailure::Detach),
+            _ => Err(SelectedTracePatternSourceFailure::StaleRequest),
+        }
     }
 
     /// Observe the exact parser-local module awaiting canonical qualification.
@@ -71637,7 +71760,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let Some(progress) = progress else { break };
             match progress {
-                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged }) => {
+                Ok(
+                    dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged }
+                    | dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild {
+                        work_charged,
+                    },
+                ) => {
                     self.process
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     return Err(InterpError::SelectedTraceSemanticService {

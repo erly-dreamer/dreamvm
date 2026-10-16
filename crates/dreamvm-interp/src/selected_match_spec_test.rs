@@ -307,6 +307,71 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection)
     }
 
+    /// Withdraw the normalized source plan from the current lint/compiler.
+    #[doc(hidden)]
+    pub fn take_match_spec_source_build(
+        &mut self,
+        request: &SelectedMatchSpecSourceRequest,
+    ) -> Result<Option<PreparedTermBuildPlan>, SelectedMatchSpecSourceFailure> {
+        self.validate_match_spec_source_request(request)?;
+        match &mut self
+            .selected_match_spec_test
+            .as_mut()
+            .expect("validated holder")
+            .holder_mut()
+            .stage
+        {
+            SelectedMatchSpecStage::Evaluating { workspace, .. } => {
+                Ok(workspace.take_source_build())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Restore an allocation-refused normalization plan to the same stage.
+    #[doc(hidden)]
+    pub fn restore_match_spec_source_build(
+        &mut self,
+        request: &SelectedMatchSpecSourceRequest,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), SelectedMatchSpecSourceFailure> {
+        self.validate_match_spec_source_request(request)?;
+        match &mut self
+            .selected_match_spec_test
+            .as_mut()
+            .expect("validated holder")
+            .holder_mut()
+            .stage
+        {
+            SelectedMatchSpecStage::Evaluating { workspace, .. } => workspace
+                .restore_source_build(plan)
+                .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection),
+            _ => Err(SelectedMatchSpecSourceFailure::StaleRequest),
+        }
+    }
+
+    /// Accept execution-source materialization under the original request.
+    #[doc(hidden)]
+    pub fn finish_match_spec_source_build(
+        &mut self,
+        request: &SelectedMatchSpecSourceRequest,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedMatchSpecSourceFailure> {
+        self.validate_match_spec_source_request(request)?;
+        match &mut self
+            .selected_match_spec_test
+            .as_mut()
+            .expect("validated holder")
+            .holder_mut()
+            .stage
+        {
+            SelectedMatchSpecStage::Evaluating { workspace, .. } => workspace
+                .finish_source_build(source)
+                .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection),
+            _ => Err(SelectedMatchSpecSourceFailure::StaleRequest),
+        }
+    }
+
     /// Withdraw the exact literal plan awaiting an off-VM owned build.
     #[doc(hidden)]
     pub fn take_selected_match_spec_literal_plan(
@@ -2080,7 +2145,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .min(64);
                 let progress = workspace.resume(budget);
                 match progress {
-                    Ok(SelectedMatchSpecTestProgress::Pending { work_charged }) => {
+                    Ok(
+                        SelectedMatchSpecTestProgress::Pending { work_charged }
+                        | SelectedMatchSpecTestProgress::NeedSourceBuild { work_charged },
+                    ) => {
                         self.process.fcalls = self
                             .process
                             .fcalls
