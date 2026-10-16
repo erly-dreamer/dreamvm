@@ -59236,9 +59236,10 @@ impl B5RetirementGuard {
     fn drain(&mut self) {
         while self.next_record < self.plan.cold_len {
             let index = self.next_record;
-            // SAFETY: the retirement plan was derived from a validated live
-            // source before ownership moved. Its immutable directory contains
-            // this copyable slot at the exact bounded index.
+            // SAFETY: `prevalidate` read every slot below `cold_len` through
+            // `read_slot_raw` at `cold_slots_offset` within the allocation, and
+            // `index < cold_len`. The directory is immutable, and the slot is
+            // `Copy`, so this read yields the slot that validation checked.
             let slot = unsafe {
                 self.plan
                     .base
@@ -59252,8 +59253,14 @@ impl B5RetirementGuard {
             let offset = slot.locator.trusted_byte_offset();
             self.next_record += 1;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: the prevalidated sequential layout and immutable
-                // slot kind identify this initialized record exactly once.
+                // SAFETY: `offset` is the record's stored locator offset.
+                // `B5RetirementPlan::prevalidate` (and the live-source open it
+                // mirrors) decoded this same slot and checked that offset equal
+                // to the one `Layout::extend` yields for `kind` after the
+                // preceding records, within the allocation extent. The
+                // directory is immutable while retiring, so the (kind, offset)
+                // pair still names an initialized record of that kind, and
+                // `next_record` advanced before this call so it drops once.
                 unsafe {
                     drop_descriptor_record(self.plan.base, DescriptorRecordPlan { kind, offset });
                 }
