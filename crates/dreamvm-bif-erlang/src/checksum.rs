@@ -131,8 +131,8 @@ impl Md5Context {
 
         // Process full 64-byte blocks from the input.
         while offset + 64 <= data.len() {
-            let block: [u8; 64] = data[offset..offset + 64].try_into().unwrap();
-            self.process_block(&block);
+            let block: &[u8; 64] = data[offset..offset + 64].try_into().unwrap();
+            self.process_block(block);
             self.count = self.count.wrapping_add(64);
             offset += 64;
         }
