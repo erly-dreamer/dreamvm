@@ -278,6 +278,7 @@ moved_timer_run() ->
     Canceled = erlang:send_after(60000, P, canceled),
     true = is_integer(erlang:cancel_timer(Canceled)),
     Old = erlang:start_timer(60000, P, old_home),
+    true = is_integer(erlang:read_timer(Old)),
     P ! move,
     receive {moved, P} -> ok after 5000 -> error(no_move) end,
     true = erlang:suspend_process(P),
