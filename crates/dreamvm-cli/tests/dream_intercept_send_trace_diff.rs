@@ -278,6 +278,19 @@ discard()->receive _->discard() end.
 remaining(D)->max(0,D-erlang:monotonic_time(millisecond)).
 "#;
 
+const PACKET_WIDTH_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+ process_flag(trap_exit,true),
+ [test(Mode) || Mode <- [bang,command]],halt(0).
+test(Mode) ->
+ P=open_port({spawn,"cat >/dev/null"},[binary,out,use_stdio,{packet,1}]),
+ B=binary:copy(<<0>>,256),
+ R=case Mode of bang -> M={self(),{command,B}},M=P!M,sent;command -> catch port_command(P,B) end,
+ E=receive {'EXIT',P,Why}->Why after 3000->no_exit end,
+ io:format("width -> ~w~n",[{Mode,R,E,erlang:port_info(P)}]).
+"#;
+
 fn run_both(otp_root: &Path, label: &str, body: &str, args: &[&str]) -> (String, String) {
     let script = tempfile(&format!("intercept-send-trace-{label}"), ".escript", body);
     let otp = support::run_otp_escript(otp_root, &script, args);
@@ -430,4 +443,14 @@ fn a_busy_port_defers_packet_validation_until_reattempt() {
 #[cfg(target_os = "linux")]
 fn a_busy_port_defers_packet_validation_across_scheduler_homes() {
     busy_validation("wide_packet", 2);
+}
+
+#[test]
+fn an_oversized_packet_fails_the_original_port_driver() {
+    let Some(otp) = otp_root() else { return };
+    let (stock, dream) = run_both(&otp, "packet-width", PACKET_WIDTH_PROBE, &[]);
+    let expected =
+        "width -> {bang,sent,einval,undefined}\nwidth -> {command,true,einval,undefined}";
+    assert_eq!(verdicts(&stock), expected, "{stock}");
+    assert_eq!(verdicts(&dream), expected, "{dream}");
 }

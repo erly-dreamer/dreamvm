@@ -112,7 +112,7 @@ pub enum PacketMode {
 /// The high / low busy watermarks for a port's output queue (the
 /// `{busy_limits_port, disabled | {Low, High}}` open_port option).
 ///
-/// When the port's queued-but-not-yet-written output crosses `high` the port
+/// When the port's queued-but-not-yet-written output reaches `high` the port
 /// is marked *busy* and further `port_command/2` senders suspend; when the
 /// queue drains back to `low` or below the port un-busies and suspended
 /// senders resume. This hysteresis band is OTP's `set_busy_port`, driven by
@@ -313,7 +313,7 @@ impl PreparedSelectedPortWrite {
                 .out_queue_bytes
                 .fetch_add(self.queued_len, Ordering::AcqRel)
                 + self.queued_len;
-            if !self.limits.is_disabled() && queued > self.limits.high {
+            if !self.limits.is_disabled() && queued >= self.limits.high {
                 self.busy.store(true, Ordering::Release);
             }
         }
@@ -477,7 +477,7 @@ impl PreparedSelectedTraceOsWrite {
         let turn = turn.commit(&order);
         io_accounting.record_output(payload_len);
         let queued = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-        if !limits.is_disabled() && queued > limits.high {
+        if !limits.is_disabled() && queued >= limits.high {
             busy.store(true, Ordering::Release);
         }
         let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1375,7 +1375,7 @@ pub struct Port {
     /// The busy flag: `true` while the output queue is over the high watermark
     /// and the port is refusing new senders (they suspend until it drains).
     ///
-    /// Set when [`Self::write`] enqueues past `busy_limits.high`; cleared when
+    /// Set when [`Self::write`] enqueues at least `busy_limits.high`; cleared when
     /// the write future drains the queue to `<= busy_limits.low`, which then
     /// wakes every sender parked on [`Self::busy_notify`].
     ///
@@ -2489,7 +2489,7 @@ impl Port {
                         return PortWriteCompletion::Error;
                     }
                     let queued = wait_queue.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-                    if !limits.is_disabled() && queued > limits.high {
+                    if !limits.is_disabled() && queued >= limits.high {
                         wait_busy.store(true, Ordering::Release);
                     }
                     policy
@@ -2753,7 +2753,7 @@ impl Port {
         self.out_queue_bytes.load(Ordering::Acquire)
     }
 
-    /// `true` while the port is busy (output queue over the high watermark): a
+    /// `true` while the port is busy (output queue at or over the high watermark): a
     /// `port_command/2` sender will suspend until the queue drains below the
     /// low watermark.
     ///
@@ -3228,7 +3228,7 @@ impl QueuedBytes {
         len: u64,
     ) -> Self {
         let queued = queue.fetch_add(len, Ordering::AcqRel) + len;
-        if !limits.is_disabled() && queued > limits.high {
+        if !limits.is_disabled() && queued >= limits.high {
             busy.store(true, Ordering::Release);
         }
         Self {
@@ -4498,7 +4498,7 @@ mod tests {
 
     #[test]
     fn high_watermark_sets_busy_flag() {
-        // Enqueue past the high watermark with a stalled sink so the write
+        // Enqueue exactly the high watermark with a stalled sink so the write
         // future parks (never drains): the enqueue accounting + busy edge run
         // synchronously in `write`, so both are observable deterministically.
         let handle = local_handle();
@@ -4524,7 +4524,7 @@ mod tests {
         dreamvm_resources::async_bif::set_current_pid(test_owner());
         let out = {
             let _guard = handle.enter();
-            port.write(b"12345678")
+            port.write(b"12")
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
@@ -4544,12 +4544,12 @@ mod tests {
         );
         assert_eq!(
             port.queue_size(),
-            8,
-            "the stalled write leaves all 8 bytes queued"
+            2,
+            "the stalled write leaves both bytes queued"
         );
         assert!(
             port.is_busy(),
-            "queueing 8 bytes past a high watermark of 2 must busy the port"
+            "queueing exactly the high watermark of 2 bytes must busy the port"
         );
     }
 
