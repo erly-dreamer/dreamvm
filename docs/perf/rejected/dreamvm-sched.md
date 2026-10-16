@@ -782,9 +782,10 @@ and scheduler-scope wording, which are needed for its fixed consumers and
 qualification rather than changes to the hash algorithm. The preserved source
 is in
 `/home/dhedlund/audrey/dreamvm/orchestration/sched-f0233-candidate-preservation-2026-10-16/`;
-that packet contains the verified `agent-slot-3.bundle` and
-`0001-perf-sched-add-resident-hash-finalizer.patch`, with their checksums in
-`SHA256SUMS.txt`.
+use its verified `agent-slot-3-full.bundle` for complete-history replay.
+The compact `agent-slot-3.bundle` and
+`0001-perf-sched-add-resident-hash-finalizer.patch` are also preserved, with
+their checksums in `SHA256SUMS.txt`.
 
 ```diff
  fn finish(&self) -> u64 {
