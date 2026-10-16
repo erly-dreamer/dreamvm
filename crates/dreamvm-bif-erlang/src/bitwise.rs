@@ -202,7 +202,9 @@ pub fn bif_bor_selected<'call>(
         Ok(Ok(SelectedBorOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
-                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+                Err(rejection) => {
+                    selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+                }
             };
         }
         Ok(Ok(SelectedBorOperands::Integers(left, right))) => (left, right),
@@ -294,7 +296,9 @@ pub fn bif_bxor_selected<'call>(
         Ok(Ok(SelectedBxorOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
-                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+                Err(rejection) => {
+                    selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+                }
             };
         }
         Ok(Ok(SelectedBxorOperands::Integers(left, right))) => (left, right),
@@ -385,7 +389,9 @@ pub fn bif_bnot_selected<'call>(
         Ok(Ok(SelectedBnotOperand::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
-                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+                Err(rejection) => {
+                    selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+                }
             };
         }
         Ok(Ok(SelectedBnotOperand::Integer(value))) => value,

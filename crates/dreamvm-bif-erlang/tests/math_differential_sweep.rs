@@ -693,42 +693,89 @@ fn real_registered_small_integer_providers_preserve_boundaries_and_promotion() {
     for (function, arguments, expected) in [
         ("div", vec![int(-7), int(3)], int(-2)),
         ("rem", vec![int(-7), int(3)], int(-1)),
-        ("div", vec![bigint(minimum.into()), int(-1)], bigint((-minimum).into())),
+        (
+            "div",
+            vec![bigint(minimum.into()), int(-1)],
+            bigint((-minimum).into()),
+        ),
         ("rem", vec![bigint(minimum.into()), int(-1)], int(0)),
         ("-", vec![bigint(minimum.into())], bigint((-minimum).into())),
-        ("abs", vec![bigint(minimum.into())], bigint((-minimum).into())),
+        (
+            "abs",
+            vec![bigint(minimum.into())],
+            bigint((-minimum).into()),
+        ),
         ("-", vec![bigint(maximum.into())], bigint((-maximum).into())),
         ("abs", vec![int(-7)], int(7)),
-        ("bor", vec![bigint(minimum.into()), bigint(maximum.into())], int(-1)),
-        ("bxor", vec![bigint(minimum.into()), bigint(maximum.into())], int(-1)),
+        (
+            "bor",
+            vec![bigint(minimum.into()), bigint(maximum.into())],
+            int(-1),
+        ),
+        (
+            "bxor",
+            vec![bigint(minimum.into()), bigint(maximum.into())],
+            int(-1),
+        ),
         ("bnot", vec![bigint(minimum.into())], bigint(maximum.into())),
         ("bnot", vec![bigint(maximum.into())], bigint(minimum.into())),
-        ("div", vec![bigint(num_bigint::BigInt::from(1_u8) << 90), int(1)],
-            bigint(num_bigint::BigInt::from(1_u8) << 90)),
-        ("bor", vec![bigint(num_bigint::BigInt::from(1_u8) << 90), int(1)],
-            bigint((num_bigint::BigInt::from(1_u8) << 90) + 1)),
+        (
+            "div",
+            vec![bigint(num_bigint::BigInt::from(1_u8) << 90), int(1)],
+            bigint(num_bigint::BigInt::from(1_u8) << 90),
+        ),
+        (
+            "bor",
+            vec![bigint(num_bigint::BigInt::from(1_u8) << 90), int(1)],
+            bigint((num_bigint::BigInt::from(1_u8) << 90) + 1),
+        ),
     ] {
-        let result = harness.call("fun_call_test", "apply_local", &[
-            Term::Export(erly_etf::Export {
-                module: "erlang".parse().unwrap(),
-                function: function.parse().unwrap(), arity: arguments.len() as u32,
-            }),
-            list_of(&arguments),
-        ]).expect_ok();
+        let result = harness
+            .call(
+                "fun_call_test",
+                "apply_local",
+                &[
+                    Term::Export(erly_etf::Export {
+                        module: "erlang".parse().unwrap(),
+                        function: function.parse().unwrap(),
+                        arity: u8::try_from(arguments.len()).expect("BIF test arity fits u8"),
+                    }),
+                    list_of(&arguments),
+                ],
+            )
+            .expect_ok();
         assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), expected);
     }
     // Original float and invalid/zero-divisor provider routes remain controls.
     assert_float_bits(&e1("-", float(-0.0)).unwrap(), 0);
     assert_float_bits(&e1("abs", float(-0.0)).unwrap(), 0);
     for function in ["div", "rem", "bor", "bxor"] {
-        assert_reason(&call("erlang", function, 2, &[float(1.0), int(1)]).unwrap_err(),
-            Class::Error, "badarith");
+        assert_reason(
+            &call("erlang", function, 2, &[float(1.0), int(1)]).unwrap_err(),
+            Class::Error,
+            "badarith",
+        );
     }
     for function in ["div", "rem"] {
-        assert_reason(&call("erlang", function, 2, &[atom("invalid"), int(0)]).unwrap_err(),
-            Class::Error, "badarith");
+        assert_reason(
+            &call("erlang", function, 2, &[atom("invalid"), int(0)]).unwrap_err(),
+            Class::Error,
+            "badarith",
+        );
     }
-    assert_reason(&e1("bnot", float(1.0)).unwrap_err(), Class::Error, "badarith");
-    assert_reason(&e1("-", atom("invalid")).unwrap_err(), Class::Error, "badarith");
-    assert_reason(&e1("abs", atom("invalid")).unwrap_err(), Class::Error, "badarg");
+    assert_reason(
+        &e1("bnot", float(1.0)).unwrap_err(),
+        Class::Error,
+        "badarith",
+    );
+    assert_reason(
+        &e1("-", atom("invalid")).unwrap_err(),
+        Class::Error,
+        "badarith",
+    );
+    assert_reason(
+        &e1("abs", atom("invalid")).unwrap_err(),
+        Class::Error,
+        "badarg",
+    );
 }

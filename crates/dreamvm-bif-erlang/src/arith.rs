@@ -52,10 +52,12 @@ fn selected_unary_number(
     {
         return Ok(Some(SelectedUnaryNumber::Small(small)));
     }
-    value.as_number().map(|number| number.map(|number| match number {
-        TermNumber::Integer(value) => SelectedUnaryNumber::Integer(value),
-        TermNumber::Float(value) => SelectedUnaryNumber::Float(value),
-    }))
+    value.as_number().map(|number| {
+        number.map(|number| match number {
+            TermNumber::Integer(value) => SelectedUnaryNumber::Integer(value),
+            TermNumber::Float(value) => SelectedUnaryNumber::Float(value),
+        })
+    })
 }
 
 /// Convert a selected integer with OTP's word-at-a-time `big_to_double`
@@ -197,7 +199,8 @@ pub fn bif_neg_selected<'call>(
         SelectedUnaryNumber::Small(value) => {
             return match call.return_small(args, -value) {
                 Ok(outcome) => outcome,
-                Err(rejection) => call.raise(selected_install_exception(rejection))
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
                     .expect("a rejected negation build leaves the exception terminal available"),
             };
         }
@@ -909,7 +912,8 @@ pub fn bif_div_selected<'call>(
         Ok(Ok(SelectedDivOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
-                Err(rejection) => call.raise(selected_install_exception(rejection))
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
                     .expect("a rejected integer build leaves the exception terminal available"),
             };
         }
@@ -1023,7 +1027,8 @@ pub fn bif_rem_selected<'call>(
         Ok(Ok(SelectedRemOperands::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
-                Err(rejection) => call.raise(selected_install_exception(rejection))
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
                     .expect("a rejected integer build leaves the exception terminal available"),
             };
         }
@@ -1119,7 +1124,9 @@ pub fn bif_abs_selected<'call>(
             if let SelectedUnaryNumber::Small(value) = number {
                 return match call.return_small(args, -value) {
                     Ok(outcome) => outcome,
-                    Err(rejection) => selected_abs_exception(call, selected_install_exception(rejection)),
+                    Err(rejection) => {
+                        selected_abs_exception(call, selected_install_exception(rejection))
+                    }
                 };
             }
             let SelectedUnaryNumber::Integer(value) = number else {
