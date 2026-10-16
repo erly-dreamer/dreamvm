@@ -162,6 +162,16 @@ impl SelectedMatchSpecTestWorkspace {
         }
     }
 
+    /// Whether the current lint or compiler owns an execution-source build.
+    #[doc(hidden)]
+    pub fn source_build_pending(&self) -> bool {
+        match &self.stage {
+            Stage::Lint(workspace) => workspace.source_build_pending(),
+            Stage::Compile { workspace, .. } => workspace.source_build_pending(),
+            _ => false,
+        }
+    }
+
     /// Withdraw the prepared execution-source build from its current stage.
     #[doc(hidden)]
     pub fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {

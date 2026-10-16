@@ -470,6 +470,14 @@ impl SelectedMatchSpecLintWorkspace {
             })
     }
 
+    /// Whether the original execution-source build needs materialization.
+    #[doc(hidden)]
+    pub(super) fn source_build_pending(&self) -> bool {
+        self.normalization
+            .as_ref()
+            .is_some_and(SourceNormalization::build_pending)
+    }
+
     pub(super) fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {
         self.normalization.as_mut()?.take_build()
     }

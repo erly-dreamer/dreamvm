@@ -62,6 +62,10 @@ impl SourceNormalization {
         self.original.clone()
     }
 
+    pub fn build_pending(&self) -> bool {
+        self.plan.is_some()
+    }
+
     pub fn take_build(&mut self) -> Option<PreparedTermBuildPlan> {
         let plan = self.plan.take()?;
         self.plan_taken = true;

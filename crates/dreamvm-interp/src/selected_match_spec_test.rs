@@ -1284,7 +1284,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     owned: Some(_),
                     plan: Some(_),
                 }));
-        let pending = terminal_pending
+        let pending = matches!(&holder.stage,
+            SelectedMatchSpecStage::Evaluating { workspace, .. } if workspace.source_build_pending())
+            || terminal_pending
             || primitive_result
             || matches!(
                 holder.stage,

@@ -71760,12 +71760,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let Some(progress) = progress else { break };
             match progress {
-                Ok(
-                    dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged }
-                    | dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild {
-                        work_charged,
-                    },
-                ) => {
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedSourceBuild {
+                    work_charged,
+                }) => {
+                    self.process
+                        .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                    let holder = self
+                        .process
+                        .selected_trace_pattern_compile
+                        .as_ref()
+                        .expect("the original compile holder retains its build");
+                    return Err(InterpError::SelectedTracePatternSourceRequested {
+                        request: SelectedTracePatternSourceRequest {
+                            generation: holder.generation,
+                            resume_ip: holder.resume_ip,
+                            _thread_bound: core::marker::PhantomData,
+                        },
+                    });
+                }
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged }) => {
                     self.process
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     return Err(InterpError::SelectedTraceSemanticService {

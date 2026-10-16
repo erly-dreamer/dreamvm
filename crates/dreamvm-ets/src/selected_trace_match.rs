@@ -3381,6 +3381,14 @@ impl SelectedTraceMatchCompileWorkspace {
         self.original_source = source;
     }
 
+    /// Whether the original execution-source build needs materialization.
+    #[doc(hidden)]
+    pub fn source_build_pending(&self) -> bool {
+        self.normalization
+            .as_ref()
+            .is_some_and(SourceNormalization::build_pending)
+    }
+
     /// Withdraw the exact prepared normalization build, if one is ready.
     #[doc(hidden)]
     pub fn take_source_build(&mut self) -> Option<dreamvm_term::PreparedTermBuildPlan> {
