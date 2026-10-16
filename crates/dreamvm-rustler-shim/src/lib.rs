@@ -243,10 +243,7 @@ pub mod types;
 
 use call_arena::{CallScope, RootHandle};
 
-#[derive(Clone)]
-enum CallTerm {
-    Selected(Arc<SelectedCallTerm>),
-}
+type CallTerm = Arc<SelectedCallTerm>;
 
 type SelectedCallTerm = dreamvm_bif_traits::NifCallTermDocument;
 
@@ -311,18 +308,14 @@ impl Clone for Term<'_> {
 impl fmt::Debug for Term<'_> {
     #[inline]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.root.get() {
-            CallTerm::Selected(selected) => selected.fmt(formatter),
-        }
+        fmt::Debug::fmt(self.root.get(), formatter)
     }
 }
 
 impl PartialEq for Term<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (self.root.get(), other.root.get()) {
-            (CallTerm::Selected(left), CallTerm::Selected(right)) => left == right,
-        }
+        self.root.get() == other.root.get()
     }
 }
 
@@ -338,9 +331,7 @@ impl PartialOrd for Term<'_> {
 impl Ord for Term<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self.root.get(), other.root.get()) {
-            (CallTerm::Selected(left), CallTerm::Selected(right)) => left.cmp(right),
-        }
+        self.root.get().cmp(other.root.get())
     }
 }
 
@@ -429,12 +420,11 @@ impl<'call> Term<'call> {
     ///
     /// Returns [`Error::BadArg`] when this term is not an atom.
     pub fn atom_to_string(&self) -> NifResult<String> {
-        match self.root.get() {
-            CallTerm::Selected(selected) => selected
-                .atom()
-                .map(|atom| atom.as_str().to_owned())
-                .ok_or(Error::BadArg),
-        }
+        self.root
+            .get()
+            .atom()
+            .map(|atom| atom.as_str().to_owned())
+            .ok_or(Error::BadArg)
     }
 
     /// Serialize this term into an independently owned Erlang external-format binary.
@@ -494,7 +484,7 @@ impl<'call> Term<'call> {
             .scope
             .expect("rustler::Term construction requires a NIF call or initialization arena");
         Self {
-            root: scope.root(CallTerm::Selected(selected)),
+            root: scope.root(selected),
             env,
         }
     }
@@ -523,9 +513,7 @@ impl<'call> Term<'call> {
 
     #[inline]
     fn selected(self) -> &'call Arc<SelectedCallTerm> {
-        match self.root.get() {
-            CallTerm::Selected(selected) => selected,
-        }
+        self.root.get()
     }
 }
 
@@ -849,9 +837,7 @@ impl<'call> Env<'call> {
             return Err(SendError);
         }
         let message = message.encode(self);
-        let delivered = match message.root.get() {
-            CallTerm::Selected(document) => send.nif_send_selected(&pid.0, Arc::clone(document)),
-        };
+        let delivered = send.nif_send_selected(&pid.0, Arc::clone(message.root.get()));
         delivered.then_some(()).ok_or(SendError)
     }
 
@@ -2500,12 +2486,8 @@ pub mod __private {
             return SelectedNifCallOutcome::Panicked;
         };
         match (outcome.body, outcome.promoted) {
-            (super::CompletedNifCall::Return, Some(super::CallTerm::Selected(term))) => {
-                SelectedNifCallOutcome::Return(term)
-            }
-            (super::CompletedNifCall::Raise, Some(super::CallTerm::Selected(term))) => {
-                SelectedNifCallOutcome::Raise(term)
-            }
+            (super::CompletedNifCall::Return, Some(term)) => SelectedNifCallOutcome::Return(term),
+            (super::CompletedNifCall::Raise, Some(term)) => SelectedNifCallOutcome::Raise(term),
             (super::CompletedNifCall::BadArg, None) => SelectedNifCallOutcome::BadArg,
             _ => SelectedNifCallOutcome::Panicked,
         }
@@ -2638,7 +2620,7 @@ mod tests {
                     .expect("one fixture return root");
             },
         );
-        let CallTerm::Selected(document) = outcome.promoted.expect("fixture return root");
+        let document = outcome.promoted.expect("fixture return root");
         document
     }
 
@@ -2773,7 +2755,7 @@ mod tests {
             let Some(raised) = outcome.body else {
                 return Err(TestNifFailure::BadArg);
             };
-            let CallTerm::Selected(document) = outcome.promoted.expect("fixture terminal root");
+            let document = outcome.promoted.expect("fixture terminal root");
             if raised {
                 Err(TestNifFailure::Raise(document))
             } else {
@@ -3262,12 +3244,9 @@ mod tests {
                     .expect("selected Rustler test selected more than one return root");
             },
         );
-        match outcome
+        outcome
             .promoted
             .expect("selected Rustler test must promote one root")
-        {
-            CallTerm::Selected(selected) => selected,
-        }
     }
 
     #[test]

@@ -248,24 +248,7 @@ pub(crate) struct ScopeOutcome<R, T> {
 pub(crate) fn with_call_scope<T, R>(
     body: impl for<'call> FnOnce(CallScope<'call, T>, Completion<'call, T>) -> R,
 ) -> ScopeOutcome<R, T> {
-    let arena = StableRootArena::new();
-    let selected = Cell::new(None);
-    let body = body(
-        CallScope {
-            arena: &arena,
-            _brand: PhantomData,
-            _not_send_sync: PhantomData,
-        },
-        Completion {
-            call_id: &arena.identity,
-            selected: &selected,
-            _value: PhantomData,
-            _brand: PhantomData,
-            _not_send_sync: PhantomData,
-        },
-    );
-    let promoted = selected.get().map(|location| arena.into_root(location));
-    ScopeOutcome { body, promoted }
+    with_call_scope_and::<(), T, R>(&(), |(), scope, completion| body(scope, completion))
 }
 
 /// Run one fresh branded call scope while reborrowing an outer call

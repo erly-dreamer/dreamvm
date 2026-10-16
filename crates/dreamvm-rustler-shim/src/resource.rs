@@ -833,9 +833,7 @@ mod tests {
                         .expect("one selected return root");
                 },
             );
-            match outcome.promoted.expect("selected resource return") {
-                crate::CallTerm::Selected(document) => document,
-            }
+            outcome.promoted.expect("selected resource return")
         })
     }
 
@@ -884,8 +882,7 @@ mod tests {
                     .expect("one selected fixture result");
             },
         );
-        let crate::CallTerm::Selected(value) = outcome.promoted.expect("fixture result retained");
-        value
+        outcome.promoted.expect("fixture result retained")
     }
 
     fn inspect_current(
