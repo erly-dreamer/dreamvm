@@ -2366,11 +2366,7 @@ impl SelectedEtfContinuation {
                         }
                         #[cfg(not(feature = "etf-copy-window-append"))]
                         {
-                            context.copy_binary_window(
-                                self.source,
-                                copied,
-                                &mut bytes[copied..end],
-                            )
+                            context.copy_binary_window(self.source, copied, &mut bytes[copied..end])
                         }
                     };
                     match copied_window {
