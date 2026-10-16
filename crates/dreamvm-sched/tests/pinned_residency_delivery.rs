@@ -198,9 +198,11 @@ fn exact_wake_for_closed_generation_terminalizes_without_action() {
         .host_op_sender()
         .send_selected_system_source(
             pid.clone(),
-            dreamvm_node_substrate::SelectedHostSendSource::from_owned(
-                OwnedTerm::portable_small(99).expect("small retained arrival"),
-            ),
+            dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+                &erly_etf::Term::Integer(99),
+                schedulers[1].vm_identity_domain(),
+            )
+            .expect("same-VM small retained arrival source"),
         )
         .unwrap_or_else(|_| panic!("original system-message ingress is admitted"));
     let mut notices = Vec::new();
