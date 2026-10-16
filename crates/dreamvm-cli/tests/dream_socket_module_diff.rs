@@ -3031,3 +3031,51 @@ fn dream_socket_registry_filters_and_monitors_match_otp() {
          dream={dream:?}\n  otp={otp:?}"
     );
 }
+
+/// Availability follows the native implementation; capability flags remain
+/// truthful when OTP tracing and namespace switching are unavailable.
+#[test]
+fn dream_net_info_reports_native_capabilities_like_otp() {
+    let otp = mise_otp_root().expect("pinned OTP is required for net metadata");
+    let script = write_probe(
+        "dream-net-info",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Info = net:info(),
+    io:format("NET=~0p~n", [{maps:get(load_nif_result, Info),
+        maps:get(debug, Info, missing), is_boolean(maps:get(netns, Info, missing)),
+        case net:gethostname() of {ok,H} -> is_list(H); _ -> false end}]).
+"#,
+    );
+    let run = |dream: bool| {
+        let mut command = Command::new("timeout");
+        command.arg("30s");
+        if dream {
+            command.arg(dream_bin()).arg("escript");
+        } else {
+            command.arg(otp_bin(&otp, "escript"));
+        }
+        let output = command
+            .arg(&*script)
+            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run native network capability probe");
+        assert!(
+            output.status.success(),
+            "{}: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        line_starting(&stdout, "NET=")
+            .expect("network capability verdict")
+            .to_owned()
+    };
+    let stock = run(false);
+    assert_eq!(stock, "NET={ok,false,true,true}");
+    assert_eq!(run(true), stock);
+}

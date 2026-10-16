@@ -767,7 +767,7 @@ including `getaddrinfo`, interface name/index conversion, and service lookup.
 `net:info/0` uses the original `prim_net` load-result metadata and reports the
 native backend as loaded. Its `debug` and `netns` capabilities are false:
 the backend has no OTP debug tracing or namespace-switching implementation.
-`dream_classic_driver_diff::net_info_reports_native_capabilities_like_otp`
+`dream_socket_module_diff::dream_net_info_reports_native_capabilities_like_otp`
 compares the public capability shape and hostname availability with pinned OTP.
 The selected address BIFs inspect the resident charlist or tuple through a
 lexical term reference and build their result in one destination transaction.
