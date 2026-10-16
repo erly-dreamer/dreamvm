@@ -96081,11 +96081,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let kind = match requested_mode {
-                    dreamvm_process::GcRequest::Minor
-                        if before.minor_gcs < before.max_minor_gcs
-                            && (before.old_limit == 0 || before.old_len < before.old_limit)
-                            && before.bin_old_vheap < before.bin_old_vheap_size =>
-                    {
+                    dreamvm_process::GcRequest::Minor if !before.minor_escalates => {
                         dreamvm_term::RegionSetCollectionKind::Minor
                     }
                     dreamvm_process::GcRequest::Minor => {

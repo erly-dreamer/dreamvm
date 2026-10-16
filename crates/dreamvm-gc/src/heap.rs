@@ -1445,6 +1445,10 @@ pub struct ProcessHeapObservation {
     pub min_bin_vheap_size: usize,
     pub minor_gcs: u16,
     pub max_minor_gcs: u16,
+    /// Whether a requested minor collection would run a full sweep: the minor
+    /// count reached its limit, or the old generation or promoted binary
+    /// virtual heap is full.
+    pub minor_escalates: bool,
     /// Whether this heap has completed any collection.
     pub has_collected: bool,
     /// BEAM-visible young heap capacity with selected off-heap mailbox-only
@@ -9832,11 +9836,6 @@ use crate::stats::GcStats;
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 #[inline]
-fn young_binary_vheap_is_full(used: usize, limit: usize) -> bool {
-    used > limit
-}
-
-#[inline]
 fn old_binary_vheap_is_full(used: usize, limit: usize) -> bool {
     used >= limit
 }
@@ -10574,6 +10573,7 @@ impl ProcessHeap {
             min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count(),
             max_minor_gcs: self.max_minor_gcs(),
+            minor_escalates: self.minor_escalates_to_major(),
             has_collected: self.has_collected,
             max_heap_young_limit: self.max_heap_limits.young,
             max_heap_old_limit: self.max_heap_limits.old,
@@ -11056,22 +11056,6 @@ impl ProcessHeap {
         self.max_minor_gcs = n;
     }
 
-    /// Whether the young generation has reached its current size limit.
-    ///
-    /// The scheduler consults this to decide when to trigger a minor GC.
-    pub fn young_full(&self) -> bool {
-        self.region_set.young_word_len() > self.young_limit
-    }
-
-    /// Whether accumulated off-heap binary payload has passed its limit.
-    ///
-    /// The scheduler ORs this with [`Self::young_full`] exactly as OTP ORs
-    /// `off_heap.overhead > bin_vheap_sz` into `ERTS_IS_GC_DESIRED_INTERNAL`.
-    /// Strict comparison matches OTP.
-    pub fn binary_vheap_full(&self) -> bool {
-        young_binary_vheap_is_full(self.bin_vheap(), self.binary_vheap_policy.bin_vheap_sz)
-    }
-
     /// Whether promoted binary payload has reached its limit, forcing the next
     /// collection to be major rather than minor.
     ///
@@ -11142,9 +11126,11 @@ impl ProcessHeap {
 
     /// Whether a requested minor collection would run a full sweep.
     ///
-    /// Decidable from heap state alone, before any collection begins: the minor
-    /// entry points consult exactly this predicate as their first act. That is
-    /// what lets a caller commit to the collection KIND up front -- OTP tests
+    /// Decidable from heap state alone, before any collection begins, and
+    /// published as [`ProcessHeapObservation::minor_escalates`]. The scheduler
+    /// names the collection kind from that field both for the trace tag and for
+    /// the sweep it runs, so the two cannot disagree. That is what lets a caller
+    /// commit to the collection KIND up front -- OTP tests
     /// `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)` before it
     /// emits `am_gc_minor_start` / `am_gc_major_start` (`erl_gc.c:800`), so a
     /// trace consumer never sees a start event whose tag the sweep then
@@ -11194,19 +11180,6 @@ impl ProcessHeap {
     /// `process_info(Pid, heap_size)`.
     pub fn young_limit(&self) -> usize {
         self.young_limit
-    }
-
-    /// Ensure the young generation can hold `required_words` BEAM heap words.
-    ///
-    /// Heap-check instructions call this after collection with the remaining
-    /// live occupancy plus their requested allocation. Growth snaps directly
-    /// to the pinned OTP heap-size table; requests that already fit are a
-    /// no-op. This changes the logical process heap limit, not a Rust `Vec`
-    /// capacity.
-    pub fn ensure_young_capacity(&mut self, required_words: usize) {
-        if required_words > self.young_limit {
-            self.young_limit = grow_to_fit(self.young_limit, required_words);
-        }
     }
 
     /// The current old-generation capacity limit in BEAM heap words.

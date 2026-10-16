@@ -429,11 +429,11 @@ root, collection, and integration tests rather than a parallel shadow model.
 
 A minor collection promotes live young data to old space. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.
-`minor_escalates_to_major` is that condition as a standalone predicate: the
-minor entry points apply it as their first act, and a caller that must name the
-collection kind before the sweep starts — the scheduler choosing between
-`gc_minor_start` and `gc_major_start` for the trace stream — reads the same
-predicate, so the two cannot disagree. A major collection places all survivors
+`minor_escalates_to_major` is that condition as a standalone predicate, and
+`ProcessHeapObservation::minor_escalates` publishes its answer. The scheduler
+reads that field both to choose the collection kind it runs and to name the
+kind before the sweep starts (`gc_minor_start` versus `gc_major_start` for the
+trace stream), so the two cannot disagree. A major collection places all survivors
 in fresh young space, frees old space, and resets the minor counter. Hibernate
 uses the major path, runs resource cleanup, and then shrinks young space to
 `max(INITIAL_HEAP_SIZE, live + 1)`.
@@ -510,7 +510,7 @@ result.
 `Allocate`, `AllocateHeap`, and `TestHeap` call it before advancing. A shortfall
 records the combined reservation and yields at the unchanged instruction; an
 Allocate frame has not opened yet. The scheduler owns the complete mutable root
-set. After collection, `ensure_young_capacity` grows the logical block to fit
+set. The collection transaction resizes the logical block to fit
 the remaining live heap, current or requested stack, guard, and requested heap
 words, then dispatch retries the instruction.
 The pinned OTP heap-size table drives growth, and exact table entries remain

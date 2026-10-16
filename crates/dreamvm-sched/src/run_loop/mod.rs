@@ -10264,13 +10264,7 @@ impl Scheduler {
                                 old_before_gc: selected_heap_observation.old_len,
                                 has_collected: selected_heap_observation.has_collected,
 
-                                minor_escalates: selected_heap_observation.minor_gcs
-                                    >= selected_heap_observation.max_minor_gcs
-                                    || (selected_heap_observation.old_limit != 0
-                                        && selected_heap_observation.old_len
-                                            >= selected_heap_observation.old_limit)
-                                    || selected_heap_observation.bin_old_vheap
-                                        >= selected_heap_observation.bin_old_vheap_size,
+                                minor_escalates: selected_heap_observation.minor_escalates,
                                 gc_request: p.flags.gc_request,
                                 // Masked by `sensitive` so the `gc_minor/major` trace
                                 // events are suppressed for a sensitive process, matching
@@ -10341,9 +10335,8 @@ impl Scheduler {
                     // `:827`). DREAM mirrors that: every input to the branch is
                     // heap state the sweep has not touched yet, so the kind is
                     // known here. `minor_escalates` is `ProcessHeap`'s own
-                    // escalation predicate, the same call `gc_minor_roots` makes as
-                    // its first act, which is what keeps the tag and the sweep from
-                    // disagreeing.
+                    // escalation predicate, published on its observation, which
+                    // is what keeps the tag and the sweep from disagreeing.
                     let explicit_major = matches!(
                         gc_snapshot.gc_request,
                         Some(dreamvm_process::GcRequest::Major)

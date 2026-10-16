@@ -267,6 +267,20 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
     }
 }
 
+/// The scheduler reads the collection kind from the observation, so the field
+/// must be the heap's own escalation predicate.
+#[test]
+fn observation_publishes_the_minor_escalation_predicate() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    assert!(!heap.observation().minor_escalates);
+    assert!(!heap.minor_escalates_to_major());
+    heap.set_max_minor_gcs(0);
+    assert!(heap.observation().minor_escalates);
+    assert!(heap.minor_escalates_to_major());
+}
+
 #[test]
 #[allow(
     clippy::result_large_err,
