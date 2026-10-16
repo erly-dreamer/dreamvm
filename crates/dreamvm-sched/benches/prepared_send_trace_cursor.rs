@@ -252,7 +252,7 @@ fn main() {
         )
         .expect_ok();
     let result = dreamvm_etf::owned_to_etf(result).expect("project workload summary");
-    let Term::Tuple(summary) = result else {
+    let Term::Tuple(summary) = &result else {
         panic!("workload summary must be a tuple, got {result:?}");
     };
     assert_eq!(summary.len(), 6, "workload summary shape");
