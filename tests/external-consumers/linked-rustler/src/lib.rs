@@ -38,6 +38,8 @@ fn echo_counter(counter: rustler::ResourceArc<Counter>) -> rustler::ResourceArc<
 rustler::atoms! {
     linked_resource_down,
     linked_resource_closed,
+    linked_held_entered,
+    linked_held_closed,
 }
 
 struct Watcher {
@@ -172,8 +174,6 @@ impl rustler::Resource for HeldBody {
         );
     }
 }
-
-rustler::atoms! { linked_held_entered, linked_held_closed }
 
 #[rustler::nif]
 fn new_held_body(receiver: rustler::LocalPid, id: u64) -> rustler::ResourceArc<HeldBody> {
