@@ -903,10 +903,7 @@ fn read_raw(
     let result = if let Some(socket) = crate::tcp::lookup_socket(resource) {
         socket
             .with_value(|socket| {
-                socket
-                    .inner()
-                    .socket_fd
-                    .raw_getopt_buffer(level, name, bytes)
+                socket.inner().socket_fd.raw_getopt_buffer(level, name, bytes)
             })
             .ok()
     } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
@@ -946,10 +943,7 @@ fn read_classic_raw(
     let result = match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
             .with_value(|socket| {
-                socket
-                    .inner()
-                    .socket_fd
-                    .raw_getopt_buffer(level, name, bytes)
+                socket.inner().socket_fd.raw_getopt_buffer(level, name, bytes)
             })
             .ok(),
         ClassicResource::Listener(listener) => listener
