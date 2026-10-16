@@ -1209,8 +1209,8 @@ fn serve(
 /// Build the `get_state` reply map per OTP's `net_kernel:get_state/0`.
 ///
 /// `started` follows the original command-line or runtime startup owner,
-/// matching OTP's supervisor distinction. This is independent of the existing
-/// `name_type` projection.
+/// matching OTP's supervisor distinction. `name_type` remains `static` because
+/// the separate dynamic-node-name protocol is not supported.
 fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
     let name_domain = if config.longnames {
         "longnames"
