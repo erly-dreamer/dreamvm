@@ -73,6 +73,17 @@ use crate::channel::MultiCallCompletion;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout(Option<Duration>);
 
+/// Drop an owned value whose `Drop` may panic, on a coroutine stack that must
+/// not unwind through the scheduler. A panic is contained; if the panic
+/// payload's own drop panics too, that payload is leaked.
+fn retire_contained<T>(value: T) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+        && let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(later);
+    }
+}
+
 impl Timeout {
     /// Never time out (`infinity`).
     pub const fn infinity() -> Self {
@@ -387,8 +398,7 @@ impl<'y> Fiber<'y> {
                     ..
                 } => {
                     if let Some(source) = retired_source {
-                        let _ =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                        retire_contained(source);
                     }
                     return delivery;
                 }
@@ -408,9 +418,7 @@ impl<'y> Fiber<'y> {
                                 unreachable!("selected role retry state")
                             };
                             let source = failure.source;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(source)
-                            }));
+                            retire_contained(source);
                             panic!("selected mailbox role selection invariant failed")
                         }
                         self.yield_decode_slice();
@@ -422,9 +430,7 @@ impl<'y> Fiber<'y> {
                                 ..
                             } => {
                                 if let Some(source) = retired_source {
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || drop(source),
-                                    ));
+                                    retire_contained(source);
                                 }
                                 return delivery;
                             }
@@ -436,7 +442,7 @@ impl<'y> Fiber<'y> {
                     }
                 }
                 SelectedDeliveryProgress::Failed { source, .. } => {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    retire_contained(source);
                     panic!("selected mailbox decode invariant failed")
                 }
             }
@@ -479,7 +485,7 @@ impl<'y> Fiber<'y> {
                     self.yield_decode_slice();
                 }
                 OwnedDecodeProgress::Ready { source, value, .. } => {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    retire_contained(source);
                     return Ok(value);
                 }
                 OwnedDecodeProgress::Failed {
@@ -489,7 +495,7 @@ impl<'y> Fiber<'y> {
                         OwnedDecodeRejection::Typed(error) => CallError::Decode(error),
                         _ => CallError::InvalidReply,
                     };
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+                    retire_contained(source);
                     return Err(result);
                 }
             }
@@ -744,25 +750,16 @@ impl<'y> Fiber<'y> {
                 };
                 // A send retains its routing-error contract. Retire the owned
                 // resolver exception fields independently after the heap loan.
-                fn retire(value: OwnedTerm) {
-                    if let Err(payload) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
-                        && let Err(later) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                    {
-                        std::mem::forget(later);
-                    }
-                }
                 match error {
                     CallError::Resolve(dreamvm_messaging::ProcessApplyError::Exception {
                         reason,
                         stacktrace,
                         ..
                     }) => {
-                        retire(reason);
-                        retire(stacktrace);
+                        retire_contained(reason);
+                        retire_contained(stacktrace);
                     }
-                    CallError::ServerDown(reason) => retire(reason),
+                    CallError::ServerDown(reason) => retire_contained(reason),
                     _ => {}
                 }
                 refusal
@@ -791,7 +788,7 @@ impl<'y> Fiber<'y> {
                         ProcessEffectError::EncodingUnavailable
                     }
                 };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)));
+                retire_contained(failure);
                 return Err(effect);
             }
         };
@@ -807,7 +804,7 @@ impl<'y> Fiber<'y> {
         value: T,
     ) -> Result<SelectedEncodeRecipe, ProcessEffectError> {
         SelectedEncodeRecipe::try_from_owned_in(value, self.identity_domain()).map_err(|failure| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)));
+            retire_contained(failure);
             ProcessEffectError::EncodingUnavailable
         })
     }
