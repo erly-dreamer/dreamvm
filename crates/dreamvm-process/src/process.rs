@@ -3879,7 +3879,7 @@ pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     /// Exact active refs or sole paused payloads owned by this recipient.
-    pub recipient_bif_timers: Arc<RecipientBifTimerCohort>,
+    pub recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     /// Process-local sequential-trace Lamport counter.
     ///
@@ -4240,7 +4240,7 @@ impl ProcessRareState {
 
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
-        let _: &Arc<RecipientBifTimerCohort> = recipient_bif_timers;
+        let _: &Option<Arc<RecipientBifTimerCohort>> = recipient_bif_timers;
         let _: fn(&RecipientBifTimerCohort) =
             RecipientBifTimerCohort::assert_detached_root_contract;
         let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
@@ -4363,7 +4363,7 @@ impl ProcessRareState {
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             timer_cancellations: None,
-            recipient_bif_timers: Arc::new(RecipientBifTimerCohort::new(identity_domain.clone())),
+            recipient_bif_timers: None,
             parked_process_dictionary: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
@@ -9688,10 +9688,14 @@ impl Process {
             self.rare =
                 Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
         }
-        self.rare
+        let domain = self.identity_domain.clone();
+        let cohort = self
+            .rare
             .as_deref_mut()
             .expect("admitted cold timer state")
             .recipient_bif_timers
+            .get_or_insert_with(|| Arc::new(RecipientBifTimerCohort::new(domain)));
+        cohort
             .entries
             .lock()
             .expect("recipient timer cohort lock")
@@ -9710,7 +9714,9 @@ impl Process {
             .rare
             .as_deref_mut()
             .expect("prepared timer cohort")
-            .recipient_bif_timers;
+            .recipient_bif_timers
+            .as_ref()
+            .expect("admitted timer cohort");
         let mut entries = cohort.entries.lock().expect("recipient timer cohort lock");
         assert!(
             entries.entries.len() < entries.entries.capacity(),
@@ -10292,7 +10298,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 // root inventory and exact installed heap remain upper scheduler authorities.
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
-    recipient_bif_timers: Arc<RecipientBifTimerCohort>,
+    recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
