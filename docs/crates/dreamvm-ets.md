@@ -63,6 +63,16 @@ An equal candidate anywhere wins and uses the original replacement route.
 Candidate imports, yielded comparisons and publication refusal retain the same
 root, ordinal and immutable bucket; no re-sort or second index is introduced.
 
+## Numeric match-spec expressions
+
+Compiled match specs invoke the selected canonical `erlang` arithmetic
+primitives rather than a separate float-to-integer conversion. `round/1`,
+`ceil/1`, `floor/1`, and `trunc/1` preserve exact integer results at positive
+`2^63` and adjacent representable floats, including bignum promotion. The real
+`ets_magic_ref_test:float_conversions/0` fixture compares complete compiled-spec
+results with pinned OTP, retaining negative-boundary, halfway and integer
+inputs as adjacent controls.
+
 ## Selected operations
 
 `slot/2` freezes one call-local backend version. Hash slots name the existing

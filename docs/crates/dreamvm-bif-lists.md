@@ -63,7 +63,12 @@ preserves its supplied tail
 and raises `badarg` when the copied spine becomes improper.
 `seq/2,3` accepts bignum endpoints and increments; its length is
 bounded by the number of generated elements rather than endpoint
-magnitude. `suffix/2` executes OTP's real wrapper: it validates the list
+magnitude. Immediate-only construction requires both the original first and
+actual last generated value to fit canonical fixnums. An i64 endpoint outside
+that range uses the existing bignum builder, while the immediate continuation
+can retain an i64 increment. The real `lists_sequence_boundaries` differential
+covers positive and negative singleton and crossing results, signed-i64 edges,
+and a large increment whose actual last value differs from its bound. `suffix/2` executes OTP's real wrapper: it validates the list
 length before the suffix length, selects the original tail through
 `nthtail/2`, then compares it exactly. The bounded native `length/1` and
 ordinary BEAM recursion preserve scheduler progress. As with `reverse/1`,
