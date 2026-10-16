@@ -2641,6 +2641,11 @@ impl PreparedResidentTimerPause {
     }
 
     /// Commit only the original prepared control, retaining alive-home refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns refusal while a live original home cannot admit the control.
+    /// The unchanged prepared batch remains owned by this receipt for retry.
     #[allow(clippy::result_unit_err)]
     pub fn commit(&mut self) -> Result<Option<usize>, ()> {
         let Some(batch) = self.batch.take() else {
