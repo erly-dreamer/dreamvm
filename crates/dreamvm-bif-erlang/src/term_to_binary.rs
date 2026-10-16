@@ -2798,42 +2798,24 @@ pub fn bif_term_to_iovec_2_selected<'call>(
 // Rustler NIF compatibility safe-export walk
 // ---------------------------------------------------------------------------
 
-enum NifCallDocumentWork<'a> {
-    Visit(&'a erly_etf::Term, Option<NifLoadTermNodeId>),
-    List {
-        elements: &'a [erly_etf::Term],
-        index: usize,
-        tail: &'a erly_etf::Term,
-        parent: Option<NifLoadTermNodeId>,
-    },
-}
-
 fn append_nif_call_document_node(
     parts: &mut NifLoadTermDocumentParts,
     kind: NifLoadTermNodeKind,
-    parent: Option<NifLoadTermNodeId>,
+    children: &[NifLoadTermNodeId],
 ) -> Option<NifLoadTermNodeId> {
     parts.nodes.try_reserve(1).ok()?;
     let node = NifLoadTermNodeId(parts.nodes.len());
     parts.nodes.push(NifLoadTermNode {
         kind,
-        parent,
-        first_child: None,
-        last_child: None,
+        parent: None,
+        first_child: children.first().copied(),
+        last_child: children.last().copied(),
         next_sibling: None,
     });
-    if let Some(parent) = parent {
-        let previous = parts.nodes.get(parent.0)?.last_child;
-        if let Some(previous) = previous {
-            parts.nodes.get_mut(previous.0)?.next_sibling = Some(node);
-        } else {
-            parts.nodes.get_mut(parent.0)?.first_child = Some(node);
-        }
-        parts.nodes.get_mut(parent.0)?.last_child = Some(node);
-    } else if parts.nodes.len() == 1 {
-        parts.root = node;
-    } else {
-        return None;
+    for (index, child) in children.iter().enumerate() {
+        let child_node = parts.nodes.get_mut(child.0)?;
+        child_node.parent = Some(node);
+        child_node.next_sibling = children.get(index + 1).copied();
     }
     Some(node)
 }
@@ -2846,10 +2828,10 @@ fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option
 }
 
 fn build_nif_call_document(
-    source: &erly_etf::Term,
-    identity_domain: &VmIdentityDomain,
+    recipe: &dreamvm_etf::SelectedEtfTermBuildRecipe,
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Option<Arc<NifCallTermDocument>> {
+    use dreamvm_etf::SelectedEtfTermBuildOp as Op;
     let mut native_record_atom_indices = Vec::new();
     let mut parts = NifLoadTermDocumentParts {
         nodes: Vec::new(),
@@ -2858,283 +2840,195 @@ fn build_nif_call_document(
         bytes: Vec::new(),
         native_field_names: Vec::new(),
     };
-    let mut work = vec![NifCallDocumentWork::Visit(source, None)];
-    while let Some(step) = work.pop() {
-        match step {
-            NifCallDocumentWork::List {
-                elements,
-                index,
-                tail,
-                parent,
-            } => {
-                if index == elements.len() {
-                    work.try_reserve(1).ok()?;
-                    work.push(NifCallDocumentWork::Visit(tail, parent));
-                    continue;
+    let mut values: Vec<NifLoadTermNodeId> = Vec::new();
+    for op in recipe.operations() {
+        let mut children = 0;
+        let kind = match op {
+            Op::Nil => NifLoadTermNodeKind::Nil,
+            Op::Small(value) => NifLoadTermNodeKind::Small(*value),
+            Op::BigInt(sign, digits) => {
+                let sign = match sign {
+                    erly_etf::Sign::Positive => num_bigint::Sign::Plus,
+                    erly_etf::Sign::Negative => num_bigint::Sign::Minus,
+                };
+                let value = num_bigint::BigInt::from_bytes_le(sign, digits);
+                if let Some(value) = value.to_i64() {
+                    NifLoadTermNodeKind::Small(value)
+                } else {
+                    let (sign, limbs) = value.to_u64_digits();
+                    let start = parts.limbs.len();
+                    parts.limbs.try_reserve_exact(limbs.len()).ok()?;
+                    parts.limbs.extend(limbs);
+                    NifLoadTermNodeKind::BigInt {
+                        sign: if sign == num_bigint::Sign::Minus {
+                            NifLoadBigIntSign::Negative
+                        } else {
+                            NifLoadBigIntSign::Positive
+                        },
+                        limbs: NifLoadTermRange::new(start, parts.limbs.len()),
+                    }
                 }
-                let node =
-                    append_nif_call_document_node(&mut parts, NifLoadTermNodeKind::Cons, parent)?;
-                work.try_reserve(2).ok()?;
-                work.push(NifCallDocumentWork::List {
-                    elements,
-                    index: index + 1,
-                    tail,
-                    parent: Some(node),
-                });
-                work.push(NifCallDocumentWork::Visit(&elements[index], Some(node)));
             }
-            NifCallDocumentWork::Visit(term, parent) => match term {
-                erly_etf::Term::SmallInteger(value) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Small(i64::from(*value)),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Integer(value) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Small(i64::from(*value)),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::BigInt(value) => {
-                    let sign = match value.sign {
-                        erly_etf::Sign::Positive => num_bigint::Sign::Plus,
-                        erly_etf::Sign::Negative => num_bigint::Sign::Minus,
-                    };
-                    let value = num_bigint::BigInt::from_bytes_le(sign, &value.digits);
-                    if let Some(value) = value.to_i64() {
-                        append_nif_call_document_node(
-                            &mut parts,
-                            NifLoadTermNodeKind::Small(value),
-                            parent,
-                        )?;
-                    } else {
-                        let (sign, limbs) = value.to_u64_digits();
-                        let start = parts.limbs.len();
-                        parts.limbs.try_reserve_exact(limbs.len()).ok()?;
-                        parts.limbs.extend(limbs);
-                        let end = parts.limbs.len();
-                        append_nif_call_document_node(
-                            &mut parts,
-                            NifLoadTermNodeKind::BigInt {
-                                sign: if matches!(sign, num_bigint::Sign::Minus) {
-                                    NifLoadBigIntSign::Negative
-                                } else {
-                                    NifLoadBigIntSign::Positive
-                                },
-                                limbs: NifLoadTermRange::new(start, end),
-                            },
-                            parent,
-                        )?;
-                    }
-                }
-                erly_etf::Term::Float(value) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Float(value.value().to_bits()),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Atom(atom) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Atom(atom.clone()),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Tuple(fields) => {
-                    let node = append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Tuple {
-                            arity: fields.len(),
-                        },
-                        parent,
-                    )?;
-                    work.try_reserve(fields.len()).ok()?;
-                    work.extend(
-                        fields
-                            .iter()
-                            .rev()
-                            .map(|field| NifCallDocumentWork::Visit(field, Some(node))),
-                    );
-                }
-                erly_etf::Term::Nil => {
-                    append_nif_call_document_node(&mut parts, NifLoadTermNodeKind::Nil, parent)?;
-                }
-                erly_etf::Term::List { elements, tail } => {
-                    work.try_reserve(1).ok()?;
-                    work.push(NifCallDocumentWork::List {
-                        elements,
-                        index: 0,
-                        tail,
-                        parent,
-                    });
-                }
-                erly_etf::Term::Binary(bytes) => {
-                    let range = extend_nif_call_document_bytes(&mut parts.bytes, bytes)?;
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Binary {
-                            bytes: range,
-                            bit_len: u64::try_from(bytes.len()).ok()?.checked_mul(8)?,
-                        },
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::BitBinary(binary) => {
-                    let bytes = binary.bytes();
-                    let range = extend_nif_call_document_bytes(&mut parts.bytes, bytes)?;
-                    let bit_len = if bytes.is_empty() {
-                        0
-                    } else {
-                        u64::try_from(bytes.len() - 1)
-                            .ok()?
-                            .checked_mul(8)?
-                            .checked_add(u64::from(binary.bits_in_last_byte()))?
-                    };
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Binary {
-                            bytes: range,
-                            bit_len,
-                        },
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Map(pairs) => {
-                    let node = append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Map {
-                            pair_count: pairs.len(),
-                        },
-                        parent,
-                    )?;
-                    work.try_reserve(pairs.len().checked_mul(2)?).ok()?;
-                    for (key, value) in pairs.iter().rev() {
-                        work.push(NifCallDocumentWork::Visit(value, Some(node)));
-                        work.push(NifCallDocumentWork::Visit(key, Some(node)));
-                    }
-                }
-                erly_etf::Term::NativeRecord(record) => {
-                    let mut indices = Vec::new();
-                    indices.try_reserve_exact(record.fields.len()).ok()?;
-                    for (field, _) in &record.fields {
-                        indices.push(atom_table.existing(field.as_str())?.index());
-                    }
-                    let field_start = parts.native_field_names.len();
-                    parts
-                        .native_field_names
-                        .try_reserve_exact(record.fields.len())
-                        .ok()?;
-                    parts
-                        .native_field_names
-                        .extend(record.fields.iter().map(|(name, _)| name.clone()));
-                    let field_end = parts.native_field_names.len();
-                    let node = append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::NativeRecord {
-                            module: record.module.clone(),
-                            name: record.name.clone(),
-                            is_exported: record.is_exported,
-                            field_names: NifLoadTermRange::new(field_start, field_end),
-                        },
-                        parent,
-                    )?;
-                    native_record_atom_indices.try_reserve(1).ok()?;
-                    native_record_atom_indices.push((node, indices));
-                    work.try_reserve(record.fields.len()).ok()?;
-                    work.extend(
-                        record
-                            .fields
-                            .iter()
-                            .rev()
-                            .map(|(_, value)| NifCallDocumentWork::Visit(value, Some(node))),
-                    );
-                }
-                erly_etf::Term::Pid(pid) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Pid(
-                            identity_domain.classify_pid(pid.clone(), None).ok()?,
-                        ),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Port(port) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Port(
-                            identity_domain.classify_port(port.clone(), None).ok()?,
-                        ),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Reference(reference) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Reference(
-                            identity_domain.classify_ref(reference.clone(), None).ok()?,
-                        ),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::Export(fun) => {
-                    append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                            kind: NifLoadFunKind::External,
-                            module: fun.module.clone(),
-                            function: fun.function.clone(),
-                            arity: u32::from(fun.arity),
-                            fun_label: u32::MAX,
-                            index: 0,
-                            old_index: 0,
-                            old_uniq: 0,
-                            new_uniq: None,
-                            creator: None,
-                            env_len: 0,
-                        }),
-                        parent,
-                    )?;
-                }
-                erly_etf::Term::NewFun(fun) => {
-                    // NEW_FUN_EXT carries a recursively decoded PID, but OTP
-                    // retains only the receiving VM's init-process identity
-                    // after validating that wire child. Keep the callback
-                    // document aligned with the ordinary ETF decoders so its
-                    // local closure is admissible in the destination heap.
-                    drop(identity_domain.classify_pid(fun.pid.clone(), None).ok()?);
-                    let creator = identity_domain.mint_pid(0, 0).ok()?;
-                    let node = append_nif_call_document_node(
-                        &mut parts,
-                        NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                            kind: NifLoadFunKind::Local,
-                            module: fun.module.clone(),
-                            function: fun.module.clone(),
-                            arity: u32::from(fun.arity),
-                            fun_label: u32::MAX,
-                            index: fun.index,
-                            old_index: fun.old_index,
-                            old_uniq: u32::try_from(fun.old_uniq).ok()?,
-                            new_uniq: Some(fun.uniq),
-                            creator: Some(creator),
-                            env_len: fun.free_vars.len(),
-                        }),
-                        parent,
-                    )?;
-                    work.try_reserve(fun.free_vars.len()).ok()?;
-                    work.extend(
-                        fun.free_vars
-                            .iter()
-                            .rev()
-                            .map(|value| NifCallDocumentWork::Visit(value, Some(node))),
-                    );
-                }
+            Op::Float(value) => NifLoadTermNodeKind::Float(value.to_bits()),
+            Op::Atom(atom) => NifLoadTermNodeKind::Atom(atom.clone()),
+            Op::Binary(bytes) => NifLoadTermNodeKind::Binary {
+                bytes: extend_nif_call_document_bytes(&mut parts.bytes, bytes)?,
+                bit_len: u64::try_from(bytes.len()).ok()?.checked_mul(8)?,
             },
+            Op::BitBinary(bytes, bit_len) => NifLoadTermNodeKind::Binary {
+                bytes: extend_nif_call_document_bytes(&mut parts.bytes, bytes)?,
+                bit_len: *bit_len,
+            },
+            Op::Pid(pid) => NifLoadTermNodeKind::Pid(pid.clone()),
+            Op::Port(port) => NifLoadTermNodeKind::Port(port.clone()),
+            Op::Reference(reference) => NifLoadTermNodeKind::Reference(reference.clone()),
+            // NIF decoding deliberately resolves RecoverMagic to None. Do not
+            // silently discard an allocation edge if that policy ever changes.
+            Op::MagicReference(..) => return None,
+            Op::Tuple(count) => {
+                children = *count;
+                NifLoadTermNodeKind::Tuple { arity: *count }
+            }
+            Op::List(count) => {
+                let start = values.len().checked_sub(count.checked_add(1)?)?;
+                let mut tail = values.pop()?;
+                for index in (start..values.len()).rev() {
+                    tail = append_nif_call_document_node(
+                        &mut parts,
+                        NifLoadTermNodeKind::Cons,
+                        &[values[index], tail],
+                    )?;
+                }
+                values.truncate(start);
+                values.try_reserve(1).ok()?;
+                values.push(tail);
+                continue;
+            }
+            Op::Map(count) => {
+                children = count.checked_mul(2)?;
+                NifLoadTermNodeKind::Map { pair_count: *count }
+            }
+            Op::NativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+            } => {
+                children = field_names.len();
+                let start = parts.native_field_names.len();
+                parts.native_field_names.try_reserve_exact(children).ok()?;
+                parts.native_field_names.extend(field_names.iter().cloned());
+                let mut indices = Vec::new();
+                indices.try_reserve_exact(children).ok()?;
+                for field in field_names {
+                    indices.push(atom_table.existing(field.as_str())?.index());
+                }
+                native_record_atom_indices.try_reserve(1).ok()?;
+                native_record_atom_indices.push((NifLoadTermNodeId(parts.nodes.len()), indices));
+                NifLoadTermNodeKind::NativeRecord {
+                    module: module.clone(),
+                    name: name.clone(),
+                    is_exported: *is_exported,
+                    field_names: NifLoadTermRange::new(start, parts.native_field_names.len()),
+                }
+            }
+            Op::ExternalFun {
+                module,
+                function,
+                arity,
+            } => NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+                kind: NifLoadFunKind::External,
+                module: module.clone(),
+                function: function.clone(),
+                arity: *arity,
+                fun_label: u32::MAX,
+                index: 0,
+                old_index: 0,
+                old_uniq: 0,
+                new_uniq: None,
+                creator: None,
+                env_len: 0,
+            }),
+            Op::LocalFun {
+                module,
+                creator,
+                arity,
+                index,
+                old_index,
+                old_uniq,
+                new_uniq,
+                environment_count,
+            } => {
+                children = *environment_count;
+                NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+                    kind: NifLoadFunKind::Local,
+                    module: module.clone(),
+                    function: module.clone(),
+                    arity: *arity,
+                    fun_label: u32::MAX,
+                    index: *index,
+                    old_index: *old_index,
+                    old_uniq: *old_uniq,
+                    new_uniq: Some(*new_uniq),
+                    creator: Some(creator.clone()),
+                    env_len: *environment_count,
+                })
+            }
+        };
+        let start = values.len().checked_sub(children)?;
+        let node = append_nif_call_document_node(&mut parts, kind, &values[start..])?;
+        values.truncate(start);
+        values.try_reserve(1).ok()?;
+        values.push(node);
+    }
+    if values.len() != 1 {
+        return None;
+    }
+    // Recipes are postfix; bounded documents publish dense preorder nodes.
+    // Derive that permutation from the original child links before changing
+    // any ordinal, preserving definition-order children and source map pairs.
+    let mut preorder = Vec::new();
+    preorder.try_reserve_exact(parts.nodes.len()).ok()?;
+    preorder.resize(parts.nodes.len(), usize::MAX);
+    values.try_reserve(parts.nodes.len()).ok()?;
+    let mut next = 0;
+    while let Some(node) = values.pop() {
+        preorder[node.0] = next;
+        next += 1;
+        let start = values.len();
+        let mut child = parts.nodes[node.0].first_child;
+        while let Some(node) = child {
+            values.push(node);
+            child = parts.nodes[node.0].next_sibling;
+        }
+        values[start..].reverse();
+    }
+    if next != parts.nodes.len() {
+        return None;
+    }
+    for node in &mut parts.nodes {
+        node.parent = node.parent.map(|node| NifLoadTermNodeId(preorder[node.0]));
+        node.first_child = node
+            .first_child
+            .map(|node| NifLoadTermNodeId(preorder[node.0]));
+        node.last_child = node
+            .last_child
+            .map(|node| NifLoadTermNodeId(preorder[node.0]));
+        node.next_sibling = node
+            .next_sibling
+            .map(|node| NifLoadTermNodeId(preorder[node.0]));
+    }
+    for (node, _) in &mut native_record_atom_indices {
+        node.0 = preorder[node.0];
+    }
+    for index in 0..preorder.len() {
+        while preorder[index] != index {
+            let destination = preorder[index];
+            parts.nodes.swap(index, destination);
+            preorder.swap(index, destination);
         }
     }
+    parts.root = NifLoadTermNodeId(0);
     let mut document = NifLoadTermDocument::from_bounded_visit(parts);
     for (node, indices) in native_record_atom_indices {
         document
@@ -3148,13 +3042,13 @@ fn build_nif_call_document(
     }))
 }
 
-fn admit_selected_nif_etf_prefix(
+fn decode_selected_nif_etf_recipe(
     prefix: &[u8],
     safe: bool,
     atom_table: &dreamvm_atom_table::AtomTable,
     export_lookup: Option<&dyn ExportLookup>,
     identity_domain: &VmIdentityDomain,
-) -> Option<()> {
+) -> Option<(dreamvm_etf::SelectedEtfTermBuildRecipe, usize)> {
     use dreamvm_etf::{
         SelectedEtfDecodeAdmission as Admission, SelectedEtfDecodeEffect as Effect,
         SelectedEtfDecodeEffectResolution as Resolution, SelectedEtfDecodeProgress as Progress,
@@ -3226,7 +3120,7 @@ fn admit_selected_nif_etf_prefix(
                 session = request.resolve(resolution).ok()?;
             }
             Progress::Ready { decoded, .. } => {
-                return (decoded.consumed_width() == prefix.len()).then_some(());
+                return Some(decoded.into_parts());
             }
             Progress::Failed { .. } => return None,
         }
@@ -3245,18 +3139,9 @@ pub fn decode_nif_external_term_selected(
     if data.first() != Some(&131) || data.get(1) == Some(&80) {
         return None;
     }
-    let (decoded, prefix_len) = dreamvm_etf::selected_nif_first_term(
-        data,
-        dreamvm_etf::DecodeLimits::default().max_size_bytes,
-    )?;
-    let prefix = &data[..prefix_len];
-    // A plain binary root has no selected admission effects or identity
-    // validation. The bounded format parse already checked its complete
-    // payload; replaying admission would only clone it into a discarded plan.
-    if prefix.get(1) != Some(&109) || !matches!(decoded, erly_etf::Term::Binary(_)) {
-        admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
-    }
-    let document = build_nif_call_document(&decoded, identity_domain, atom_table)?;
+    let (recipe, prefix_len) =
+        decode_selected_nif_etf_recipe(data, safe, atom_table, export_lookup, identity_domain)?;
+    let document = build_nif_call_document(&recipe, atom_table)?;
     Some((document, prefix_len))
 }
 

@@ -190,7 +190,7 @@ pub use selected_decode::{
     SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure, SelectedEtfDecodeOptions,
     SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure, SelectedEtfDecodeSession,
     SelectedEtfDecodedTerm, SelectedEtfPlanSession, SelectedEtfTermBuildLimits,
-    SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure, selected_nif_first_term,
+    SelectedEtfTermBuildOp, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
 };
 pub use selected_encode::{
     SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,

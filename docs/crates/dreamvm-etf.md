@@ -67,10 +67,11 @@ passes between decode, callback completion, and mailbox publication.
   bounded slices. Final reachability and placement sealing also yields;
   destination plan resolution and installation have their own admission
   boundary.
-- `selected_nif_first_term` parses one bounded uncompressed prefix without
-  VM admission, returning its generic format tree and consumed width. NIF
-  decoding can reuse this tree after selected atom/export/identity checks;
-  the format tree supplies no VM authority.
+- The immutable selected recipe lends its original postfix operations to the
+  NIF callback-document consumer. The same direct decoder validates complete
+  input before ordered atom and export admission, preserves full runtime
+  export arities, and reports the first term's consumed width. No generic
+  format tree or destination heap mediates callback decoding.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure. Pending
   cons children share fallibly grown scratch storage; each frame consumes only

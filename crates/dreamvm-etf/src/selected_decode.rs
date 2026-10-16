@@ -13,28 +13,6 @@ use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref 
 
 use crate::{DecodeLimits, EtfError};
 
-/// Parse the first uncompressed ETF term without inspecting an arbitrary
-/// trailing suffix or admitting atoms into a VM table.
-///
-/// Rustler's `enif_binary_to_term` consumes one complete versioned term and
-/// reports its exact width. The format parser here is iterative; limiting its
-/// input to one byte past the allowed first-term width also bounds malformed
-/// or oversized input before any selected admission effect is published.
-/// The returned format tree can be reused after selected VM admission; it
-/// grants no atom, export, identity, or destination-building authority.
-#[must_use]
-pub fn selected_nif_first_term(bytes: &[u8], max_size_bytes: usize) -> Option<(Term, usize)> {
-    if bytes.first() != Some(&131) || bytes.get(1) == Some(&80) {
-        return None;
-    }
-    let limit = bytes.len().min(max_size_bytes.saturating_add(1));
-    let (term, suffix) = erly_etf::decode_term(bytes.get(1..limit)?).ok()?;
-    // `limit` includes the version byte while `suffix` refers only to the
-    // post-version body, so this subtraction already includes that byte.
-    let width = limit.checked_sub(suffix.len())?;
-    (width <= max_size_bytes).then_some((term, width))
-}
-
 /// Normalized selected `binary_to_term/2` options.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
@@ -204,44 +182,83 @@ impl From<VmIdentityError> for SelectedEtfTermBuildRecipeFailure {
     }
 }
 
+/// One immutable postfix operation in the selected ETF recipe.
+///
+/// Borrowing these operations grants no destination or admission authority.
+/// Compound operations consume their already decoded children in source order.
 #[derive(Debug)]
-enum BuildOp {
+#[doc(hidden)]
+pub enum SelectedEtfTermBuildOp {
+    /// Nil value in the validated recipe.
     Nil,
+    /// Small value in the validated recipe.
     Small(i64),
+    /// BigInt value in the validated recipe.
     BigInt(Sign, Box<[u8]>),
+    /// Float value in the validated recipe.
     Float(f64),
+    /// Atom value in the validated recipe.
     Atom(Atom),
+    /// Binary value in the validated recipe.
     Binary(Box<[u8]>),
+    /// BitBinary value in the validated recipe.
     BitBinary(Box<[u8]>, u64),
+    /// Pid value in the validated recipe.
     Pid(dreamvm_term::Pid),
+    /// Port value in the validated recipe.
     Port(dreamvm_term::Port),
+    /// Reference value in the validated recipe.
     Reference(dreamvm_term::Ref),
+    /// MagicReference value in the validated recipe.
     MagicReference(dreamvm_term::Ref, dreamvm_term::MagicPayload),
+    /// Tuple value in the validated recipe.
     Tuple(usize),
+    /// List value in the validated recipe.
     List(usize),
+    /// Map value in the validated recipe.
     Map(usize),
+    /// NativeRecord value in the validated recipe.
     NativeRecord {
+        /// module value in the validated recipe.
         module: Atom,
+        /// name value in the validated recipe.
         name: Atom,
+        /// is exported value in the validated recipe.
         is_exported: bool,
+        /// field names value in the validated recipe.
         field_names: Box<[Atom]>,
     },
+    /// ExternalFun value in the validated recipe.
     ExternalFun {
+        /// module value in the validated recipe.
         module: Atom,
+        /// function value in the validated recipe.
         function: Atom,
+        /// arity value in the validated recipe.
         arity: u32,
     },
+    /// LocalFun value in the validated recipe.
     LocalFun {
+        /// module value in the validated recipe.
         module: Atom,
+        /// creator value in the validated recipe.
         creator: dreamvm_term::Pid,
+        /// arity value in the validated recipe.
         arity: u32,
+        /// index value in the validated recipe.
         index: u32,
+        /// old index value in the validated recipe.
         old_index: i32,
+        /// old uniq value in the validated recipe.
         old_uniq: u32,
+        /// new uniq value in the validated recipe.
         new_uniq: [u8; 16],
+        /// environment count value in the validated recipe.
         environment_count: usize,
     },
 }
+
+use SelectedEtfTermBuildOp as BuildOp;
 
 mod direct_tag {
     pub const RECORD: u8 = 67;
@@ -1718,6 +1735,12 @@ fn retain_atom(
 }
 
 impl SelectedEtfTermBuildRecipe {
+    /// Borrow the original structurally validated postfix operations.
+    #[must_use]
+    pub fn operations(&self) -> &[SelectedEtfTermBuildOp] {
+        &self.ops
+    }
+
     /// Admit the fixed `{'EXIT', Init, shutdown}` source without a wire roundtrip.
     ///
     /// The caller already holds the original qualified init identity. Its
@@ -3000,19 +3023,6 @@ mod tests {
     use erly_symbols::Pid;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
-
-    #[test]
-    fn selected_nif_prefix_keeps_one_term_and_ignores_trailing_bytes() {
-        let mut bytes = vec![131, 97, 7];
-        bytes.extend([255; 4096]);
-        assert_eq!(
-            selected_nif_first_term(&bytes, 3),
-            Some((Term::SmallInteger(7), 3))
-        );
-        assert_eq!(selected_nif_first_term(&bytes, 2), None);
-        assert_eq!(selected_nif_first_term(&[131, 104, 2, 97, 7], 16), None);
-        assert_eq!(selected_nif_first_term(&[131, 80, 0], 16), None);
-    }
 
     fn limits() -> SelectedEtfTermBuildLimits {
         SelectedEtfTermBuildLimits::new(256, 16 * 1024)

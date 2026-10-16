@@ -3178,3 +3178,10 @@ printing retains each original ordinal through its existing atom-index sort.
 Repeated field names keep distinct values; the yielding stack retains each
 index and root across capacity refusal. Name-based language record access
 remains separate from enumeration.
+
+Selected Rustler ETF decoding builds its bounded callback document from the
+original selected decode recipe after structural validation and ordered
+admission. Postfix compound assembly preserves source map pair order,
+list tails, local-fun metadata and native-record definition ordinals. Trusted
+export decoding retains the runtime arity width, including arities beyond
+callable BEAM function limits; safe decoding still requires an active export.
