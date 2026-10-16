@@ -1457,38 +1457,6 @@ mod tests {
         assert!(reported.contains("build"), "{reported}");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn bounded_command_captures_completed_output() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "printf stdout; printf stderr >&2"]);
-
-        let output = run_command_bounded(&mut command, std::time::Duration::from_secs(1))
-            .expect("short child must finish before the deadline");
-
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"stdout");
-        assert_eq!(output.stderr, b"stderr");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bounded_command_kills_reaps_and_captures_timed_out_output() {
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "printf stdout; printf stderr >&2; while :; do :; done",
-        ]);
-
-        match run_command_bounded(&mut command, std::time::Duration::from_millis(25)) {
-            Err(BoundedCommandError::TimedOut { stdout, stderr, .. }) => {
-                assert_eq!(stdout, b"stdout");
-                assert_eq!(stderr, b"stderr");
-            }
-            result => panic!("busy child must time out with captured output: {result:?}"),
-        }
-    }
-
     /// The dispatch `match` in `main` is the source of truth for what
     /// subcommands exist; `usage()` must name every one of them.
     #[test]

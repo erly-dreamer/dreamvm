@@ -14,7 +14,7 @@ of every check `just gate` and `just preflight` delegate to.
 xtask is binary-only: it has no `[lib]` target and no library consumers. It is
 therefore exempt from layer enforcement alongside the workspace's test
 infrastructure, proc macros, and acceptance driver. The exact excluded set
-lives beside the layer map in `main.rs`.
+lives beside the layer map in `check_layers.rs`.
 
 It links the BIF crates as direct dependencies so the registry
 integrity checks (`check-bif-duplicates`, `check-shim-callers`,
@@ -33,7 +33,7 @@ Layer + integrity gates (wired into `just gate`):
   runtime dependency is at a layer `<=` its dependent (no upward
   edges), and runs a Kahn topological sort to confirm same-layer
   edges form a DAG. The authoritative `layer_map` (crate -> layer)
-  and the layer-excluded set live in `main.rs`.
+  and the layer-excluded set live in `check_layers.rs`.
 - `check-bif-duplicates`: assert each `(module, name, arity)`
   appears exactly once across the inventory-collected `#[bif]`
   registrations and `PROCESS_BIF_REGISTRY`; assert every
