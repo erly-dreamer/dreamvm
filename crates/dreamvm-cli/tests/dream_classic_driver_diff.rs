@@ -111,20 +111,32 @@ main(_) ->
         {ok,{_,_,B}} -> {ok,B}; Other -> Other end end,
         fun(B) -> gen_udp:send(Peer,{127,0,0,1},UP,B) end),
     gen_udp:close(Peer).
-parked(P,0) -> error({not_parked,P});
-parked(P,N) -> case process_info(P,status) of
-    {status,waiting} -> ok;
-    _ -> timer:sleep(1),parked(P,N-1)
-end.
+%% The raw driver's token proves admission before the parent competes.
+%% A waiting process can still be parked in port_control's Home handoff.
+accepted(tcp,S,Parent) ->
+    {ok,Token} = prim_inet:async_recv(S,0,-1),
+    Parent ! {admitted,self()}, await_result(tcp,S,Token);
+accepted(udp,S,Parent) ->
+    [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),
+    Token = R1*256+R0,
+    Parent ! {admitted,self()}, await_result(udp,S,Token).
+await_result(Tag,S,Token) ->
+    receive
+        {inet_async,S,Token,{ok,[_Family,_P1,_P0,_A,_B,_C,_D|Bytes]}}
+          when Tag =:= udp -> {ok,Bytes};
+        {inet_async,S,Token,Result} -> Result;
+        {'EXIT',S,_} -> {error,closed}
+    end.
+admitted(P) -> receive {admitted,P} -> ok after 3000 -> error(no_admission) end.
 exercise(Tag,S,Recv,Send) ->
     Parent = self(),
-    First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
-    parked(First,1000), Busy = Recv(100),
+    First = spawn(fun() -> Parent ! {first,accepted(Tag,S,Parent)} end),
+    admitted(First), Busy = Recv(100),
     ok = Send(<<"first">>),
     Original = receive {first,V} -> V after 3000 -> missing end,
     Timeout = Recv(0), ok = Send(<<"next">>), Reuse = Recv(3000),
     io:format("RAW_~p_SLOT=~0p~n",[Tag,{Busy,Original,Timeout,Reuse}]),
-    Dead = spawn(fun() -> Recv(infinity) end), parked(Dead,1000),
+    Dead = spawn(fun() -> accepted(Tag,S,Parent) end), admitted(Dead),
     Ref = monitor(process,Dead), exit(Dead,kill),
     receive {'DOWN',Ref,process,Dead,killed} -> ok after 3000 -> error(no_down) end,
     OrphanBusy = Recv(100), ok = Send(<<"orphan">>), timer:sleep(100),
@@ -135,7 +147,7 @@ exercise(Tag,S,Recv,Send) ->
     end end),
     OwnerRef = monitor(process,Owner), ok = prim_inet:detach(S), Owner ! {attach,S},
     receive {owned,Owner} -> ok after 3000 -> error(no_transfer) end,
-    Last = spawn(fun() -> Parent ! {last,Recv(infinity)} end), parked(Last,1000),
+    Last = spawn(fun() -> Parent ! {last,accepted(Tag,S,Parent)} end), admitted(Last),
     exit(Owner,kill),
     receive {'DOWN',OwnerRef,process,Owner,killed} -> ok after 3000 -> error(no_owner_down) end,
     Closed = receive {last,V2} -> V2 after 3000 -> missing end,
