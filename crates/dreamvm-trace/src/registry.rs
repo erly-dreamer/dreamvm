@@ -1562,6 +1562,13 @@ impl SessionMap {
                     .checked_add(1)
                     .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
             }
+            // OTP strips the one-shot bits from the inherited flags; a child
+            // left with none is simply untraced.
+            if flags == 0 {
+                let reservation = self.reserve_selected_tracee(change.session_id, 0)?;
+                changes.push((reservation, SelectedTraceePublication::Remove));
+                continue;
+            }
             let reservation =
                 self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
             changes.push((
@@ -1584,8 +1591,11 @@ impl SessionMap {
                             let offset = changes
                                 .iter()
                                 .take_while(|(r, _)| r.session_id != session_id)
-                                .filter(|(r, _)| {
-                                    !self.0[&r.session_id].selected_tracees.contains_key(target)
+                                .filter(|(r, publication)| {
+                                    matches!(publication, SelectedTraceePublication::Set { .. })
+                                        && !self.0[&r.session_id]
+                                            .selected_tracees
+                                            .contains_key(target)
                                 })
                                 .count();
                             next_order + u64::try_from(offset).expect("reserved registration space")
@@ -1593,7 +1603,8 @@ impl SessionMap {
                     };
                     (*flags, association, order)
                 }
-                _ => match row.selected_tracees.get(target) {
+                Some((_, SelectedTraceePublication::Remove)) => continue,
+                None => match row.selected_tracees.get(target) {
                     Some((flags, association, order)) => {
                         (*flags, association, order.registration_order)
                     }
@@ -3757,6 +3768,50 @@ mod selected_proc_route_tests {
             revision + 1,
             "only the surviving row consumes a revision"
         );
+    }
+
+    #[test]
+    fn one_shot_only_inheritance_leaves_the_target_untraced() {
+        use crate::flags::{TRACE_SOL1, TRACE_SOS1};
+        let source = pid(1);
+        let tracer = pid(2);
+        let child = pid(3);
+        for (one_shot, linked) in [(TRACE_SOS1, false), (TRACE_SOL1, true)] {
+            let mut sessions = SessionMap::default();
+            publish(
+                &mut sessions,
+                SESSION_DEFAULT,
+                &source,
+                SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                    tracer.clone(),
+                )),
+            );
+            sessions
+                .0
+                .get_mut(&SESSION_DEFAULT)
+                .unwrap()
+                .selected_tracees
+                .get_mut(&source)
+                .unwrap()
+                .0 = one_shot;
+            let inheritance = sessions
+                .prepare_selected_spawn_trace_source(&source, linked)
+                .unwrap();
+            let prepared = if linked {
+                sessions.prepare_selected_link_trace_target(&child, &inheritance)
+            } else {
+                sessions.prepare_selected_spawn_trace_target(&child, &inheritance)
+            }
+            .unwrap();
+            assert!(prepared.routes.is_empty());
+            sessions.commit_selected_link_trace_target(child.clone(), prepared);
+            assert!(
+                !sessions.0[&SESSION_DEFAULT]
+                    .selected_tracees
+                    .contains_key(&child),
+                "one-shot flags are consumed, leaving the child untraced"
+            );
+        }
     }
 
     #[test]
