@@ -23,8 +23,10 @@ public VM builder and checks exceptions, dirty CPU/I/O resource identity,
 reload rejection, and independent VM activation. See
 [Rust boundary evidence](../reference/rust-sdk/acceptance.md#rust-boundary-evidence)
 for the focused evidence. The source in
-[examples/ported-nif](../../examples/ported-nif/) remains a broader stock OTP
-oracle.
+[ported-NIF example](../../examples/ported-nif/) also supplies an ordinary
+assembly manifest and the stock OTP oracle. See the
+[comparison workflow](../reference/rust-sdk/native-functions.md#current-examples-and-evidence)
+to build it and run the same probes on both runtimes.
 
 ## Supply callbacks to an OTP behaviour
 

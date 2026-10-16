@@ -18,8 +18,10 @@ turn an unwinding callback panic into a BEAM failure, but it does not isolate
 unsafe memory corruption or a process-global failure. Use an OS process when
 that isolation is required.
 
-The [ported-NIF directory](../../examples/ported-nif/) retains stock OTP
-Rustler source and a corpus. It is an independent reference input for compatible callback qualification. The
+The [ported-NIF example](../../examples/ported-nif/) keeps one Rustler source
+for stock OTP and an assembled DREAM application. Follow the
+[comparison workflow](../reference/rust-sdk/native-functions.md#current-examples-and-evidence)
+to build it and run the same callback probes on both runtimes. The
 [Rustler compatibility report](../reference/rustler-compatibility-report.md)
 lists the supported API subset; the
 [native function reference](../reference/rust-sdk/native-functions.md) gives

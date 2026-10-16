@@ -5,8 +5,8 @@ state in a NIF, return an opaque handle to BEAM code, and accept that handle
 in later calls. Linked normal and dirty Rustler callbacks can allocate, return, and accept
 resources after their wrapper commits `load_nif/2`. The external linked consumer
 checks exact resource identity through that boundary. The
-[ported-NIF directory](../../../examples/ported-nif/) remains a broader stock
-BEAM Rustler oracle.
+[ported-NIF example](../../../examples/ported-nif/) supplies the resource
+corpus for the [stock and assembled-DREAM comparison](native-functions.md#current-examples-and-evidence).
 
 ## Start with a counter
 
@@ -470,11 +470,11 @@ keeps it alive. Expired allocations and references returned after a node
 incarnation changes remain ordinary references. Do not use serialized
 identities as a resource owner.
 
-The stock ported-NIF source records the oracle behavior for resource clones,
-ETF, `LOCAL_EXT`, textual references, map keys, and normal NIF sends. DREAM's
-focused selected tests cover owner identity and foreign, expired,
-stale-incarnation, and terminal-VM fallbacks. The full stock-versus-DREAM
-intersection needs a selected runtime port.
+Run the ported-NIF resource probes to compare clones, ETF, `LOCAL_EXT`,
+textual references, map keys, and normal NIF sends through the same source on
+stock OTP and the assembled DREAM application. Focused selected tests separately
+cover owner identity and foreign, expired, stale-incarnation, and terminal-VM
+fallbacks that a stock Rustler process cannot express across independent VMs.
 
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and

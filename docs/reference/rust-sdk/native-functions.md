@@ -41,9 +41,18 @@ fee helper into a standalone executable. Its loaded Erlang module calls that
 helper while Async and Thread callers retain their pid, mailbox and dictionary
 across process-owned apply. Start there for the DREAM-native function path.
 
-The [ported-NIF directory](../../../examples/ported-nif/) retains an unchanged
-Elixir wrapper and Rustler source as a stock OTP oracle. It is no longer a
-DREAM assembly example. The external linked-Rustler consumer loads a committed BEAM wrapper through
+The [ported-NIF example](../../../examples/ported-nif/) uses the same Elixir
+wrapper and Rustler source for stock OTP and an assembled DREAM executable.
+Build it through the ordinary application workflow, then compare its value,
+resource-lifecycle, and custom-tracer probes with stock OTP:
+
+```bash
+cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.build.toml
+cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+```
+
+The command without `--dream-executable` checks only the stock oracle. The
+external linked-Rustler consumer loads a committed BEAM wrapper through
 the public VM builder and checks normal callbacks, exceptions, dirty CPU and
 I/O resource calls, repeated-load rejection, and independent VM activation.
 Selected `dreamvm-nif` tests cover typed resource encoding and decoding, and
@@ -561,9 +570,10 @@ The current subset includes:
   `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. The
-retained ported-NIF corpus supplies stock OTP oracle inputs. A future selected
-runtime port can compare its Erlang external term format (ETF) results with
-that corpus.
+ported-NIF example compares the supported callback probes with stock OTP,
+including their Erlang external term format (ETF) results. Its
+[current workflow](#current-examples-and-evidence) builds the application
+before running the comparison.
 
 ### Work with ordinary atoms, structs, ETF, and hashes
 
