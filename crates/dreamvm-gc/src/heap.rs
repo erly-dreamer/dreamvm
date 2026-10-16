@@ -3310,101 +3310,28 @@ impl ProcessTermScope<'_> {
         ProcessRegionMapUpdatePointAttempt,
         ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
-            Ok(identity) => identity,
-            Err(rejection) => {
-                return Err(ProcessRegionMapUpdatePointFailure::TermDomain {
-                    rejection,
-                    promotion,
-                });
-            }
-        };
-        let mut local_roots = Vec::new();
-        if local_roots.try_reserve_exact(3).is_err() || local_roots.capacity() != 3 {
-            return Err(
-                ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion },
-            );
-        }
-        local_roots.extend([*current_map, key, value]);
-        let receipt = match self.heap.region_set.prepare_map_update_point_receipt(
+        let map = *current_map;
+        self.try_install_nonmoving_map_point(
             lease,
             update_generation,
-            0,
-            *current_map,
-            1,
-            key,
-            2,
-            value,
-            hash,
-            route,
-        ) {
-            Ok(receipt) => receipt,
-            Err(rejection) => {
-                return Err(ProcessRegionMapUpdatePointFailure::Prepare {
-                    rejection,
-                    promotion,
-                });
-            }
-        };
-        let baseline = self.heap.region_set_binary_vheap_base();
-        let commit = match self
-            .heap
-            .region_set
-            .try_install_prepared_nonmoving_map_update_point(
-                lease,
-                update_generation,
-                local_roots.into_boxed_slice(),
-                receipt,
-                promotion,
-                baseline,
-            )
-            .map_err(ProcessRegionMapUpdatePointFailure::Install)?
-        {
-            Ok(commit) => commit,
-            Err((local_roots, receipt)) => {
-                return Ok(ProcessRegionMapUpdatePointAttempt::NeedsInventory(
-                    PreparedProcessRegionMapUpdatePoint {
-                        identity,
-                        local_roots,
-                        receipt,
-                        update_generation,
-                    },
-                ));
-            }
-        };
-        let (roots, changed, totals, retirement_incident) = match commit {
-            dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
-                rewritten_existing_roots,
-                ..
-            } => (rewritten_existing_roots, false, None, false),
-            dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
-                rewritten_existing_roots,
-                replacement_young_binary_words,
-                replacement_old_binary_words,
-                retirement_incident,
-                ..
-            } => (
-                rewritten_existing_roots,
-                true,
-                Some((replacement_young_binary_words, replacement_old_binary_words)),
-                retirement_incident,
-            ),
-        };
-        assert_eq!(
-            roots.len(),
-            3,
-            "a nonmoving point preserves its exact local role cohort"
-        );
-        *current_map = roots[0];
-        if let Some((young, old)) = totals {
-            self.heap.settle_region_set_binary_usage(young, old);
-        }
-        Ok(ProcessRegionMapUpdatePointAttempt::Committed(
-            ProcessRegionMapUpdatePointCommit {
-                changed,
-                retirement_incident,
+            current_map,
+            &[map, key, value],
+            promotion,
+            |region_set| {
+                region_set.prepare_map_update_point_receipt(
+                    lease,
+                    update_generation,
+                    0,
+                    map,
+                    1,
+                    key,
+                    2,
+                    value,
+                    hash,
+                    route,
+                )
             },
-        ))
+        )
     }
 
     /// Attempt a qualified removal with only its exact map and key roles.
@@ -3425,7 +3352,48 @@ impl ProcessTermScope<'_> {
         ProcessRegionMapUpdatePointAttempt,
         ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
-        let promotion = None;
+        let map = *current_map;
+        self.try_install_nonmoving_map_point(
+            lease,
+            update_generation,
+            current_map,
+            &[map, key],
+            None,
+            |region_set| {
+                region_set.prepare_map_remove_point_receipt(
+                    lease,
+                    update_generation,
+                    0,
+                    map,
+                    1,
+                    key,
+                    hash,
+                    route,
+                )
+            },
+        )
+    }
+
+    /// The shared transaction of the update and remove point installs. Role 0 of
+    /// `roots` is the current map, which the commit rewrites in place.
+    #[allow(clippy::result_large_err)]
+    fn try_install_nonmoving_map_point(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map: &mut ExecutionWord,
+        roots: &[ExecutionWord],
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+        prepare_receipt: impl FnOnce(
+            &RegionSetOwner,
+        ) -> Result<
+            dreamvm_term::PreparedMapUpdatePointReceipt,
+            dreamvm_term::RegionSetMapUpdatePointRejection,
+        >,
+    ) -> Result<
+        ProcessRegionMapUpdatePointAttempt,
+        ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
+    > {
         let identity = match self.heap.region_set.root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(rejection) => {
@@ -3436,22 +3404,15 @@ impl ProcessTermScope<'_> {
             }
         };
         let mut local_roots = Vec::new();
-        if local_roots.try_reserve_exact(2).is_err() || local_roots.capacity() != 2 {
+        if local_roots.try_reserve_exact(roots.len()).is_err()
+            || local_roots.capacity() != roots.len()
+        {
             return Err(
                 ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion },
             );
         }
-        local_roots.extend([*current_map, key]);
-        let receipt = match self.heap.region_set.prepare_map_remove_point_receipt(
-            lease,
-            update_generation,
-            0,
-            *current_map,
-            1,
-            key,
-            hash,
-            route,
-        ) {
+        local_roots.extend_from_slice(roots);
+        let receipt = match prepare_receipt(&self.heap.region_set) {
             Ok(receipt) => receipt,
             Err(rejection) => {
                 return Err(ProcessRegionMapUpdatePointFailure::Prepare {
@@ -3486,7 +3447,7 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
-        let (roots, changed, totals, retirement_incident) = match commit {
+        let (rewritten, changed, totals, retirement_incident) = match commit {
             dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
                 rewritten_existing_roots,
                 ..
@@ -3505,11 +3466,11 @@ impl ProcessTermScope<'_> {
             ),
         };
         assert_eq!(
+            rewritten.len(),
             roots.len(),
-            2,
             "a nonmoving point preserves its exact local role cohort"
         );
-        *current_map = roots[0];
+        *current_map = rewritten[0];
         if let Some((young, old)) = totals {
             self.heap.settle_region_set_binary_usage(young, old);
         }
