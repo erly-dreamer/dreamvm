@@ -134,6 +134,52 @@ only for the 4 transferred fields. Do it with or after the `process_kernel.rs`
 module split so the macro lands in the owner-exit module; the detached-root
 authority (`retain_beam_terminal_detached_roots`) must stay unchanged.
 
+### dreamvm-resources structural follow-ups
+
+Verified leftovers from the `dreamvm-resources` structure audit; each is a
+bounded change that was not worth bundling with the dead-code deletions.
+
+- **`alias_trace` is inert end to end.** Only `record_deactivate`
+  (`dreamvm-process/src/table.rs`, two sites) and `init_from_env`
+  (`dreamvm-cli`) are called; the eight timeline hooks, `annotate`,
+  `THRESHOLD_US`, and `ORPHANS_CAPTURED` have no call site, so no timeline is
+  ever created and `record_deactivate` appends to nothing. Either delete the
+  whole `alias-trace` feature (module, the `table.rs` sites, the daemon
+  `init_from_env`, the Cargo feature) or rewire receiver hooks against
+  `ArrivalIngress`. Cross-crate; take it with the process and CLI owners.
+- **Loom models that mirror deleted structures.**
+  `tests/loom_current_routing_wake.rs` models `InboxProducer` and
+  `src/decoupled_inbox.rs` with `tests/loom_decoupled_inbox.rs` claims
+  one-for-one fidelity with a pre-`ArrivalIngress` inbox. Re-anchor both to
+  `ArrivalIngress` (admission, seal, accepted-observed transitions) or retire
+  them, and correct the `InboxProducer` sentences in
+  `docs/crates/dreamvm-process.md` and the process inventories in the same
+  change.
+- **`DemandCell` margin.** `source_hint` and its three methods,
+  `begin_closing_flight`, `complete_closing_reusable`, `fail_after_recovery`,
+  and `DemandTable::{cell, is_empty}` have no consumer outside the precursor's
+  own tests and `tests/loom_demand_cell.rs`. Cut them with their loom leg when
+  the scan and cleanup authority is wired, or sooner. Rebase
+  `tests/loom_owner_grant.rs` onto the real `owner_grant::DemandCell` in the
+  same pass, since its local cell mirror predates the real one.
+- **One sequence-trace token.** `OwnedSeqTraceToken` and
+  `SelectedEtfSeqTraceToken` share eight scalar fields and a ten-argument
+  constructor and destructor. A single token generic over its label removes one
+  pair but renames about ninety consumer references across process, sched and
+  interp, so land it as its own coordinated change.
+- **Single-root bounded socket builders.** The data, framed, list and datagram
+  builders in `socket_delivery.rs` repeat the slice bookkeeping, root-count
+  boilerplate and complete/yielded disposition that the SCTP builder already
+  extracted (`local_roots`, `yielded`, `complete`); their root counts differ,
+  so the helpers need a root-count parameter.
+- **`*_perf` modules hold behaviour tests.** The `PortProfileJournal`,
+  `TraceLifecycleControl` and `SelectedDeferredHttpMessageBuilder` regression
+  tests live in `*_perf.rs` children that are Linux-gated, so they do not run
+  elsewhere. Split the ordinary tests into a plainly named child.
+- **`BlockingAdmission::owner()`.** `admit_tokio_with_owner` has one caller
+  that usually already holds the accounting `Arc`; an accessor on
+  `BlockingAdmission` replaces it.
+
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure
