@@ -66,8 +66,8 @@ The function has no BEAM module. Either name one for the whole crate with
 
 `wants_env` is not an attribute key. A `#[bif]` takes `NativeCall` and `BifArgs`
 (or the `wants_process` form), and a function with an environment-shaped
-signature does not compile. A dirty BIF cannot take `wants_process` -- it does
-not run where that context is valid.
+signature does not compile. A dirty BIF cannot take `wants_process` because it
+does not run where that context is valid.
 
 ### A type will not encode or decode
 
