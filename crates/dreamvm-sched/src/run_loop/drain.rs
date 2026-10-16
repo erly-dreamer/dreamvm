@@ -1335,8 +1335,16 @@ impl Scheduler {
             return false;
         }
 
+        let parked_signal_prefix = status == ProcessStatus::TrapWaiting
+            && self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.pending_trap.is_none() || !process.has_pending_trap_interrupt_exit()
+                })
+                .unwrap_or(false);
         if service_authority
-            && matches!(status, ProcessStatus::Waiting | ProcessStatus::Runnable)
+            && (matches!(status, ProcessStatus::Waiting | ProcessStatus::Runnable)
+                || parked_signal_prefix)
             && self
                 .kernel
                 .with_resident(pid, dreamvm_process::Process::has_pending_signals)
@@ -1352,6 +1360,11 @@ impl Scheduler {
             // signal back and forth forever. Arrival publication can already
             // have changed Waiting to Runnable; the same Service still owns
             // that prefix and must fold it before ordinary dispatch resumes.
+            // A trap wait also needs this fold before a later staged control
+            // can enter its Inbox. Folding does not poll its native body or
+            // resume bytecode. A live future with an interrupting exit keeps
+            // the existing trap interruption path below; a no-future wait
+            // retains its continuation while trappable exits become messages.
             match self.fold_parked_signals_with_progress(pid, trace_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {

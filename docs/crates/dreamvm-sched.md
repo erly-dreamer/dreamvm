@@ -7102,4 +7102,10 @@ The same Service resumes an active receive candidate before changing its
 Inbox coordinates. Existing staged direct-kill and system-task admission
 exceptions remain eligible; terminal and retained-load intake keep their
 existing policies. This extends the introspection prefix boundary without a
-second arrival queue, signal cursor, or cached tracing permission.
+second arrival queue, signal cursor, or cached tracing permission. General
+Service folds an accepted ordinary prefix for a trap-parked task before
+admitting the retained suffix, so an earlier relationship or trapped exit
+cannot hide a later introspection or fatal-exit request. This does not poll
+the parked native continuation. A live future with an interrupting exit keeps
+its original interruption policy; a no-future wait can expose a trappable EXIT
+message while retaining its original continuation.
