@@ -12,7 +12,8 @@ use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
-use crate::{HandleCall, ServiceContext, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer};
+use crate::{ServiceContext, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer};
+use dreamvm_term::{OwnedTermCohort, OwnedTermRolePath, ResidentPersistentTermStoreVersion};
 
 pub(crate) struct AuthChildFactory {
     cookies: Arc<RwLock<CookieStore>>,
@@ -24,8 +25,8 @@ pub(crate) struct AuthChildFactory {
 #[derive(Clone)]
 enum AuthInitialization {
     Configured {
-        cookie: String,
-        peers: std::collections::HashMap<String, String>,
+        cookie: OwnedTerm,
+        peers: ResidentPersistentTermStoreVersion,
     },
     Otp,
 }
@@ -93,8 +94,15 @@ impl AuthChildFactory {
                 if otp_initialization {
                     let mut store = cookies.write().expect("cookie store poisoned");
                     store.owner = CookieOwner::Auth(owner.clone());
-                    store.default_cookie = None;
-                    store.per_node.clear();
+                    let old = (
+                        store.default_cookie.take(),
+                        std::mem::replace(
+                            &mut store.per_node,
+                            ResidentPersistentTermStoreVersion::new(auth.identity.clone()),
+                        ),
+                    );
+                    drop(store);
+                    drop(old);
                 }
                 let (cookie, peers) = match initialization {
                     AuthInitialization::Configured { cookie, peers } => (cookie, peers),
@@ -128,15 +136,19 @@ impl AuthChildFactory {
                             )>(result)
                             .map_err(|_| OwnedTerm::portable_atom(Atom::known("system_limit")))?;
                         drop(source);
-                        (
-                            cookie.as_str().to_owned(),
-                            peers
-                                .into_iter()
-                                .map(|(node, cookie)| {
-                                    (node.as_str().to_owned(), cookie.as_str().to_owned())
-                                })
-                                .collect(),
-                        )
+                        let mut version =
+                            ResidentPersistentTermStoreVersion::new(auth.identity.clone());
+                        for (node, cookie) in peers {
+                            version = version
+                                .put(
+                                    OwnedTerm::portable_atom(node),
+                                    OwnedTerm::portable_atom(cookie),
+                                )
+                                .map_err(|_| OwnedTerm::portable_atom(Atom::known("system_limit")))?
+                                .into_version()
+                                .expect("a point cookie put prepares its replacement");
+                        }
+                        (OwnedTerm::portable_atom(cookie), version)
                     }
                 };
                 {
@@ -145,8 +157,12 @@ impl AuthChildFactory {
                         return Err(OwnedTerm::portable_atom(Atom::known("noproc")));
                     }
                     store.owner = CookieOwner::Auth(owner);
-                    store.default_cookie = Some(cookie);
-                    store.per_node = peers;
+                    let old = (
+                        store.default_cookie.replace(cookie),
+                        std::mem::replace(&mut store.per_node, peers),
+                    );
+                    drop(store);
+                    drop(old);
                 }
                 Ok::<_, OwnedTerm>(auth)
             })
@@ -164,45 +180,69 @@ struct Auth {
 
 impl Drop for Auth {
     fn drop(&mut self) {
-        if let Ok(mut store) = self.cookies.write()
+        let retired = if let Ok(mut store) = self.cookies.write()
             && store.owner == CookieOwner::Auth(self.owner.clone())
         {
-            store.default_cookie = None;
-            store.per_node.clear();
             store.owner = CookieOwner::Absent;
-        }
+            Some((
+                store.default_cookie.take(),
+                std::mem::replace(
+                    &mut store.per_node,
+                    ResidentPersistentTermStoreVersion::new(self.identity.clone()),
+                ),
+            ))
+        } else {
+            None
+        };
+        drop(retired);
     }
 }
 
-#[derive(Encode, Decode, dreamvm_messaging::Request)]
-#[reply(Atom)]
+#[derive(Clone, Copy)]
 enum AuthRequest {
     GetOurCookie,
-    GetCookie(Atom),
-    SetOurCookie(Atom),
-    SetCookie(Atom, Atom),
+    GetCookie,
+    SetOurCookie,
+    SetCookie,
     SyncCookie,
     Echo,
 }
 
-// Only the legacy badcookie envelope needs discrimination. Arbitrary info
-// remains owned by the original foreign callback and is otherwise ignored.
-struct AuthInfo(bool);
-
-impl Decode for AuthInfo {
-    type State = Option<bool>;
-
+impl Decode for AuthRequest {
+    type State = Option<Self>;
     fn begin_decode(
         document: &SelectedTermDocument,
         node: SelectedNodeId,
     ) -> Result<Self::State, ConvError> {
-        let legacy = matches!(document.kind(node), Some(SelectedNodeKind::Tuple { arity: 4 }))
-            && document.child_at(node, 1).is_some_and(|tag| {
-                matches!(document.kind(tag), Some(SelectedNodeKind::Atom(atom)) if atom.as_str() == "badcookie")
-            });
-        Ok(Some(legacy))
+        let (tag, arity) = match document.kind(node) {
+            Some(SelectedNodeKind::Atom(atom)) => (Some(atom.as_str()), 0),
+            Some(SelectedNodeKind::Tuple { arity }) => (
+                document
+                    .child_at(node, 0)
+                    .and_then(|tag| match document.kind(tag) {
+                        Some(SelectedNodeKind::Atom(atom)) => Some(atom.as_str()),
+                        _ => None,
+                    }),
+                *arity,
+            ),
+            _ => (None, 0),
+        };
+        let request = match (tag, arity) {
+            (Some("get_our_cookie"), 0) => Self::GetOurCookie,
+            (Some("get_cookie"), 2) => Self::GetCookie,
+            (Some("set_our_cookie"), 2) => Self::SetOurCookie,
+            (Some("set_cookie"), 3) => Self::SetCookie,
+            (Some("sync_cookie"), 0) => Self::SyncCookie,
+            (Some("echo"), 0) => Self::Echo,
+            _ => {
+                return Err(ConvError::wrong_type(
+                    "auth request",
+                    document.kind_name(node),
+                ));
+            }
+        };
+        Ok(Some(request))
     }
-
     fn resume_decode(
         state: &mut Self::State,
         _: &SelectedTermDocument,
@@ -212,19 +252,153 @@ impl Decode for AuthInfo {
             return SelectedDecodeProgress::Pending { work_charged: 0 };
         }
         SelectedDecodeProgress::Ready {
-            value: Self(state.take().unwrap_or(false)),
+            value: state.take().expect("one auth request shape"),
             work_charged: 1,
         }
     }
 }
 
+// The callback keeps any refused candidate owners until after the store loan.
+enum CookieRequestFailure {
+    Lookup(dreamvm_term::ResidentPersistentTermLookupFailure),
+    Put(dreamvm_term::ResidentPersistentTermCohortMutationFailure),
+    Erase(dreamvm_term::ResidentPersistentTermEraseFailure),
+}
+
 impl TypedGenServer for Auth {
-    type Calls = AuthRequest;
+    type Calls = crate::NoMessage;
     type Cast = crate::NoMessage;
-    type Info = AuthInfo;
+    type Info = crate::NoMessage;
 
     fn trap_exit() -> bool {
         true
+    }
+
+    fn handle_foreign_call(
+        &mut self,
+        request: OwnedTerm,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        let (request, shape) =
+            match crate::typed_gen_server::decode_selected_owned::<AuthRequest>(request) {
+                Ok(decoded) => decoded,
+                Err(request) => return TypedCallReply::DefaultBadCall { request },
+            };
+        let fields: &[usize] = match shape {
+            AuthRequest::GetCookie | AuthRequest::SetOurCookie => &[1],
+            AuthRequest::SetCookie => &[1, 2],
+            _ => &[],
+        };
+        let mut roles = if fields.is_empty() {
+            Vec::new()
+        } else {
+            let paths = fields
+                .iter()
+                .map(|field| {
+                    OwnedTermRolePath::root()
+                        .tuple_field(*field)
+                        .expect("fixed auth tuple field")
+                })
+                .collect::<Vec<_>>();
+            match request
+                .clone()
+                .select_same_backing_roles(paths.into_boxed_slice())
+            {
+                Ok(roles) => roles.into_roles(),
+                Err(_) => {
+                    return TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
+                        "system_limit",
+                    )));
+                }
+            }
+        };
+        let cohort = if matches!(shape, AuthRequest::SetCookie) {
+            match OwnedTermCohort::new(std::mem::take(&mut roles)) {
+                Ok(cohort) => Some(cohort),
+                Err(_) => {
+                    return TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
+                        "system_limit",
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let local = OwnedTerm::portable_atom(self.identity.wire_identity().node().clone());
+        let result = {
+            let mut store = self.cookies.write().expect("cookie store poisoned");
+            if store.owner != CookieOwner::Auth(self.owner.clone()) {
+                return TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
+                    "noproc",
+                )));
+            }
+            let mut old_default = None;
+            let mut old_peers = None;
+            let reply = (|| -> Result<OwnedTerm, CookieRequestFailure> {
+                let default = |store: &CookieStore| {
+                    store
+                        .default_cookie
+                        .clone()
+                        .unwrap_or_else(|| OwnedTerm::portable_atom(Atom::known("nocookie")))
+                };
+                match shape {
+                    AuthRequest::GetOurCookie => Ok(default(&store)),
+                    AuthRequest::GetCookie => Ok(store
+                        .per_node
+                        .lookup(roles.pop().expect("auth key"))
+                        .map_err(CookieRequestFailure::Lookup)?
+                        .unwrap_or_else(|| default(&store))),
+                    AuthRequest::SetOurCookie => {
+                        old_default = store
+                            .default_cookie
+                            .replace(roles.pop().expect("auth cookie"));
+                        Ok(OwnedTerm::portable_atom(Atom::known("true")))
+                    }
+                    AuthRequest::SetCookie => {
+                        let next = store
+                            .per_node
+                            .put_cohort(cohort.expect("auth key/cookie cohort"))
+                            .map_err(CookieRequestFailure::Put)?
+                            .into_version()
+                            .expect("cookie point update");
+                        old_peers = Some(std::mem::replace(&mut store.per_node, next));
+                        Ok(OwnedTerm::portable_atom(Atom::known("true")))
+                    }
+                    AuthRequest::SyncCookie => {
+                        if let Some(cookie) = store
+                            .per_node
+                            .lookup(local.clone())
+                            .map_err(CookieRequestFailure::Lookup)?
+                        {
+                            let next = store
+                                .per_node
+                                .erase(local)
+                                .map_err(CookieRequestFailure::Erase)?
+                                .into_version();
+                            old_peers = Some(std::mem::replace(&mut store.per_node, next));
+                            old_default = store.default_cookie.replace(cookie);
+                        }
+                        Ok(OwnedTerm::portable_atom(Atom::known("true")))
+                    }
+                    AuthRequest::Echo => Ok(OwnedTerm::portable_atom(Atom::known("hello"))),
+                }
+            })();
+            (reply, old_default, old_peers)
+        };
+        let (reply, old_default, old_peers) = result;
+        drop((old_default, old_peers, request));
+        match reply {
+            Ok(reply) => TypedCallReply::Reply(reply),
+            Err(failure) => {
+                // Each variant still owns its original refused source graph.
+                match failure {
+                    CookieRequestFailure::Lookup(source) => drop(source),
+                    CookieRequestFailure::Put(source) => drop(source),
+                    CookieRequestFailure::Erase(source) => drop(source),
+                }
+                TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known("system_limit")))
+            }
+        }
     }
 
     fn handle_foreign_cast(
@@ -232,8 +406,6 @@ impl TypedGenServer for Auth {
         message: OwnedTerm,
         _: &mut ServiceContext<'_>,
     ) -> TypedAction<Self> {
-        // The pinned callback consumes the exact print envelope and ignores its
-        // state argument. Keep arbitrary format and argument terms on this PID.
         TypedAction::apply(
             Atom::known("dreamvm_boot_driver"),
             Atom::known("auth_cast"),
@@ -242,66 +414,18 @@ impl TypedGenServer for Auth {
         )
     }
 
-    fn handle_info(&mut self, message: AuthInfo, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        if message.0 {
-            // Verified distribution ingress does not use these historical
-            // envelopes. Their separate callback protocol remains unqualified.
-            TypedAction::stop(OwnedTerm::portable_atom(Atom::known("not_supported")))
-        } else {
-            TypedAction::Continue
-        }
-    }
-}
-
-impl HandleCall<AuthRequest> for Auth {
-    fn handle_call(
+    fn handle_foreign_info(
         &mut self,
-        request: AuthRequest,
+        message: OwnedTerm,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Atom, Self> {
-        // Resolve the original current identity before borrowing the store.
-        let local = self.identity.wire_identity();
-        let value = {
-            let mut store = self.cookies.write().expect("cookie store poisoned");
-            if store.owner != CookieOwner::Auth(self.owner.clone()) {
-                return TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
-                    "noproc",
-                )));
-            }
-            match request {
-                AuthRequest::GetOurCookie => store.default_cookie.clone(),
-                AuthRequest::GetCookie(node) => store
-                    .per_node
-                    .get(node.as_str())
-                    .cloned()
-                    .or_else(|| store.default_cookie.clone()),
-                AuthRequest::SetOurCookie(cookie) => {
-                    store.default_cookie = Some(cookie.as_str().to_owned());
-                    Some("true".to_owned())
-                }
-                AuthRequest::SetCookie(node, cookie) => {
-                    store
-                        .per_node
-                        .insert(node.as_str().to_owned(), cookie.as_str().to_owned());
-                    Some("true".to_owned())
-                }
-                AuthRequest::SyncCookie => {
-                    if let Some(cookie) = store.per_node.remove(local.node().as_str()) {
-                        store.default_cookie = Some(cookie);
-                    }
-                    Some("true".to_owned())
-                }
-                AuthRequest::Echo => Some("hello".to_owned()),
-            }
-        };
-        match value {
-            Some(cookie) => match Atom::from_utf8(cookie.as_bytes()) {
-                Ok(cookie) => TypedCallReply::Reply(cookie),
-                Err(_) => TypedCallReply::stop_no_reply(OwnedTerm::portable_atom(Atom::known(
-                    "system_limit",
-                ))),
-            },
-            None => TypedCallReply::Reply(Atom::known("nocookie")),
-        }
+    ) -> TypedAction<Self> {
+        // The exact recognized state-independent legacy callbacks run on this
+        // original auth PID. Unqualified state-dependent tails remain explicit.
+        TypedAction::apply(
+            Atom::known("dreamvm_boot_driver"),
+            Atom::known("auth_info"),
+            vec![message],
+            |_, _, _| TypedAction::Continue,
+        )
     }
 }

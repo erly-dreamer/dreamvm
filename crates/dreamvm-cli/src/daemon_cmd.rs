@@ -3903,7 +3903,8 @@ async fn start_static_configured_distribution(
 ) -> Result<DistributionRuntime, DaemonError> {
     let cookie = resolve_configured_cookie(config)?;
     let vm_regs = scheduler.vm_registries();
-    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie)
+        .map_err(|error| DaemonError::load(error.to_string()))?;
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, node_name);
     // The name domain this incarnation is actually running under, so
@@ -4069,7 +4070,8 @@ async fn start_dynamic_remsh_distribution(
     let creation = node.node_creation();
     let node_name = canonical_name.as_str().to_owned();
     let vm_regs = scheduler.vm_registries();
-    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie)
+        .map_err(|error| DaemonError::load(error.to_string()))?;
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
@@ -4341,7 +4343,8 @@ async fn run_node(
     // Later sync_cookie promotion and runtime writes must never be reset by a
     // postboot replay of this seed.
     if let Some(cookie) = config.cookie.as_deref() {
-        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&scheduler.vm_registries(), cookie);
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&scheduler.vm_registries(), cookie)
+            .map_err(|error| DaemonError::load(error.to_string()))?;
     }
     seed_init_script_name(&mut scheduler, &args, &bundle)?;
     let dynamic_remsh =
@@ -7089,7 +7092,28 @@ fn configure_init_args(
         let mut cookies = registries.cookies.write().expect("cookie store poisoned");
         for (node, cookie) in peer_cookies {
             if let Some(cookie) = cookie {
-                cookies.per_node.entry(node).or_insert(cookie);
+                let node = dreamvm_term::OwnedTerm::portable_atom(
+                    erly_symbols::Atom::from_utf8(node.as_bytes())
+                        .map_err(|_| DaemonError::load("invalid per-node cookie key"))?,
+                );
+                let cookie = dreamvm_term::OwnedTerm::portable_atom(
+                    erly_symbols::Atom::from_utf8(cookie.as_bytes())
+                        .map_err(|_| DaemonError::load("invalid per-node cookie value"))?,
+                );
+                if cookies
+                    .per_node
+                    .lookup(node.clone())
+                    .map_err(|_| DaemonError::load("cookie lookup unavailable"))?
+                    .is_none()
+                {
+                    let next = cookies
+                        .per_node
+                        .put(node, cookie)
+                        .map_err(|_| DaemonError::load("cookie seed unavailable"))?
+                        .into_version()
+                        .expect("cookie point seed");
+                    cookies.per_node = next;
+                }
             }
         }
     }
@@ -12058,7 +12082,8 @@ async fn bring_up_on_demand_dist(
     // (not the thread-current VM): this runs on the boot-pump thread, where the
     // thread-current VM is not reliably the scheduler's.
     let seeded_cookie =
-        dreamvm_bif_erlang::lifecycle::get_default_cookie_for(&scheduler.vm_registries());
+        dreamvm_bif_erlang::lifecycle::get_default_cookie_for(&scheduler.vm_registries())
+            .map_err(|error| error.to_string())?;
     let cookie = seeded_cookie.unwrap_or_else(resolve_on_demand_cookie);
 
     // EPMD: standard 127.0.0.1:4369, overridable via the OTP-standard
@@ -12148,7 +12173,8 @@ async fn bring_up_on_demand_dist(
     // accept-capable. Publish the remaining BEAM-visible registries without
     // replacing the original child registration.
     let vm_regs = scheduler.vm_registries();
-    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie)
+        .map_err(|error| error.to_string())?;
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);

@@ -29,17 +29,23 @@ fn cookie_store_isolates_per_vm() {
     let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
     let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
-    seed_default_cookie(&vm_a, "alpha_cookie");
-    seed_default_cookie(&vm_b, "beta_cookie");
+    seed_default_cookie(&vm_a, "alpha_cookie").unwrap();
+    seed_default_cookie(&vm_b, "beta_cookie").unwrap();
 
     // Install VM A's Arc and read through the slot-scoped path.
     set_current_vm(Arc::clone(&vm_a));
-    assert_eq!(get_default_cookie().as_deref(), Some("alpha_cookie"));
+    assert_eq!(
+        get_default_cookie().unwrap().as_deref(),
+        Some("alpha_cookie")
+    );
     clear_current_vm();
 
     // Install VM B's Arc and read through the slot-scoped path.
     set_current_vm(Arc::clone(&vm_b));
-    assert_eq!(get_default_cookie().as_deref(), Some("beta_cookie"));
+    assert_eq!(
+        get_default_cookie().unwrap().as_deref(),
+        Some("beta_cookie")
+    );
     clear_current_vm();
 
     // Direct read via the Arc also isolates.

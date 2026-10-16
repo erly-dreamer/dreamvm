@@ -410,21 +410,81 @@ pub enum CookieOwner {
     Absent,
 }
 
-/// Cookie store: VM-wide default + per-node overrides.
+/// Canonical cookie values under their original VM identity domain.
 ///
-/// Mirrors OTP's `auth` gen_server state: one default cookie returned by
-/// `erlang:get_cookie/0` and a `node_name -> cookie` map consulted by
-/// `erlang:get_cookie/1`.
-#[derive(Default)]
+/// Raw auth calls accept arbitrary terms for both peer keys and cookies. The
+/// same immutable term-store version supplies their exact-key lookup; the
+/// transport projects only atom values at its protocol boundary.
 pub struct CookieStore {
     /// Original native or supervised authority for the current generation.
     pub owner: CookieOwner,
-    /// Default cookie returned by `erlang:get_cookie/0`; seeded by the
-    /// daemon at boot from `-setcookie` / `~/.erlang.cookie`. `None` is
-    /// unseeded; an explicitly empty cookie remains `Some("")`.
-    pub default_cookie: Option<String>,
-    /// Per-node cookie overrides written by `erlang:set_cookie/2`.
-    pub per_node: HashMap<String, String>,
+    /// An absent launch seed differs from the explicitly empty cookie atom.
+    pub default_cookie: Option<dreamvm_term::OwnedTerm>,
+    /// Arbitrary peer keys and cookie values accepted by the auth protocol.
+    pub per_node: dreamvm_term::ResidentPersistentTermStoreVersion,
+}
+
+/// A cookie cannot be supplied to the text-based distribution protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieProjectionError {
+    /// The selected cookie is not an atom.
+    InvalidCookie,
+    /// Original cookie storage or lookup is unavailable.
+    Unavailable,
+}
+
+impl std::fmt::Display for CookieProjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCookie => "the selected distribution cookie is not an atom",
+            Self::Unavailable => "the original cookie store is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for CookieProjectionError {}
+
+impl CookieStore {
+    fn new(identity: dreamvm_term::VmIdentityDomain) -> Self {
+        Self {
+            owner: CookieOwner::Native,
+            default_cookie: None,
+            per_node: dreamvm_term::ResidentPersistentTermStoreVersion::new(identity),
+        }
+    }
+
+    /// Project an optional original cookie without substituting for invalid data.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidCookie` for a present non-atom value.
+    pub fn project(
+        value: Option<&dreamvm_term::OwnedTerm>,
+    ) -> Result<Option<String>, CookieProjectionError> {
+        value
+            .map(|value| {
+                value
+                    .as_portable_atom()
+                    .map(|atom| atom.as_str().to_owned())
+                    .ok_or(CookieProjectionError::InvalidCookie)
+            })
+            .transpose()
+    }
+
+    /// Read one exact peer override or the original default.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` if the original exact-key lookup cannot complete.
+    pub fn cookie_for(
+        &self,
+        key: dreamvm_term::OwnedTerm,
+    ) -> Result<Option<dreamvm_term::OwnedTerm>, CookieProjectionError> {
+        self.per_node
+            .lookup(key)
+            .map(|value| value.or_else(|| self.default_cookie.clone()))
+            .map_err(|_| CookieProjectionError::Unavailable)
+    }
 }
 
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
@@ -1460,7 +1520,7 @@ impl VmRegistries {
                     scheduler_bindings: dreamvm_process::SchedulerBindings::default(),
                     system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
                     spawn_defaults,
-                    cookies: Arc::new(RwLock::new(CookieStore::default())),
+                    cookies: Arc::new(RwLock::new(CookieStore::new(identity_domain.clone()))),
                     is_alive: std::sync::atomic::AtomicBool::new(false),
                     debugger_enabled: AtomicBool::new(false),
                     virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(

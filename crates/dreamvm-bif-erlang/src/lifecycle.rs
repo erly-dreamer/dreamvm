@@ -112,39 +112,43 @@ use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 /// Task #39a: takes an explicit `&Arc<VmRegistries>` so a two-VM test
 /// (or future multi-tenant tooling) can seed each VM independently. The
 /// daemon retrieves the Arc via `Scheduler::vm_registries()`.
-pub fn seed_default_cookie(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, cookie: &str) {
-    if let Ok(mut store) = vm.cookies.write() {
-        store.default_cookie = Some(cookie.to_owned());
-    }
+pub fn seed_default_cookie(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    cookie: &str,
+) -> Result<(), crate::vm_registries::CookieProjectionError> {
+    use crate::vm_registries::CookieProjectionError as Error;
+    let atom =
+        erly_symbols::Atom::from_utf8(cookie.as_bytes()).map_err(|_| Error::InvalidCookie)?;
+    let old = vm
+        .cookies
+        .write()
+        .map_err(|_| Error::Unavailable)?
+        .default_cookie
+        .replace(dreamvm_term::OwnedTerm::portable_atom(atom));
+    drop(old);
+    Ok(())
 }
 
-/// Read the current default cookie.
+/// Read the current default cookie through its distribution atom boundary.
 ///
-/// Returns `None` when the store has not been seeded.
-pub fn get_default_cookie() -> Option<String> {
-    let vm = current_or_fallback();
-    vm.cookies
-        .read()
-        .map(|s| s.default_cookie.clone())
-        .unwrap_or_default()
+/// # Errors
+/// Returns an error for a present non-atom cookie or unavailable store.
+pub fn get_default_cookie() -> Result<Option<String>, crate::vm_registries::CookieProjectionError> {
+    get_default_cookie_for(&current_or_fallback())
 }
 
-/// Read the default cookie from a specific VM's store.
+/// Read the default cookie from the supplied VM without substituting a seed.
 ///
-/// The companion read for [`seed_default_cookie`]: where [`get_default_cookie`]
-/// resolves the thread-current VM (correct for BEAM-side reads), this reads the
-/// store of the `vm` handed in. Used by the on-demand `net_kernel:start`
-/// distribution bring-up, which runs on the boot-pump thread where the
-/// thread-current VM is not reliably the scheduler's, so it must read the
-/// scheduler's `Arc<VmRegistries>` directly. Returns `None` when the store has
-/// not been seeded.
+/// # Errors
+/// Returns an error for a present non-atom cookie or unavailable store.
 pub fn get_default_cookie_for(
     vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
-) -> Option<String> {
-    vm.cookies
+) -> Result<Option<String>, crate::vm_registries::CookieProjectionError> {
+    let store = vm
+        .cookies
         .read()
-        .map(|s| s.default_cookie.clone())
-        .unwrap_or_default()
+        .map_err(|_| crate::vm_registries::CookieProjectionError::Unavailable)?;
+    crate::vm_registries::CookieStore::project(store.default_cookie.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1801,12 +1805,106 @@ fn selected_cookie_string(atom: &erly_symbols::Atom) -> Result<String, Exception
     Ok(value)
 }
 
-/// Install the default cookie from one selected, source-free atom argument.
-
-#[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
-pub fn bif_set_cookie_1_selected<'call>(
+// The actual registered auth process owns requests, including while its
+// original initialization is pending. The caller's existing apply continuation
+// carries its exact result or caught exception back to this BIF.
+fn selected_auth_cookie_call<'call>(
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    function: &'static str,
+    arguments: Vec<dreamvm_term::OwnedTerm>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    process
+        .apply(
+            call,
+            args,
+            erly_symbols::Atom::known("auth"),
+            erly_symbols::Atom::known(function),
+            arguments,
+            |result| {
+                use dreamvm_messaging::ProcessApplyError;
+                match result {
+                    Ok(value) => dreamvm_error::resume::return_owned(value),
+                    Err(ProcessApplyError::Exception {
+                        class,
+                        reason,
+                        stacktrace,
+                    }) => {
+                        let class = match class.as_str() {
+                            "exit" => Class::Exit,
+                            "throw" => Class::Throw,
+                            _ => Class::Error,
+                        };
+                        let flags = match class {
+                            Class::Error => dreamvm_error::ExceptionFlags::generic_error(),
+                            Class::Exit => dreamvm_error::ExceptionFlags::new()
+                                .with_bits(dreamvm_error::ExceptionFlags::FLAG_SAVETRACE),
+                            Class::Throw => dreamvm_error::ExceptionFlags::new().with_bits(
+                                dreamvm_error::ExceptionFlags::FLAG_SAVETRACE
+                                    | dreamvm_error::ExceptionFlags::FLAG_THROWN,
+                            ),
+                        };
+                        let exception =
+                            dreamvm_term::OwnedTermCohort::new(vec![reason, stacktrace])
+                                .ok()
+                                .and_then(|terms| {
+                                    dreamvm_error::OwnedException::from_term_cohort(
+                                        class,
+                                        flags,
+                                        dreamvm_error::StackTrace::empty(),
+                                        false,
+                                        dreamvm_error::OwnedExceptionTermLayout {
+                                            provided_stacktrace: true,
+                                            ..Default::default()
+                                        },
+                                        terms,
+                                    )
+                                    .ok()
+                                });
+                        match exception {
+                            Some(exception) => dreamvm_error::resume::raise_owned(exception),
+                            None => dreamvm_error::resume::raise_build(Class::Error, |builder| {
+                                let reason =
+                                    builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                                builder.select(reason)
+                            }),
+                        }
+                    }
+                    Err(failure) => {
+                        let reason = match failure {
+                            ProcessApplyError::Closed => "noproc",
+                            ProcessApplyError::Unavailable => "undef",
+                            _ => "system_limit",
+                        };
+                        dreamvm_error::resume::raise_build(Class::Error, move |builder| {
+                            let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+                            builder.select(reason)
+                        })
+                    }
+                }
+            },
+        )
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("cookie apply refusal terminal")
+        })
+}
+
+/// Install the default cookie from one selected, source-free atom argument.
+
+#[bif(
+    module = "erlang",
+    name = "set_cookie",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_set_cookie_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let cookie = match selected_cookie_atom(args, 0) {
         Ok(Some(cookie)) => cookie,
@@ -1817,15 +1915,23 @@ pub fn bif_set_cookie_1_selected<'call>(
         }
         Err(spec) => return call.raise(spec).expect("cookie projection terminal"),
     };
+    if process
+        .whereis_name(&erly_symbols::Atom::known("auth"))
+        .is_some()
+    {
+        return selected_auth_cookie_call(
+            process,
+            call,
+            args,
+            "set_cookie",
+            vec![dreamvm_term::OwnedTerm::portable_atom(cookie.clone())],
+        );
+    }
     if !is_alive_override() {
         return call
             .raise(ExceptionSpec::CookieDistributionNotStarted)
             .expect("cookie distribution terminal");
     }
-    let cookie_value = match selected_cookie_string(&cookie) {
-        Ok(value) => value,
-        Err(spec) => return call.raise(spec).expect("cookie allocation terminal"),
-    };
     let vm = current_or_fallback();
     let Ok(mut store) = vm.cookies.write() else {
         return call
@@ -1847,8 +1953,11 @@ pub fn bif_set_cookie_1_selected<'call>(
                 .expect("prepared cookie result terminal");
         }
     };
-    store.default_cookie = Some(cookie_value);
+    let old = store
+        .default_cookie
+        .replace(dreamvm_term::OwnedTerm::portable_atom(cookie.clone()));
     drop(store);
+    drop(old);
     outcome
 }
 
@@ -1882,10 +1991,18 @@ pub fn bif_set_cookie_1_selected<'call>(
 /// `lib/kernel/src/auth.erl` `set_cookie/2`.
 /// Set a selected node's override, or its default when it names this VM.
 
-#[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
+#[bif(
+    module = "erlang",
+    name = "set_cookie",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_set_cookie_2_selected<'call>(
+    _caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let node = match selected_cookie_atom(args, 0) {
         Ok(Some(node)) if node.as_str() != "nonode@nohost" => node,
@@ -1905,54 +2022,80 @@ pub fn bif_set_cookie_2_selected<'call>(
         }
         Err(spec) => return call.raise(spec).expect("cookie projection terminal"),
     };
+    if process
+        .whereis_name(&erly_symbols::Atom::known("auth"))
+        .is_some()
+    {
+        return selected_auth_cookie_call(
+            process,
+            call,
+            args,
+            "set_cookie",
+            vec![
+                dreamvm_term::OwnedTerm::portable_atom(node.clone()),
+                dreamvm_term::OwnedTerm::portable_atom(cookie.clone()),
+            ],
+        );
+    }
     if !is_alive_override() {
         return call
             .raise(ExceptionSpec::CookieDistributionNotStarted)
             .expect("cookie distribution terminal");
     }
-    let node_value = match selected_cookie_string(&node) {
-        Ok(value) => value,
-        Err(spec) => return call.raise(spec).expect("cookie node allocation terminal"),
-    };
-    let cookie_value = match selected_cookie_string(&cookie) {
-        Ok(value) => value,
-        Err(spec) => return call.raise(spec).expect("cookie allocation terminal"),
-    };
-    let local = is_local_node(&node_value);
+    let local = is_local_node(node.as_str());
     let vm = current_or_fallback();
     let Ok(mut store) = vm.cookies.write() else {
         return call
             .raise(ExceptionSpec::RustPanic)
-            .expect("poisoned cookie store terminal");
+            .expect("cookie store terminal");
     };
     if matches!(store.owner, crate::vm_registries::CookieOwner::Absent) {
         drop(store);
         return call
             .raise(ExceptionSpec::CookieDistributionNotStarted)
-            .expect("retired auth cookie terminal");
+            .expect("retired auth terminal");
     }
-    if !local && store.per_node.try_reserve(1).is_err() {
-        drop(store);
-        return call
-            .raise(ExceptionSpec::SystemLimit)
-            .expect("cookie override allocation terminal");
-    }
+    let next = if local {
+        None
+    } else {
+        match store.per_node.put(
+            dreamvm_term::OwnedTerm::portable_atom(node),
+            dreamvm_term::OwnedTerm::portable_atom(cookie.clone()),
+        ) {
+            Ok(update) => update.into_version(),
+            Err(failure) => {
+                drop(store);
+                drop(failure);
+                return call
+                    .raise(ExceptionSpec::SystemLimit)
+                    .expect("cookie store capacity terminal");
+            }
+        }
+    };
     let outcome = match call.return_prepared_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => outcome,
         Err(_) => {
             drop(store);
+            drop(next);
             return call
                 .raise(ExceptionSpec::RustPanic)
-                .expect("prepared cookie result terminal");
+                .expect("cookie return terminal");
         }
     };
-    if local {
-        store.per_node.remove(&node_value);
-        store.default_cookie = Some(cookie_value);
+    let old = if let Some(next) = next {
+        Some(std::mem::replace(&mut store.per_node, next))
     } else {
-        store.per_node.insert(node_value, cookie_value);
-    }
+        None
+    };
+    let old_default = if local {
+        store
+            .default_cookie
+            .replace(dreamvm_term::OwnedTerm::portable_atom(cookie))
+    } else {
+        None
+    };
     drop(store);
+    drop((old, old_default));
     outcome
 }
 
@@ -1981,15 +2124,29 @@ fn is_local_node(node_str: &str) -> bool {
 /// `lib/kernel/src/auth.erl` `get_cookie/0`.
 /// Read the VM's default distribution cookie into the selected destination.
 
-#[bif(module = "erlang", name = "get_cookie", arity = 0, cost = 1)]
+#[bif(
+    module = "erlang",
+    name = "get_cookie",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_get_cookie_0_selected<'call>(
+    _caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process
+        .whereis_name(&erly_symbols::Atom::known("auth"))
+        .is_some()
+    {
+        return selected_auth_cookie_call(process, call, args, "get_cookie", vec![]);
+    }
     // OTP's auth process is absent before distribution starts, even when the
     // daemon has already seeded a cookie for a future distributed node.
     let cookie = if is_alive_override() {
-        get_default_cookie()
+        get_default_cookie().unwrap_or_default()
     } else {
         None
     };
@@ -2034,10 +2191,18 @@ pub fn bif_get_cookie_0_selected<'call>(
 /// `lib/kernel/src/auth.erl` `get_cookie/1`.
 /// Read one node's cookie through the selected destination owner.
 
-#[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
+#[bif(
+    module = "erlang",
+    name = "get_cookie",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_get_cookie_1_selected<'call>(
+    _caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     // The erlang.erl atom guard precedes auth's distribution-state check.
     let node = match args.with_term_ref(0, |value| value.as_atom()) {
@@ -2061,23 +2226,33 @@ pub fn bif_get_cookie_1_selected<'call>(
                 .expect("an invalid node projection leaves the exception terminal available");
         }
     };
+    if process
+        .whereis_name(&erly_symbols::Atom::known("auth"))
+        .is_some()
+    {
+        return selected_auth_cookie_call(
+            process,
+            call,
+            args,
+            "get_cookie",
+            vec![dreamvm_term::OwnedTerm::portable_atom(node.clone())],
+        );
+    }
     let cookie = if is_alive_override() {
-        let local = is_local_node(node.as_str());
-        current_or_fallback()
-            .cookies
-            .read()
-            .map(|store| {
-                if local {
-                    store.default_cookie.clone()
-                } else {
-                    store
-                        .per_node
-                        .get(node.as_str())
-                        .cloned()
-                        .or_else(|| store.default_cookie.clone())
-                }
-            })
-            .unwrap_or_default()
+        let vm = current_or_fallback();
+        vm.cookies.read().ok().and_then(|store| {
+            let value = if is_local_node(node.as_str()) {
+                store.default_cookie.clone()
+            } else {
+                store
+                    .cookie_for(dreamvm_term::OwnedTerm::portable_atom(node.clone()))
+                    .ok()
+                    .flatten()
+            };
+            crate::vm_registries::CookieStore::project(value.as_ref())
+                .ok()
+                .flatten()
+        })
     } else {
         None
     };

@@ -85,6 +85,7 @@ dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }

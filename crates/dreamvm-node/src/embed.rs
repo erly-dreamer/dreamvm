@@ -179,6 +179,9 @@ impl BeamBootErrorNodeExt for dreamvm_host_runtime::BeamBootError {
 /// Why a configured named node could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum NamedNodeBootError {
+    /// The configured cookie cannot be represented by the original atom store.
+    #[error("could not seed distribution cookie: {0}")]
+    Cookie(#[from] dreamvm_bif_erlang::vm_registries::CookieProjectionError),
     /// The configured network tick time was zero.
     #[error("named-node net tick time must be at least 1 second, got {seconds}")]
     InvalidNetTicktime {
@@ -270,7 +273,7 @@ fn build_named_node(
         }
 
         let registries = scheduler.vm_registries();
-        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie);
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie)?;
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, config.name.as_str());
         let creation = node.node_creation();

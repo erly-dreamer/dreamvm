@@ -1316,6 +1316,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-messaging",
  "dreamvm-native-code",
  "dreamvm-process",
  "dreamvm-resources",
