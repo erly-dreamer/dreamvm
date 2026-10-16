@@ -84,6 +84,7 @@
 mod address;
 mod classic_birth;
 mod classic_control;
+mod classic_error;
 mod classic_port;
 mod classic_shutdown;
 #[doc(hidden)]

@@ -137,7 +137,7 @@ use crate::socket_ioctl::{self, IoctlShape};
 /// silently renamed every unlisted error `einval` -- so `socket:ioctl/3` on a
 /// device that does not exist reported `einval` where OTP reports `enodev`.
 #[cfg(target_os = "linux")]
-fn errno_name(code: i32) -> Option<&'static str> {
+pub(crate) fn errno_name(code: i32) -> Option<&'static str> {
     match code {
         libc::EPERM => Some("eperm"),
         libc::ENOENT => Some("enoent"),
@@ -277,7 +277,7 @@ fn errno_name(code: i32) -> Option<&'static str> {
 /// Hosts whose errno set DREAM does not enumerate fall back to the
 /// `io::ErrorKind` mapping below.
 #[cfg(not(target_os = "linux"))]
-fn errno_name(_code: i32) -> Option<&'static str> {
+pub(crate) fn errno_name(_code: i32) -> Option<&'static str> {
     None
 }
 

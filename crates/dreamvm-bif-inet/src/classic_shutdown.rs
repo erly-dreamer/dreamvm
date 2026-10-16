@@ -40,18 +40,18 @@ impl PreparedClassicShutdownCallback {
             None if self.how.is_none() => crate::resource::socket_shutdown_driver_invalid(
                 self.inner.as_ref().expect("connected original source"),
             )
-            .map_err(|error| crate::tcp::io_error_atom(&error)),
+            .map_err(|error| crate::classic_error::classic_error_atom(&error)),
             None if self.deferred.is_some() => crate::resource::socket_shutdown_driver_or_defer(
                 self.inner.as_ref().expect("connected original source"),
                 self.how.expect("validated shutdown direction"),
                 self.deferred.take().expect("one original deferred source"),
             )
-            .map_err(|error| crate::tcp::io_error_atom(&error)),
+            .map_err(|error| crate::classic_error::classic_error_atom(&error)),
             None => crate::resource::socket_shutdown_driver_immediate(
                 self.inner.as_ref().expect("connected original source"),
                 self.how.expect("validated shutdown direction"),
             )
-            .map_err(|error| crate::tcp::io_error_atom(&error)),
+            .map_err(|error| crate::classic_error::classic_error_atom(&error)),
         };
         match result {
             Ok(()) => self.reply.push(1),

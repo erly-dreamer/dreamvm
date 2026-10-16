@@ -218,7 +218,8 @@ impl PreparedClassicTcpCommand {
                         match tokio::time::timeout(std::time::Duration::from_millis(ms), sending)
                             .await
                         {
-                            Ok(result) => result.map_err(|error| crate::tcp::io_error_atom(&error)),
+                            Ok(result) => result
+                                .map_err(|error| crate::classic_error::classic_error_atom(&error)),
                             Err(_) => {
                                 if timeout_close {
                                     let active = inner
@@ -243,7 +244,7 @@ impl PreparedClassicTcpCommand {
                     }
                     None => sending
                         .await
-                        .map_err(|error| crate::tcp::io_error_atom(&error)),
+                        .map_err(|error| crate::classic_error::classic_error_atom(&error)),
                 }
             }
         };

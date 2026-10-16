@@ -82,6 +82,7 @@ use crate::atoms::{
     atom_closed, atom_eafnosupport, atom_einval, atom_no_runtime, atom_nxdomain, atom_ok,
     atom_timeout,
 };
+use crate::classic_error::classic_error_atom;
 use crate::resource::{DatagramSocket, Endpoint};
 use crate::trap::trap_io;
 
@@ -285,7 +286,7 @@ const RECV_CONTROL_TCLASS: u8 = 1 << 2;
 
 /// The error a closed socket reports to a receive, in flight or not.
 ///
-/// `UnexpectedEof` is what [`io_error_term`] maps to the atom `closed`, which
+/// `UnexpectedEof` is what [`crate::classic_error::classic_error_name`] maps to the atom `closed`, which
 /// is what OTP's `gen_udp:recv/2,3` answers on a socket that was closed under
 /// it (`prim_inet:recvfrom` over a dead port).
 fn socket_closed_error() -> std::io::Error {
@@ -1074,76 +1075,18 @@ pub(crate) fn try_udp_peer_addr(rref: &dreamvm_term::ResourceRef) -> Option<Endp
 // Helpers (shared with tcp.rs via private module visibility)
 // ---------------------------------------------------------------------------
 
-fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
-    use std::io::ErrorKind;
+/// Reason for a failed UDP option set.
+///
+/// `inet_drv.c` answers any failed `INET_REQ_SETOPTS` with `einval`; hosts
+/// without the option report `ENOPROTOOPT`, which is the same refusal.
+fn setopt_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     if matches!(
         e.raw_os_error(),
         Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)
     ) {
         return atom_einval();
     }
-    // Prefer the errno the host actually set: `std::io::ErrorKind` is coarser
-    // than `erl_errno_id` (`EPERM` and `EACCES` share `PermissionDenied`), and
-    // an unnamed code would otherwise fall through to `closed`. Same ordering
-    // as `tcp.rs`'s `io_error_term`.
-    #[cfg(unix)]
-    if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
-        return atom;
-    }
-    match e.kind() {
-        ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
-        ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
-        ErrorKind::TimedOut => crate::atoms::atom_etimedout(),
-        ErrorKind::NotConnected => crate::atoms::atom_enotconn(),
-        ErrorKind::PermissionDenied => crate::atoms::atom_eacces(),
-        // The ancillary fallback uses `Unsupported` when this target has no
-        // truthful `sendmsg` / `recvmsg` host. The inet option boundary reports
-        // that the same way as a host `ENOPROTOOPT`, not as a closed socket.
-        ErrorKind::Unsupported => atom_einval(),
-        ErrorKind::UnexpectedEof => atom_closed(),
-        _ => {
-            // POSIX EMFILE = 24. See tcp.rs `io_error_term` for rationale.
-            #[cfg(unix)]
-            if let Some(24) = e.raw_os_error() {
-                return crate::atoms::atom_emfile();
-            }
-            atom_closed()
-        }
-    }
-}
-
-/// The exact static POSIX spelling used by a selected error exception.
-fn io_error_name(error: &std::io::Error) -> &'static str {
-    use std::io::ErrorKind;
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)
-    ) {
-        return "einval";
-    }
-    #[cfg(unix)]
-    if let Some(name) = error
-        .raw_os_error()
-        .and_then(crate::atoms::posix_errno_name)
-    {
-        return name;
-    }
-    match error.kind() {
-        ErrorKind::AddrInUse => "eaddrinuse",
-        ErrorKind::ConnectionRefused => "econnrefused",
-        ErrorKind::TimedOut => "etimedout",
-        ErrorKind::NotConnected => "enotconn",
-        ErrorKind::PermissionDenied => "eacces",
-        ErrorKind::Unsupported => "einval",
-        ErrorKind::UnexpectedEof => "closed",
-        _ => {
-            #[cfg(unix)]
-            if let Some(24) = error.raw_os_error() {
-                return "emfile";
-            }
-            "closed"
-        }
-    }
+    classic_error_atom(e)
 }
 
 enum UdpTrapReply {
@@ -1763,7 +1706,7 @@ fn bind_selected_udp_socket(
             UdpBindAddr::Ip(_) => &[],
         };
         let socket = crate::resource::bound_unix_socket(path, socket2::Type::DGRAM)
-            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
         let socket: std::os::unix::net::UnixDatagram = socket.into();
         apply_selected_udp_common_open_opts(&socket, options)
             .map_err(SelectedUdpOpenBindFailure::Reply)?;
@@ -1776,13 +1719,13 @@ fn bind_selected_udp_socket(
             options.recvttl,
             options.recvtclass,
         )
-        .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+        .map_err(|error| SelectedUdpOpenBindFailure::Reply(setopt_error_atom(&error)))?;
         socket
             .set_nonblocking(true)
-            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
         return tokio::net::UnixDatagram::from_std(socket)
             .map(DatagramSocket::Unix)
-            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)));
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)));
     }
     let UdpBindAddr::Ip(requested_ip) = &options.bind else {
         unreachable!("the Unix-domain UDP bind was handled first")
@@ -1812,7 +1755,7 @@ fn bind_selected_udp_socket(
     } else {
         std::net::UdpSocket::bind(address)
     }
-    .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+    .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
     apply_selected_udp_common_open_opts(&socket, options)
         .map_err(SelectedUdpOpenBindFailure::Reply)?;
     if let Some(tos) = options.tos {
@@ -1824,14 +1767,16 @@ fn bind_selected_udp_socket(
         options.recvttl,
         options.recvtclass,
     )
-    .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+    .map_err(|error| SelectedUdpOpenBindFailure::Reply(setopt_error_atom(&error)))?;
     socket
         .set_nonblocking(true)
-        .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+        .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
     tokio::net::UdpSocket::from_std(socket)
         .map(DatagramSocket::Inet)
         .map_err(|error| {
-            SelectedUdpOpenBindFailure::Raise(ExceptionSpec::ErrorName(io_error_name(&error)))
+            SelectedUdpOpenBindFailure::Raise(ExceptionSpec::ErrorName(
+                crate::classic_error::classic_error_name(&error),
+            ))
         })
 }
 
@@ -1843,7 +1788,7 @@ fn apply_selected_udp_common_open_opts(
     if options.broadcast {
         socket_ref
             .set_broadcast(true)
-            .map_err(|error| io_error_atom(&error))?;
+            .map_err(|error| setopt_error_atom(&error))?;
     }
     if let Some(recbuf) = options.recbuf {
         let _ = socket_ref.set_recv_buffer_size(recbuf);
@@ -3030,7 +2975,7 @@ async fn udp_send_resolved(
             Err(e) => last_err = Some(e),
         }
     }
-    UdpTrapReply::Error(io_error_atom(
+    UdpTrapReply::Error(classic_error_atom(
         &last_err.expect("non-empty dest list had an error"),
     ))
 }
@@ -3073,7 +3018,7 @@ async fn udp_send_resolved_ancillary(
             Err(error) => last_err = Some(error),
         }
     }
-    UdpTrapReply::Error(io_error_atom(
+    UdpTrapReply::Error(classic_error_atom(
         &last_err.expect("non-empty destination list had an error"),
     ))
 }
@@ -3429,7 +3374,7 @@ fn build_udp_recv_io(
             let reason = if error.kind() == std::io::ErrorKind::TimedOut {
                 atom_timeout()
             } else {
-                io_error_atom(&error)
+                classic_error_atom(&error)
             };
             crate::selected_build::error(builder, reason)?
         }
@@ -3525,7 +3470,7 @@ fn build_udp_recv_native(
             let reason = if error.kind() == std::io::ErrorKind::TimedOut {
                 atom_timeout()
             } else {
-                io_error_atom(&error)
+                classic_error_atom(&error)
             };
             let error = builder.atom(erly_symbols::Atom::known("error"))?;
             let reason = builder.atom(reason)?;
@@ -3939,7 +3884,7 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> UdpTr
     let outcome = outcome.expect("non-empty destination list has an outcome");
     let reply = match &outcome {
         Ok(_) => UdpTrapReply::Atom(atom_ok()),
-        Err(error) => UdpTrapReply::Error(io_error_atom(error)),
+        Err(error) => UdpTrapReply::Error(classic_error_atom(error)),
     };
     if !transition.publish(outcome.ok()) {
         return UdpTrapReply::Error(atom_closed());
@@ -4091,7 +4036,7 @@ pub fn bif_udp_send_2_selected<'call>(
     let host = async move {
         match udp_send_connected(&inner, data).await {
             Ok(()) => UdpTrapReply::Atom(atom_ok()),
-            Err(error) => UdpTrapReply::Error(io_error_atom(&error)),
+            Err(error) => UdpTrapReply::Error(classic_error_atom(&error)),
         }
     };
     match trap_io(
@@ -5512,7 +5457,7 @@ async fn run_classic_udp_payload(
     };
     match result {
         Ok(_) => Ok(()),
-        Err(error) => Err(io_error_atom(&error)),
+        Err(error) => Err(classic_error_atom(&error)),
     }
 }
 
@@ -5611,4 +5556,37 @@ async fn send_classic_udp_controls(
     _controls: [Option<ClassicUdpControl>; 2],
 ) -> std::io::Result<usize> {
     Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+#[cfg(test)]
+mod classic_error_tests {
+    use super::{classic_error_atom, setopt_error_atom};
+
+    fn reason(code: i32) -> String {
+        classic_error_atom(&std::io::Error::from_raw_os_error(code))
+            .as_str()
+            .to_string()
+    }
+
+    /// `inet_drv.c` names every send error with `erl_errno_id`, so an
+    /// oversized datagram answers `{error, emsgsize}` like TCP does.
+    #[test]
+    fn oversized_datagram_is_emsgsize() {
+        assert_eq!(reason(libc::EMSGSIZE), "emsgsize");
+    }
+
+    /// Only the setopts path folds failures onto `einval`
+    /// (`inet_ctl` `INET_REQ_SETOPTS`); other paths keep the errno name.
+    #[test]
+    fn missing_protocol_option_keeps_its_name_outside_setopts() {
+        assert_eq!(reason(libc::ENOPROTOOPT), "enoprotoopt");
+    }
+
+    #[test]
+    fn failed_option_set_is_einval() {
+        for code in [libc::ENOPROTOOPT, libc::EINVAL] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert_eq!(setopt_error_atom(&error).as_str(), "einval");
+        }
+    }
 }

@@ -23,81 +23,12 @@ cached_atom!(atom_ok, "ok");
 cached_atom!(atom_error, "error");
 cached_atom!(atom_badarg, "badarg");
 cached_atom!(atom_closed, "closed");
-cached_atom!(atom_eaddrinuse, "eaddrinuse");
-cached_atom!(atom_econnrefused, "econnrefused");
-cached_atom!(atom_econnreset, "econnreset");
 cached_atom!(atom_timeout, "timeout");
 cached_atom!(atom_no_runtime, "no_runtime");
 cached_atom!(atom_einval, "einval");
 cached_atom!(atom_nxdomain, "nxdomain");
 cached_atom!(atom_eafnosupport, "eafnosupport");
-cached_atom!(atom_emfile, "emfile");
-cached_atom!(atom_emsgsize, "emsgsize");
-cached_atom!(atom_etimedout, "etimedout");
 cached_atom!(atom_enotconn, "enotconn");
-cached_atom!(atom_eacces, "eacces");
 cached_atom!(atom_inet, "inet");
 cached_atom!(atom_inet6, "inet6");
 cached_atom!(atom_local, "local");
-
-/// The ERTS spelling of a POSIX errno, or `None` when this crate does not name
-/// that code.
-///
-/// C BEAM builds every `{error, Reason}` reason atom in one place --
-/// `erl_errno_id()` (`erts/emulator/beam/erl_errno_str.c`) -- and
-/// `inet_drv.c:2255` routes the socket errors through it. The name is the
-/// errno macro's own spelling, lowercased.
-///
-/// This is the socket-reachable slice of that table rather than the whole of
-/// it. The Unix-domain address paths in particular raise codes that have no
-/// `std::io::ErrorKind` of their own, so without a name here they would be
-/// reported as `closed`, which is a plausible-looking lie about a socket that
-/// was never opened. Codes outside the slice keep the historical `closed`
-/// fallback; see [`crate::tcp`]'s `io_error_term`.
-///
-/// `EOPNOTSUPP` is absent on purpose: on Linux it is the same value as
-/// `ENOTSUP`, and `errno_name`'s switch lists `ENOTSUP` first
-/// (`erl_errno_str.c:1078-1085`), so that is the name ERTS produces.
-pub(crate) fn posix_errno_name(code: i32) -> Option<&'static str> {
-    Some(match code {
-        libc::EPERM => "eperm",
-        libc::ENOENT => "enoent",
-        libc::EIO => "eio",
-        libc::EBADF => "ebadf",
-        libc::ENOMEM => "enomem",
-        libc::EEXIST => "eexist",
-        libc::ENODEV => "enodev",
-        libc::ENOTDIR => "enotdir",
-        libc::EISDIR => "eisdir",
-        libc::EINVAL => "einval",
-        libc::ENFILE => "enfile",
-        libc::ENOSPC => "enospc",
-        libc::EROFS => "erofs",
-        libc::ENAMETOOLONG => "enametoolong",
-        libc::ENOSYS => "enosys",
-        libc::ELOOP => "eloop",
-        libc::ENOTSUP => "enotsup",
-        libc::EPROTOTYPE => "eprototype",
-        libc::ENOPROTOOPT => "enoprotoopt",
-        libc::EPROTONOSUPPORT => "eprotonosupport",
-        libc::ESOCKTNOSUPPORT => "esocktnosupport",
-        libc::EPFNOSUPPORT => "epfnosupport",
-        libc::EADDRNOTAVAIL => "eaddrnotavail",
-        libc::ENETUNREACH => "enetunreach",
-        libc::ECONNABORTED => "econnaborted",
-        libc::ECONNRESET => "econnreset",
-        libc::ENOBUFS => "enobufs",
-        libc::EISCONN => "eisconn",
-        libc::EDESTADDRREQ => "edestaddrreq",
-        libc::ENOTSOCK => "enotsock",
-        libc::EHOSTUNREACH => "ehostunreach",
-        _ => return None,
-    })
-}
-
-/// Build the ERTS reason atom for `code`, or `None` when this crate does not
-/// name it. See [`posix_errno_name`].
-pub(crate) fn posix_errno_atom(code: i32) -> Option<Atom> {
-    posix_errno_name(code)
-        .map(|name| Atom::from_utf8(name.as_bytes()).expect("valid ASCII errno atom"))
-}

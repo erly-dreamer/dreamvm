@@ -1132,7 +1132,7 @@ impl ListenerState {
 
 /// The error a closed listener reports to an accept, in flight or not.
 ///
-/// `UnexpectedEof` is what [`crate::tcp`]'s `io_error_term` maps to the atom
+/// `UnexpectedEof` is what [`crate::classic_error::classic_error_name`] maps to the atom
 /// `closed`, which is what OTP's `gen_tcp:accept/1,2` answers on a listen
 /// socket that was closed under it (`prim_inet:accept` over a dead port).
 fn listener_closed_error() -> std::io::Error {
@@ -3345,7 +3345,7 @@ pub fn spawn_socket_reader(
                     if terminal {
                         let _ = publish_active_terminal(&inner, &tx);
                     } else {
-                        let _ = tx.send(SocketMessage::ErrorThenClosed(io_error_reason(&e)));
+                        let _ = tx.send(SocketMessage::ErrorThenClosed(crate::classic_error::classic_error_name(&e).to_string()));
                     }
                     waker.wake();
                     if inner
@@ -3757,34 +3757,6 @@ fn port_data_message(
         list: !binary_mode,
         header,
     }
-}
-
-/// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
-/// `{tcp_error, S, Reason}` / `{ssl_error, S, Reason}` message.
-///
-/// Mirrors `io_error_term` in `tcp.rs` / `udp.rs` but returns a `String`
-/// (used by the active-mode reader task which cannot reach Term constructors
-/// directly). The atom names match `erl_errno_id` in OTP's
-/// `erts/emulator/beam/erl_errno_str.c`.
-fn io_error_reason(e: &std::io::Error) -> String {
-    match e.kind() {
-        std::io::ErrorKind::ConnectionReset => "econnreset",
-        std::io::ErrorKind::ConnectionAborted => "econnaborted",
-        std::io::ErrorKind::TimedOut => "etimedout",
-        std::io::ErrorKind::NotConnected => "enotconn",
-        std::io::ErrorKind::PermissionDenied => "eacces",
-        std::io::ErrorKind::UnexpectedEof => "closed",
-        _ => {
-            // POSIX EMFILE = 24. Rare on read path but possible if accept
-            // runs into fd-table exhaustion on the reader task.
-            #[cfg(unix)]
-            if let Some(24) = e.raw_os_error() {
-                return "emfile".to_string();
-            }
-            "closed"
-        }
-    }
-    .to_string()
 }
 
 /// Return the cached remote peer address for a socket.
@@ -4873,7 +4845,7 @@ pub fn socket_close(inner: &SocketInner) {
 
 /// The error a closed socket reports to a receive, in flight or not.
 ///
-/// `UnexpectedEof` is what [`crate::tcp`]'s `io_error_term` maps to the atom
+/// `UnexpectedEof` is what [`crate::classic_error::classic_error_name`] maps to the atom
 /// `closed`, which is what OTP's `gen_tcp:recv/2,3` answers on a socket closed
 /// under it.
 pub(crate) fn socket_closed_error() -> std::io::Error {

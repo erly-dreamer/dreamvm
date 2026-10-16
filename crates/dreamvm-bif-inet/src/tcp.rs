@@ -59,10 +59,10 @@ use dreamvm_resources::async_bif;
 use tokio::net::TcpListener;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_econnreset,
-    atom_einval, atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout,
-    atom_no_runtime, atom_ok, atom_timeout,
+    atom_badarg, atom_closed, atom_einval, atom_enotconn, atom_error, atom_no_runtime, atom_ok,
+    atom_timeout,
 };
+use crate::classic_error::classic_error_atom;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::http_parser::HttpParsed;
@@ -558,7 +558,7 @@ impl SelectedClassicSendfileSocket {
             }) {
                 erly_symbols::Atom::known("system_limit")
             } else {
-                io_error_atom(&error)
+                classic_error_atom(&error)
             }
         })
     }
@@ -946,54 +946,6 @@ pub(crate) fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-pub(crate) fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
-    // Prefer the errno the host actually set. `std::io::ErrorKind` is coarser
-    // than `erl_errno_id`: `EPERM` and `EACCES` share `PermissionDenied`, so
-    // deciding on the kind alone renamed an `EPERM` -- what `setns(2)` answers
-    // an unprivileged caller -- as `eacces`.
-    #[cfg(unix)]
-    if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
-        return atom;
-    }
-    match e.kind() {
-        std::io::ErrorKind::AddrInUse => atom_eaddrinuse(),
-        std::io::ErrorKind::ConnectionRefused => atom_econnrefused(),
-        std::io::ErrorKind::ConnectionReset => atom_econnreset(),
-        std::io::ErrorKind::TimedOut => atom_etimedout(),
-        std::io::ErrorKind::NotConnected => atom_enotconn(),
-        std::io::ErrorKind::PermissionDenied => atom_eacces(),
-        std::io::ErrorKind::UnexpectedEof => atom_closed(),
-        _ => {
-            // For errors without a dedicated `ErrorKind` variant (EMFILE,
-            // other POSIX errors), check the raw OS errno.
-            // POSIX EMFILE = 24 (Linux, macOS, *BSD). We avoid pulling in
-            // `libc` solely for this constant; 24 is stable across all
-            // POSIX platforms DREAM targets.
-            // OTP's Ranch/Cowboy acceptor pools detect `{error, emfile}` to
-            // pause acceptors when the process fd table is full; mapping to
-            // `closed` breaks that pause logic.
-            // `erts/emulator/beam/erl_errno_str.c`: `EMFILE` -> `"emfile"`.
-            #[cfg(unix)]
-            if let Some(24) = e.raw_os_error() {
-                return atom_emfile();
-            }
-            #[cfg(unix)]
-            if let Some(code) = e.raw_os_error()
-                && code == libc::EMSGSIZE
-            {
-                return atom_emsgsize();
-            }
-            // An address the builder rejected before any syscall carries no
-            // errno. `inet_drv.c:inet_set_address` refuses those with
-            // `str_einval`.
-            if e.kind() == std::io::ErrorKind::InvalidInput {
-                return atom_einval();
-            }
-            atom_closed()
-        }
-    }
-}
 
 enum TcpTrapReply {
     Atom(erly_symbols::Atom),
@@ -1864,7 +1816,7 @@ fn prepare_classic_tcp_listen(
     })();
     let (kind, bound) = match opened {
         Ok(opened) => opened,
-        Err(error) => return SelectedTcpListenResult::Error(io_error_atom(&error)),
+        Err(error) => return SelectedTcpListenResult::Error(classic_error_atom(&error)),
     };
     let state = ListenerState::new(kind, bound, owner.clone(), config.soft, accounting);
     let state = match activity {
@@ -2014,7 +1966,7 @@ fn selected_tcp_accept_completion(
 ) -> SelectedTcpAcceptCompletion {
     let stream = match io {
         Ok(stream) => stream,
-        Err(error) => return SelectedTcpAcceptCompletion::Error(io_error_atom(&error)),
+        Err(error) => return SelectedTcpAcceptCompletion::Error(classic_error_atom(&error)),
     };
     if meta.soft.priority_explicit && socket_set_priority(&stream, meta.soft.priority).is_err() {
         return SelectedTcpAcceptCompletion::Error(atom_einval());
@@ -2394,7 +2346,7 @@ fn selected_tcp_connect_reply(io: Result<AcceptedStream, ConnectError>) -> Selec
         }
         Err(ConnectError::Timeout) => SelectedTcpConnectReply::Error(atom_timeout()),
         Err(ConnectError::Io(error)) => {
-            let reason = io_error_atom(&error);
+            let reason = classic_error_atom(&error);
             if reason == atom_einval() {
                 SelectedTcpConnectReply::ExitBadarg
             } else {
@@ -3182,7 +3134,7 @@ pub fn bif_send_2_selected<'call>(
                 async move {
                     match sending.await {
                         Ok(()) => TcpTrapReply::Atom(atom_ok()),
-                        Err(error) => TcpTrapReply::Error(io_error_atom(&error)),
+                        Err(error) => TcpTrapReply::Error(classic_error_atom(&error)),
                     }
                 },
                 || TcpTrapReply::Error(atom_closed()),
@@ -3258,7 +3210,7 @@ pub fn bif_send_2_selected<'call>(
             };
             match result {
                 Ok(()) => TcpTrapReply::Atom(atom_ok()),
-                Err(error) => TcpTrapReply::Error(io_error_atom(&error)),
+                Err(error) => TcpTrapReply::Error(classic_error_atom(&error)),
             }
         },
         || TcpTrapReply::Error(atom_closed()),
@@ -3327,7 +3279,7 @@ fn build_recv_io(
             let reason = if error.kind() == std::io::ErrorKind::TimedOut {
                 atom_timeout()
             } else {
-                io_error_atom(&error)
+                classic_error_atom(&error)
             };
             crate::selected_build::error(builder, reason)?
         }
@@ -3510,7 +3462,7 @@ fn selected_tcp_native_recv<'build>(
             let reason = if error.kind() == std::io::ErrorKind::TimedOut {
                 atom_timeout()
             } else {
-                io_error_atom(&error)
+                classic_error_atom(&error)
             };
             let error = builder.atom(atom_error())?;
             let reason = builder.atom(reason)?;
