@@ -359,7 +359,7 @@ impl ResidentBinaryMatchSource<'_> {
         NumBigInt::from_bytes_le(NumBigIntSign::Plus, &bytes)
     }
 
-    fn unsigned_at(
+    pub(super) fn unsigned_at(
         &self,
         position: u64,
         bit_len: u64,
@@ -384,7 +384,7 @@ impl ResidentBinaryMatchSource<'_> {
         // Only unsigned big-endian fields guaranteed to fit the canonical
         // small range use this scalar path. All other shapes retain the
         // original arbitrary-width and endian conversion below.
-        let small_bits = u64::from((super::super::SMALL_MAX as u64).ilog2() + 1);
+        let small_bits = u64::from((crate::execution_word::SMALL_MAX as u64).ilog2() + 1);
         if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
             let absolute = self.backing_bit_start().checked_add(self.bit_position)?;
             let magnitude = if absolute.is_multiple_of(8) && bit_len.is_multiple_of(8) {
