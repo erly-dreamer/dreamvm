@@ -25,6 +25,22 @@ use dreamvm_bif_erlang::{
 use dreamvm_trace::registry::{MatchSpecValue, MfaKey, SESSION_DEFAULT};
 
 #[test]
+fn an_unrepresentable_cookie_seed_leaves_the_original_value() {
+    let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    seed_default_cookie(&vm, "original_cookie").unwrap();
+    assert_eq!(
+        seed_default_cookie(&vm, &"x".repeat(256)),
+        Err(dreamvm_bif_erlang::vm_registries::CookieProjectionError::InvalidCookie)
+    );
+    assert_eq!(
+        dreamvm_bif_erlang::lifecycle::get_default_cookie_for(&vm)
+            .unwrap()
+            .as_deref(),
+        Some("original_cookie")
+    );
+}
+
+#[test]
 fn cookie_store_isolates_per_vm() {
     let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
     let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));

@@ -29,25 +29,15 @@
 //! ## set_cookie / get_cookie
 //!
 //! OTP's `erlang:set_cookie/{1,2}` and `erlang:get_cookie/{0,1}` delegate to
-//! `auth:set_cookie` and `auth:get_cookie`. DREAM's selected BIFs instead
-//! write and read the per-VM cookie store used by its native transport (a
-//! `RwLock<CookieStore>` in a `OnceLock`).
+//! the actual registered `auth` process through the original caller's apply
+//! engine. Its accepted requests retain actor ordering and survive waiting
+//! caller death. Native-only hosts without a supervised auth generation use
+//! the same canonical VM store directly.
 //!
-//! ## Cookie store design
-//!
-//! OTP's `auth` tracks a default cookie (applies to all nodes without an
-//! explicit entry) and per-node overrides. DREAM mirrors this:
-//!
-//! - `DEFAULT_COOKIE`: the VM-wide default, read by `get_cookie/0` and
-//!   written by `set_cookie/1`.
-//! - `PER_NODE`: a `HashMap<atom_str, cookie_str>` for per-node overrides,
-//!   written by `set_cookie/2` and read by `get_cookie/1`.
-//!
-//! The cookie values are stored as `String`; BIFs round-trip them through
-//! the original VM atom registry and publish through the caller destination.
-//!
-//! The default is optional: `None` is unseeded, while `Some("")` retains
-//! Erlang's empty cookie atom. The atom `nocookie` is a separate value.
+//! Raw auth values are owned terms, and arbitrary peer keys use the original
+//! immutable term-store version. Only distribution projects a selected cookie
+//! to atom text; a present non-atom is an error, never an absent seed. An
+//! explicitly empty atom and literal `nocookie` remain distinct.
 //!
 //! ## Node-entry reads
 //!
@@ -109,9 +99,11 @@ use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 /// or `~/.erlang.cookie` before any BEAM code runs. Silently overwrites
 /// any prior value; the daemon calls this at most once per VM.
 ///
-/// Task #39a: takes an explicit `&Arc<VmRegistries>` so a two-VM test
-/// (or future multi-tenant tooling) can seed each VM independently. The
-/// daemon retrieves the Arc via `Scheduler::vm_registries()`.
+/// The explicit VM capability keeps independent embedded runtimes isolated.
+///
+/// # Errors
+/// Returns an error when the input cannot form an atom or the original store
+/// is unavailable. A rejected input leaves the prior seed unchanged.
 pub fn seed_default_cookie(
     vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
     cookie: &str,
@@ -2246,7 +2238,7 @@ pub fn bif_get_cookie_1_selected<'call>(
                     store.default_cookie.clone()
                 } else {
                     store
-                        .cookie_for(dreamvm_term::OwnedTerm::portable_atom(node.clone()))
+                        .cookie_for(node.clone())
                         .map_err(|_| ExceptionSpec::SystemLimit)?
                 };
                 crate::vm_registries::CookieStore::project(value.as_ref())

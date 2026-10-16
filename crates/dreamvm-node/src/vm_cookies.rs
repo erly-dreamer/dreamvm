@@ -60,7 +60,7 @@ impl DistCookieResolver for VmCookieResolver {
         if matches!(store.owner, CookieOwner::Absent) {
             return Ok(Some("nocookie".to_owned()));
         }
-        let key = dreamvm_term::OwnedTerm::portable_atom(peer_node.clone().into());
+        let key = peer_node.clone().into();
         let value = store
             .cookie_for(key)
             .map_err(|_| CookieResolverError::Unavailable)?;
@@ -146,5 +146,41 @@ mod tests {
         assert_eq!(resolver.cookie_for(&peer()), Ok(Some("private".to_owned())));
         let other = NodeName::parse("other@host").expect("valid node name");
         assert_eq!(resolver.cookie_for(&other), Ok(Some("shared".to_owned())));
+    }
+    #[test]
+    fn a_present_nonatom_cookie_never_uses_the_construction_fallback() {
+        use dreamvm_term::OwnedTerm;
+        use erly_erldist::CookieResolverError;
+        let vm = registries();
+        vm.cookies.write().unwrap().default_cookie = Some(OwnedTerm::portable_nil());
+        let resolver = VmCookieResolver::new(Arc::clone(&vm));
+        assert_eq!(
+            resolver.cookie_for(&peer()),
+            Err(CookieResolverError::InvalidCookie)
+        );
+        {
+            let mut store = vm.cookies.write().unwrap();
+            store.default_cookie = Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                "shared",
+            )));
+            store.per_node = store
+                .per_node
+                .put(
+                    OwnedTerm::portable_atom(peer().into()),
+                    OwnedTerm::portable_small(7).unwrap(),
+                )
+                .unwrap()
+                .into_version()
+                .unwrap();
+        }
+        assert_eq!(
+            resolver.cookie_for(&peer()),
+            Err(CookieResolverError::InvalidCookie)
+        );
+        vm.cookies.write().unwrap().owner = CookieOwner::Absent;
+        assert_eq!(
+            resolver.cookie_for(&peer()),
+            Ok(Some("nocookie".to_owned()))
+        );
     }
 }

@@ -478,10 +478,10 @@ impl CookieStore {
     /// Returns `Unavailable` if the original exact-key lookup cannot complete.
     pub fn cookie_for(
         &self,
-        key: dreamvm_term::OwnedTerm,
+        key: erly_symbols::Atom,
     ) -> Result<Option<dreamvm_term::OwnedTerm>, CookieProjectionError> {
         self.per_node
-            .lookup(key)
+            .lookup(dreamvm_term::OwnedTerm::portable_atom(key))
             .map(|value| value.or_else(|| self.default_cookie.clone()))
             .map_err(|_| CookieProjectionError::Unavailable)
     }
