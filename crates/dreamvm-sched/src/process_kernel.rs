@@ -6588,57 +6588,44 @@ impl ResidentCallbackContext<'_, '_> {
             .collect();
         let mut snapshots = Vec::new();
 
-        let heap_words: HashMap<(u32, u32), u64> = {
-            let mut heap_words = HashMap::new();
-            self.residents
-                .visit_residents_with_heap_observation(|process, heap| {
-                    if let (Some(key), Some(heap)) = (process.pid.local_parts(domain), heap) {
-                        heap_words.insert(key, heap.live_words as u64);
-                    }
-                });
-            heap_words
-        };
-        self.residents.visit_residents(|process| {
-            let status = match process.status {
-                ProcessStatus::Created => "Created",
-                ProcessStatus::Runnable => "Runnable",
-                ProcessStatus::Running => "Running",
-                ProcessStatus::Waiting => "Waiting",
-                ProcessStatus::TrapWaiting => "TrapWaiting",
-                ProcessStatus::Hibernated => "Hibernated",
-                ProcessStatus::Suspended => "Suspended",
-                ProcessStatus::Exiting(_) => "Exiting",
-                ProcessStatus::Exited => "Exited",
-            };
-            snapshots.push(dreamvm_process::ProcessSnapshot {
-                pid: process.pid.to_erly().to_string(),
-                registered_name: process
-                    .pid
-                    .local_parts(domain)
-                    .and_then(|key| names.get(&key))
-                    .map(|name| name.atom().as_str().to_owned()),
-                state: status.to_owned(),
-                message_queue_len: process.inbox.message_len() as u64,
-                spawned_as: process
-                    .initial_call
-                    .as_ref()
-                    .map(|(module, function, arity)| {
-                        format!(
-                            "{}:{}/{}",
-                            module.atom().as_str(),
-                            function.atom().as_str(),
-                            arity
-                        )
-                    }),
-                reductions: process.reductions,
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                let local_key = process.pid.local_parts(domain);
+                let status = match process.status {
+                    ProcessStatus::Created => "Created",
+                    ProcessStatus::Runnable => "Runnable",
+                    ProcessStatus::Running => "Running",
+                    ProcessStatus::Waiting => "Waiting",
+                    ProcessStatus::TrapWaiting => "TrapWaiting",
+                    ProcessStatus::Hibernated => "Hibernated",
+                    ProcessStatus::Suspended => "Suspended",
+                    ProcessStatus::Exiting(_) => "Exiting",
+                    ProcessStatus::Exited => "Exited",
+                };
+                snapshots.push(dreamvm_process::ProcessSnapshot {
+                    pid: process.pid.to_erly().to_string(),
+                    registered_name: local_key
+                        .as_ref()
+                        .and_then(|key| names.get(key))
+                        .map(|name| name.atom().as_str().to_owned()),
+                    state: status.to_owned(),
+                    message_queue_len: process.inbox.message_len() as u64,
+                    spawned_as: process
+                        .initial_call
+                        .as_ref()
+                        .map(|(module, function, arity)| {
+                            format!(
+                                "{}:{}/{}",
+                                module.atom().as_str(),
+                                function.atom().as_str(),
+                                arity
+                            )
+                        }),
+                    reductions: process.reductions,
 
-                stack_heap_words: process
-                    .pid
-                    .local_parts(domain)
-                    .and_then(|key| heap_words.get(&key).copied())
-                    .unwrap_or(0),
+                    stack_heap_words: local_key.and(heap).map_or(0, |heap| heap.live_words as u64),
+                });
             });
-        });
         snapshots
     }
 
