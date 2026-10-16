@@ -7222,36 +7222,59 @@ pub struct ProcessRegionRootAdmission<'scan> {
 /// the already rewritten word buffer before finalizing the pass accounting.
 #[doc(hidden)]
 pub struct ProcessRegionPostCollection<'roots> {
-    map_update: Option<ProcessRegionMapUpdatePostCollection<'roots>>,
-    map_query: Option<ProcessRegionMapQueryPostCollection<'roots>>,
-    lexical_semantic: Option<ProcessRegionLexicalSemanticPostCollection<'roots>>,
+    map_update: Option<ProcessRegionSemanticRefresh<'roots>>,
+    map_query: Option<ProcessRegionSemanticRefresh<'roots>>,
+    lexical_semantic: Option<ProcessRegionSemanticRefresh<'roots>>,
     yielding_map_snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
     yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
 }
 
-struct ProcessRegionMapUpdatePostCollection<'roots> {
+/// One running semantic workspace and the verified category it refreshes: the
+/// holder roots, then the semantic roots, then `trailing_roots_len` roots (a
+/// separate result slot and any pending point) which the refresh does not read.
+struct ProcessRegionSemanticRefresh<'roots> {
     update_generation: u64,
     category_start: usize,
     roots_len: usize,
     semantic_roots_len: usize,
-    pending_point_roots_len: usize,
+    trailing_roots_len: usize,
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
-struct ProcessRegionMapQueryPostCollection<'roots> {
-    update_generation: u64,
-    category_start: usize,
-    roots_len: usize,
-    semantic_roots_len: usize,
-    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-}
-
-struct ProcessRegionLexicalSemanticPostCollection<'roots> {
-    update_generation: u64,
-    category_start: usize,
-    roots_len: usize,
-    semantic_roots_len: usize,
-    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+impl ProcessRegionSemanticRefresh<'_> {
+    fn run(
+        self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        rewritten: &[ExecutionWord],
+        what: &str,
+    ) {
+        let category_len = self
+            .roots_len
+            .checked_add(self.semantic_roots_len)
+            .and_then(|count| count.checked_add(self.trailing_roots_len))
+            .unwrap_or_else(|| panic!("{what} collection category length fits usize"));
+        let category_end = self
+            .category_start
+            .checked_add(category_len)
+            .unwrap_or_else(|| panic!("{what} collection range end fits usize"));
+        let category = rewritten
+            .get(self.category_start..category_end)
+            .unwrap_or_else(|| panic!("verified {what} category remains in rewritten roots"));
+        let (roots, tail) = category.split_at(self.roots_len);
+        let (semantic_roots, _trailing) = tail.split_at(self.semantic_roots_len);
+        owner
+            .refresh_map_update_candidate_semantics_after_collection(
+                lease,
+                self.update_generation,
+                self.workspace,
+                roots,
+                semantic_roots,
+            )
+            .unwrap_or_else(|_| {
+                panic!("postcollection {what} identity refresh is allocation-free")
+            });
+    }
 }
 
 /// One yielding snapshot workspace bound to exact `YieldingBif` category
@@ -7362,12 +7385,12 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             "map-update collection category matches holder root geometry"
         );
         Self {
-            map_update: Some(ProcessRegionMapUpdatePostCollection {
+            map_update: Some(ProcessRegionSemanticRefresh {
                 update_generation,
                 category_start,
                 roots_len,
                 semantic_roots_len,
-                pending_point_roots_len,
+                trailing_roots_len: 1 + pending_point_roots_len,
                 workspace,
             }),
             map_query: None,
@@ -7405,11 +7428,12 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             self.map_query.is_none(),
             "one process owns at most one resident map-query workspace"
         );
-        self.map_query = Some(ProcessRegionMapQueryPostCollection {
+        self.map_query = Some(ProcessRegionSemanticRefresh {
             update_generation,
             category_start,
             roots_len,
             semantic_roots_len,
+            trailing_roots_len: 1,
             workspace,
         });
         self
@@ -7442,11 +7466,12 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             self.lexical_semantic.is_none(),
             "one process owns at most one lexical semantic workspace"
         );
-        self.lexical_semantic = Some(ProcessRegionLexicalSemanticPostCollection {
+        self.lexical_semantic = Some(ProcessRegionSemanticRefresh {
             update_generation,
             category_start,
             roots_len,
             semantic_roots_len,
+            trailing_roots_len: 0,
             workspace,
         });
         self
@@ -7539,94 +7564,13 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         rewritten: &[ExecutionWord],
     ) {
         if let Some(map_update) = self.map_update {
-            let category_len = map_update
-                .roots_len
-                .checked_add(map_update.semantic_roots_len)
-                .and_then(|count| count.checked_add(1))
-                .and_then(|count| count.checked_add(map_update.pending_point_roots_len))
-                .expect("map-update collection category length fits usize");
-            let category_end = map_update
-                .category_start
-                .checked_add(category_len)
-                .expect("map-update collection range end fits usize");
-            let category = rewritten
-                .get(map_update.category_start..category_end)
-                .expect("verified map-update category remains in rewritten roots");
-            let (roots, tail) = category.split_at(map_update.roots_len);
-            let (semantic_roots, tail) = tail.split_at(map_update.semantic_roots_len);
-            let (result, pending_point_roots) = tail.split_at(1);
-            assert_eq!(
-                pending_point_roots.len(),
-                map_update.pending_point_roots_len,
-                "the original pending point remains a distinct root suffix"
-            );
-            assert_eq!(
-                result.len(),
-                1,
-                "map-update collection category retains one separate result slot"
-            );
-            owner
-                .refresh_map_update_candidate_semantics_after_collection(
-                    lease,
-                    map_update.update_generation,
-                    map_update.workspace,
-                    roots,
-                    semantic_roots,
-                )
-                .expect("postcollection map-update identity refresh is allocation-free");
+            map_update.run(owner, lease, rewritten, "map-update");
         }
         if let Some(map_query) = self.map_query {
-            let category_len = map_query
-                .roots_len
-                .checked_add(map_query.semantic_roots_len)
-                .and_then(|count| count.checked_add(1))
-                .expect("map-query collection category length fits usize");
-            let category_end = map_query
-                .category_start
-                .checked_add(category_len)
-                .expect("map-query collection range end fits usize");
-            let category = rewritten
-                .get(map_query.category_start..category_end)
-                .expect("verified map-query category remains in rewritten roots");
-            let (roots, tail) = category.split_at(map_query.roots_len);
-            let (semantic_roots, result) = tail.split_at(map_query.semantic_roots_len);
-            assert_eq!(
-                result.len(),
-                1,
-                "map-query collection category retains one separate result slot"
-            );
-            owner
-                .refresh_map_update_candidate_semantics_after_collection(
-                    lease,
-                    map_query.update_generation,
-                    map_query.workspace,
-                    roots,
-                    semantic_roots,
-                )
-                .expect("postcollection map-query identity refresh is allocation-free");
+            map_query.run(owner, lease, rewritten, "map-query");
         }
         if let Some(lexical_semantic) = self.lexical_semantic {
-            let category_len = lexical_semantic
-                .roots_len
-                .checked_add(lexical_semantic.semantic_roots_len)
-                .expect("lexical semantic collection category length fits usize");
-            let category_end = lexical_semantic
-                .category_start
-                .checked_add(category_len)
-                .expect("lexical semantic collection range end fits usize");
-            let category = rewritten
-                .get(lexical_semantic.category_start..category_end)
-                .expect("verified lexical semantic category remains in rewritten roots");
-            let (roots, semantic_roots) = category.split_at(lexical_semantic.roots_len);
-            owner
-                .refresh_map_update_candidate_semantics_after_collection(
-                    lease,
-                    lexical_semantic.update_generation,
-                    lexical_semantic.workspace,
-                    roots,
-                    semantic_roots,
-                )
-                .expect("postcollection lexical semantic refresh is allocation-free");
+            lexical_semantic.run(owner, lease, rewritten, "lexical semantic");
         }
         for snapshot in self.yielding_map_snapshots {
             let source = rewritten
