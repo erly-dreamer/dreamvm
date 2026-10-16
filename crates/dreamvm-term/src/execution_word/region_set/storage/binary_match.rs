@@ -1,8 +1,8 @@
 //! Safe binary-match sources, cursors and scalar extraction.
 //!
 //! Backing access uses the parent storage kernel's original checked lease
-//! operations. Raw descriptors, owner admission and cursor installation remain
-//! in that kernel.
+//! operations. Raw descriptors, owner admission and match-context installation
+//! remain in that kernel.
 
 #![forbid(unsafe_code)]
 
