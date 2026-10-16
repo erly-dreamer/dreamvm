@@ -81,8 +81,10 @@ mod classic_sendfile_selected;
 mod encoding;
 mod errno;
 mod handle_info_selected;
+mod handle_selected;
 mod handles;
 mod ipread_selected;
+mod open_selected;
 #[path = "ops_selected.rs"]
 mod ops;
 mod path_collector;
@@ -106,20 +108,20 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         ops::bif_file_native_name_encoding_0_selected_shim as *const (),
         positioned_selected::pread3_selected_shim as *const (),
-        selected::prim_file_open_selected_shim as *const (),
-        selected::prim_file_close_selected_shim as *const (),
-        selected::prim_file_write_selected_shim as *const (),
-        selected::prim_file_read_selected_shim as *const (),
-        selected::prim_file_read_line_selected_shim as *const (),
-        selected::prim_file_position_selected_shim as *const (),
-        selected::prim_file_truncate_selected_shim as *const (),
-        selected::prim_file_sync_selected_shim as *const (),
-        selected::prim_file_datasync_selected_shim as *const (),
-        selected::prim_file_advise_selected_shim as *const (),
-        selected::prim_file_allocate_selected_shim as *const (),
+        open_selected::prim_file_open_selected_shim as *const (),
+        handle_selected::prim_file_close_selected_shim as *const (),
+        handle_selected::prim_file_write_selected_shim as *const (),
+        handle_selected::prim_file_read_selected_shim as *const (),
+        handle_selected::prim_file_read_line_selected_shim as *const (),
+        handle_selected::prim_file_position_selected_shim as *const (),
+        handle_selected::prim_file_truncate_selected_shim as *const (),
+        handle_selected::prim_file_sync_selected_shim as *const (),
+        handle_selected::prim_file_datasync_selected_shim as *const (),
+        handle_selected::prim_file_advise_selected_shim as *const (),
+        handle_selected::prim_file_allocate_selected_shim as *const (),
         handle_info_selected::read_handle_info_selected_shim as *const (),
         ipread_selected::ipread_selected_shim as *const (),
-        selected::prim_file_get_handle_selected_shim as *const (),
+        handle_selected::prim_file_get_handle_selected_shim as *const (),
         selected::prim_file_set_cwd_selected_shim as *const (),
         selected::prim_file_delete_selected_shim as *const (),
         selected::prim_file_make_dir_selected_shim as *const (),
