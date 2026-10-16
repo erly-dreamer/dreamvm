@@ -556,7 +556,7 @@ impl PortTable {
                 notify: Arc::clone(&self.data_notify),
             }),
         };
-        let (driver, _, _, pending) = self.inet_drivers.get_mut(&key).expect("same admitted row");
+        let (driver, _, _, _) = self.inet_drivers.get_mut(&key).expect("same admitted row");
         let result = match driver.bind_after_admission(&request) {
             dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result) => result,
             dreamvm_bif_inet::InetDriverBindEffectResult::Stale => return Err(Error::Badarg),
@@ -566,7 +566,11 @@ impl PortTable {
         reply.extend_from_slice(fixed.as_bytes());
         if succeeded {
             operation.outcome = Some(ClassicIoOutcome::DatagramBound);
-            *pending = Some(operation);
+            // The synchronous bind reply may immediately be followed by a
+            // raw command in this same Home turn. Complete the original ready
+            // backing transition before publishing that reply; refusal retains
+            // this operation in its original descriptor seat for retry.
+            self.advance_linked_tcp_connect_operation(key, false, operation);
             self.data_notify.notify_one();
         }
         Ok(Some(reply))
