@@ -68235,9 +68235,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             // An already admitted direct answer retains its original receipt,
             // even if init registration changes before result publication.
-            if !self
+            if self
                 .process
                 .selected_compatibility_build_request_retained(site, is_tail, &owner.0)
+            {
+                return Some(
+                    self.process
+                        .replay_selected_compatibility_build(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
             {
                 let context = self.proc_ctx.as_deref()?;
                 let init = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
@@ -68248,7 +68255,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if !qualified {
                         return Some(Err(self
                             .process
-                            .request_bif_badarg_materialization(module_name, func_name, arity)
+                            .request_bif_badarg_materialization(
+                                module_name,
+                                func_name,
+                                arity as usize,
+                            )
                             .unwrap_or_else(
                                 InterpError::ResidentExceptionMaterializationFailed,
                             )));
