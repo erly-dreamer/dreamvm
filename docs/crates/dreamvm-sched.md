@@ -7076,3 +7076,13 @@ before publishing its already resident payload. The original bookmark gates
 later arrivals and signal changes until the existing trace service settles
 that cohort. Priority and sequential-token roots follow the same conversion;
 no alias-specific trace queue or copied payload is introduced.
+
+Selected BEAM arrival intake stops at an installed signal and retains its
+untouched producer suffix for the existing General Service. Its original
+signal-count readback prevents later messages from being traced before alias
+conversion or an earlier trace change, independent of current trace flags.
+The same Service resumes an active receive candidate before changing its
+Inbox coordinates. Existing staged direct-kill and system-task admission
+exceptions remain eligible; terminal and retained-load intake keep their
+existing policies. This extends the introspection prefix boundary without a
+second arrival queue, signal cursor, or cached tracing permission.

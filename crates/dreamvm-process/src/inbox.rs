@@ -11427,6 +11427,14 @@ impl GuardedResidentStagedFront<'_> {
         )
     }
 
+    /// Whether this exact arrival front installs an ordered process signal.
+    /// The receiver services that prefix before importing later messages.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_signal(&self) -> bool {
+        matches!(self.entry.as_ref(), Some(StagedEntry::Signal(_)))
+    }
+
     /// Whether this exact FIFO front is one selected introspection request.
     ///
     /// The owner samples this scalar classification before destination

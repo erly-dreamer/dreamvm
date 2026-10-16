@@ -964,7 +964,7 @@ impl Scheduler {
             }
             crate::process_kernel::ResidentStagedDrainOutcome::Parked
             | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-            | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary { .. } => false,
+            | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary { .. } => false,
         }
     }
 
@@ -1020,13 +1020,13 @@ impl Scheduler {
                         self.nominate_selected_resident_service(&pid, 0);
                     }
                 }
-                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 } => {
                     if retirement_incident {
                         tracing::error!(
                             target: "dreamvm_sched::staged_delivery",
-                            "introspection prefix committed after contained owner retirement panic"
+                            "signal prefix committed after contained owner retirement panic"
                         );
                     }
                     break;
@@ -2038,13 +2038,13 @@ impl Scheduler {
                         self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
                 }
-                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 } => {
                     if retirement_incident {
                         tracing::error!(
                             target: "dreamvm_sched::staged_delivery",
-                            "resident introspection prefix committed after contained owner retirement panic"
+                            "resident signal prefix committed after contained owner retirement panic"
                         );
                     }
                     if self
@@ -15113,7 +15113,7 @@ impl Scheduler {
                     crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
                     crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                     | crate::process_kernel::ResidentStagedDrainOutcome::Parked
-                    | crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                    | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
                         ..
                     } => {
                         self.nominate_selected_resident_service(pid, 0);

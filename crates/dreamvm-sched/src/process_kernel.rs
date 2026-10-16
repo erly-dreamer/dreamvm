@@ -5572,7 +5572,7 @@ fn finish_selected_staged_action_lease(
         ResidentStagedDrainTransaction::Fatal(_)
         | ResidentStagedDrainTransaction::NativeSystemTaskRejected { .. }
         | ResidentStagedDrainTransaction::NativeIntrospectRejected { .. } => lease.restore_origin(),
-        ResidentStagedDrainTransaction::IntrospectBoundary { .. } => {
+        ResidentStagedDrainTransaction::SignalBoundary { .. } => {
             lease.retain_immediate_general_service();
             lease.restore_origin()
         }
@@ -8880,11 +8880,12 @@ pub(crate) enum ResidentStagedDrainOutcome {
         /// At least one committed source retired a contained external owner.
         retirement_incident: bool,
     },
-    /// One introspection request committed at its exact FIFO position.
+    /// An ordered signal prefix owns service before the arrival suffix.
     ///
     /// The guarded arrival suffix remains untouched. The owner must service
-    /// the installed request before redriving arrival.
-    IntrospectBoundary {
+    /// the accepted signal before redriving arrival. An active receive
+    /// candidate resumes through the same Service before ordinary folds.
+    SignalBoundary {
         /// At least one committed prefix source retired a contained owner.
         retirement_incident: bool,
     },
@@ -8904,7 +8905,7 @@ enum ResidentStagedDrainTransaction {
     Drained {
         retirement_incident: bool,
     },
-    IntrospectBoundary {
+    SignalBoundary {
         retirement_incident: bool,
     },
     Parked,
@@ -9129,7 +9130,7 @@ fn prepare_selected_receive_trace_batch(
 enum ResidentRootedStagedDrainStep {
     Published {
         retirement_incident: bool,
-        introspect_boundary: bool,
+        signal_boundary: bool,
     },
     Terminal(ResidentStagedDrainTransaction),
 }
@@ -64964,7 +64965,7 @@ impl ProcessKernel {
             },
             Published {
                 retirement_incident: bool,
-                introspect_boundary: bool,
+                signal_boundary: bool,
             },
             Terminal(ResidentStagedDrainOutcome),
         }
@@ -65026,7 +65027,7 @@ impl ProcessKernel {
                             retirement_incident: false,
                         });
                     };
-                    let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
                         && front.is_selected_introspect_request()
                         && !matches!(
                             process.status,
@@ -65078,7 +65079,7 @@ impl ProcessKernel {
                                 retirement_incident: incident
                                     || retire_obsolete_system_task_failure(obsolete_failure)
                                         .is_err(),
-                                introspect_boundary,
+                                signal_boundary,
                             }
                         }
                         Err((failure, system_task_failure)) => {
@@ -65121,12 +65122,12 @@ impl ProcessKernel {
                 }
                 Step::Published {
                     retirement_incident: incident,
-                    introspect_boundary,
+                    signal_boundary,
                 } => {
                     retirement_incident |= incident;
-                    if introspect_boundary {
+                    if signal_boundary {
                         lease.retain_immediate_general_service();
-                        break ResidentStagedDrainOutcome::IntrospectBoundary {
+                        break ResidentStagedDrainOutcome::SignalBoundary {
                             retirement_incident,
                         };
                     }
@@ -65706,6 +65707,31 @@ impl ProcessKernel {
             return ResidentStagedDrainOutcome::PendingSpawn;
         }
 
+        // The original Service, rather than arrival intake, owns accepted
+        // signals. In particular, an alias must convert under the trace state
+        // before a later TraceChange, even when RECEIVE is currently disabled.
+        // Keep the established terminal/system-task intake exceptions; their
+        // actual staged prefix must remain eligible behind a retained holder.
+        if matches!(intent, ResidentStagedDrainIntent::Service)
+            && self
+                .with_resident(target, |process| {
+                    process.has_pending_signals()
+                        && !matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        )
+                })
+                .unwrap_or(false)
+            && !self.resident_has_staged_high_priority_signal(target)
+            && !self.resident_has_staged_system_task_request(target)
+        {
+            self.nominate_pending_resident_service(target, 0, dreamvm_timer::now_ms())
+                .expect("an accepted signal retains its original resident service seat");
+            return ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            };
+        }
+
         loop {
             let action_owned = self
                 .residents
@@ -65765,9 +65791,9 @@ impl ProcessKernel {
                                         break ResidentStagedDrainTransaction::Parked;
                                     }
                                 };
-                                let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
                                     && front
-                                    .is_selected_introspect_request()
+                                    .is_signal()
                                     && !matches!(
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -65862,7 +65888,7 @@ impl ProcessKernel {
                                             resident.process_mut().restore_arrival_owner_claim(owner);
                                             break ResidentStagedDrainTransaction::Parked;
                                         }
-                                        if introspect_boundary {
+                                        if signal_boundary {
                                             let owner = transaction.commit_and_take_owner_claim();
                                             let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                                             let retained = suffix.claim_front().map(|front| front.restore_and_take_owner_claim());
@@ -65870,11 +65896,11 @@ impl ProcessKernel {
                                                 resident.process_mut().restore_arrival_owner_claim(owner);
                                             } else if resident.has_current_pending_action() {
                                                 // The guarded empty probe atomically quiets ingress.
-                                                // Its Service owns the request, so no empty Action
+                                                // Its Service owns the signal, so no empty Action
                                                 // may wake this receive-parked interpreter later.
                                                 resident.complete_current_pending_action();
                                             }
-                                            break ResidentStagedDrainTransaction::IntrospectBoundary {
+                                            break ResidentStagedDrainTransaction::SignalBoundary {
                                                 retirement_incident,
                                             };
                                         }
@@ -65959,9 +65985,9 @@ impl ProcessKernel {
                                             );
                                         }
                                     };
-                                    let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
                                     && front
-                                        .is_selected_introspect_request()
+                                        .is_signal()
                                         && !matches!(
                                             process.status,
                                             ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -66059,7 +66085,7 @@ impl ProcessKernel {
                                             }
                                             ResidentRootedStagedDrainStep::Published {
                                                 retirement_incident,
-                                                introspect_boundary,
+                                                signal_boundary,
                                             }
                                         }
                                         Err((failure, system_task_failure)) => {
@@ -66100,11 +66126,11 @@ impl ProcessKernel {
                             match step {
                                 ResidentRootedStagedDrainStep::Published {
                                     retirement_incident: step_incident,
-                                    introspect_boundary,
+                                    signal_boundary,
                                 } => {
                                     retirement_incident |= step_incident;
-                                    if introspect_boundary {
-                                        break ResidentStagedDrainTransaction::IntrospectBoundary {
+                                    if signal_boundary {
+                                        break ResidentStagedDrainTransaction::SignalBoundary {
                                             retirement_incident,
                                         };
                                     }
@@ -66205,8 +66231,8 @@ impl ProcessKernel {
                                             },
                                         );
                                     };
-                                    let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
-                                        && front.is_selected_introspect_request()
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                        && front.is_signal()
                                         && !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited);
                                     let front = match front
                                         .retire_selected_system_task_request_and_take_owner()
@@ -66329,7 +66355,7 @@ impl ProcessKernel {
                                             }
                                             ResidentRootedStagedDrainStep::Published {
                                                 retirement_incident,
-                                                introspect_boundary,
+                                                signal_boundary,
                                             }
                                         }
                                         Err((failure, system_task_failure)) => {
@@ -66372,17 +66398,17 @@ impl ProcessKernel {
                         match step {
                             ResidentRootedStagedDrainStep::Published {
                                 retirement_incident: step_incident,
-                                introspect_boundary: false,
+                                signal_boundary: false,
                             } => {
                                 retirement_incident |= step_incident;
                             }
                             ResidentRootedStagedDrainStep::Published {
                                 retirement_incident: step_incident,
-                                introspect_boundary: true,
+                                signal_boundary: true,
                             } => {
                                 retirement_incident |= step_incident;
                                 lease.retain_immediate_general_service();
-                                break ResidentStagedDrainTransaction::IntrospectBoundary {
+                                break ResidentStagedDrainTransaction::SignalBoundary {
                                     retirement_incident,
                                 };
                             }
@@ -66516,9 +66542,9 @@ impl ProcessKernel {
                 } => ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 },
-                ResidentStagedDrainTransaction::IntrospectBoundary {
+                ResidentStagedDrainTransaction::SignalBoundary {
                     retirement_incident,
-                } => ResidentStagedDrainOutcome::IntrospectBoundary {
+                } => ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 },
                 ResidentStagedDrainTransaction::Parked => ResidentStagedDrainOutcome::Parked,
@@ -76272,7 +76298,7 @@ impl ProcessKernel {
                 (_, ResidentStagedDrainOutcome::PendingSpawn) => {
                     panic!("a non-pending holder returned a pending-spawn drain outcome")
                 }
-                (_, ResidentStagedDrainOutcome::IntrospectBoundary { .. }) => {
+                (_, ResidentStagedDrainOutcome::SignalBoundary { .. }) => {
                     unreachable!("an exiting resident drains introspection without opening service")
                 }
                 (None, ResidentStagedDrainOutcome::Drained { .. }) => {
@@ -77314,7 +77340,7 @@ impl ProcessKernel {
                 None,
             ) {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
-                ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                ResidentStagedDrainOutcome::SignalBoundary { .. } => {
                     unreachable!("a due owner exit drains introspection without opening service")
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
@@ -77655,7 +77681,7 @@ impl ProcessKernel {
                 .drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::OwnerExit)
             {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
-                ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                ResidentStagedDrainOutcome::SignalBoundary { .. } => {
                     unreachable!("an exiting native resident has no live introspect boundary")
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
@@ -83467,7 +83493,7 @@ impl ProcessKernel {
                 ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 }
-                | ResidentStagedDrainOutcome::IntrospectBoundary {
+                | ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 } => {
                     if retirement_incident {
@@ -99733,7 +99759,7 @@ impl ProcessKernel {
                 ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 }
-                | ResidentStagedDrainOutcome::IntrospectBoundary {
+                | ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 } => {
                     if retirement_incident {
@@ -104420,7 +104446,7 @@ mod tests {
             if ordinal == 0 {
                 assert!(matches!(
                     kernel.drain_selected_resident_staging(&target, None),
-                    ResidentStagedDrainOutcome::IntrospectBoundary { .. }
+                    ResidentStagedDrainOutcome::SignalBoundary { .. }
                 ));
             }
         }
@@ -108831,7 +108857,7 @@ mod tests {
         );
         assert!(matches!(
             kernel.drain_selected_resident_staging(&pid, None),
-            ResidentStagedDrainOutcome::IntrospectBoundary { .. }
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
         ));
         // The staging boundary installs the boxed signal. Its selected
         // system-service pass admits that signal into the cold request.
