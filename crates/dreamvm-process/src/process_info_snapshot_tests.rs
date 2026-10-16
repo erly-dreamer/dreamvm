@@ -12,6 +12,20 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             .unwrap();
     let heap = admission.heap.observation();
     let process = admission.process_mut();
+    assert!(
+        !process
+            .selected_process_info_snapshot(heap)
+            .priority_messages
+    );
+    assert!(
+        !process
+            .selected_process_info_snapshot_fields_at(
+                heap,
+                &process.status,
+                SelectedProcessInfoFields::default(),
+            )
+            .priority_messages
+    );
     process.status = ProcessStatus::Running;
     process.reductions = 137;
     process.flags.save_calls_depth = Some(8);
@@ -24,6 +38,8 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
     let rare = process.rare_mut();
     rare.links.insert(later.clone());
     rare.links.insert(earlier.clone());
+    rare.priority_links.insert(earlier.clone());
+    rare.links_unlinking.insert(later.clone(), 7);
     rare.monitors_out.insert(
         domain.mint_ref([11, 0, 0]).unwrap(),
         OutgoingMonitorTarget::Name {
@@ -55,6 +71,7 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
     let observed = ProcessStatus::Waiting;
     let full = process.selected_process_info_snapshot_at(heap, &observed);
     assert_eq!(full.status, SelectedProcessInfoStatus::Waiting);
+    assert!(full.priority_messages);
     assert_eq!(full.monitors.len(), 2);
     assert_eq!(full.port_monitors.len(), 1);
     assert_eq!(full.monitored_by.as_slice(), std::slice::from_ref(&later));
@@ -68,9 +85,9 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(linked, [earlier.clone(), later.clone()]);
+    assert_eq!(linked, [earlier.clone()]);
     assert!(full.suspending.contains(&(earlier, 2, 0)));
-    assert!(full.suspending.contains(&(later, 0, 3)));
+    assert!(full.suspending.contains(&(later.clone(), 0, 3)));
     assert_eq!(
         full.last_calls
             .iter()
@@ -116,6 +133,7 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             "saved request-position status wins over current Running"
         );
         assert_eq!(selected.reductions, 137);
+        assert_eq!(selected.priority_messages, full.priority_messages);
         assert_eq!(selected.heap_size, full.heap_size);
         assert_eq!(selected.total_heap_size, full.total_heap_size);
         assert_eq!(selected.memory_bytes, full.memory_bytes);
@@ -172,6 +190,10 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             }
         );
         assert!(matches!(process.status, ProcessStatus::Running));
+        assert_eq!(
+            process.rare_opt().unwrap().links_unlinking.get(&later),
+            Some(&7)
+        );
         assert_eq!(
             process.rare_opt().unwrap().links.len(),
             2,

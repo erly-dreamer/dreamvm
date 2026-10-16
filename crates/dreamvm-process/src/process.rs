@@ -5293,12 +5293,18 @@ impl Process {
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
+            priority_messages: rare.is_some_and(|rare| {
+                !rare.priority_links.is_empty()
+                    || !rare.priority_port_links.is_empty()
+                    || !rare.priority_monitors_out.is_empty()
+            }),
             links: rare
                 .filter(|_| fields.links)
                 .map(|rare| {
                     rare.links
                         .sorted_values()
                         .into_iter()
+                        .filter(|pid| !rare.links_unlinking.contains_key(pid))
                         .map(SelectedProcessInfoLink::Pid)
                         .collect()
                 })
