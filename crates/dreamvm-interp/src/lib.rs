@@ -13006,412 +13006,9 @@ impl InterpreterExecutionRootRole {
     const COUNT: usize = Self::ALL.len();
 }
 
-struct ResidentYieldingRootSlot {
-    generation: core::num::NonZeroU64,
-    value: Option<ProcessWord>,
-    previous_free: Option<usize>,
-    next_free: Option<usize>,
-}
-
-/// Process-owned stable root storage for one selected yielding continuation.
-///
-/// Only occupied slots are resident roots. Releasing a slot never allocates;
-/// its generation advances only when a later operation successfully reuses
-/// it. A slot whose generation reached `u64::MAX` is permanently unavailable,
-/// so neither slot nor wrapper identity can wrap onto a stale ID.
-struct ResidentYieldingRootSlab {
-    wrapper_generation: core::num::NonZeroU64,
-    slots: Vec<ResidentYieldingRootSlot>,
-    occupied: usize,
-    free_head: Option<usize>,
-    // Counts only, never a second word owner. Prefix work is bounded by the
-    // machine index width even when the continuation retains a large slab.
-    occupancy_index: Vec<usize>,
-    #[cfg(test)]
-    fail_next_index_reserve: bool,
-}
-
-impl ResidentYieldingRootSlab {
-    // Return the sole slab and its separately ordered seed and argument IDs
-    // together without introducing another root owner or allocation.
-    #[allow(clippy::type_complexity)]
-    fn prepare(
-        wrapper_generation: core::num::NonZeroU64,
-        start: &dreamvm_error::YieldingBifStart,
-        arguments: &[ProcessWord],
-        retain_arguments: bool,
-        nil: ProcessWord,
-    ) -> Result<
-        (
-            Self,
-            Vec<dreamvm_error::YieldingRootId>,
-            Box<[dreamvm_error::YieldingRootId]>,
-        ),
-        dreamvm_error::YieldingResumeFailure,
-    > {
-        let root_count = start.root_seed_count();
-        let argument_root_count = if retain_arguments { arguments.len() } else { 0 };
-        let total_root_count = root_count
-            .checked_add(argument_root_count)
-            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(total_root_count)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(root_count)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let mut argument_ids = Vec::new();
-        argument_ids
-            .try_reserve_exact(argument_root_count)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let initial_generation = core::num::NonZeroU64::MIN;
-
-        for index in 0..root_count {
-            let value = match start.root_seed(index) {
-                Some(dreamvm_error::YieldingRootSeed::Argument(argument)) => arguments
-                    .get(argument)
-                    .copied()
-                    .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
-                Some(dreamvm_error::YieldingRootSeed::Nil) => nil,
-                None => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
-            };
-            slots.push(ResidentYieldingRootSlot {
-                generation: initial_generation,
-                value: Some(value),
-                previous_free: None,
-                next_free: None,
-            });
-            ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
-                wrapper_generation,
-                index,
-                initial_generation,
-            ));
-        }
-        if start.root_seed(root_count).is_some() {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-
-        for value in arguments.iter().copied().take(argument_root_count) {
-            let index = slots.len();
-            slots.push(ResidentYieldingRootSlot {
-                generation: initial_generation,
-                value: Some(value),
-                previous_free: None,
-                next_free: None,
-            });
-            argument_ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
-                wrapper_generation,
-                index,
-                initial_generation,
-            ));
-        }
-
-        Ok((
-            Self::from_slots(wrapper_generation, slots)?,
-            ids,
-            argument_ids.into_boxed_slice(),
-        ))
-    }
-
-    fn from_slots(
-        wrapper_generation: core::num::NonZeroU64,
-        slots: Vec<ResidentYieldingRootSlot>,
-    ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
-        let mut occupancy_index = Vec::new();
-        occupancy_index
-            .try_reserve_exact(slots.len())
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        occupancy_index.extend(slots.iter().map(|slot| usize::from(slot.value.is_some())));
-        for index in 1..=slots.len() {
-            if let Some(parent) = index.checked_add(index & index.wrapping_neg())
-                && parent <= slots.len()
-            {
-                let count = occupancy_index[index - 1];
-                occupancy_index[parent - 1] += count;
-            }
-        }
-        let occupied = slots.iter().filter(|slot| slot.value.is_some()).count();
-        let mut slab = Self {
-            wrapper_generation,
-            slots,
-            occupied,
-            free_head: None,
-            occupancy_index,
-            #[cfg(test)]
-            fail_next_index_reserve: false,
-        };
-        for index in 0..slab.slots.len() {
-            if slab.slots[index].value.is_none() {
-                slab.link_free(index);
-            }
-        }
-        Ok(slab)
-    }
-
-    fn link_free(&mut self, index: usize) {
-        if self.slots[index].generation.get() == u64::MAX {
-            return;
-        }
-        let next = self.free_head;
-        self.slots[index].previous_free = None;
-        self.slots[index].next_free = next;
-        if let Some(next) = next {
-            self.slots[next].previous_free = Some(index);
-        }
-        self.free_head = Some(index);
-    }
-
-    fn unlink_free(&mut self, index: usize) {
-        if self.slots[index].generation.get() == u64::MAX {
-            return;
-        }
-        let previous = self.slots[index].previous_free.take();
-        let next = self.slots[index].next_free.take();
-        if let Some(previous) = previous {
-            self.slots[previous].next_free = next;
-        } else {
-            assert_eq!(
-                self.free_head,
-                Some(index),
-                "a vacant reusable root is indexed"
-            );
-            self.free_head = next;
-        }
-        if let Some(next) = next {
-            self.slots[next].previous_free = previous;
-        }
-    }
-
-    fn prefix_occupied(&self, mut end: usize) -> usize {
-        let mut count = 0;
-        while end != 0 {
-            count += self.occupancy_index[end - 1];
-            end &= end - 1;
-        }
-        count
-    }
-
-    fn update_occupancy(&mut self, index: usize, occupied: bool) {
-        let mut index = index + 1;
-        while index <= self.occupancy_index.len() {
-            if occupied {
-                self.occupancy_index[index - 1] += 1;
-            } else {
-                self.occupancy_index[index - 1] -= 1;
-            }
-            let Some(next) = index.checked_add(index & index.wrapping_neg()) else {
-                break;
-            };
-            index = next;
-        }
-    }
-
-    fn validate(
-        &self,
-        root: dreamvm_error::YieldingRootId,
-    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
-        let (wrapper_generation, index, slot_generation) = root.resident_parts();
-        if wrapper_generation != self.wrapper_generation {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        let Some(slot) = self.slots.get(index) else {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        };
-        if slot.generation != slot_generation || slot.value.is_none() {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        Ok(index)
-    }
-
-    fn word(
-        &self,
-        root: dreamvm_error::YieldingRootId,
-    ) -> Result<ProcessWord, dreamvm_error::YieldingResumeFailure> {
-        let index = self.validate(root)?;
-        self.slots[index]
-            .value
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
-    }
-
-    fn slots_mut(
-        &mut self,
-        left: dreamvm_error::YieldingRootId,
-        right: dreamvm_error::YieldingRootId,
-    ) -> Result<(&mut ProcessWord, &mut ProcessWord), dreamvm_error::YieldingResumeFailure> {
-        let left_index = self.validate(left)?;
-        let right_index = self.validate(right)?;
-        if left_index == right_index {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        let (left_slot, right_slot) = if left_index < right_index {
-            let (before_right, from_right) = self.slots.split_at_mut(right_index);
-            (&mut before_right[left_index], &mut from_right[0])
-        } else {
-            let (before_left, from_left) = self.slots.split_at_mut(left_index);
-            (&mut from_left[0], &mut before_left[right_index])
-        };
-        let left_value = left_slot
-            .value
-            .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let right_value = right_slot
-            .value
-            .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        Ok((left_value, right_value))
-    }
-
-    fn retain(
-        &mut self,
-        source: dreamvm_error::YieldingRootId,
-    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
-        let value = self.word(source)?;
-        self.insert(value)
-    }
-
-    fn insert(
-        &mut self,
-        value: ProcessWord,
-    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
-        if let Some(index) = self.free_head {
-            let generation = core::num::NonZeroU64::new(self.slots[index].generation.get() + 1)
-                .expect("the vacancy chain excludes exhausted generations");
-            self.unlink_free(index);
-            let slot = &mut self.slots[index];
-            slot.generation = generation;
-            slot.value = Some(value);
-            self.update_occupancy(index, true);
-            self.occupied += 1;
-            return Ok(dreamvm_error::YieldingRootId::from_resident_parts(
-                self.wrapper_generation,
-                index,
-                generation,
-            ));
-        }
-
-        self.slots
-            .try_reserve(1)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        #[cfg(test)]
-        if core::mem::take(&mut self.fail_next_index_reserve) {
-            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
-        }
-        self.occupancy_index
-            .try_reserve(1)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let index = self.slots.len();
-        let end = index
-            .checked_add(1)
-            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let begin = end - (end & end.wrapping_neg());
-        let count = self.prefix_occupied(index) - self.prefix_occupied(begin) + 1;
-        let generation = core::num::NonZeroU64::MIN;
-        self.slots.push(ResidentYieldingRootSlot {
-            generation,
-            value: Some(value),
-            previous_free: None,
-            next_free: None,
-        });
-        self.occupancy_index.push(count);
-        self.occupied = self
-            .occupied
-            .checked_add(1)
-            .expect("yielding root occupancy overflowed");
-        Ok(dreamvm_error::YieldingRootId::from_resident_parts(
-            self.wrapper_generation,
-            index,
-            generation,
-        ))
-    }
-
-    fn release(
-        &mut self,
-        root: dreamvm_error::YieldingRootId,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let index = self.validate(root)?;
-        self.slots[index].value = None;
-        self.update_occupancy(index, false);
-        self.link_free(index);
-        self.occupied = self
-            .occupied
-            .checked_sub(1)
-            .expect("validated yielding root occupancy underflowed");
-        Ok(())
-    }
-
-    fn take(
-        &mut self,
-        root: dreamvm_error::YieldingRootId,
-    ) -> Result<ProcessWord, dreamvm_error::YieldingResumeFailure> {
-        let index = self.validate(root)?;
-        let value = self.slots[index]
-            .value
-            .take()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        self.update_occupancy(index, false);
-        self.link_free(index);
-        self.occupied = self
-            .occupied
-            .checked_sub(1)
-            .expect("validated yielding root occupancy underflowed");
-        Ok(value)
-    }
-
-    fn restore_taken(
-        &mut self,
-        root: dreamvm_error::YieldingRootId,
-        value: ProcessWord,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let (wrapper_generation, index, slot_generation) = root.resident_parts();
-        let slot = self
-            .slots
-            .get_mut(index)
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        if wrapper_generation != self.wrapper_generation
-            || slot.generation != slot_generation
-            || slot.value.is_some()
-        {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        self.unlink_free(index);
-        self.slots[index].value = Some(value);
-        self.update_occupancy(index, true);
-        self.occupied = self
-            .occupied
-            .checked_add(1)
-            .expect("yielding root occupancy overflowed");
-        Ok(())
-    }
-
-    fn root_count(&self) -> usize {
-        self.occupied
-    }
-
-    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
-        let mut observed = 0usize;
-        for slot in &mut self.slots {
-            if let Some(value) = slot.value.as_mut() {
-                observed = observed
-                    .checked_add(1)
-                    .expect("yielding root observation overflowed");
-                visit(value);
-            }
-        }
-        assert_eq!(
-            observed, self.occupied,
-            "yielding root declaration diverged from occupied slab slots"
-        );
-    }
-
-    fn category_ordinal(
-        &self,
-        root: dreamvm_error::YieldingRootId,
-    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
-        let index = self.validate(root)?;
-        Ok(self.prefix_occupied(index))
-    }
-}
+use dreamvm_process::yielding_roots::ResidentYieldingRootSlab;
+#[cfg(test)]
+use dreamvm_process::yielding_roots::ResidentYieldingRootSlot;
 
 #[cfg(test)]
 mod selected_resident_yielding_root_tests {
@@ -13436,161 +13033,6 @@ mod selected_resident_yielding_root_tests {
             slot,
             NonZeroU64::new(generation).unwrap(),
         )
-    }
-
-    #[test]
-    fn installed_roots_reject_foreign_released_and_stale_ids() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(17).unwrap();
-        let wrapper = NonZeroU64::new(7).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            wrapper,
-            vec![
-                ResidentYieldingRootSlot {
-                    generation: NonZeroU64::MIN,
-                    value: Some(value),
-                    previous_free: None,
-                    next_free: None,
-                },
-                ResidentYieldingRootSlot {
-                    generation: NonZeroU64::MIN,
-                    value: None,
-                    previous_free: None,
-                    next_free: None,
-                },
-            ],
-        )
-        .unwrap();
-        let original = root(7, 0, 1);
-        let released = root(7, 1, 1);
-        let foreign = root(8, 0, 1);
-
-        assert_eq!(slab.word(original).unwrap(), value);
-        assert_eq!(slab.word(foreign), Err(YieldingResumeFailure::InvalidRoot));
-        assert_eq!(slab.word(released), Err(YieldingResumeFailure::InvalidRoot));
-
-        let retained = slab.retain(original).unwrap();
-        assert_eq!(retained, root(7, 1, 2));
-        assert_eq!(slab.root_count(), 2);
-        slab.release(retained).unwrap();
-        assert_eq!(slab.root_count(), 1);
-        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
-
-        let reused = slab.retain(original).unwrap();
-        assert_eq!(reused, root(7, 1, 3));
-        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
-        assert_eq!(slab.word(reused).unwrap(), value);
-    }
-
-    #[test]
-    fn portable_hash_source_transfer_is_one_shot_and_exactly_recoverable() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(31).unwrap();
-        let source = root(12, 0, 1);
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(12).unwrap(),
-            vec![ResidentYieldingRootSlot {
-                generation: NonZeroU64::MIN,
-                value: Some(value),
-                previous_free: None,
-                next_free: None,
-            }],
-        )
-        .unwrap();
-
-        assert_eq!(slab.take(source), Ok(value));
-        assert_eq!(slab.root_count(), 0);
-        assert_eq!(slab.take(source), Err(YieldingResumeFailure::InvalidRoot));
-        slab.restore_taken(source, value).unwrap();
-        assert_eq!(slab.word(source), Ok(value));
-        assert_eq!(slab.root_count(), 1);
-    }
-
-    fn slot(value: Option<super::ProcessWord>, generation: u64) -> ResidentYieldingRootSlot {
-        ResidentYieldingRootSlot {
-            generation: NonZeroU64::new(generation).unwrap(),
-            value,
-            previous_free: None,
-            next_free: None,
-        }
-    }
-
-    #[test]
-    fn large_slab_ranks_match_complete_collector_order_after_reuse_and_restore() {
-        let proof = dreamvm_term::execution_word_proof();
-        let mut slab =
-            ResidentYieldingRootSlab::from_slots(NonZeroU64::new(21).unwrap(), Vec::new()).unwrap();
-        let mut live = Vec::new();
-        for value in 0..8193 {
-            live.push(Some(slab.insert(proof.small(value).unwrap()).unwrap()));
-        }
-        for index in (1..live.len()).step_by(3) {
-            slab.release(live[index].take().unwrap()).unwrap();
-        }
-        // Rollback removes a vacancy from the middle of the intrusive chain.
-        let restored = live[3000].unwrap();
-        let value = slab.take(restored).unwrap();
-        let other = live[6000].take().unwrap();
-        slab.release(other).unwrap();
-        slab.restore_taken(restored, value).unwrap();
-        let reused = slab.insert(proof.small(9999).unwrap()).unwrap();
-        assert_eq!(reused.resident_parts().1, other.resident_parts().1);
-        assert_eq!(slab.word(other), Err(YieldingResumeFailure::InvalidRoot));
-        live[6000] = Some(reused);
-
-        let mut observed = Vec::new();
-        slab.visit_roots_mut(|word| observed.push(*word));
-        let mut ordinal = 0;
-        for root in live.into_iter().flatten() {
-            assert_eq!(slab.category_ordinal(root).unwrap(), ordinal);
-            assert_eq!(slab.word(root).unwrap(), observed[ordinal]);
-            ordinal += 1;
-        }
-        assert_eq!(ordinal, slab.root_count());
-    }
-
-    #[test]
-    fn failed_new_slot_reservation_keeps_root_identity_and_occupancy() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(41).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(22).unwrap(),
-            vec![slot(Some(value), 1)],
-        )
-        .unwrap();
-        let original = root(22, 0, 1);
-        slab.fail_next_index_reserve = true;
-        assert_eq!(slab.insert(value), Err(YieldingResumeFailure::Allocation));
-        assert_eq!(slab.root_count(), 1);
-        assert_eq!(slab.word(original), Ok(value));
-        assert_eq!(slab.category_ordinal(original), Ok(0));
-        assert_eq!(slab.slots.len(), slab.occupancy_index.len());
-        let inserted = slab.insert(value).unwrap();
-        assert_eq!(inserted, root(22, 1, 1));
-        assert_eq!(slab.category_ordinal(inserted), Ok(1));
-    }
-
-    #[test]
-    fn exhausted_slot_generation_never_reenters_vacancy_chain() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(43).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(23).unwrap(),
-            vec![slot(Some(value), u64::MAX)],
-        )
-        .unwrap();
-        let exhausted = root(23, 0, u64::MAX);
-        let taken = slab.take(exhausted).unwrap();
-        slab.restore_taken(exhausted, taken).unwrap();
-        assert_eq!(slab.word(exhausted), Ok(value));
-        slab.release(exhausted).unwrap();
-        let fresh = slab.insert(value).unwrap();
-        assert_eq!(fresh, root(23, 1, 1));
-        assert_eq!(
-            slab.word(exhausted),
-            Err(YieldingResumeFailure::InvalidRoot)
-        );
-        assert_eq!(slab.category_ordinal(fresh), Ok(0));
     }
 
     struct DropProbe(Arc<AtomicBool>);
@@ -13630,12 +13072,7 @@ mod selected_resident_yielding_root_tests {
             continuation: Some(Box::new(DropProbe(Arc::clone(&dropped)))),
             roots: ResidentYieldingRootSlab::from_slots(
                 NonZeroU64::new(9).unwrap(),
-                vec![ResidentYieldingRootSlot {
-                    generation: NonZeroU64::MIN,
-                    value: None,
-                    previous_free: None,
-                    next_free: None,
-                }],
+                vec![ResidentYieldingRootSlot::new(NonZeroU64::MIN, None)],
             )
             .unwrap(),
             origin: None,
@@ -13943,24 +13380,9 @@ mod selected_resident_yielding_snapshot_tests {
             roots: ResidentYieldingRootSlab::from_slots(
                 NonZeroU64::new(7).unwrap(),
                 vec![
-                    ResidentYieldingRootSlot {
-                        generation: NonZeroU64::MIN,
-                        value: Some(proof.small(10).unwrap()),
-                        previous_free: None,
-                        next_free: None,
-                    },
-                    ResidentYieldingRootSlot {
-                        generation: NonZeroU64::MIN,
-                        value: None,
-                        previous_free: None,
-                        next_free: None,
-                    },
-                    ResidentYieldingRootSlot {
-                        generation: NonZeroU64::MIN,
-                        value: Some(proof.small(20).unwrap()),
-                        previous_free: None,
-                        next_free: None,
-                    },
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(10).unwrap())),
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, None),
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(20).unwrap())),
                 ],
             )
             .unwrap(),
@@ -14193,7 +13615,7 @@ mod selected_resident_yielding_snapshot_tests {
                 assert!(commit.changed);
             }
         });
-        wrapper.roots.slots[2].value = Some(nested_map);
+        *wrapper.roots.word_mut(root(2)).unwrap() = nested_map;
         wrapper.map_snapshots.slots[0].semantic_roots.clear();
         let mut nested_process =
             heap.with_term_scope(|scope| super::Process::new_in_term_scope(pid.clone(), scope));
@@ -14293,7 +13715,7 @@ mod selected_resident_yielding_snapshot_tests {
                 .0
                 .publish_into(&mut map);
         });
-        wrapper.roots.slots[2].value = Some(map);
+        *wrapper.roots.word_mut(root(2)).unwrap() = map;
         wrapper.map_snapshots.slots[0].semantic_roots.clear();
         let mut process =
             heap.with_term_scope(|scope| super::Process::new_in_term_scope(pid, scope));
@@ -15090,7 +14512,7 @@ impl ResidentYieldingBif {
                     .expect("active yielding semantic pair retains its right root"),
             );
         }
-        let wrapper_generation = self.roots.wrapper_generation.get();
+        let wrapper_generation = self.roots.wrapper_generation().get();
         let base_root_count = self.roots.root_count();
         self.roots.visit_roots_mut(&mut visit);
         let mut preceding_semantic_roots = 0_usize;
@@ -53191,7 +52613,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let progress = terms.start_or_resume_map_update_rooted_hash(
             lease,
-            wrapper.roots.wrapper_generation.get(),
+            wrapper.roots.wrapper_generation().get(),
             0,
             PreparedMapUpdateResidentRootSet::new(
                 &base_roots,
@@ -53273,7 +52695,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let progress = loan.advance(
             lease,
-            wrapper.roots.wrapper_generation.get(),
+            wrapper.roots.wrapper_generation().get(),
             &mut wrapper.semantic_pair.semantics,
             PreparedMapUpdateResidentRootSet::new(
                 &base_roots,
@@ -53363,7 +52785,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let progress = loan.advance_lexical_with_resident_root_bank(
             lease,
-            wrapper.roots.wrapper_generation.get(),
+            wrapper.roots.wrapper_generation().get(),
             &mut wrapper.semantic_pair.semantics,
             [left_word, right_word],
             &mut wrapper.semantic_pair.semantic_roots,
@@ -53454,7 +52876,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         wrapper.semantic_pair.semantic_roots.push(self.nil_word);
         wrapper.semantic_pair.semantic_root_admission = Some(semantic_ordinal);
         Ok(YieldingSemanticPairRootAdmission {
-            generation: wrapper.roots.wrapper_generation.get(),
+            generation: wrapper.roots.wrapper_generation().get(),
             semantic_ordinal,
             source_role,
             identity,
@@ -53483,7 +52905,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
-            || wrapper.roots.wrapper_generation.get() != admission.generation
+            || wrapper.roots.wrapper_generation().get() != admission.generation
             || wrapper.semantic_pair.identity != Some(admission.identity)
             || admission.fulfilled
             || wrapper.semantic_pair.semantic_root_admission != Some(admission.semantic_ordinal)
@@ -53545,7 +52967,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
-            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || admission.generation != wrapper.roots.wrapper_generation().get()
             || !admission.fulfilled
             || wrapper.semantic_pair.semantic_root_admission != Some(admission.semantic_ordinal)
             || admission.semantic_ordinal.checked_add(1)
@@ -53585,7 +53007,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
             || admission.fulfilled
-            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || admission.generation != wrapper.roots.wrapper_generation().get()
             || wrapper.semantic_pair.semantic_root_admission != Some(admission.semantic_ordinal)
             || admission.semantic_ordinal.checked_add(1)
                 != Some(wrapper.semantic_pair.semantic_roots.len())
@@ -53673,7 +53095,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 wrapper.semantic_pair.semantic_root_admission = Some(first_ordinal);
                 Some(YieldingSemanticPairRootAdmissionOutcome::Pair(
                     YieldingSemanticPairRootPairAdmission {
-                        generation: wrapper.roots.wrapper_generation.get(),
+                        generation: wrapper.roots.wrapper_generation().get(),
                         semantic_ordinals: [first_ordinal, second_ordinal],
                         source_roles,
                         identity,
@@ -53730,7 +53152,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_add(2)
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
-            || wrapper.roots.wrapper_generation.get() != admission.generation
+            || wrapper.roots.wrapper_generation().get() != admission.generation
             || wrapper.semantic_pair.identity != Some(admission.identity)
             || admission.fulfilled
             || first_ordinal.checked_add(1) != Some(second_ordinal)
@@ -53830,7 +53252,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
-            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || admission.generation != wrapper.roots.wrapper_generation().get()
             || !admission.fulfilled
             || first_ordinal.checked_add(1) != Some(second_ordinal)
             || wrapper.semantic_pair.semantic_root_admission != Some(first_ordinal)
@@ -53840,7 +53262,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .semantics
                 .expects_resident_semantic_root_pair(&admission.needs)
         {
-            if admission.generation == wrapper.roots.wrapper_generation.get()
+            if admission.generation == wrapper.roots.wrapper_generation().get()
                 && wrapper.semantic_pair.identity == Some(admission.identity)
                 && wrapper.semantic_pair.semantic_root_admission == Some(first_ordinal)
                 && wrapper.semantic_pair.semantic_roots.len() == pair_end
@@ -53891,7 +53313,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
             || admission.fulfilled
-            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || admission.generation != wrapper.roots.wrapper_generation().get()
             || first_ordinal.checked_add(1) != Some(second_ordinal)
             || wrapper.semantic_pair.semantic_root_admission != Some(first_ordinal)
             || wrapper.semantic_pair.semantic_roots.len() != pair_end
@@ -54142,7 +53564,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let (generation, _, _) = source.resident_parts();
         if wrapper.continuation.is_some()
-            || generation != wrapper.roots.wrapper_generation
+            || generation != wrapper.roots.wrapper_generation()
             || wrapper.portable_hash.identity != Some((source, algorithm))
             || wrapper.portable_hash.semantic_root_admission
         {
@@ -54572,11 +53994,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let output = wrapper.roots.retain(tuple)?;
         let tuple_word = wrapper.roots.word(tuple)?;
         let projected = {
-            let output_index = wrapper.roots.validate(output)?;
-            let output_slot = wrapper.roots.slots[output_index]
-                .value
-                .as_mut()
-                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+            let output_slot = wrapper.roots.word_mut(output)?;
             scope.project_tuple_element_into(tuple_word, index, output_slot)
         };
         match projected {
@@ -54661,8 +54079,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         Ok(holder
             .roots
-            .slots
-            .len()
+            .storage_extent()
             .saturating_add(holder.map_snapshots.slots.len()))
     }
 
@@ -54675,8 +54092,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.yielding_bif.as_ref().map_or(0, |holder| {
             holder
                 .roots
-                .slots
-                .len()
+                .storage_extent()
                 .saturating_add(holder.map_snapshots.slots.len())
         })
     }
@@ -55317,7 +54733,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_snapshots
             .validate(prepared.snapshot)
             .expect("a prepared batch retains its exact snapshot");
-        let accumulator_index = wrapper
+        let _accumulator_index = wrapper
             .roots
             .validate(prepared.accumulator)
             .expect("a prepared batch retains its exact accumulator");
@@ -55336,9 +54752,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .position
             .checked_add(associations)
             .expect("a prepared batch position is bounded by its schedule");
-        let result = wrapper.roots.slots[accumulator_index]
-            .value
-            .as_mut()
+        let result = wrapper
+            .roots
+            .word_mut(prepared.accumulator)
             .expect("a prepared batch retains its accumulator");
         YieldingMapSnapshotBatchResultPartition {
             result,
@@ -55572,7 +54988,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_snapshots
             .validate(prepared.snapshot)
             .expect("a prepared map snapshot retains its exact snapshot slot");
-        let accumulator_index = wrapper
+        let _accumulator_index = wrapper
             .roots
             .validate(prepared.accumulator)
             .expect("a prepared map snapshot retains its exact accumulator");
@@ -55588,9 +55004,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .position
             .checked_add(1)
             .expect("a prepared map snapshot position remains bounded");
-        let result = wrapper.roots.slots[accumulator_index]
-            .value
-            .as_mut()
+        let result = wrapper
+            .roots
+            .word_mut(prepared.accumulator)
             .expect("a prepared map accumulator remains occupied");
         let direction = match prepared.direction {
             dreamvm_error::YieldingMapSnapshotDirection::Forward => {
@@ -55837,21 +55253,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .as_mut()
                     .expect("a prepared yielding target retains its wrapper");
                 assert_eq!(
-                    wrapper.roots.wrapper_generation, wrapper_generation,
+                    wrapper.roots.wrapper_generation(),
+                    wrapper_generation,
                     "a prepared yielding target cannot cross wrapper generations"
                 );
-                let slot = wrapper
-                    .roots
-                    .slots
-                    .get_mut(slot_index)
-                    .expect("a prepared yielding target retains its slab slot");
-                assert_eq!(
-                    slot.generation, slot_generation,
-                    "a prepared yielding target cannot cross slot generations"
+                let root = dreamvm_error::YieldingRootId::from_resident_parts(
+                    wrapper_generation,
+                    slot_index,
+                    slot_generation,
                 );
-                slot.value
-                    .as_mut()
-                    .expect("a prepared yielding target remains occupied")
+                wrapper
+                    .roots
+                    .word_mut(root)
+                    .expect("a prepared yielding target retains its exact occupied slot")
             }
             PreparedYieldingBuildTargetKind::ReturnX { index } => {
                 if index >= self.x_regs.len() {
@@ -89632,18 +89046,8 @@ mod tests {
         let roots = ResidentYieldingRootSlab::from_slots(
             wrapper_generation,
             vec![
-                ResidentYieldingRootSlot {
-                    generation: slot_generation,
-                    value: Some(left),
-                    previous_free: None,
-                    next_free: None,
-                },
-                ResidentYieldingRootSlot {
-                    generation: slot_generation,
-                    value: Some(right),
-                    previous_free: None,
-                    next_free: None,
-                },
+                ResidentYieldingRootSlot::new(slot_generation, Some(left)),
+                ResidentYieldingRootSlot::new(slot_generation, Some(right)),
             ],
         )
         .unwrap();

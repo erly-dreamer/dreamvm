@@ -1247,8 +1247,11 @@ owned-exception completion arm and may not capture a resident word or borrowed
 term handle. The process retains the future while the scheduler later consumes
 its recipe under `ResumeContext`. Selected yielding BIF continuations retain
 opaque `YieldingRootId` values instead of owning execution-word fields or a
-root visitor. The interpreter's generational slab owns their resident words
-and contributes only occupied slots to the complete root inventory.
+root visitor. The shared process-layer generational slab owns their resident
+words and contributes only occupied slots to the complete root inventory. The
+execution owner retains the slab and qualifies its wrapper and slot generation
+before projection. The interpreter uses this same slab; moving its implementation
+does not change its root order, reuse, refusal or owner-transfer semantics.
 
 Selected arrival has one owner-side consumer. In a multi-scheduler VM, one
 lazy `ArrivalIngress` keeps the accepted batch, accepted and observed
