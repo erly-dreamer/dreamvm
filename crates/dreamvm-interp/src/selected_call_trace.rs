@@ -592,20 +592,14 @@ impl SourceRequest {
                             request: self.request.take().ok_or(Failure::Semantic)?,
                         });
                     }
-                    let operation = self
-                        .request
-                        .as_ref()
-                        .ok_or(Failure::Semantic)?
-                        .operation();
+                    let operation = self.request.as_ref().ok_or(Failure::Semantic)?.operation();
                     let base = self.source.take().ok_or(Failure::Semantic)?;
                     if matches!(operation, SelectedTraceSemanticOperation::Describe { .. }) {
                         let source = left.resolved.take().unwrap_or(base);
-                        self.pair = Some(
-                            OwnedTermExactCompareWorkspace::for_container_shape(
-                                source,
-                                std::mem::take(&mut left.steps),
-                            ),
-                        );
+                        self.pair = Some(OwnedTermExactCompareWorkspace::for_container_shape(
+                            source,
+                            std::mem::take(&mut left.steps),
+                        ));
                     } else {
                         let (source, right_source) = match self.literal_source.take() {
                             Some(LiteralSource::Ready(right_source)) => {
@@ -613,8 +607,7 @@ impl SourceRequest {
                                 (source, right_source)
                             }
                             None => {
-                                let source =
-                                    left.resolved.take().unwrap_or_else(|| base.clone());
+                                let source = left.resolved.take().unwrap_or_else(|| base.clone());
                                 let right_source = right.resolved.take().unwrap_or(base);
                                 (source, right_source)
                             }
@@ -623,23 +616,23 @@ impl SourceRequest {
                                 return Err(Failure::Semantic);
                             }
                         };
-                        self.pair = Some(if matches!(
-                            operation,
-                            SelectedTraceSemanticOperation::MapLookup { .. }
-                        ) {
-                            OwnedTermExactCompareWorkspace::for_map_lookup(
-                                source,
-                                right_source,
-                                std::mem::take(&mut left.steps),
-                            )
-                        } else {
-                            OwnedTermExactCompareWorkspace::new(
-                                source,
-                                right_source,
-                                std::mem::take(&mut left.steps),
-                                std::mem::take(&mut right.steps),
-                            )
-                        });
+                        self.pair = Some(
+                            if matches!(operation, SelectedTraceSemanticOperation::MapLookup { .. })
+                            {
+                                OwnedTermExactCompareWorkspace::for_map_lookup(
+                                    source,
+                                    right_source,
+                                    std::mem::take(&mut left.steps),
+                                )
+                            } else {
+                                OwnedTermExactCompareWorkspace::new(
+                                    source,
+                                    right_source,
+                                    std::mem::take(&mut left.steps),
+                                    std::mem::take(&mut right.steps),
+                                )
+                            },
+                        );
                     }
                     Ok(())
                 };
