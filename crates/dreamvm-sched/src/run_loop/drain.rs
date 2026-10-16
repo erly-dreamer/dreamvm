@@ -933,6 +933,14 @@ impl Scheduler {
                 })
                 .unwrap_or(false);
             if effect_ready {
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    if matches!(
+                        process.status,
+                        ProcessStatus::Waiting | ProcessStatus::Runnable
+                    ) {
+                        process.status = ProcessStatus::TrapWaiting;
+                    }
+                });
                 // The original effect poll rechecks retained arrivals before
                 // consuming this delivery or entering the coroutine body.
                 assert!(
