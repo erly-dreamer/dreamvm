@@ -851,7 +851,6 @@ fn bare_sync_readiness_with_peer(
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let directory = support::tempdir("bare-kernel-sync");
