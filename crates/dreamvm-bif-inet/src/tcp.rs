@@ -2188,7 +2188,8 @@ pub(crate) fn prepare_linked_connected(
         AcceptedStream::Registered(io) => {
             SocketState::from_registered(io, context.owner.clone(), context.accounting)
         }
-        io => SocketState::new(io, context.owner.clone(), context.accounting),
+        io => SocketState::new(io, context.owner.clone(), context.accounting)
+            .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?,
     };
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
