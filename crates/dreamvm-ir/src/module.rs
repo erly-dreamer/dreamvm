@@ -1,6 +1,7 @@
 //! The lowered module: instruction stream, label table, metadata, and
 //! the lookup caches built over them.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_loader::BeamSourceIdentity;
@@ -8,9 +9,9 @@ use erly_symbols::{Atom, Mfa};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::{
-    BreakpointLineTable, ExportCallCacheSlot, ExtFunc, Instruction, IrError, Label, LabelOffsets,
-    LineMap, ModuleAtomIndex, ModuleTermIndex, ModuleValue, OperandTypeFacts,
-    PortableAtomImageBuilder, PortableModuleAtomImage, PortableModuleTermImage, ResolvedLocation,
+    BreakpointLineTable, ExtFunc, Instruction, IrError, Label, LabelOffsets, LineMap,
+    ModuleAtomIndex, ModuleTermIndex, ModuleValue, OperandTypeFacts, PortableAtomImageBuilder,
+    PortableModuleAtomImage, PortableModuleTermImage, ResolvedLocation,
 };
 
 // ---------------------------------------------------------------------------
@@ -1248,3 +1249,41 @@ pub struct FunctionIr {
     /// The label that marks this function's entry point.
     pub entry: Label,
 }
+// ---------------------------------------------------------------------------
+// ExportCallCache
+// ---------------------------------------------------------------------------
+
+/// A per-callsite export-resolution cache slot.
+///
+/// Stores the resolved target *entry offset* plus the `(code-epoch,
+/// module-table-snapshot)` pair it was resolved under: all three plain
+/// integers, no module reference. On a hit the caller re-derives the target
+/// `Arc<DreamModule>` from its own module-table snapshot: a snapshot-identity
+/// match guarantees the same table, hence the same target generation and a
+/// still-valid entry offset. Holding no module reference means the cache can
+/// never pin purged code.
+///
+/// The three payload words are published together under a seqlock so a reader
+/// never validates a fresh `(epoch, module_table_id)` against a stale
+/// `entry_ip` (a torn triple would dispatch to the wrong offset). Because the
+/// payload is POD, the torn-read hazard a seqlock cannot handle for smart
+/// pointers does not arise.
+///
+/// `seq` even == stable, odd == a writer is mid-update. An untouched slot has
+/// `module_table_id == 0`, which never matches a live table's pointer, so it
+/// reads as a clean miss.
+#[derive(Default)]
+pub(crate) struct ExportCallCacheSlot {
+    seq: std::sync::atomic::AtomicU64,
+    code_epoch: std::sync::atomic::AtomicU64,
+    module_table_id: std::sync::atomic::AtomicUsize,
+    entry_ip: std::sync::atomic::AtomicUsize,
+}
+
+impl fmt::Debug for ExportCallCacheSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExportCallCacheSlot")
+    }
+}
+
+// ---------------------------------------------------------------------------
