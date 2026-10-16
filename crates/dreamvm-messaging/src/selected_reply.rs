@@ -221,23 +221,14 @@ fn contain_panic_payload(payload: SelectedNodeReplyPanic) {
 /// the same source installed in this carrier for a retry. An off-VM send
 /// retains it behind ordered ingress before preparation.
 ///
-/// A reply source carries the OTP reply tag beside its value
-/// ([`SelectedNodeReplySource`]); a message source, used by installed resident
-/// hosts for ordinary typed sends, carries only the value
-/// ([`SelectedNodeMessageSource`]).
+/// A reply source carries the OTP reply tag beside its value; a message source,
+/// used by installed resident hosts for ordinary typed sends, carries only the
+/// value.
 #[doc(hidden)]
 #[must_use = "a selected node source must be prepared or retired"]
 pub struct SelectedNodeSource {
     source: Option<Box<dyn PrepareSelectedNodeReply>>,
 }
-
-/// A [`SelectedNodeSource`] built by sealing a reply, tag and value together.
-#[doc(hidden)]
-pub type SelectedNodeReplySource = SelectedNodeSource;
-
-/// A [`SelectedNodeSource`] built from a bare typed message.
-#[doc(hidden)]
-pub type SelectedNodeMessageSource = SelectedNodeSource;
 
 impl SelectedNodeSource {
     /// Erase one Send-safe typed message without constructing a DREAM term.
@@ -466,7 +457,7 @@ impl ReplyTo {
     pub fn into_unscoped_node_reply_source<T: Encode + Send + 'static>(
         self,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeSource), SelectedNodeReplySourceFailure<T>> {
         if let Some(error) = self.unscoped_error() {
             return Err(SelectedNodeReplySourceFailure {
                 capability: self,
@@ -487,7 +478,7 @@ impl ReplyTo {
         self,
         scope: &ReplyScope,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeSource), SelectedNodeReplySourceFailure<T>> {
         if let Some(error) = self.scope_error(scope) {
             return Err(SelectedNodeReplySourceFailure {
                 capability: self,
@@ -641,7 +632,7 @@ mod tests {
     #[test]
     fn node_reply_source_is_send_and_prepares_only_after_retry() {
         fn assert_send<T: Send>() {}
-        assert_send::<SelectedNodeReplySource>();
+        assert_send::<SelectedNodeSource>();
 
         let tag = OwnedTerm::portable_atom(Atom::known("selected_reply_tag"));
         let attempts = Arc::new(AtomicUsize::new(0));

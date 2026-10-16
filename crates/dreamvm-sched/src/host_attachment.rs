@@ -42,7 +42,7 @@ pub(crate) enum SelectedHostServiceOutcome {
 /// One exact Rust-host send source retained behind the ordered HostOp cutoff.
 #[cfg(feature = "beam")]
 pub(crate) enum PendingSelectedRustHostSendSource {
-    Reply(dreamvm_messaging::SelectedNodeReplySource),
+    Reply(dreamvm_messaging::SelectedNodeSource),
     Host(dreamvm_node_substrate::SelectedHostSendSource),
 }
 
@@ -199,7 +199,7 @@ impl Drop for PendingSelectedHostedExit {
 impl PendingSelectedRustHostSend {
     pub(crate) fn unprepared_reply(
         target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     ) -> Self {
         Self {
             purpose: RustHostEffectPurpose::Live,

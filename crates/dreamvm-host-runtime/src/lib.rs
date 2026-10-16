@@ -255,7 +255,7 @@ fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNa
     }
 }
 
-fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeReplySource) {
+fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeSource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
     };
@@ -573,12 +573,12 @@ impl RuntimeHostEffects {
         &self,
         subject: dreamvm_term::Pid,
         target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     ) -> Result<
         (),
         (
             dreamvm_messaging::runtime::ReplyTarget,
-            dreamvm_messaging::SelectedNodeReplySource,
+            dreamvm_messaging::SelectedNodeSource,
         ),
     > {
         match self {

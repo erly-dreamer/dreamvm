@@ -115,8 +115,8 @@ pub use process_apply::{
 };
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 pub use reply::{
-    SelectedNodeMessageSource, SelectedNodeReplyPanic, SelectedNodeReplyPreparation,
-    SelectedNodeReplySource, SelectedNodeReplySourceFailure, SelectedReplyFailure,
+    SelectedNodeReplyPanic, SelectedNodeReplyPreparation, SelectedNodeReplySourceFailure,
+    SelectedNodeSource, SelectedReplyFailure,
 };
 pub use request::Request;
 
@@ -151,7 +151,7 @@ pub mod runtime {
 
     pub use super::reply::ReplyTarget;
     use super::{
-        ReplyScope, ReplyTo, SelectedNodeReplySource, SelectedNodeReplySourceFailure,
+        ReplyScope, ReplyTo, SelectedNodeReplySourceFailure, SelectedNodeSource,
         SelectedReplyFailure,
     };
 
@@ -171,7 +171,7 @@ pub mod runtime {
     pub fn into_unscoped_node_reply_source<T: Encode + Send + 'static>(
         reply_to: ReplyTo,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeSource), SelectedNodeReplySourceFailure<T>> {
         reply_to.into_unscoped_node_reply_source(value)
     }
 
@@ -180,7 +180,7 @@ pub mod runtime {
         reply_to: ReplyTo,
         scope: &ReplyScope,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeSource), SelectedNodeReplySourceFailure<T>> {
         reply_to.into_scoped_node_reply_source(scope, value)
     }
 

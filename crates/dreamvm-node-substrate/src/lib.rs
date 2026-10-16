@@ -251,7 +251,7 @@ pub enum SelectedSubstrateReplyFailure<T> {
         /// Exact unconsumed pid or alias target.
         target: dreamvm_messaging::runtime::ReplyTarget,
         /// Exact unconsumed Send semantic reply source.
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     },
 }
 
@@ -385,12 +385,12 @@ impl HostEffectLane {
         &self,
         subject: DreamPid,
         target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     ) -> Result<
         (),
         (
             dreamvm_messaging::runtime::ReplyTarget,
-            dreamvm_messaging::SelectedNodeReplySource,
+            dreamvm_messaging::SelectedNodeSource,
         ),
     > {
         match self {

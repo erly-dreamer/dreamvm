@@ -87183,7 +87183,7 @@ impl ProcessKernel {
         subject: DreamPid,
         generation: dreamvm_process::DirectoryGeneration,
         target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     ) {
         let pending =
             crate::host_attachment::PendingSelectedRustHostSend::unprepared_reply(target, source);
@@ -87214,7 +87214,7 @@ impl ProcessKernel {
         subject: DreamPid,
         generation: DirectoryGeneration,
         target: dreamvm_messaging::runtime::ReplyTarget,
-        source: dreamvm_messaging::SelectedNodeReplySource,
+        source: dreamvm_messaging::SelectedNodeSource,
     ) {
         let dest = match target {
             dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::LocalPid(pid),

@@ -14,10 +14,7 @@
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 
-use dreamvm_messaging::{
-    SelectedNodeMessageSource, SelectedNodeReplyPreparation, SelectedNodeReplySource,
-    runtime::ReplyTarget,
-};
+use dreamvm_messaging::{SelectedNodeReplyPreparation, SelectedNodeSource, runtime::ReplyTarget};
 use dreamvm_process::{DirectoryGeneration, PidDirectory};
 
 use dreamvm_resources::RustPanicMessage;
@@ -432,8 +429,8 @@ pub struct SelectedHostSendSource {
 
 enum SelectedHostSendSourceKind {
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
-    Typed(SelectedNodeMessageSource),
-    Reply(SelectedNodeReplySource),
+    Typed(SelectedNodeSource),
+    Reply(SelectedNodeSource),
     RustPanic(RustPanicMessage),
 }
 
@@ -707,13 +704,13 @@ impl SelectedHostSendSource {
     #[doc(hidden)]
     pub fn from_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(source: T) -> Self {
         Self {
-            source: SelectedHostSendSourceKind::Typed(SelectedNodeMessageSource::new(source)),
+            source: SelectedHostSendSourceKind::Typed(SelectedNodeSource::new(source)),
         }
     }
 
     /// Retain one already-scoped reply source for the off-VM send lane.
     #[doc(hidden)]
-    pub fn from_reply_source(source: SelectedNodeReplySource) -> Self {
+    pub fn from_reply_source(source: SelectedNodeSource) -> Self {
         Self {
             source: SelectedHostSendSourceKind::Reply(source),
         }
@@ -798,7 +795,7 @@ impl SelectedHostSendSource {
                     Ok(bytes) => bytes,
                     Err(_) => return SelectedHostSendPreparation::Retry,
                 };
-                let mut source = SelectedNodeMessageSource::new((
+                let mut source = SelectedNodeSource::new((
                     Atom::known("rust_panic"),
                     dreamvm_nif::Bytes::from(bytes),
                 ));
@@ -977,7 +974,7 @@ pub enum SelectedOffVmCallSealFailure {
     Fatal,
 }
 
-fn retire_selected_node_reply_source(source: SelectedNodeReplySource) {
+fn retire_selected_node_reply_source(source: SelectedNodeSource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
     };
@@ -1432,8 +1429,8 @@ impl HostOpSender {
         &self,
         subject: Pid,
         target: ReplyTarget,
-        source: SelectedNodeReplySource,
-    ) -> Result<(), (ReplyTarget, SelectedNodeReplySource)> {
+        source: SelectedNodeSource,
+    ) -> Result<(), (ReplyTarget, SelectedNodeSource)> {
         let Some(directory) = self.pid_directory.as_ref() else {
             return Err((target, source));
         };
@@ -2616,7 +2613,7 @@ pub enum ResidentHostOp {
         /// Complete pid or alias reply target.
         target: ReplyTarget,
         /// Move-only Send semantic source prepared only on the scheduler.
-        source: SelectedNodeReplySource,
+        source: SelectedNodeSource,
     },
     /// Send one bounded semantic ETF source from this exact resident.
     SendSource {

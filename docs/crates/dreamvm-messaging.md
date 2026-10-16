@@ -74,7 +74,7 @@ No reply capability is exposed for a partially decoded envelope. Replies
 retain the complete tag, including the multi-call tail, while `ReplyTarget`
 selects the caller pid or alias for routing. Runtime adapters use the hidden
 `runtime` functions to form a destination-owned `SelectedEncodeRecipe` or a
-`SelectedNodeReplySource`; they validate VM scope before accepting a
+`SelectedNodeSource`; they validate VM scope before accepting a
 process-home capability. The source remains move-only across ordered ingress,
 capacity retry, preparation failure, and retirement.
 
