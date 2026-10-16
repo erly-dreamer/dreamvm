@@ -9961,7 +9961,6 @@ impl Scheduler {
                         .is_none(),
                     "one pending native result retains one route key"
                 );
-                #[cfg(not(feature = "native-result-single-retry"))]
                 self.arm_selected_native_continuation_retry();
             }
         }

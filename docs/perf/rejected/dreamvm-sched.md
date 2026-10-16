@@ -554,3 +554,131 @@ controllers and host evidence are retained in the
 **Reopen:** a concrete revised shape qualifies empty/singleton/first-entry
 controls alongside populated and sparse gains; the first-entry-preserving
 revision is untested and remains part of the active finding.
+
+## One retry sleeper for selected native callback results
+
+**Idea:** Delete the inner one-millisecond Tokio retry sleeper after a pending
+native-result encoding slice and retain the original outer FIFO-drain sleeper.
+This deletes repeated work, but two independent notifications are not one
+notification: removing one changes the timing of idle wakeups. A private direct
+Scheduler feature compared that single decision with the original policy.
+
+**Verdict:** slower for the latency-sensitive idle result consumer. Retain the
+original two-arm policy and delete this peer and its experimental consumer.
+The candidate genuinely reduces instructions and median CPU, especially for
+large idle callbacks; this is a latency-versus-CPU trade, not absent work or an
+invalid finding. For the tested general default, saving a sleeper does not pay
+for repeatedly later complete replies. This rejects this measured wake plan,
+not all future wake designs or a different explicitly chosen consumer contract.
+
+**Evidence:** On 2026-10-16, one/four actual SchedulerSet homes of one VM shared
+the original environment, directory and LiveSet. Every row made eight genuine
+NativeCallbackHandle requests to committed `nif_convert_fixture:echo/1`, checked
+the entire original result and once-only channel close, exact normal transient
+PIDs and complete original retirement. Size is the number of ordered integer
+pairs. Finite=1 adds a real `jit_tailchain:run(1048576)` companion per callback;
+all companion work finishes even when the callback completes earlier. This is
+fixed finite work, not proof that every encoding slice overlapped runnable work.
+The owning multi-slice/FIFO/retry-notification law remains after cleanup.
+
+Ordinary release libraries used opt3/debug0, assertions and overflow checks off,
+`profile.test=false`; the harness-false bench driver truthfully had
+`profile.test=true`. The seven owning normal libraries and full artifact graph
+had no observer/fault features; only the direct decision flag differed. Intel
+Core Ultra 9 285HX/Linux, home threads pinned to CPU 2 or CPUs2–5 with 16 MiB
+stacks. One entered multithread Tokio driver inherited CPUs 2–5. All sixteen full
+semantic smokes and 576 timed records passed. The first six rows used 21 A/A and 21
+alternating A/B pairs plus two warm records; the final two finite-large controls
+used seven A/A and seven A/B pairs plus two warms. Source, input and ELF guards
+passed. All 1728 active hybrid I/C/clock rows were 100% scheduled; 1152 inactive
+hybrid rows were excluded. No allocation or application-throughput result is
+inferred.
+
+A/B table cells are baseline→candidate medians. I/C are millions of userspace
+instructions/cycles, including the common Python wait4 wrapper and ELF threads.
+CPU is actual ELF wait4 user+system milliseconds; RSS is its peak KiB. Batch is
+the maximum complete per-home callback batch (eight calls divided by homes), in
+milliseconds, excluding
+teardown/control release; it is not a common-start whole-command wall clock.
+A/A columns are ratio-of-median CPU/batch percentages. Every CPU, cycle, batch
+and RSS A/B range overlaps; raw ranges and every pair remain in the packet.
+
+| Size / finite / homes | Pairs | I millions (Δ) | C millions (Δ) | CPU ms (Δ) | Max batch ms (Δ) | RSS KiB | A/A CPU / batch % |
+| --- | ---: | --- | --- | --- | --- | --- | --- |
+| 1 / 0 / 1 | 21 | 115.060→114.894 (-0.145%) | 80.539→80.348 (-0.237%) | 12.859→13.041 (+1.415%) | 77.586→77.324 (-0.338%) | 38400→38220 | +0.271 / -0.830 |
+| 1 / 0 / 4 | 21 | 115.817→115.671 (-0.126%) | 83.499→83.503 (+0.006%) | 13.748→13.393 (-2.582%) | 13.738→14.457 (+5.229%) | 41368→41076 | -3.298 / -6.295 |
+| 1 / 1 / 1 | 21 | 47235.057→47234.812 (-0.001%) | 8050.327→7995.536 (-0.681%) | 1504.441→1498.378 (-0.403%) | 1496.126→1489.546 (-0.440%) | 38968→38488 | +0.611 / +0.627 |
+| 1 / 1 / 4 | 21 | 47242.442→47242.155 (-0.001%) | 7923.486→7896.244 (-0.344%) | 1528.950→1521.169 (-0.509%) | 381.508→379.530 (-0.518%) | 42044→41584 | -0.010 / -0.042 |
+| 1024 / 0 / 1 | 21 | 695.095→666.044 (-4.179%) | 771.980→760.347 (-1.507%) | 481.715→445.806 (-7.454%) | 9528.929→9691.134 (+1.702%) | 40020→39512 | +1.799 / -0.058 |
+| 1024 / 0 / 4 | 21 | 686.208→657.060 (-4.248%) | 715.793→701.484 (-1.999%) | 383.771→376.804 (-1.815%) | 2424.149→2456.686 (+1.342%) | 46248→46356 | +1.769 / -0.355 |
+| 1024 / 1 / 1 | 7 | 47781.579→47752.425 (-0.061%) | 8507.705→8444.856 (-0.739%) | 1911.991→1898.166 (-0.723%) | 8801.787→8846.145 (+0.504%) | 40128→39900 | +1.634 / -0.274 |
+| 1024 / 1 / 4 | 7 | 47784.602→47754.258 (-0.064%) | 8462.314→8413.773 (-0.574%) | 1834.045→1822.788 (-0.614%) | 2185.855→2207.777 (+1.003%) | 47028→47272 | -0.949 / -0.392 |
+
+The 1024-element idle rows have disjoint instruction ranges and 21/21 favorable
+instruction pairs. CPU medians decrease 7.454%/1.815% (16/21 and 15/21 favorable),
+while batch medians increase 1.702%/1.342%, with 19/21 adverse pairs in BOTH home
+counts. One-home batch ranges are 9245.182–9699.967ms versus 9554.511–9906.525ms;
+four-home ranges are 2366.610–2483.194ms versus 2412.844–2505.699ms. A/A batch
+changes are −0.058%/−0.355%. Small and finite controls are mixed; their CPU/cycle
+ranges overlap, and finite-large CPU deltas are smaller than their A/A spread.
+These observations support retaining latency without pretending the CPU savings
+or overlapping ranges disappear.
+
+Whole-command wall also includes setup, full validation, original helper/Store
+shutdown and shared control handoffs. Idle control observation can wait up to
+one 1000 ms park interval. In the four-home large-idle row, whole-ELF wall's
+ratio-of-medians is −17.124%, but its paired median is +0.511%; quantized control
+handoffs make that ratio unsuitable as the reply-latency decision. The measured
+batch increase above is the relevant complete-reply observation. All RSS
+ranges overlap: there is no memory-saving conclusion. Candidate ELF was
+57,721,672 bytes versus 57,735,528 bytes (13,856 bytes smaller); this does not offset
+the reply-latency cost or establish a runtime-layout benefit.
+
+The original 5% CPU quiet gate refused before ANY sample. The user explicitly
+authorized a noisy-host campaign; all samples, including busy records, were
+retained. Per-command CPU snapshots and before/after process observations are
+preserved. Reserved CPUs 2–5 background estimates subtract actual child CPU from
+busy ticks; they include wrapper/perf work and tick quantization, so tiny
+negative estimates are not physical idle percentages. Large-idle residual-busy
+median baseline→candidate was 2.914%→3.506% for one home and 1.640%→1.659% for four;
+ranges overlap and paired load/batch correlations were +0.092/−0.532. This is
+noise context, not a causal correction or a perfectly quiet-host claim. Repeated
+alternating pairs and A/A controls provide the reported confidence; no new
+threshold or discarded-sample filter was used.
+
+In the pairs where the candidate had no greater estimated background load,
+replies were still later in 6/7 one-home pairs and 9/9 four-home pairs; their
+paired median batch increases were 1.387% and 1.888%. These are descriptive
+load checks, not filtered replacements for the complete table. The repeated
+latency cost at both topologies was sufficient to stop sampling this policy.
+
+**Source and reproduction:** restore the archived consumer and sole direct
+feature from the frozen source identity recorded in the external
+`sched-native-result-single-retry-current-2026-10-16` packet before rebuilding;
+the rejected consumer is deleted from current source. Its bound inputs specify
+all eight fixed rows and runtime environment. The source decision was only:
+retain the ordinary `arm_selected_native_continuation_retry()` in the pending
+inner result arm, or omit it while retaining the unchanged outer arm.
+
+```diff
+ // In drive_one_pending_selected_native_apply_result, after restoring Pending:
+-self.arm_selected_native_continuation_retry();
+ // drain_host_ops still arms its original outer retry.
+```
+
+```console
+cargo build -p dreamvm-sched --release --bench native_result_retry --features native-result-consumer-bench
+DREAM_NATIVE_RESULT_SIZE=1024 DREAM_NATIVE_RESULT_POPULATED=0 DREAM_NATIVE_RESULT_HOMES=4 <frozen-ELF>
+```
+
+Candidate build additionally enables only `native-result-single-retry`.
+The external packet under `/home/dhedlund/dream-main-disk/perf/` preserves both
+ELFs, exact source/dependency/tool/configuration hashes, build/profile and smoke
+receipts, all raw samples, load snapshots, sampling amendments and independent
+statistics.
+
+**Reopen when:** a concrete cheaper wake plan preserves complete-reply latency
+and FIFO/once/source/retirement semantics on idle multi-slice results while
+pricing small and finite-companion controls, or an explicitly different
+consumer contract accepts this quantified CPU/latency trade. The repeated
+sleeper cost remains genuine; unrelated native-result decisions are unchanged.

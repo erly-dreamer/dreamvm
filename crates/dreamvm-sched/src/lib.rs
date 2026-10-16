@@ -386,22 +386,6 @@ pub fn ets_slot_rank_benchmark() {
     process_kernel::ets_slot_rank_perf::run_from_env();
 }
 
-#[cfg(all(
-    feature = "native-result-consumer-bench",
-    not(any(test, feature = "test-observability"))
-))]
-mod native_result_perf;
-
-/// Run the private original native callback result consumer.
-#[doc(hidden)]
-#[cfg(feature = "native-result-consumer-bench")]
-pub fn native_result_retry_benchmark() {
-    #[cfg(any(test, feature = "test-observability"))]
-    panic!("native result consumer requires an ordinary library without observers");
-    #[cfg(not(any(test, feature = "test-observability")))]
-    native_result_perf::run_from_env();
-}
-
 #[cfg(feature = "beam")]
 include!("beam.rs");
 
