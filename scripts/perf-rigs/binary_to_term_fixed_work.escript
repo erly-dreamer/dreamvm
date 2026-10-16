@@ -27,7 +27,7 @@ main([Row]) ->
               [Row, PayloadBytes, WireBytes, Completed, ExpectedDigest]);
 main(_) -> erlang:error(usage).
 
-row("small-control") -> {1024, 128};
+row("small-control") -> {1024, 8192};
 row("window32k") -> {32760, 8192}.
 
 decode_loop(1, Wire, Expected, Completed) ->
