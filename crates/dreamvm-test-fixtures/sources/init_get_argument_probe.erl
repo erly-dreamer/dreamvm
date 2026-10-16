@@ -2,7 +2,7 @@
 %%
 %% OTP source: erts/preloaded/src/init.erl, get_argument/1 and request/1.
 -module(init_get_argument_probe).
--export([read/1, read_pair/2, read_bare/0, queued_queries/0]).
+-export([read/1, read_pair/2, read_bare/0, queued_queries/0, retained_pid_queries/0]).
 
 read(Flag) ->
     init:get_argument(Flag).
@@ -66,4 +66,20 @@ await_queries(Init, Workers, Remaining) ->
                 {init_result, _Pid, Tag, _Value} -> {early, Tag}
             after 1 -> await_queries(Init, Workers, Remaining - 1)
             end
+    end.
+
+%% Name removal does not retire the original init process or its raw protocol.
+retained_pid_queries() ->
+    Init = whereis(init),
+    true = unregister(init),
+    try
+        Init ! {self(), {get_argument, dream_probe}},
+        Argument = receive {init, A} -> A after 5000 -> missing_argument end,
+        Init ! {self(), get_plain_arguments},
+        Plain = receive {init, P} -> P after 5000 -> missing_plain end,
+        {init_retained_pid,
+         Argument =:= {ok, [["alpha", "beta"], ["gamma"]]},
+         Plain =:= [<<"plain_alpha">>, <<"plain_beta">>]}
+    after
+        true = register(init, Init)
     end.
