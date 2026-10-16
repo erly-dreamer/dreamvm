@@ -88,8 +88,8 @@ use crate::binary_storage::{
     arm_active_writable_allocation_fault, arm_prepared_owner_allocation_fault,
 };
 use crate::{
-    ActivatedModuleLiteralSemanticCapability, AtomIndex, FunKind, MagicPayload,
-    OwnerDescriptorFamilyCode, Pid, Port, Ref, ResourceRef, TermFamily, VmIdentityDomain,
+    ActivatedModuleLiteralSemanticCapability, AtomIndex, FunKind, MagicPayload, Pid, Port, Ref,
+    ResourceRef, TermFamily, VmIdentityDomain,
 };
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
@@ -1619,9 +1619,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
         TermFamily::FlatMap => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
         }
-        TermFamily::HamtMap => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
-        }
+        TermFamily::HamtMap => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::HamtMap),
         TermFamily::Binary | TermFamily::BitBinary => B5FamilyAdmission::DirectBinaryWindow,
         TermFamily::MatchContext => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext)
@@ -1699,25 +1697,8 @@ impl PackedDescriptorRecordLocator {
     }
 
     fn trusted_kind(self) -> DescriptorRecordKind {
-        let raw = self.0.get();
-        let code = (raw >> DESCRIPTOR_KIND_SHIFT) as u8;
-        match code {
-            0x81 => DescriptorRecordKind::ResidentBigInt,
-            0x82 => DescriptorRecordKind::ResidentFloat,
-            0x83 => DescriptorRecordKind::ResidentRef,
-            0x84 => DescriptorRecordKind::ResidentMagicRef,
-            0x85 => DescriptorRecordKind::ResidentFun,
-            0x86 => DescriptorRecordKind::ResidentPort,
-            0x87 => DescriptorRecordKind::ResidentResource,
-            0x88 => DescriptorRecordKind::ResidentPid,
-            0x8a => DescriptorRecordKind::ResidentFlatMap,
-            0x8b => DescriptorRecordKind::HamtMap,
-            0x8c => DescriptorRecordKind::ResidentBinaryLease,
-            0x8d => DescriptorRecordKind::ResidentMapOrigin,
-            0x8e => DescriptorRecordKind::ResidentMatchContext,
-            0x8f => DescriptorRecordKind::ResidentNativeRecord,
-            _ => unreachable!("a published B5 slot retains its validated record kind"),
-        }
+        DescriptorRecordKind::from_code((self.0.get() >> DESCRIPTOR_KIND_SHIFT) as u8)
+            .expect("a published B5 slot retains its validated record kind")
     }
 }
 
@@ -1729,33 +1710,6 @@ struct ColdDescriptorSlot {
 }
 
 const _: () = {
-    assert!(DescriptorRecordKind::ResidentBigInt as u8 == OwnerDescriptorFamilyCode::BigInt as u8);
-    assert!(DescriptorRecordKind::ResidentFloat as u8 == OwnerDescriptorFamilyCode::Float as u8);
-    assert!(DescriptorRecordKind::ResidentRef as u8 == OwnerDescriptorFamilyCode::Ref as u8);
-    assert!(
-        DescriptorRecordKind::ResidentMagicRef as u8 == OwnerDescriptorFamilyCode::MagicRef as u8
-    );
-    assert!(DescriptorRecordKind::ResidentFun as u8 == OwnerDescriptorFamilyCode::Fun as u8);
-    assert!(DescriptorRecordKind::ResidentPort as u8 == OwnerDescriptorFamilyCode::Port as u8);
-    assert!(
-        DescriptorRecordKind::ResidentResource as u8 == OwnerDescriptorFamilyCode::Resource as u8
-    );
-    assert!(DescriptorRecordKind::ResidentPid as u8 == OwnerDescriptorFamilyCode::Pid as u8);
-    assert!(
-        DescriptorRecordKind::ResidentFlatMap as u8 == OwnerDescriptorFamilyCode::FlatMap as u8
-    );
-    assert!(DescriptorRecordKind::HamtMap as u8 == OwnerDescriptorFamilyCode::HamtMap as u8);
-    assert!(
-        DescriptorRecordKind::ResidentBinaryLease as u8 == OwnerDescriptorFamilyCode::Binary as u8
-    );
-    assert!(
-        DescriptorRecordKind::ResidentMatchContext as u8
-            == OwnerDescriptorFamilyCode::MatchContext as u8
-    );
-    assert!(
-        DescriptorRecordKind::ResidentNativeRecord as u8
-            == OwnerDescriptorFamilyCode::NativeRecord as u8
-    );
     assert!(size_of::<DescriptorSlotGeneration>() == 8);
     assert!(size_of::<PackedDescriptorRecordLocator>() == 8);
     assert!(size_of::<ColdDescriptorSlot>() == 16);
@@ -17927,36 +17881,6 @@ impl RegionSetDetachedMailboxCohort {
     }
 }
 
-/// One matched io reply selected from a complete detached message cohort.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RegionSetDetachedSelectedReply {
-    reply_as: Ref,
-    detached: DetachedTerm,
-    positive_integer: bool,
-    report: Option<RegionSetFragmentDetachReport>,
-}
-
-impl RegionSetDetachedSelectedReply {
-    /// Consume the matched identity, selected value, and optional Fragment
-    /// detach report. Inline-only cohorts have no Fragment report.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Ref,
-        DetachedTerm,
-        bool,
-        Option<RegionSetFragmentDetachReport>,
-    ) {
-        (
-            self.reply_as,
-            self.detached,
-            self.positive_integer,
-            self.report,
-        )
-    }
-}
-
 impl RegionSetDetachedMessageCommit {
     /// Borrow the same-VM Internal ReplyAs identity, when classified.
     #[must_use]
@@ -17979,7 +17903,9 @@ impl RegionSetDetachedMessageCommit {
         }
     }
 
-    /// Consume a classified io reply into its selected body.
+    /// Consume a classified io reply into its matched `ReplyAs` identity,
+    /// selected value, whether the reply is a positive integer, and the
+    /// optional Fragment detach report (inline-only cohorts have none).
     ///
     /// The source-scoped classifier already validated every Fragment role,
     /// so the compound arm is infallible. Consuming an inline body retires the
@@ -17990,7 +17916,14 @@ impl RegionSetDetachedMessageCommit {
     /// Panics only if the internal message classifier retained a compound body
     /// without its sealed Fragment or recorded an unresolvable typed root.
     #[must_use]
-    pub fn into_selected_reply(self) -> Option<RegionSetDetachedSelectedReply> {
+    pub fn into_selected_reply(
+        self,
+    ) -> Option<(
+        Ref,
+        DetachedTerm,
+        bool,
+        Option<RegionSetFragmentDetachReport>,
+    )> {
         let Self {
             fragment,
             report,
@@ -18009,12 +17942,7 @@ impl RegionSetDetachedMessageCommit {
                 .into_detached_root(index)
                 .expect("a sealed typed ReplyBody role remains resolvable"),
         };
-        Some(RegionSetDetachedSelectedReply {
-            reply_as: reply.reply_as,
-            detached,
-            positive_integer: reply.positive_integer,
-            report,
-        })
+        Some((reply.reply_as, detached, reply.positive_integer, report))
     }
 }
 
@@ -41074,142 +41002,72 @@ impl RegionSetOwner {
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match node {
                 TermBuildNode::Ref { identity } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
                         ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                             identity: identity.clone(),
                         }),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        &mut draft,
-                        destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::MagicRef { .. } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
                     let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
                         unreachable!("the selected node retains its descriptor family");
                     };
                     let descriptor = descriptor
                         .take()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
                         ResidentDescriptorInput::MagicRef(descriptor),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        &mut draft,
-                        destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::Port { identity } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
                         ResidentDescriptorInput::Port(ResidentPortDescriptor {
                             identity: identity.clone(),
                         }),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        &mut draft,
-                        destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::Resource { .. } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
                     let TermBuildNode::Resource { descriptor } = &mut plan.nodes[node_index] else {
                         unreachable!("the selected node retains its descriptor family");
                     };
                     let descriptor = descriptor
                         .take()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
                         ResidentDescriptorInput::Resource(descriptor),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        &mut draft,
-                        destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::Pid { identity } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
                         ResidentDescriptorInput::Pid(ResidentPidDescriptor {
                             identity: identity.clone(),
                         }),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        &mut draft,
-                        destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::Fun {
                     module,
@@ -41410,14 +41268,8 @@ impl RegionSetOwner {
                     )?;
                 }
                 TermBuildNode::BigInt { sign, limbs } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
                     let mut copied_limbs = Vec::new();
                     copied_limbs
                         .try_reserve_exact(limbs.len())
@@ -41434,43 +41286,27 @@ impl RegionSetOwner {
                         )
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     );
-                    let destination_plan =
-                        write_resident_descriptor_record(&mut draft, destination_index, record)
-                            .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
+                        record,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::Float { bits } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    };
-                    let destination_index = source
-                        .descriptor
-                        .cold_len
-                        .checked_add(ordinal)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_index =
+                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
                     let value = f64::from_bits(*bits);
                     let record = ResidentDescriptorInput::Float(
                         ResidentFloatDescriptor::new(value)
                             .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     );
-                    let destination_plan =
-                        write_resident_descriptor_record(&mut draft, destination_index, record)
-                            .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
+                    install_initial_term_build_descriptor(
                         &mut draft,
                         destination_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
+                        record,
                         &faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                 }
                 TermBuildNode::FlatMap {
                     pair_count,
@@ -41627,20 +41463,12 @@ impl RegionSetOwner {
                         } else {
                             0
                         };
-                        let destination_plan = write_resident_descriptor_record(
+                        install_initial_term_build_descriptor(
                             &mut draft,
                             descriptor_index,
                             ResidentDescriptorInput::BinaryLease(descriptor),
-                        )
-                        .map_err(map_term_build_build_rejection)?;
-                        initialize_relocated_descriptor_slot(
-                            &mut draft,
-                            descriptor_index,
-                            DescriptorSlotGeneration::INITIAL,
-                            destination_plan,
                             &faults,
-                        )
-                        .map_err(map_term_build_relocation_rejection)?;
+                        )?;
                         let one_based_slot = descriptor_index
                             .checked_add(1)
                             .and_then(|slot| u32::try_from(slot).ok())
@@ -52030,14 +51858,8 @@ fn initialize_term_build_native_record(
     if field_names.len() != fields.len() {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
-    let destination_index = first_descriptor_index
-        .checked_add(descriptor_ordinal)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    let one_based_slot = destination_index
-        .checked_add(1)
-        .and_then(|slot| u32::try_from(slot).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let (destination_index, one_based_slot) =
+        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
     let mut names = Vec::new();
     let mut children = Vec::new();
     names
@@ -52086,16 +51908,7 @@ fn initialize_term_build_native_record(
         )
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
     );
-    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
-        .map_err(map_term_build_build_rejection)?;
-    initialize_relocated_descriptor_slot(
-        draft,
-        destination_index,
-        DescriptorSlotGeneration::INITIAL,
-        destination_plan,
-        faults,
-    )
-    .map_err(map_term_build_relocation_rejection)
+    install_initial_term_build_descriptor(draft, destination_index, record, faults)
 }
 
 #[allow(
@@ -52257,6 +52070,55 @@ fn resolve_term_build_match_context_source_with_loan(
     }
 }
 
+/// Destination index and one-based slot of one fused cold-descriptor ordinal.
+fn term_build_descriptor_slot(
+    first_descriptor_index: usize,
+    descriptor_ordinal: usize,
+) -> Result<(usize, NonZeroU32), RegionSetTermBuildRejection> {
+    let destination_index = first_descriptor_index
+        .checked_add(descriptor_ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let one_based_slot = destination_index
+        .checked_add(1)
+        .and_then(|slot| u32::try_from(slot).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    Ok((destination_index, one_based_slot))
+}
+
+/// Destination index of the cold descriptor placed for one build node.
+fn cold_descriptor_destination(
+    placement: TermBuildNodePlacement,
+    first_descriptor_index: usize,
+) -> Result<usize, RegionSetTermBuildRejection> {
+    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    };
+    first_descriptor_index
+        .checked_add(ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)
+}
+
+/// Write one descriptor record and publish its initial-generation cold slot.
+#[inline]
+fn install_initial_term_build_descriptor(
+    draft: &mut B5Draft,
+    destination_index: usize,
+    record: ResidentDescriptorInput,
+    faults: &RelocationFaultSelector,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
+        .map_err(map_term_build_build_rejection)?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        destination_index,
+        DescriptorSlotGeneration::INITIAL,
+        destination_plan,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the fused descriptor build keeps source and destination geometry explicit"
@@ -52278,14 +52140,8 @@ fn initialize_term_build_match_context(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    let destination_index = first_descriptor_index
-        .checked_add(descriptor_ordinal)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    let one_based_slot = destination_index
-        .checked_add(1)
-        .and_then(|slot| u32::try_from(slot).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let (destination_index, one_based_slot) =
+        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
     let source_word = resolve_term_build_match_context_source(
         plan,
         existing_roots,
@@ -52307,16 +52163,7 @@ fn initialize_term_build_match_context(
         ResidentMatchContextDescriptor::new(source_word, bit_position, bit_end)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
     );
-    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
-        .map_err(map_term_build_build_rejection)?;
-    initialize_relocated_descriptor_slot(
-        draft,
-        destination_index,
-        DescriptorSlotGeneration::INITIAL,
-        destination_plan,
-        faults,
-    )
-    .map_err(map_term_build_relocation_rejection)
+    install_initial_term_build_descriptor(draft, destination_index, record, faults)
 }
 
 fn initialized_draft_native_record(
@@ -52387,14 +52234,8 @@ fn initialize_term_build_native_record_update(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    let destination_index = first_descriptor_index
-        .checked_add(descriptor_ordinal)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    let one_based_slot = destination_index
-        .checked_add(1)
-        .and_then(|slot| u32::try_from(slot).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let (destination_index, one_based_slot) =
+        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
     let source_word = resolve_term_build_value(
         plan,
         existing_roots,
@@ -52467,16 +52308,7 @@ fn initialize_term_build_native_record_update(
         )
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
     );
-    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
-        .map_err(map_term_build_build_rejection)?;
-    initialize_relocated_descriptor_slot(
-        draft,
-        destination_index,
-        DescriptorSlotGeneration::INITIAL,
-        destination_plan,
-        faults,
-    )
-    .map_err(map_term_build_relocation_rejection)
+    install_initial_term_build_descriptor(draft, destination_index, record, faults)
 }
 
 #[allow(
@@ -52507,14 +52339,8 @@ fn initialize_term_build_fun(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    let destination_index = first_descriptor_index
-        .checked_add(descriptor_ordinal)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    let one_based_slot = destination_index
-        .checked_add(1)
-        .and_then(|slot| u32::try_from(slot).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let (destination_index, one_based_slot) =
+        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
     let mut children = Vec::new();
     children
         .try_reserve_exact(env.len())
@@ -52558,20 +52384,12 @@ fn initialize_term_build_fun(
     descriptor
         .validate_marker(source.marker())
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    let destination_plan = write_resident_descriptor_record(
+    install_initial_term_build_descriptor(
         draft,
         destination_index,
         ResidentDescriptorInput::Fun(descriptor),
-    )
-    .map_err(map_term_build_build_rejection)?;
-    initialize_relocated_descriptor_slot(
-        draft,
-        destination_index,
-        DescriptorSlotGeneration::INITIAL,
-        destination_plan,
         faults,
     )
-    .map_err(map_term_build_relocation_rejection)
 }
 
 #[allow(
@@ -52599,14 +52417,8 @@ fn initialize_term_build_flat_map(
     if staged_children.len() != child_count {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
-    let destination_index = first_descriptor_index
-        .checked_add(descriptor_ordinal)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    let one_based_slot = destination_index
-        .checked_add(1)
-        .and_then(|slot| u32::try_from(slot).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let (destination_index, one_based_slot) =
+        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
     let mut children = Vec::new();
     children
         .try_reserve_exact(child_count)
@@ -52642,16 +52454,7 @@ fn initialize_term_build_flat_map(
         )
         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
     );
-    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
-        .map_err(map_term_build_build_rejection)?;
-    initialize_relocated_descriptor_slot(
-        draft,
-        destination_index,
-        DescriptorSlotGeneration::INITIAL,
-        destination_plan,
-        faults,
-    )
-    .map_err(map_term_build_relocation_rejection)
+    install_initial_term_build_descriptor(draft, destination_index, record, faults)
 }
 
 fn initialized_draft_direct_coordinate(
@@ -52975,128 +52778,68 @@ fn initialize_term_build_nodes(
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         match node {
             TermBuildNode::Ref { identity } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let destination_plan = write_resident_descriptor_record(
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
+                install_initial_term_build_descriptor(
                     draft,
                     destination_index,
                     ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                         identity: identity.clone(),
                     }),
-                )
-                .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
                     faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                )?;
             }
             TermBuildNode::MagicRef { .. } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
                 let descriptor = magic_descriptors
                     .get_mut(node_index)
                     .and_then(Option::take)
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                let destination_plan = write_resident_descriptor_record(
+                install_initial_term_build_descriptor(
                     draft,
                     destination_index,
                     ResidentDescriptorInput::MagicRef(descriptor),
-                )
-                .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
                     faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                )?;
             }
             TermBuildNode::Port { identity } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let destination_plan = write_resident_descriptor_record(
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
+                install_initial_term_build_descriptor(
                     draft,
                     destination_index,
                     ResidentDescriptorInput::Port(ResidentPortDescriptor {
                         identity: identity.clone(),
                     }),
-                )
-                .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
                     faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                )?;
             }
             TermBuildNode::Resource { .. } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
                 let descriptor = resource_descriptors
                     .get_mut(node_index)
                     .and_then(Option::take)
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                let destination_plan = write_resident_descriptor_record(
+                install_initial_term_build_descriptor(
                     draft,
                     destination_index,
                     ResidentDescriptorInput::Resource(descriptor),
-                )
-                .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
                     faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                )?;
             }
             TermBuildNode::Pid { identity } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let destination_plan = write_resident_descriptor_record(
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
+                install_initial_term_build_descriptor(
                     draft,
                     destination_index,
                     ResidentDescriptorInput::Pid(ResidentPidDescriptor {
                         identity: identity.clone(),
                     }),
-                )
-                .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
                     faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                )?;
             }
             TermBuildNode::Fun {
                 module,
@@ -53262,12 +53005,8 @@ fn initialize_term_build_nodes(
                 )?;
             }
             TermBuildNode::BigInt { sign, limbs } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
                 let mut copied_limbs = Vec::new();
                 copied_limbs
                     .try_reserve_exact(limbs.len())
@@ -53284,40 +53023,16 @@ fn initialize_term_build_nodes(
                     )
                     .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                 );
-                let destination_plan =
-                    write_resident_descriptor_record(draft, destination_index, record)
-                        .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
-                    faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
             }
             TermBuildNode::Float { bits } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let destination_index = first_descriptor_index
-                    .checked_add(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_index =
+                    cold_descriptor_destination(placement, first_descriptor_index)?;
                 let record = ResidentDescriptorInput::Float(
                     ResidentFloatDescriptor::new(f64::from_bits(*bits))
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                 );
-                let destination_plan =
-                    write_resident_descriptor_record(draft, destination_index, record)
-                        .map_err(map_term_build_build_rejection)?;
-                initialize_relocated_descriptor_slot(
-                    draft,
-                    destination_index,
-                    DescriptorSlotGeneration::INITIAL,
-                    destination_plan,
-                    faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+                install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
             }
             TermBuildNode::FlatMap {
                 pair_count,
@@ -53494,20 +53209,12 @@ fn initialize_term_build_nodes(
                     let descriptor_index = first_descriptor_index
                         .checked_add(lease_ordinal)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let destination_plan = write_resident_descriptor_record(
+                    install_initial_term_build_descriptor(
                         draft,
                         descriptor_index,
                         ResidentDescriptorInput::BinaryLease(descriptor),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    initialize_relocated_descriptor_slot(
-                        draft,
-                        descriptor_index,
-                        DescriptorSlotGeneration::INITIAL,
-                        destination_plan,
                         faults,
-                    )
-                    .map_err(map_term_build_relocation_rejection)?;
+                    )?;
                     let one_based_slot = descriptor_index
                         .checked_add(1)
                         .and_then(|slot| u32::try_from(slot).ok())

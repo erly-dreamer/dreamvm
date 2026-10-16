@@ -65,7 +65,6 @@ impl From<PersistentMapRejection> for ResidentPersistentTermRejection {
             | PersistentMapRejection::SemanticPlanSourceChanged
             | PersistentMapRejection::SemanticPlanRoleMismatch
             | PersistentMapRejection::SemanticPlanBindingExpired
-            | PersistentMapRejection::CursorDepthExceeded
             | PersistentMapRejection::SemanticContract { .. }
             | PersistentMapRejection::InvalidHamtInvariant { .. } => Self::Invariant,
             #[cfg(test)]

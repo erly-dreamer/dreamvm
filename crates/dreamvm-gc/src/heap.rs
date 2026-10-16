@@ -6960,15 +6960,16 @@ impl ProcessDetachedMessageRootBatch {
         ProcessDetachedIoReplyShape,
         Option<RegionSetFragmentDetachReport>,
     )> {
-        self.commit.into_selected_reply().map(|reply| {
-            let (reply_as, detached, positive_integer, report) = reply.into_parts();
-            let shape = if positive_integer {
-                ProcessDetachedIoReplyShape::PositiveInteger
-            } else {
-                ProcessDetachedIoReplyShape::Other
-            };
-            (reply_as, detached, shape, report)
-        })
+        self.commit
+            .into_selected_reply()
+            .map(|(reply_as, detached, positive_integer, report)| {
+                let shape = if positive_integer {
+                    ProcessDetachedIoReplyShape::PositiveInteger
+                } else {
+                    ProcessDetachedIoReplyShape::Other
+                };
+                (reply_as, detached, shape, report)
+            })
     }
 
     /// Consume the whole typed Payload and SeqTraceLabel cohort for ordinary

@@ -883,22 +883,6 @@ pub struct NodeIdentityCollision {
     creation: u32,
 }
 
-impl NodeIdentityCollision {
-    /// The colliding node name.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn node(&self) -> &NodeName {
-        &self.node
-    }
-
-    /// The colliding creation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn creation(&self) -> u32 {
-        self.creation
-    }
-}
-
 impl fmt::Display for NodeIdentityCollision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -1249,9 +1233,9 @@ impl LocalTextRef {
     }
 
     /// The validated reference words in internal order.
-    #[doc(hidden)]
+    #[cfg(test)]
     #[must_use]
-    pub fn words(&self) -> &[u32] {
+    pub(crate) fn words(&self) -> &[u32] {
         match &self.shape {
             LocalTextRefShape::Ordinary(words) | LocalTextRefShape::MagicCandidate(words) => words,
             LocalTextRefShape::Pid(words) => words,
@@ -1541,7 +1525,7 @@ enum VmIdentityLifecycle {
     },
     Terminal {
         wire: VmWireIdentity,
-        lease: Option<ExternalNodeLease>,
+        _lease: Option<ExternalNodeLease>,
         _membership: Option<Arc<VmNodeEntryLease>>,
     },
 }
@@ -2565,7 +2549,7 @@ impl VmIdentityDomain {
             .lifecycle
             .store(Arc::new(VmIdentityLifecycle::Terminal {
                 wire,
-                lease,
+                _lease: lease,
                 _membership: membership,
             }));
     }
@@ -2597,9 +2581,9 @@ impl VmIdentityDomain {
     ///
     /// Non-distributed domains have no cross-VM ownership claim. A terminal
     /// domain remains portable only when it froze a distributed incarnation.
-    #[doc(hidden)]
+    #[cfg(test)]
     #[must_use]
-    pub fn portable_identity(&self) -> Option<(VmWireIdentity, ExternalNodeLease)> {
+    pub(crate) fn portable_identity(&self) -> Option<(VmWireIdentity, ExternalNodeLease)> {
         let lifecycle = self.0.lifecycle.load_full();
         match lifecycle.as_ref() {
             VmIdentityLifecycle::Distributed { wire, lease, .. } => {
@@ -2607,12 +2591,12 @@ impl VmIdentityDomain {
             }
             VmIdentityLifecycle::Terminal {
                 wire,
-                lease: Some(lease),
+                _lease: Some(lease),
                 ..
             } => Some((wire.clone(), lease.clone())),
             VmIdentityLifecycle::NonDistributed { .. }
             | VmIdentityLifecycle::Activating { .. }
-            | VmIdentityLifecycle::Terminal { lease: None, .. } => None,
+            | VmIdentityLifecycle::Terminal { _lease: None, .. } => None,
         }
     }
 }

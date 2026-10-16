@@ -11,11 +11,6 @@
 //! schema, but it must do so from fresh evidence: no attachment carrier,
 //! occupancy clock, publication guard, or attached receipt exists here.
 
-#![allow(
-    dead_code,
-    reason = "the owner remains migration-only until the atomic production embedding"
-)]
-
 use super::term_domain::{PublicationTargetReceipt, SchedulerTermLease, TermDomainClockRejection};
 use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermScopeEpoch};
 
@@ -104,9 +99,10 @@ pub use storage::{
     RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection,
 };
 
+#[cfg(test)]
 #[allow(
     dead_code,
-    reason = "the body is a compile-time negative capability proof"
+    reason = "type-checked only: the ambiguous-trait calls prove the carriers are not Clone or Send"
 )]
 fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
     struct InvalidClone;

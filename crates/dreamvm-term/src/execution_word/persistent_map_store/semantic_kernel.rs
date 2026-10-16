@@ -211,6 +211,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(in crate::execution_word) fn semantic_equal_with<Left, Right>(
     left_source: &Left,
     right_source: &Right,
@@ -231,6 +232,7 @@ where
     semantic_equal_prepared(&mut operation)
 }
 
+#[cfg(test)]
 fn semantic_equal_prepared<Left, Right>(
     operation: &mut PreparedSemanticOperation<((&Left, &Right), SemanticEquality)>,
 ) -> Result<(bool, SemanticWork), PersistentMapRejection>

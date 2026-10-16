@@ -36,7 +36,6 @@ mod fun_kind;
 mod identity;
 mod magic;
 mod native_resource;
-#[allow(dead_code)]
 mod otp_hamt;
 pub mod resource;
 mod term_family;
@@ -250,7 +249,7 @@ pub use otp_hamt::{
 #[doc(hidden)]
 pub use otp_hamt::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use resource::{ErasedResource, ResourceRef};
-pub use term_family::{OwnerDescriptorFamilyCode, TermFamily};
+pub use term_family::TermFamily;
 #[doc(hidden)]
 pub use vm_identity::{
     ExternalNodeLease, IdentityClassificationError, LocalTextRef, LocalTextRefError,

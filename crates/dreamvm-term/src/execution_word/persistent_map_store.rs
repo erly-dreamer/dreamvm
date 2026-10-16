@@ -93,111 +93,6 @@ impl FixedMapKeyState {
     }
 }
 
-/// Closed family inventory used by persistent-map admission.
-///
-/// This enum carries no term or owner. Its exhaustive match keeps the admitted
-/// universe explicit at the current semantic boundary.
-/// `MagicRef` names the real term family; the live manifest projection still
-/// rejects external identity provenance during complete semantic validation,
-/// before hashing, comparison, or publication. Flat-map and raw-HAMT pair
-/// enumerations use structurally sealed Fragment carriers. One semantic
-/// schedule erases their enumeration and insertion order during rebuild; no
-/// source HAMT topology is represented or retained.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PersistentMapTermFamily {
-    Small,
-    Atom,
-    Nil,
-    NonValue,
-    Cons,
-    BigInt,
-    Float,
-    Ref,
-    MagicRef,
-    Fun,
-    Port,
-    Resource,
-    Pid,
-    Tuple,
-    FlatMap,
-    HamtMap,
-    Binary,
-    BitBinary,
-    MatchContext,
-    NativeRecord,
-}
-
-impl PersistentMapTermFamily {
-    const ALL: [Self; 20] = [
-        Self::Small,
-        Self::Atom,
-        Self::Nil,
-        Self::NonValue,
-        Self::Cons,
-        Self::BigInt,
-        Self::Float,
-        Self::Ref,
-        Self::MagicRef,
-        Self::Fun,
-        Self::Port,
-        Self::Resource,
-        Self::Pid,
-        Self::Tuple,
-        Self::FlatMap,
-        Self::HamtMap,
-        Self::Binary,
-        Self::BitBinary,
-        Self::MatchContext,
-        Self::NativeRecord,
-    ];
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PersistentMapFamilyAdmission {
-    PortableImmediate,
-    FragmentScalar,
-    FragmentCompound,
-    Rejected(PersistentMapDeferredFamily),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PersistentMapDeferredFamily {
-    InternalSentinel,
-    MatchCursorLease,
-}
-
-const fn persistent_map_family_admission(
-    family: PersistentMapTermFamily,
-) -> PersistentMapFamilyAdmission {
-    match family {
-        PersistentMapTermFamily::Small
-        | PersistentMapTermFamily::Atom
-        | PersistentMapTermFamily::Nil => PersistentMapFamilyAdmission::PortableImmediate,
-        PersistentMapTermFamily::Cons
-        | PersistentMapTermFamily::Fun
-        | PersistentMapTermFamily::Tuple
-        | PersistentMapTermFamily::NativeRecord
-        | PersistentMapTermFamily::FlatMap
-        | PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::FragmentCompound,
-        PersistentMapTermFamily::NonValue => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
-        }
-        PersistentMapTermFamily::BigInt
-        | PersistentMapTermFamily::Float
-        | PersistentMapTermFamily::Resource => PersistentMapFamilyAdmission::FragmentScalar,
-        PersistentMapTermFamily::Ref
-        | PersistentMapTermFamily::MagicRef
-        | PersistentMapTermFamily::Port
-        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
-        PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {
-            PersistentMapFamilyAdmission::FragmentScalar
-        }
-        PersistentMapTermFamily::MatchContext => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MatchCursorLease)
-        }
-    }
-}
-
 /// Exact failure before publication of a new immutable map version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapRejection {
@@ -225,7 +120,6 @@ pub(super) enum PersistentMapRejection {
     SemanticPlanSourceChanged,
     SemanticPlanRoleMismatch,
     SemanticPlanBindingExpired,
-    CursorDepthExceeded,
     Storage {
         stage: &'static str,
     },
@@ -307,9 +201,6 @@ impl fmt::Display for PersistentMapRejection {
             }
             Self::SemanticPlanBindingExpired => {
                 formatter.write_str("persistent semantic plan owner binding expired")
-            }
-            Self::CursorDepthExceeded => {
-                formatter.write_str("persistent map cursor exceeded its closed depth bound")
             }
             Self::Storage { stage } => {
                 write!(formatter, "persistent map storage exhausted at {stage}")
@@ -967,10 +858,6 @@ pub(super) struct PreparedSemanticOperation<P> {
 }
 
 impl<P> PreparedSemanticOperation<P> {
-    pub(super) fn prepared(&self) -> &P {
-        &self.prepared
-    }
-
     fn new(prepared: P) -> Self {
         Self::with_limit(prepared, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }
@@ -1022,6 +909,7 @@ fn inject_fault(stage: PersistentMapFault) -> Result<(), PersistentMapRejection>
 
 #[cfg(not(test))]
 #[inline]
+#[cfg(test)]
 fn inject_fault(_stage: ()) -> Result<(), PersistentMapRejection> {
     Ok(())
 }
@@ -1220,6 +1108,10 @@ impl CanonicalSmall {
 /// identity.
 #[derive(Clone, Copy)]
 pub(super) enum CanonicalBigInt<'source> {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed only by test-gated constructors")
+    )]
     NumBigInt(&'source NumBigInt),
     Fragment {
         negative: bool,
@@ -1232,6 +1124,7 @@ pub(super) enum CanonicalBigInt<'source> {
 }
 
 impl<'source> CanonicalBigInt<'source> {
+    #[cfg(test)]
     pub(super) fn new(value: &'source NumBigInt) -> Result<Self, PersistentMapRejection> {
         let negative = match value.sign() {
             NumBigIntSign::Minus => true,
@@ -1502,6 +1395,7 @@ impl Hash for CanonicalBigInt<'_> {
 pub(super) struct ExactFiniteFloat(pub(super) u64);
 
 impl ExactFiniteFloat {
+    #[cfg(test)]
     pub(super) fn new(value: f64) -> Result<Self, PersistentMapRejection> {
         Self::from_bits(value.to_bits())
     }
@@ -3989,6 +3883,13 @@ pub(super) struct ModuleLiteralMapLineageReport {
     rss_bytes: Option<u64>,
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 pub(super) struct ModuleLiteralMapLineage {
     identity: UniqueFragmentIdentity,
     declared_root_count: usize,
@@ -4030,6 +3931,7 @@ impl ModuleLiteralMapLineage {
         self.declared_root_count
     }
 
+    #[cfg(test)]
     pub(super) const fn report(&self) -> ModuleLiteralMapLineageReport {
         self.report
     }
@@ -4089,6 +3991,7 @@ fn compare_fragment_locus(left: ResolvedFragmentRoot, right: ResolvedFragmentRoo
 }
 
 impl CanonicalFragmentMapSchedule {
+    #[cfg(test)]
     pub(super) fn report(&self) -> CanonicalFragmentMapScheduleReport {
         self.report
     }
@@ -4553,6 +4456,7 @@ impl CanonicalFragmentMapScheduleReport {
         self.retained_known_payload_bytes
     }
 
+    #[cfg(test)]
     pub(super) const fn retained_known_allocations(self) -> u64 {
         self.retained_known_allocations
     }
@@ -4582,18 +4486,6 @@ impl CanonicalFragmentMapScheduleReport {
 
     pub(super) const fn builder_map_capacity(self) -> usize {
         self.builder_map_capacity
-    }
-
-    pub(super) const fn transient_validation_task_capacity(self) -> usize {
-        self.transient_validation_task_capacity
-    }
-
-    pub(super) const fn transient_validation_digest_capacity(self) -> usize {
-        self.transient_validation_digest_capacity
-    }
-
-    pub(super) const fn transient_validation_memo_capacity(self) -> usize {
-        self.transient_validation_memo_capacity
     }
 
     pub(super) const fn unavailable_axes_are_explicit(self) -> bool {
@@ -6858,6 +6750,7 @@ where
     exact_semantic_hash_prepared(&mut operation)
 }
 
+#[cfg(test)]
 pub(in crate::execution_word) fn semantic_hash_with<Source>(
     source: &Source,
 ) -> Result<(u64, SemanticWork), PersistentMapRejection>
@@ -7199,6 +7092,7 @@ pub(in crate::execution_word) fn compare_scalars(
     }
 }
 
+#[cfg(test)]
 fn exact_semantic_compare<Left, Right>(
     left_source: &Left,
     right_source: &Right,
@@ -7389,6 +7283,10 @@ enum OwnedSemanticValueLocus<Object> {
     Child { object: Object, index: usize },
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticRoleProgress {
     Pending { work_charged: usize },
     Ready { work_charged: usize },
@@ -7404,6 +7302,7 @@ struct OwnedSemanticRoleCursor {
 }
 
 impl OwnedSemanticRoleCursor {
+    #[cfg(test)]
     fn new(steps: Box<[usize]>) -> Self {
         Self::new_deque(Vec::from(steps).into())
     }
@@ -7522,6 +7421,10 @@ enum OwnedSemanticRetainedMapValue {
     Nested(PersistentNestedStoreEdge),
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 enum OwnedSemanticResultProjectionRejection {
     Detach(RegionSetFragmentDetachRejection),
     Root(RootResolutionRejection),
@@ -8540,6 +8443,13 @@ impl Default for PersistentSemanticWorkspace {
 /// deduplicated topology census prepared before its descriptor can publish.
 /// It exposes only the narrowed typed semantic source and cannot publish or
 /// mutate a Store.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 pub(super) struct PersistentSemanticForest {
     roots: Box<[PersistentRoot]>,
     cohort_census: PersistentSemanticRootCensus,
@@ -8855,6 +8765,7 @@ impl PersistentSemanticPlanBindingSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn try_reserve_for_root(
         &mut self,
         root: &PersistentRoot,
@@ -9966,6 +9877,7 @@ impl PersistentSemanticForest {
         })
     }
 
+    #[cfg(test)]
     pub(super) const fn cohort_census(&self) -> PersistentSemanticRootCensus {
         self.cohort_census
     }
@@ -11311,23 +11223,6 @@ impl PersistentSemanticWorkspace {
         Ok(Some(index))
     }
 
-    fn nested_store_index(
-        &mut self,
-        root: &PersistentRoot,
-    ) -> Result<Option<usize>, PersistentMapRejection> {
-        let Some(edge) = root.nested_store_edge() else {
-            return Ok(None);
-        };
-        let identity = edge.identity();
-        self.nested_store_indices
-            .get(&identity)
-            .copied()
-            .map(Some)
-            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
-                message: "nested semantic root is absent from the operation registry",
-            })
-    }
-
     fn entry_at_nested_location(
         edge: &PersistentNestedStoreEdge,
         location: NestedRootLocation,
@@ -11338,44 +11233,6 @@ impl PersistentSemanticWorkspace {
             .map_err(|_| PersistentMapRejection::InvalidHamtInvariant {
                 message: "nested semantic entry checkpoint is invalid",
             })
-    }
-
-    fn ordered_nested_location(
-        &self,
-        store: usize,
-        index: usize,
-        side: NestedRootSide,
-    ) -> Result<NestedRootLocation, PersistentMapRejection> {
-        let plan = self.nested_orders.get(store).and_then(|plan| *plan).ok_or(
-            PersistentMapRejection::InvalidHamtInvariant {
-                message: "nested semantic map order is not prepared",
-            },
-        )?;
-        let physical_entry = *self
-            .nested_order_indices
-            .get(
-                plan.order_start
-                    .checked_add(index)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            )
-            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
-                message: "nested semantic ordered entry is absent",
-            })?;
-        let checkpoint = *self
-            .nested_entry_checkpoints
-            .get(
-                plan.checkpoint_start
-                    .checked_add(physical_entry)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            )
-            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
-                message: "nested semantic entry checkpoint is absent",
-            })?;
-        Ok(NestedRootLocation {
-            store,
-            checkpoint,
-            side,
-        })
     }
 
     fn prepare_nested_maps(
@@ -12274,22 +12131,6 @@ impl PersistentSemanticWorkspace {
     }
 }
 
-pub(super) fn semantic_compare_persistent_roots(
-    left: &PersistentRoot,
-    right: &PersistentRoot,
-) -> Result<Ordering, PersistentMapRejection> {
-    let mut workspace = PersistentSemanticWorkspace::default();
-    workspace.compare_roots(left, right)
-}
-
-pub(super) fn semantic_equal_persistent_roots(
-    left: &PersistentRoot,
-    right: &PersistentRoot,
-) -> Result<bool, PersistentMapRejection> {
-    let mut workspace = PersistentSemanticWorkspace::default();
-    workspace.exact_equal_operation(left, right, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
-}
-
 #[derive(Clone, Copy)]
 struct PersistentSemantics;
 
@@ -12446,6 +12287,10 @@ fn reserve_exact_compare<T>(
 enum PutPolicy {
     LastWins,
     RejectDuplicate,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed only by test-gated constructors")
+    )]
     UpdateExisting,
 }
 
@@ -12563,6 +12408,7 @@ struct PersistentMapMaterializationReport {
 
 /// Detached accounting for one exact whole-store comparison.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 struct PersistentMapExactCompareReport {
     left_len: usize,
     right_len: usize,
@@ -12642,6 +12488,13 @@ impl PersistentMapMaterializationReport {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 struct PersistentMapMutation {
     store: PersistentMapStore,
     report: PersistentMapOperationReport,
@@ -12665,6 +12518,7 @@ pub(super) struct PersistentMapBulkError {
 }
 
 impl PersistentMapBulkError {
+    #[cfg(test)]
     fn cause(&self) -> &PersistentMapRejection {
         &self.cause
     }
@@ -12936,6 +12790,13 @@ struct OwnedSemanticDiscoveryObject {
 /// reachable structural map in bounded graph steps, retaining canonical map
 /// loci for the later order and pair stages. It never publishes a partial
 /// schedule. An allocation refusal leaves the current source edge unconsumed.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 pub(super) struct OwnedSemanticMapDiscovery {
     source: OwnedTerm,
     root: PersistentRoot,
@@ -12977,6 +12838,7 @@ impl OwnedSemanticMapDiscovery {
     }
 
     /// Return the unchanged detached owner after cancellation or completion.
+    #[cfg(test)]
     pub(super) fn into_source(self) -> OwnedTerm {
         self.source
     }
@@ -13370,6 +13232,7 @@ impl OwnedSemanticMapOrderBuilder {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn into_source(self) -> OwnedTerm {
         self.discovery.into_source()
     }
@@ -13527,6 +13390,10 @@ pub(super) struct OwnedSemanticMapSortCompare {
     loader_order: bool,
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticMapSortProgress {
     Pending {
         work_charged: usize,
@@ -13605,6 +13472,7 @@ impl OwnedSemanticMapSorter {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn into_source(self) -> OwnedTerm {
         self.builder.into_source()
     }
@@ -14173,6 +14041,7 @@ impl OwnedSemanticFragmentScheduleSlot {
         comparator.reserve_capacity(required_tasks, required_seen)
     }
 
+    #[cfg(test)]
     pub(super) fn sorter(&self) -> Option<&OwnedSemanticMapSorter> {
         match self.state.as_ref()? {
             OwnedSemanticFragmentScheduleState::Ready(sorter) => Some(sorter),
@@ -14919,6 +14788,10 @@ impl OwnedSemanticForeignFragmentDiscovery {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticCrossBackingProgress {
     Pending {
         work_charged: usize,
@@ -15168,6 +15041,10 @@ impl OwnedSemanticCrossBackingDiscovery {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticFragmentCohortProgress {
     Pending {
         work_charged: usize,
@@ -15558,6 +15435,10 @@ pub(super) struct OwnedSemanticNestedStoreSortCompare {
     right_entry: usize,
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticNestedStoreSortProgress {
     Pending {
         work_charged: usize,
@@ -16353,11 +16234,13 @@ pub(super) enum OwnedSemanticNestedStoreCompareProgress {
 /// Reborrows one Store key pair from immutable physical checkpoints. Its pair
 /// cursor retains only semantic loci across reductions. Map-valued keys need
 /// the full cross-backing prepared source and remain an explicit rejection.
+#[cfg(test)]
 pub(super) struct OwnedSemanticNestedStoreSortComparator {
     active: Option<OwnedSemanticNestedStoreSortCompare>,
     pair: OwnedSemanticPairCursor<ResolvedFragmentRoot>,
 }
 
+#[cfg(test)]
 impl OwnedSemanticNestedStoreSortComparator {
     pub(super) fn new() -> Self {
         Self {
@@ -16597,6 +16480,10 @@ impl OwnedSemanticCrossBackingStoreComparator {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
     Pending {
         work_charged: usize,
@@ -16645,6 +16532,10 @@ enum OwnedSemanticCrossBackingStoreState {
     Ready(OwnedSemanticNestedStoreSorter),
 }
 
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum OwnedSemanticOverrideProgress {
     Pending {
         work_charged: usize,
@@ -18212,6 +18103,7 @@ pub(super) fn build_module_literal_hamt_store(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) struct ModuleLiteralHamtStoreCensusReport {
     pub(super) store_count: usize,
     pub(super) retained_requested_payload_bytes: u64,
@@ -18226,6 +18118,7 @@ pub(super) struct ModuleLiteralHamtStoreCensusReport {
     pub(super) rss_bytes: Option<u64>,
 }
 
+#[cfg(test)]
 pub(super) fn observe_module_literal_hamt_stores<'store>(
     stores: impl IntoIterator<Item = &'store Arc<PersistentMapStore>>,
 ) -> Result<ModuleLiteralHamtStoreCensusReport, PersistentMapRejection> {
@@ -18376,6 +18269,7 @@ impl PartialEq<PersistentMapRejection> for PersistentMapMutationError {
 }
 
 impl PersistentMapMutationError {
+    #[cfg(test)]
     fn cause(&self) -> &PersistentMapRejection {
         &self.cause
     }
@@ -18426,6 +18320,7 @@ impl PersistentNestedStoreIdentity {
 }
 
 impl PersistentNestedStoreEdge {
+    #[cfg(test)]
     fn new(store: PersistentMapStore) -> Self {
         Self(Arc::new(store))
     }
@@ -18518,6 +18413,10 @@ pub(super) enum PersistentMapSnapshotImport {
 }
 
 /// Scalar progress from one immutable Store snapshot selection.
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum PersistentMapSnapshotSelection {
     End {
         end: usize,
@@ -18534,6 +18433,10 @@ pub(super) enum PersistentMapSnapshotSelection {
 /// Unlike [`PersistentMapSnapshotSelection`], this projection clones no
 /// owner edge. The caller must separately retain and revalidate the Store
 /// version that qualifies the checkpoint.
+#[allow(
+    dead_code,
+    reason = "diagnostic evidence fields no caller reads; see the backlog entry on dead persistent-store evidence"
+)]
 pub(super) enum PersistentMapSnapshotBorrowedSelection<'store> {
     End {
         end: usize,
@@ -18594,6 +18497,10 @@ enum PersistentMapSourceOrder {
 
 #[derive(Clone, Copy)]
 enum PersistentMapBulkCohortPolicy {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed only by test-gated constructors")
+    )]
     ExclusiveIndependent,
     ModuleLiteralShared {
         identity: UniqueFragmentIdentity,
@@ -18658,16 +18565,19 @@ enum PersistentMapLineageMutationPlan {
     HamtDynamic,
 }
 
+#[cfg(test)]
 struct PersistentMapNestedRootError {
     store: PersistentMapStore,
 }
 
+#[cfg(test)]
 impl fmt::Debug for PersistentMapNestedRootError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PersistentMapNestedRootError::ForeignStoreScope")
     }
 }
 
+#[cfg(test)]
 impl PersistentMapNestedRootError {
     fn into_store(self) -> PersistentMapStore {
         self.store
@@ -19054,6 +18964,7 @@ impl PersistentMapStore {
         Self::new_with_source(vm, PersistentMapSourceOrder::HamtDynamic)
     }
 
+    #[cfg(test)]
     fn into_nested_root(
         self,
         vm: &VmIdentityDomain,
@@ -19066,6 +18977,7 @@ impl PersistentMapStore {
         ))
     }
 
+    #[cfg(test)]
     pub(super) fn from_hamt_pairs_last_wins(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
@@ -19081,6 +18993,7 @@ impl PersistentMapStore {
         )
     }
 
+    #[cfg(test)]
     fn from_flat_pairs_last_wins(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
@@ -19096,6 +19009,7 @@ impl PersistentMapStore {
         )
     }
 
+    #[cfg(test)]
     fn from_hamt_pairs_reject_duplicates(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
@@ -19475,6 +19389,7 @@ impl PersistentMapStore {
         Ok(PersistentMapScope { store: self, vm })
     }
 
+    #[cfg(test)]
     fn cursor(&self) -> Result<PersistentMapCursor, PersistentMapRejection> {
         Ok(PersistentMapCursor {
             inner: self.map.cursor().map_err(map_cursor_error)?,
@@ -19996,6 +19911,10 @@ enum PersistentBorrowedOrderReserve {
         entry_ordinal: usize,
         order_ordinal: usize,
     },
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed only by test-gated constructors")
+    )]
     ExactCompare {
         entry_ordinal: usize,
         order_ordinal: usize,
@@ -20126,6 +20045,7 @@ impl<'store> PersistentMapBorrowedOrder<'store> {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg(test)]
 struct PersistentMapExactCompareProgress {
     left_len: usize,
     right_len: usize,
@@ -20136,6 +20056,7 @@ struct PersistentMapExactCompareProgress {
     value_comparisons: u64,
 }
 
+#[cfg(test)]
 fn exact_compare_report(
     progress: PersistentMapExactCompareProgress,
     left: Option<&PersistentMapBorrowedOrder<'_>>,
@@ -20198,10 +20119,12 @@ fn exact_compare_report(
     Ok(report)
 }
 
+#[cfg(test)]
 struct PersistentMapLookup {
     entry: Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
 }
 
+#[cfg(test)]
 impl PersistentMapLookup {
     fn key(&self) -> &PersistentRoot {
         self.entry.key()
@@ -20213,6 +20136,7 @@ impl PersistentMapLookup {
 }
 
 impl PersistentMapScope<'_, '_> {
+    #[cfg(test)]
     fn get(
         &self,
         key: &PersistentRoot,
@@ -20265,6 +20189,7 @@ impl PersistentMapScope<'_, '_> {
         clippy::result_large_err,
         reason = "typed failure returns both exact 40-byte candidate roots without boxing"
     )]
+    #[cfg(test)]
     fn put_reject_duplicate(
         &self,
         key: PersistentRoot,
@@ -20282,6 +20207,7 @@ impl PersistentMapScope<'_, '_> {
         clippy::result_large_err,
         reason = "typed failure returns both exact 40-byte candidate roots without boxing"
     )]
+    #[cfg(test)]
     fn update_existing(
         &self,
         key: PersistentRoot,
@@ -20546,6 +20472,7 @@ impl PersistentMapScope<'_, '_> {
     /// lexicographically, and examine values only when every key is equal. This
     /// follows the BEAM operator law; it does not reproduce OTP's exact-mode
     /// `cmp_term/2` flat-map atom-index shortcut, whose sign can differ.
+    #[cfg(test)]
     fn compare_store_exact(
         &self,
         right_store: &PersistentMapStore,
@@ -20840,20 +20767,30 @@ const _: () = {
 };
 
 impl PersistentMapOrderedMaterialization {
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.rows.len()
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
+    #[cfg(test)]
     fn rows(&self) -> &[(PersistentRoot, PersistentRoot)] {
         &self.rows
     }
 }
 
 /// Owning O(depth) traversal state over one immutable store version.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 struct PersistentMapCursor {
     inner: OtpHamtCursor<PersistentRoot, PersistentRoot>,
 }
@@ -20864,20 +20801,24 @@ const _: () = {
 };
 
 impl PersistentMapCursor {
+    #[cfg(test)]
     fn current(&self) -> Option<(&PersistentRoot, &PersistentRoot)> {
         self.inner
             .current()
             .map(|entry| (entry.key(), entry.value()))
     }
 
+    #[cfg(test)]
     fn advance(&mut self) -> Result<bool, PersistentMapRejection> {
         self.inner.advance().map_err(map_cursor_error)
     }
 
+    #[cfg(test)]
     fn heap_reserved_bytes(&self) -> usize {
         self.inner.heap_reserved_bytes()
     }
 
+    #[cfg(test)]
     fn inline_bytes(&self) -> usize {
         size_of::<Self>()
     }
@@ -20961,6 +20902,7 @@ pub(super) struct PersistentMapExternalLeaseCensus {
 }
 
 impl PersistentMapObservation {
+    #[cfg(test)]
     fn measure_store_roots<'store>(
         stores: impl IntoIterator<Item = &'store PersistentMapStore>,
     ) -> Result<Self, PersistentMapRejection> {
@@ -21028,6 +20970,7 @@ impl PersistentMapObservation {
         Ok(report)
     }
 
+    #[cfg(test)]
     fn module_literal_hamt_store_census_report(
         &self,
     ) -> Result<ModuleLiteralHamtStoreCensusReport, PersistentMapRejection> {
@@ -21670,11 +21613,9 @@ mod tests {
 
     use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-    use crate::{ErasedResource, MagicPayload, Pid, Port, Ref, ResourceRef};
+    use crate::{ErasedResource, MagicPayload, ResourceRef};
 
-    use super::super::fragment_lifecycle::{
-        FragmentExternalIdentitySourceGroup, FragmentMagicSourceRejection,
-    };
+    use super::super::fragment_lifecycle::FragmentMagicSourceRejection;
     use super::super::structural_fragment::{
         FRAGMENT_FUN_METADATA_WORDS, cyclic_tuple_fragment_test_projection,
     };
@@ -21685,51 +21626,6 @@ mod tests {
         WordOffset, execution_word_proof,
     };
     use super::*;
-
-    struct TestBinaryAllocation {
-        bytes: Box<[u8]>,
-        reference: crate::Ref,
-        drops: Arc<AtomicUsize>,
-    }
-
-    impl crate::NativeResourceAllocationManifest for TestBinaryAllocation {
-        fn reference(&self) -> &crate::Ref {
-            &self.reference
-        }
-
-        fn value_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    impl Drop for TestBinaryAllocation {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, AtomicOrdering::SeqCst);
-        }
-    }
-
-    fn native_binary_storage(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> BinaryStorage {
-        let allocation =
-            crate::NativeResourceAllocationLease::from_manifest(Arc::new(TestBinaryAllocation {
-                bytes: bytes.into_boxed_slice(),
-                reference: crate::Ref::external(
-                    erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[91, 0, 0]).unwrap(),
-                ),
-                drops,
-            }));
-        let lease = crate::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
-            &manifest
-                .as_any()
-                .downcast_ref::<TestBinaryAllocation>()
-                .expect("test binary allocation")
-                .bytes
-        });
-        BinaryStorage::native_resource(lease)
-    }
 
     enum IndependentNode {
         Small(i64),
@@ -21744,13 +21640,6 @@ mod tests {
         },
         Nil,
         Tuple(Vec<usize>),
-        NativeRecord {
-            module: Atom,
-            name: Atom,
-            is_exported: bool,
-            field_names: Vec<Atom>,
-            values: Vec<usize>,
-        },
         Cons([usize; 2]),
     }
 
@@ -21798,9 +21687,9 @@ mod tests {
                     },
                 ))),
                 IndependentNode::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                IndependentNode::Tuple(_)
-                | IndependentNode::NativeRecord { .. }
-                | IndependentNode::Cons(_) => Ok(SemanticValue::Object(index)),
+                IndependentNode::Tuple(_) | IndependentNode::Cons(_) => {
+                    Ok(SemanticValue::Object(index))
+                }
             }
         }
 
@@ -21837,18 +21726,6 @@ mod tests {
                 Some(IndependentNode::Tuple(fields)) => Ok(SemanticObjectHeader::Tuple {
                     arity: fields.len(),
                 }),
-                Some(IndependentNode::NativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    field_names,
-                    values,
-                }) if field_names.len() == values.len() => Ok(SemanticObjectHeader::NativeRecord {
-                    module: module.as_str(),
-                    name: name.as_str(),
-                    is_exported: *is_exported,
-                    field_count: field_names.len(),
-                }),
                 Some(IndependentNode::Cons(_)) => Ok(SemanticObjectHeader::Cons),
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             }
@@ -21856,16 +21733,10 @@ mod tests {
 
         fn native_record_field_name(
             &self,
-            object: Self::Object,
-            index: usize,
+            _object: Self::Object,
+            _index: usize,
         ) -> Result<&str, PersistentMapRejection> {
-            match self.nodes.get(object) {
-                Some(IndependentNode::NativeRecord { field_names, .. }) => field_names
-                    .get(index)
-                    .map(Atom::as_str)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection),
-                _ => Err(PersistentMapRejection::InvalidFragmentProjection),
-            }
+            Err(PersistentMapRejection::InvalidFragmentProjection)
         }
 
         fn object_field_value(
@@ -21875,7 +21746,6 @@ mod tests {
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             let field = match self.nodes.get(object) {
                 Some(IndependentNode::Tuple(fields)) => fields.get(index).copied(),
-                Some(IndependentNode::NativeRecord { values, .. }) => values.get(index).copied(),
                 Some(IndependentNode::Cons(fields)) => fields.get(index).copied(),
                 _ => None,
             }
@@ -23094,44 +22964,6 @@ mod tests {
         assert!(retired.upgrade().is_none());
     }
 
-    /// Independent borrowed resource oracle with no Fragment storage.
-    struct IndependentResourceSemanticSource<'resource> {
-        resource: &'resource ResourceRef,
-    }
-
-    impl ExactMapKeySemanticSource for IndependentResourceSemanticSource<'_> {
-        type Object = Infallible;
-
-        fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            Ok(SemanticValue::Scalar(SemanticScalar::Resource(
-                SemanticResourceIdentity::Borrowed(self.resource),
-            )))
-        }
-
-        fn object_header(
-            &self,
-            _object: Self::Object,
-        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
-            unreachable!("resource source has no compound object")
-        }
-
-        fn native_record_field_name(
-            &self,
-            _object: Self::Object,
-            _index: usize,
-        ) -> Result<&str, PersistentMapRejection> {
-            unreachable!("resource source has no record metadata")
-        }
-
-        fn object_field_value(
-            &self,
-            _object: Self::Object,
-            _index: usize,
-        ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            unreachable!("resource source has no compound value")
-        }
-    }
-
     struct TestDomains {
         vm: VmIdentityDomain,
         _manifest_owner: ExternalManifestVmOwner,
@@ -23281,61 +23113,6 @@ mod tests {
             (building, top, nested, leaf)
         }
 
-        fn external_identity_root(
-            &self,
-            kind: ObjectKind,
-            source: &FragmentExternalIdentitySourceGroup,
-        ) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            let mut builder = self.fragment_domain.begin_manifest().unwrap();
-            let lease_id = builder
-                .acquire_external_identity(source, segment, WordOffset::new(2).unwrap())
-                .unwrap();
-            let shape = match kind {
-                ObjectKind::Ref => FragmentObjectShape::Ref,
-                ObjectKind::Port => FragmentObjectShape::Port,
-                ObjectKind::Pid => FragmentObjectShape::Pid,
-                _ => panic!("ordinary external identity kind is closed"),
-            };
-            self.root_with_manifest(
-                vec![
-                    proof.fragment_header(kind, 2).unwrap(),
-                    proof.fragment_bigint_limb(
-                        super::super::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER,
-                    ),
-                    proof.fragment_bigint_limb(u64::from(lease_id.get().get())),
-                ],
-                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
-                FragmentRootShape::Boxed,
-                builder.seal(),
-            )
-        }
-
-        fn external_ref(&self, identity: Ref) -> (PersistentRoot, Weak<()>) {
-            let source = self
-                .fragment_domain
-                .begin_external_ref_source(identity)
-                .unwrap();
-            self.external_identity_root(ObjectKind::Ref, &source)
-        }
-
-        fn external_port(&self, identity: Port) -> (PersistentRoot, Weak<()>) {
-            let source = self
-                .fragment_domain
-                .begin_external_port_source(identity)
-                .unwrap();
-            self.external_identity_root(ObjectKind::Port, &source)
-        }
-
-        fn external_pid(&self, identity: Pid) -> (PersistentRoot, Weak<()>) {
-            let source = self
-                .fragment_domain
-                .begin_external_pid_source(identity)
-                .unwrap();
-            self.external_identity_root(ObjectKind::Pid, &source)
-        }
-
         fn leased_binary(
             &self,
             storage: BinaryStorage,
@@ -23370,79 +23147,6 @@ mod tests {
                     proof.fragment_bigint_limb(u64::from(id.get().get())),
                 ],
                 vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
-            );
-            let root = proof.fragment_root_location(
-                FragmentRootShape::Boxed,
-                segment,
-                WordOffset::new(0).unwrap(),
-            );
-            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
-            let drop_probe = Arc::new(());
-            let weak = Arc::downgrade(&drop_probe);
-            candidate.install_drop_probe(drop_probe);
-            let (storage, _) = candidate.seal().unwrap().into_parts();
-            let shared = self
-                .fragment_domain
-                .begin_local(storage, manifest.seal())
-                .unwrap()
-                .seal()
-                .unwrap()
-                .into_shared()
-                .unwrap();
-            let group = shared.publish_roots().unwrap();
-            drop(shared);
-            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
-        }
-
-        fn binary_alias(
-            &self,
-            storage: BinaryStorage,
-            kind: ObjectKind,
-            bit_len: u64,
-            bit_start: u64,
-        ) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            let shape = match kind {
-                ObjectKind::Binary => FragmentObjectShape::Binary,
-                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
-                _ => panic!("binary alias fixture requires a binary family"),
-            };
-            let source = self
-                .fragment_domain
-                .begin_binary_source(storage)
-                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
-            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
-            let id = manifest
-                .acquire(&source, segment, WordOffset::new(9).unwrap())
-                .unwrap();
-            drop(source);
-            let structural = proof.structural_fragment_segment(
-                segment,
-                WordCount::new(10).unwrap(),
-                vec![
-                    proof.fragment_header(kind, 4).unwrap(),
-                    proof.fragment_bigint_limb(super::super::BINARY_WINDOW_ALIAS),
-                    proof.fragment_bigint_limb(bit_len),
-                    proof.fragment_bigint_limb(bit_start),
-                    proof.fragment_local(
-                        super::super::FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new(5).unwrap(),
-                    ),
-                    proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
-                    proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
-                    proof.fragment_bigint_limb(520),
-                    proof.fragment_bigint_limb(0),
-                    proof.fragment_bigint_limb(u64::from(id.get().get())),
-                ],
-                vec![
-                    proof.fragment_object_start(WordOffset::new(0).unwrap(), shape),
-                    proof.fragment_object_start(
-                        WordOffset::new(5).unwrap(),
-                        FragmentObjectShape::Binary,
-                    ),
-                ],
             );
             let root = proof.fragment_root_location(
                 FragmentRootShape::Boxed,
@@ -23503,105 +23207,6 @@ mod tests {
             self.root(
                 words,
                 vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
-                FragmentRootShape::Boxed,
-            )
-        }
-
-        fn tuple_with_leased_binary_sibling(
-            &self,
-            storage: BinaryStorage,
-        ) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            let source = self
-                .fragment_domain
-                .begin_binary_source(storage)
-                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
-            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
-            let id = manifest
-                .acquire(&source, segment, WordOffset::new(6).unwrap())
-                .unwrap();
-            drop(source);
-            let words = vec![
-                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                proof.fragment_small(17).unwrap(),
-                proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
-                proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
-                proof.fragment_bigint_limb(520),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_bigint_limb(u64::from(id.get().get())),
-            ];
-            let starts = vec![
-                proof
-                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
-                proof.fragment_object_start(
-                    WordOffset::new(2).unwrap(),
-                    FragmentObjectShape::Binary,
-                ),
-            ];
-            let structural = proof.structural_fragment_segment(
-                segment,
-                WordCount::new(7).unwrap(),
-                words,
-                starts,
-            );
-            let roots = [
-                proof.fragment_root_location(
-                    FragmentRootShape::Boxed,
-                    segment,
-                    WordOffset::new(0).unwrap(),
-                ),
-                proof.fragment_root_location(
-                    FragmentRootShape::Boxed,
-                    segment,
-                    WordOffset::new(2).unwrap(),
-                ),
-            ];
-            let mut candidate =
-                proof.fragment_storage_seal_candidate(vec![structural], roots.into());
-            let drop_probe = Arc::new(());
-            let weak = Arc::downgrade(&drop_probe);
-            candidate.install_drop_probe(drop_probe);
-            let (storage, _) = candidate.seal().unwrap().into_parts();
-            let shared = self
-                .fragment_domain
-                .begin_local(storage, manifest.seal())
-                .unwrap()
-                .seal()
-                .unwrap()
-                .into_shared()
-                .unwrap();
-            let group = shared.publish_roots().unwrap();
-            drop(shared);
-            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
-        }
-
-        fn tuple_with_inline_binary(&self, byte: u8) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            self.root(
-                vec![
-                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                    proof.fragment_local(
-                        FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new(2).unwrap(),
-                    ),
-                    proof.fragment_header(ObjectKind::Binary, 3).unwrap(),
-                    proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
-                    proof.fragment_bigint_limb(8),
-                    proof.fragment_bigint_limb(u64::from(byte) << 56),
-                ],
-                vec![
-                    proof.fragment_object_start(
-                        WordOffset::new(0).unwrap(),
-                        FragmentObjectShape::Tuple,
-                    ),
-                    proof.fragment_object_start(
-                        WordOffset::new(2).unwrap(),
-                        FragmentObjectShape::Binary,
-                    ),
-                ],
                 FragmentRootShape::Boxed,
             )
         }
@@ -23858,103 +23463,6 @@ mod tests {
             let group = shared.publish_roots().unwrap();
             drop(shared);
             (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
-        }
-
-        fn tuple_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            self.resource_graph(
-                resource,
-                vec![
-                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                    proof.fragment_local(
-                        FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new(2).unwrap(),
-                    ),
-                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                    proof.fragment_bigint_limb(0),
-                ],
-                vec![
-                    proof.fragment_object_start(
-                        WordOffset::new(0).unwrap(),
-                        FragmentObjectShape::Tuple,
-                    ),
-                    proof.fragment_object_start(
-                        WordOffset::new(2).unwrap(),
-                        FragmentObjectShape::Resource,
-                    ),
-                ],
-                FragmentRootShape::Boxed,
-                3,
-            )
-        }
-
-        fn cons_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            self.resource_graph(
-                resource,
-                vec![
-                    proof.fragment_local(
-                        FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new(2).unwrap(),
-                    ),
-                    proof.fragment_nil(),
-                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                    proof.fragment_bigint_limb(0),
-                ],
-                vec![
-                    proof.fragment_object_start(
-                        WordOffset::new(0).unwrap(),
-                        FragmentObjectShape::Cons,
-                    ),
-                    proof.fragment_object_start(
-                        WordOffset::new(2).unwrap(),
-                        FragmentObjectShape::Resource,
-                    ),
-                ],
-                FragmentRootShape::Cons,
-                3,
-            )
-        }
-
-        fn native_record_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            let segment = SegmentId::new(1).unwrap();
-            let module = atom_registry::intern_atom(&Atom::known("resource_record_module"));
-            let name = atom_registry::intern_atom(&Atom::known("resource_record"));
-            let field = atom_registry::intern_atom(&Atom::known("resource"));
-            self.resource_graph(
-                resource,
-                vec![
-                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                    proof.fragment_atom(module.index()).unwrap(),
-                    proof.fragment_atom(name.index()).unwrap(),
-                    proof.fragment_bigint_limb(1),
-                    proof.fragment_atom(field.index()).unwrap(),
-                    proof.fragment_local(
-                        FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new(6).unwrap(),
-                    ),
-                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
-                    proof.fragment_bigint_limb(0),
-                ],
-                vec![
-                    proof.fragment_object_start(
-                        WordOffset::new(0).unwrap(),
-                        FragmentObjectShape::NativeRecord,
-                    ),
-                    proof.fragment_object_start(
-                        WordOffset::new(6).unwrap(),
-                        FragmentObjectShape::Resource,
-                    ),
-                ],
-                FragmentRootShape::Boxed,
-                7,
-            )
         }
 
         fn tuple_of_smalls(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {
@@ -25046,120 +24554,6 @@ mod tests {
     }
 
     #[test]
-    fn family_admission_is_exhaustive_and_closed() {
-        let admitted: Vec<_> = PersistentMapTermFamily::ALL
-            .into_iter()
-            .map(persistent_map_family_admission)
-            .collect();
-        assert_eq!(
-            admitted
-                .iter()
-                .filter(|admission| matches!(
-                    admission,
-                    PersistentMapFamilyAdmission::PortableImmediate
-                ))
-                .count(),
-            3
-        );
-        assert_eq!(
-            admitted
-                .iter()
-                .filter(|admission| matches!(
-                    admission,
-                    PersistentMapFamilyAdmission::FragmentScalar
-                ))
-                .count(),
-            9
-        );
-        assert_eq!(
-            admitted
-                .iter()
-                .filter(|admission| matches!(
-                    admission,
-                    PersistentMapFamilyAdmission::FragmentCompound
-                ))
-                .count(),
-            6
-        );
-        assert_eq!(
-            admitted
-                .iter()
-                .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
-                .count(),
-            2
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::BigInt),
-            PersistentMapFamilyAdmission::FragmentScalar
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::Float),
-            PersistentMapFamilyAdmission::FragmentScalar
-        );
-        let admitted_families: Vec<_> = PersistentMapTermFamily::ALL
-            .into_iter()
-            .filter(|family| {
-                !matches!(
-                    persistent_map_family_admission(*family),
-                    PersistentMapFamilyAdmission::Rejected(_)
-                )
-            })
-            .collect();
-        assert_eq!(
-            admitted_families,
-            vec![
-                PersistentMapTermFamily::Small,
-                PersistentMapTermFamily::Atom,
-                PersistentMapTermFamily::Nil,
-                PersistentMapTermFamily::Cons,
-                PersistentMapTermFamily::BigInt,
-                PersistentMapTermFamily::Float,
-                PersistentMapTermFamily::Ref,
-                PersistentMapTermFamily::MagicRef,
-                PersistentMapTermFamily::Fun,
-                PersistentMapTermFamily::Port,
-                PersistentMapTermFamily::Resource,
-                PersistentMapTermFamily::Pid,
-                PersistentMapTermFamily::Tuple,
-                PersistentMapTermFamily::FlatMap,
-                PersistentMapTermFamily::HamtMap,
-                PersistentMapTermFamily::Binary,
-                PersistentMapTermFamily::BitBinary,
-                PersistentMapTermFamily::NativeRecord,
-            ]
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::MagicRef),
-            PersistentMapFamilyAdmission::FragmentScalar
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::Fun),
-            PersistentMapFamilyAdmission::FragmentCompound
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::Resource),
-            PersistentMapFamilyAdmission::FragmentScalar
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::HamtMap),
-            PersistentMapFamilyAdmission::FragmentCompound
-        );
-        assert_eq!(
-            persistent_map_family_admission(PersistentMapTermFamily::NativeRecord),
-            PersistentMapFamilyAdmission::FragmentCompound
-        );
-        for family in [
-            PersistentMapTermFamily::Binary,
-            PersistentMapTermFamily::BitBinary,
-        ] {
-            assert_eq!(
-                persistent_map_family_admission(family),
-                PersistentMapFamilyAdmission::FragmentScalar
-            );
-        }
-    }
-
-    #[test]
     fn layouts_pin_compact_nodes_entries_and_cursor_state() {
         assert_eq!(
             size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
@@ -25948,60 +25342,6 @@ mod tests {
         assert_small(found.value(), 9);
     }
 
-    fn assert_production_workspace_matches_oracle(left: &PersistentRoot, right: &PersistentRoot) {
-        let routing = FixedMapKeyState;
-        let mut workspace = PersistentSemanticWorkspace::default();
-        let production_left = workspace.hash_root(&routing, left).unwrap();
-        let production_right = workspace.hash_root(&routing, right).unwrap();
-        let production_order = workspace.compare_roots(left, right).unwrap();
-        assert_eq!(
-            production_left,
-            exact_semantic_hash(&routing, &PersistentRootSemanticSource::new(left).unwrap())
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            production_right,
-            exact_semantic_hash(&routing, &PersistentRootSemanticSource::new(right).unwrap())
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            production_order,
-            exact_semantic_compare(
-                &PersistentRootSemanticSource::new(left).unwrap(),
-                &PersistentRootSemanticSource::new(right).unwrap(),
-            )
-            .unwrap()
-            .0
-        );
-    }
-
-    fn assert_production_workspace_matches_sources<Left, Right>(
-        left_root: &PersistentRoot,
-        right_root: &PersistentRoot,
-        left_source: &Left,
-        right_source: &Right,
-    ) where
-        Left: ExactMapKeySemanticSource,
-        Right: ExactMapKeySemanticSource,
-    {
-        let routing = FixedMapKeyState;
-        let mut workspace = PersistentSemanticWorkspace::default();
-        assert_eq!(
-            workspace.hash_root(&routing, left_root).unwrap(),
-            exact_semantic_hash(&routing, left_source).unwrap().0
-        );
-        assert_eq!(
-            workspace.hash_root(&routing, right_root).unwrap(),
-            exact_semantic_hash(&routing, right_source).unwrap().0
-        );
-        assert_eq!(
-            workspace.compare_roots(left_root, right_root).unwrap(),
-            exact_semantic_compare(left_source, right_source).unwrap().0
-        );
-    }
-
     #[test]
     fn bulk_workspace_latch_covers_deep_wide_and_asymmetric_dag_without_growth() {
         let domains = TestDomains::new();
@@ -26503,7 +25843,6 @@ mod tests {
                 | IndependentNode::LocalIdentity(_)
                 | IndependentNode::Binary { .. }
                 | IndependentNode::Tuple(_)
-                | IndependentNode::NativeRecord { .. }
                 | IndependentNode::Cons(_) => unreachable!(),
             };
             let persistent = PersistentRootSemanticSource::new(&persistent_root).unwrap();

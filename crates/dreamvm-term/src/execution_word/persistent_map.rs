@@ -387,10 +387,6 @@ impl Clone for PersistentRootRepr {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the projection is consumed only by the private persistent store precursor"
-)]
 pub(super) enum PersistentRootProjection<'root> {
     Inline(&'root PortableImmediate),
     Fragment {
@@ -533,10 +529,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the private store admission compares exact retirement cohorts"
-    )]
     pub(super) fn shares_fragment_backing_with(&self, other: &Self) -> bool {
         match (&self.repr, &other.repr) {
             (PersistentRootRepr::Fragment(left), PersistentRootRepr::Fragment(right)) => {
@@ -591,10 +583,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the projection is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn project(&self) -> Result<PersistentRootProjection<'_>, RootResolutionRejection> {
         match &self.repr {
             PersistentRootRepr::Inline(immediate) => {
@@ -724,10 +712,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "VM admission is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         match &self.repr {
             PersistentRootRepr::Inline(_) => true,
@@ -736,10 +720,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "cohort admission is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn has_exclusive_fragment_backing(&self) -> bool {
         match &self.repr {
             PersistentRootRepr::Inline(_) => true,
@@ -748,10 +728,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "cohort evidence is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn fragment_backing_strong_count(&self) -> Option<usize> {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
@@ -760,10 +736,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "store accounting is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn retained_fragment_requested_bytes(&self) -> u64 {
         match &self.repr {
             PersistentRootRepr::Inline(_) => 0,
@@ -772,10 +744,6 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "store accounting is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn retained_fragment_requested_allocations(&self) -> u64 {
         match &self.repr {
             PersistentRootRepr::Inline(_) => 0,

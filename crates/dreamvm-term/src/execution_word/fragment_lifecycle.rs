@@ -55,9 +55,8 @@ use super::persistent_map_store::{
     PersistentMapStore,
 };
 use super::structural_fragment::{
-    FragmentBinaryProjection, FragmentManifestProjection, FragmentNumericProjection,
-    FragmentObjectShape, FragmentProjectionRejection, ResolvedFragmentRoot,
-    ValidatedFragmentRootTable,
+    FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape,
+    ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
     ActivatedModuleLiteralHamtCohort, FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection,
@@ -264,10 +263,6 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "proof-only manifest source constructors are erased from production"
-)]
 enum FragmentLeaseOwner {
     Binary(BinaryOwnerLease),
     Resource(FragmentBox<ResourceRef>),
@@ -276,10 +271,6 @@ enum FragmentLeaseOwner {
     PersistentMap(Arc<PersistentMapStore>),
 }
 
-#[allow(
-    dead_code,
-    reason = "proof-only external identity sources are erased from production"
-)]
 #[derive(Debug)]
 enum FragmentExternalIdentityOwner {
     Ref(Ref),
@@ -314,10 +305,6 @@ impl FragmentExternalIdentityOwner {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the phase-1 manifest owner precedes its reviewed B5 copy consumer"
-)]
 struct FragmentMagicOwner {
     identity: Ref,
     payload: MagicPayload,
@@ -1738,10 +1725,6 @@ pub struct RootGroup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "slice 2 proves private resolution before a guarded projection consumer exists"
-)]
 pub(super) enum RootResolutionRejection {
     DomainMismatch,
     GenerationMismatch,
@@ -1771,10 +1754,6 @@ impl RootGroup {
         self.roots.retained_requested_allocations()
     }
 
-    #[allow(
-        dead_code,
-        reason = "slice 2 proves root identity before a guarded carrier consumer exists"
-    )]
     fn root_id(&self, index: usize) -> Option<RootId> {
         let ordinal = u32::try_from(index.checked_add(1)?)
             .ok()
@@ -1786,10 +1765,6 @@ impl RootGroup {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "slice 2 proves root identity before a guarded projection consumer exists"
-    )]
     fn location_for(
         &self,
         root: &RootId,
@@ -3214,10 +3189,6 @@ impl SealedFragmentBacking {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "slice 2 keeps root resolution private until a guarded projection consumer exists"
-    )]
     pub(super) fn resolve_root(
         &self,
         root: &RootId,
@@ -5760,10 +5731,6 @@ impl SharedFragmentRoot {
         self.fragment.identity()
     }
 
-    #[allow(
-        dead_code,
-        reason = "shared root projection remains private until the 5b scoped facade cut"
-    )]
     pub(super) fn resolve(&self) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
         self.fragment.backing.resolve_root(&self.root)
     }
@@ -5841,10 +5808,6 @@ impl SharedFragmentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "projection is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn projection(
         &self,
     ) -> Result<(&FragmentBackingV1, ResolvedFragmentRoot), RootResolutionRejection> {
@@ -5852,16 +5815,16 @@ impl SharedFragmentRoot {
         Ok((&self.fragment.backing.fragment_storage, resolved))
     }
 
-    #[allow(
-        dead_code,
-        reason = "boxed numeric projection is the carrier prerequisite for the next persistent adapter packet"
-    )]
+    #[cfg(test)]
     pub(super) fn numeric_projection(
         &self,
-    ) -> Result<FragmentNumericProjection<'_>, FragmentProjectionRejection> {
-        let resolved = self
-            .resolve()
-            .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+    ) -> Result<
+        super::structural_fragment::FragmentNumericProjection<'_>,
+        super::structural_fragment::FragmentProjectionRejection,
+    > {
+        let resolved = self.resolve().map_err(|_| {
+            super::structural_fragment::FragmentProjectionRejection::MalformedObject
+        })?;
         self.fragment
             .backing
             .fragment_storage
@@ -6004,26 +5967,14 @@ impl SharedFragmentRoot {
         self.shares_backing_with(other) && self.root.same_identity(&other.root)
     }
 
-    #[allow(
-        dead_code,
-        reason = "cohort admission is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn backing_strong_count(&self) -> usize {
         Arc::strong_count(&self.fragment.backing)
     }
 
-    #[allow(
-        dead_code,
-        reason = "store accounting is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn retained_requested_bytes(&self) -> u64 {
         self.fragment.backing.retained_requested_bytes()
     }
 
-    #[allow(
-        dead_code,
-        reason = "store accounting is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn retained_requested_allocations(&self) -> u64 {
         self.fragment.backing.retained_requested_allocations()
     }
@@ -6829,7 +6780,9 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::super::structural_fragment::FragmentNumericProjection;
+    use super::super::structural_fragment::{
+        FragmentNumericProjection, FragmentProjectionRejection,
+    };
     use super::super::term_domain::{SchedulerTermLease, TermDomainOwner};
     use super::super::{
         OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,

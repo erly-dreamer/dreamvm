@@ -201,7 +201,9 @@ const TWO_COLOR_BITS: u64 = 2;
 const START_KIND_BITS: u64 = 2;
 const START_KINDS_PER_BYTE: usize = 4;
 const START_KIND_MASK: u8 = 0b11;
+#[cfg(test)]
 const COMPACT_SEGMENT_LIMIT: usize = 512;
+#[cfg(test)]
 const COMPACT_SEGMENT_WORDS: u64 = 1_u64 << 24;
 
 /// Shape carried by one packed Fragment root location.
@@ -386,10 +388,6 @@ pub(super) struct FragmentFunProjection<'backing> {
 }
 
 #[derive(Clone, Copy)]
-#[allow(
-    dead_code,
-    reason = "the next bounded checkpoint consumes inline bytes in the B5 copy planner"
-)]
 pub(super) enum FragmentBinaryProjection<'backing> {
     Inline {
         kind: ObjectKind,
@@ -918,10 +916,6 @@ impl StructuralFragmentSealError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(
-    dead_code,
-    reason = "all two-bit states are part of the retained fail-closed index"
-)]
 enum PackedFragmentStartKind {
     None = 0,
     Boxed = 1,
@@ -950,10 +944,6 @@ impl PackedFragmentStartKind {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "C1 retains the index before its production projection consumer"
-    )]
     const fn decode(bits: u8) -> Self {
         match bits & START_KIND_MASK {
             0 => Self::None,
@@ -1033,10 +1023,6 @@ impl PackedFragmentStartIndex {
         Ok(())
     }
 
-    #[allow(
-        dead_code,
-        reason = "C1 retains the index before its production projection consumer"
-    )]
     fn kind(&self, word_len: usize, offset: usize) -> PackedFragmentStartKind {
         if offset >= word_len {
             return PackedFragmentStartKind::None;
@@ -1064,10 +1050,6 @@ struct SealedFragmentSegment {
 }
 
 impl SealedFragmentSegment {
-    #[allow(
-        dead_code,
-        reason = "C1 retains exact-start validation before RegionSet projection"
-    )]
     fn exact_start_shape(&self, offset: WordOffset) -> Option<FragmentObjectShape> {
         self.exact_start_shape_and_span(offset)
             .map(|(shape, _)| shape)
@@ -1799,10 +1781,7 @@ impl ResolvedFragmentRoot {
         self.location
     }
 
-    #[allow(
-        dead_code,
-        reason = "slice 2 proves resolution before RegionSet projection consumes it"
-    )]
+    #[cfg(test)]
     pub(super) fn compact_coordinate(self) -> Result<u64, FragmentProjectionRejection> {
         let segment_index = self
             .location
@@ -1819,10 +1798,6 @@ impl ResolvedFragmentRoot {
         Ok((u64::from(segment_index) << 24) | self.location.offset())
     }
 
-    #[allow(
-        dead_code,
-        reason = "slice 2 proves resolution before RegionSet projection consumes it"
-    )]
     pub(super) const fn shape(self) -> FragmentObjectShape {
         self.shape
     }

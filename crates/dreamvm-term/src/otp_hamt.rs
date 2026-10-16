@@ -70,6 +70,7 @@ impl MapKeyHash64 {
         self.0
     }
 
+    #[cfg(test)]
     pub(crate) fn hash<T: Hash + ?Sized>(value: &T) -> Self {
         let mut hasher = MapKeyHasher64::new();
         value.hash(&mut hasher);
@@ -346,14 +347,17 @@ pub(crate) struct OtpHamtBulkError<K, V, E> {
 }
 
 impl<K, V, E> OtpHamtBulkError<K, V, E> {
+    #[cfg(test)]
     pub(crate) const fn cause(&self) -> &OtpHamtError<E> {
         &self.cause
     }
 
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> &[PreplannedRow<K, V>] {
         &self.rows
     }
 
+    #[cfg(test)]
     pub(crate) fn row_capacity(&self) -> usize {
         self.rows.capacity()
     }
@@ -364,14 +368,17 @@ impl<K, V, E> OtpHamtBulkError<K, V, E> {
 }
 
 impl<K, V, E> OtpHamtInsertError<K, V, E> {
+    #[cfg(test)]
     pub(crate) const fn cause(&self) -> &OtpHamtError<E> {
         &self.cause
     }
 
+    #[cfg(test)]
     pub(crate) const fn key(&self) -> &K {
         &self.key
     }
 
+    #[cfg(test)]
     pub(crate) const fn value(&self) -> &V {
         &self.value
     }
@@ -398,10 +405,9 @@ pub(crate) struct OtpHamtPointReport {
     pub(crate) route_depth: usize,
 }
 
-/// Completed borrowing point lookup and its physical route report.
+/// Completed borrowing point lookup.
 pub(crate) struct OtpHamtBorrowedLookup<'a, K, V> {
     pub(crate) entry: Option<&'a Entry<K, V>>,
-    pub(crate) report: OtpHamtPointReport,
 }
 
 /// One immutable hash route whose candidate keys are compared by a caller.
@@ -639,10 +645,6 @@ enum CollisionSequenceCarry<K, V> {
 impl<K, V> CollisionSequence<K, V> {
     fn len(&self) -> usize {
         self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     fn get(&self, index: usize) -> Option<&Arc<Entry<K, V>>> {
@@ -1595,20 +1597,13 @@ impl<K, V> OtpHamtMap<K, V> {
         S: KeySemantics<K>,
     {
         let Some(head) = self.root.as_deref() else {
-            return Ok(OtpHamtBorrowedLookup {
-                entry: None,
-                report: OtpHamtPointReport { route_depth: 0 },
-            });
+            return Ok(OtpHamtBorrowedLookup { entry: None });
         };
         let mut depth = 0;
-        let mut route_depth = 1;
         let mut child = head_child(head, hash, depth)?;
         loop {
             let Some(current) = child else {
-                return Ok(OtpHamtBorrowedLookup {
-                    entry: None,
-                    report: OtpHamtPointReport { route_depth },
-                });
+                return Ok(OtpHamtBorrowedLookup { entry: None });
             };
             match current {
                 Child::Entry(entry) => {
@@ -1618,15 +1613,11 @@ impl<K, V> OtpHamtMap<K, V> {
                             .map_err(OtpHamtError::Semantic)?;
                     return Ok(OtpHamtBorrowedLookup {
                         entry: found.then_some(&**entry),
-                        report: OtpHamtPointReport { route_depth },
                     });
                 }
                 Child::Collision(collision) => {
                     if collision.hash != hash {
-                        return Ok(OtpHamtBorrowedLookup {
-                            entry: None,
-                            report: OtpHamtPointReport { route_depth },
-                        });
+                        return Ok(OtpHamtBorrowedLookup { entry: None });
                     }
                     for entry in &collision.entries {
                         if semantics
@@ -1635,14 +1626,10 @@ impl<K, V> OtpHamtMap<K, V> {
                         {
                             return Ok(OtpHamtBorrowedLookup {
                                 entry: Some(&**entry),
-                                report: OtpHamtPointReport { route_depth },
                             });
                         }
                     }
-                    return Ok(OtpHamtBorrowedLookup {
-                        entry: None,
-                        report: OtpHamtPointReport { route_depth },
-                    });
+                    return Ok(OtpHamtBorrowedLookup { entry: None });
                 }
                 Child::Node(node) => {
                     depth = depth
@@ -1653,7 +1640,6 @@ impl<K, V> OtpHamtMap<K, V> {
                             "bitmap node exceeds the 64-bit route",
                         ));
                     }
-                    route_depth = depth + 1;
                     child = bitmap_child(node, hash, depth)?;
                 }
             }
@@ -1940,6 +1926,7 @@ impl<K, V> OtpHamtMap<K, V> {
         OtpHamtIter::new(self, IterDirection::Forward)
     }
 
+    #[cfg(test)]
     pub(crate) fn iter_rev(&self) -> OtpHamtIter<'_, K, V> {
         OtpHamtIter::new(self, IterDirection::Reverse)
     }
@@ -2455,6 +2442,7 @@ impl<K, V> OtpHamtMutation<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn into_unused(self) -> Option<(K, V)> {
         self.unused
     }
@@ -3239,23 +3227,6 @@ fn clone_children_with_spare<K, V, E>(
         .ok_or(OtpHamtError::Invariant("prepared child capacity overflow"))?;
     let mut prepared = control.reserve(len, stage)?;
     prepared.extend_from_slice(children);
-    Ok(prepared)
-}
-
-fn clone_entries_with_spare<K, V, E>(
-    entries: &[Arc<Entry<K, V>>],
-    spare: usize,
-    stage: &'static str,
-    control: &mut InsertPrepareControl,
-) -> Result<Vec<Arc<Entry<K, V>>>, OtpHamtError<E>> {
-    let len = entries
-        .len()
-        .checked_add(spare)
-        .ok_or(OtpHamtError::Invariant(
-            "prepared collision capacity overflow",
-        ))?;
-    let mut prepared = control.reserve(len, stage)?;
-    prepared.extend_from_slice(entries);
     Ok(prepared)
 }
 
@@ -4376,6 +4347,13 @@ enum RemoveChildShape {
     Other,
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "evidence fields are read by tests; production consumers read only the outcome"
+    )
+)]
 enum RemoveLeafPlan<'a, K, V> {
     Entry {
         removed: &'a Arc<Entry<K, V>>,
@@ -4389,7 +4367,6 @@ enum RemoveLeafPlan<'a, K, V> {
         entries: &'a CollisionSequence<K, V>,
         index: usize,
         removed: &'a Arc<Entry<K, V>>,
-        target_len: usize,
     },
 }
 
@@ -4489,7 +4466,6 @@ fn plan_point_remove<K, V, E>(
                         entries: &collision.entries,
                         index,
                         removed,
-                        target_len,
                     },
                     RemoveChildShape::Other,
                 )
@@ -5029,7 +5005,6 @@ fn prepare_point_remove_probe<K, V, E>(
             entries,
             index,
             removed,
-            target_len: _,
         } => (
             PreparedRemoveLeaf::Collision {
                 hash,
@@ -5095,7 +5070,6 @@ fn prepare_selected_point_remove<K, V, E>(
             entries,
             index,
             removed,
-            target_len: _,
         } => PreparedPointRemove {
             path,
             leaf: PreparedRemoveLeaf::Collision {
@@ -6474,6 +6448,7 @@ impl OtpHamtCursorCheckpoint {
     ///
     /// The control word is the nonzero most-significant limb. Requiring exactly
     /// five limbs prevents alternate integer encodings of one checkpoint.
+    #[cfg(test)]
     pub(crate) const fn to_number_limbs(self) -> [u64; 5] {
         [
             self.collision_ordinal,
@@ -6484,6 +6459,7 @@ impl OtpHamtCursorCheckpoint {
         ]
     }
 
+    #[cfg(test)]
     pub(crate) fn from_number_limbs(limbs: &[u64]) -> Result<Self, OtpHamtResumeError> {
         let [
             collision_ordinal,
@@ -7341,10 +7317,12 @@ impl<K, V> OtpHamtCursor<K, V> {
         self.core.checkpoint()
     }
 
+    #[cfg(test)]
     pub(crate) const fn stack_depth(&self) -> usize {
         self.core.stack_len + self.core.collision.is_some() as usize
     }
 
+    #[cfg(test)]
     pub(crate) const fn heap_reserved_bytes(&self) -> usize {
         0
     }
@@ -7381,10 +7359,12 @@ impl<K, V> OtpHamtResumedCursor<K, V> {
         self.core.checkpoint()
     }
 
+    #[cfg(test)]
     pub(crate) const fn stack_depth(&self) -> usize {
         self.core.stack_len + self.core.collision.is_some() as usize
     }
 
+    #[cfg(test)]
     pub(crate) const fn heap_reserved_bytes(&self) -> usize {
         0
     }
@@ -8819,7 +8799,7 @@ mod tests {
         assert_eq!(align_of::<OtpHamtRemoval<u64, u64>>(), 8);
         assert_eq!(size_of::<PreparedPointInsert<u64, u64>>(), 1_224);
         assert_eq!(size_of::<RemoveLayerPlan<'static, u64, u64>>(), 40);
-        assert_eq!(size_of::<PointRemovePlan<'static, u64, u64>>(), 704);
+        assert_eq!(size_of::<PointRemovePlan<'static, u64, u64>>(), 696);
         assert_eq!(size_of::<PreparedRemoveLeaf<u64, u64>>(), 32);
         assert_eq!(size_of::<PreparedRemoveLayer<u64, u64>>(), 40);
         assert_eq!(size_of::<PreparedRemovePath<u64, u64>>(), 648);

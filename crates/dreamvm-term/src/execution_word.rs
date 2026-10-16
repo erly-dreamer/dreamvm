@@ -17,10 +17,6 @@ mod fragment_lifecycle;
 mod fragment_storage;
 mod owned_term_visit;
 mod persistent_map;
-#[allow(
-    dead_code,
-    reason = "the closed persistent store remains private until its B5 descriptor cutover"
-)]
 mod persistent_map_store;
 pub use persistent_map_store::{
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlData,

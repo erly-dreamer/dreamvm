@@ -44,8 +44,6 @@ pub enum ExternalLeaseKind {
     Resource,
     /// An opaque program retained by a magic reference.
     Magic,
-    /// One exact module literal generation.
-    Literal,
     /// One exact ordinary External Pid, Port, or Ref identity owner.
     ExternalIdentity,
     /// One exact immutable persistent-map Store.
@@ -205,13 +203,11 @@ struct DomainCounters {
     acquired_binary: AtomicU64,
     acquired_resource: AtomicU64,
     acquired_magic: AtomicU64,
-    acquired_literal: AtomicU64,
     acquired_external_identity: AtomicU64,
     acquired_persistent_map: AtomicU64,
     released_binary: AtomicU64,
     released_resource: AtomicU64,
     released_magic: AtomicU64,
-    released_literal: AtomicU64,
     released_external_identity: AtomicU64,
     released_persistent_map: AtomicU64,
     ownership_transitions: AtomicU64,
@@ -257,8 +253,6 @@ pub struct ManifestKindCounts {
     pub resource: u64,
     /// Magic payload leases.
     pub magic: u64,
-    /// Exact literal-generation leases.
-    pub literal: u64,
     /// Ordinary External Pid, Port, and Ref identity leases.
     pub external_identity: u64,
     /// Immutable persistent-map Store leases.
@@ -272,7 +266,6 @@ impl ManifestKindCounts {
             ExternalLeaseKind::Binary => &mut self.binary,
             ExternalLeaseKind::Resource => &mut self.resource,
             ExternalLeaseKind::Magic => &mut self.magic,
-            ExternalLeaseKind::Literal => &mut self.literal,
             ExternalLeaseKind::ExternalIdentity => &mut self.external_identity,
             ExternalLeaseKind::PersistentMap => &mut self.persistent_map,
         };
@@ -285,7 +278,6 @@ impl ManifestKindCounts {
         self.binary
             .saturating_add(self.resource)
             .saturating_add(self.magic)
-            .saturating_add(self.literal)
             .saturating_add(self.external_identity)
             .saturating_add(self.persistent_map)
     }
@@ -295,7 +287,6 @@ impl ManifestKindCounts {
             binary: self.binary.checked_sub(released.binary)?,
             resource: self.resource.checked_sub(released.resource)?,
             magic: self.magic.checked_sub(released.magic)?,
-            literal: self.literal.checked_sub(released.literal)?,
             external_identity: self
                 .external_identity
                 .checked_sub(released.external_identity)?,
@@ -416,7 +407,6 @@ impl ExternalManifestDomain {
             ExternalLeaseKind::Binary => &counters.acquired_binary,
             ExternalLeaseKind::Resource => &counters.acquired_resource,
             ExternalLeaseKind::Magic => &counters.acquired_magic,
-            ExternalLeaseKind::Literal => &counters.acquired_literal,
             ExternalLeaseKind::ExternalIdentity => &counters.acquired_external_identity,
             ExternalLeaseKind::PersistentMap => &counters.acquired_persistent_map,
         };
@@ -434,9 +424,6 @@ impl ExternalManifestDomain {
         }
         if counts.magic != 0 {
             counters.add(&counters.released_magic, counts.magic);
-        }
-        if counts.literal != 0 {
-            counters.add(&counters.released_literal, counts.literal);
         }
         if counts.external_identity != 0 {
             counters.add(
@@ -501,7 +488,6 @@ impl ExternalManifestDomain {
                 binary: counters.acquired_binary.load(Ordering::Relaxed),
                 resource: counters.acquired_resource.load(Ordering::Relaxed),
                 magic: counters.acquired_magic.load(Ordering::Relaxed),
-                literal: counters.acquired_literal.load(Ordering::Relaxed),
                 external_identity: counters.acquired_external_identity.load(Ordering::Relaxed),
                 persistent_map: counters.acquired_persistent_map.load(Ordering::Relaxed),
             },
@@ -509,7 +495,6 @@ impl ExternalManifestDomain {
                 binary: counters.released_binary.load(Ordering::Relaxed),
                 resource: counters.released_resource.load(Ordering::Relaxed),
                 magic: counters.released_magic.load(Ordering::Relaxed),
-                literal: counters.released_literal.load(Ordering::Relaxed),
                 external_identity: counters.released_external_identity.load(Ordering::Relaxed),
                 persistent_map: counters.released_persistent_map.load(Ordering::Relaxed),
             },
@@ -1114,9 +1099,7 @@ mod tests {
                         drops: Arc::clone(&self.drops),
                     })))
                 }
-                ExternalLeaseKind::Literal
-                | ExternalLeaseKind::ExternalIdentity
-                | ExternalLeaseKind::PersistentMap => {
+                ExternalLeaseKind::ExternalIdentity | ExternalLeaseKind::PersistentMap => {
                     panic!("term-layer proof covers binary, resource, and magic")
                 }
             }
@@ -1314,7 +1297,7 @@ mod tests {
     fn test_counter_storage_and_live_manifest_metadata_are_exact() {
         assert_eq!(
             std::mem::size_of::<DomainCounters>(),
-            16 * std::mem::size_of::<AtomicU64>() + 8
+            14 * std::mem::size_of::<AtomicU64>() + 8
         );
         assert_eq!(
             std::mem::size_of::<ExternalManifestDomain>(),

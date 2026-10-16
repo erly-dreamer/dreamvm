@@ -223,7 +223,8 @@ impl NativeResourceBinaryLease {
     /// Derived windows may clone this binary lease, but all such clones must
     /// retain the allocation through the one edge stored in the shared lease
     /// inner.
-    pub fn allocation_strong_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn allocation_strong_count(&self) -> usize {
         Arc::strong_count(self.inner.selected.backing_cart())
     }
 }

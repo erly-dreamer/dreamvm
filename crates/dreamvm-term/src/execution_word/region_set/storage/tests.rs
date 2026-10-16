@@ -6733,7 +6733,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     .unwrap();
     distinct.owner.close();
     assert_eq!(Arc::strong_count(&distinct.payload), 3);
-    let (_, detached, positive_integer, report) = selected.into_parts();
+    let (_, detached, positive_integer, report) = selected;
     assert!(!positive_integer);
     assert_eq!(report.unwrap().manifest_leases, 2);
 
@@ -6818,7 +6818,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     .unwrap();
     alias.owner.close();
     assert_eq!(Arc::strong_count(&alias.payload), 2);
-    let (_, detached, positive_integer, _) = selected.into_parts();
+    let (_, detached, positive_integer, _) = selected;
     assert!(!positive_integer);
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let installed = receiver
@@ -6888,7 +6888,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     .unwrap();
     rollback.owner.close();
     assert_eq!(Arc::strong_count(&rollback.payload), 3);
-    let (_, detached, positive_integer, _) = selected.into_parts();
+    let (_, detached, positive_integer, _) = selected;
     assert!(!positive_integer);
     let DetachedTermStorage::UniqueFragmentRoot(selected) = detached.into_storage() else {
         panic!("the selected binary reply must retain its unique Fragment")
@@ -7004,7 +7004,7 @@ fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install(
         lifecycle_before.retirements + 1,
         "selecting an inline ReplyBody retires the compound payload Fragment exactly once"
     );
-    let (_, detached, positive_integer, report) = selected.into_parts();
+    let (_, detached, positive_integer, report) = selected;
     assert!(!positive_integer);
     assert_eq!(report.unwrap().copied_objects, 2);
     let inline = match detached.into_storage() {
@@ -7072,7 +7072,7 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
             .into_selected_reply()
             .unwrap();
         source.close();
-        let (_, detached, positive_integer, _) = selected.into_parts();
+        let (_, detached, positive_integer, _) = selected;
         drop(detached);
         positive_integer
     }
@@ -18965,7 +18965,7 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
             B5FamilyAdmission::DirectTuple,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::HamtMap),
             B5FamilyAdmission::DirectBinaryWindow,
             B5FamilyAdmission::DirectBinaryWindow,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext,),
@@ -35467,7 +35467,7 @@ fn b5_direct_scanner_rejects_every_descriptor_family_typed() {
         (
             ObjectKind::HamtMap,
             TermFamily::HamtMap,
-            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::HamtMap,
         ),
         (
             ObjectKind::MatchContext,
