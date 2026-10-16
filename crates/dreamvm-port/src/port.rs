@@ -1372,7 +1372,7 @@ pub struct Port {
     /// OTP: `erts_port_ioq_size` (the driver output-queue byte count).
     pub out_queue_bytes: Arc<AtomicU64>,
 
-    /// The busy flag: `true` while the output queue is over the high watermark
+    /// The busy flag: `true` while the output queue is at least the high watermark
     /// and the port is refusing new senders (they suspend until it drains).
     ///
     /// Set when [`Self::write`] enqueues at least `busy_limits.high`; cleared when
