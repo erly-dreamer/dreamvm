@@ -64,7 +64,7 @@ impl SelectedPreparedCodeHandle {
     /// Inspect a loader handle in the VM that prepared it.
     /// Consuming the image clears its marker without changing the payload type.
     pub fn on_load_in(&self, registry: &Arc<PreparedCodeRegistry>) -> Option<bool> {
-        if !self.registry.ptr_eq(&Arc::downgrade(registry)) {
+        if !std::ptr::eq(self.registry.as_ptr(), Arc::as_ptr(registry)) {
             return None;
         }
         Some(self.on_load.load(Ordering::Acquire))

@@ -67,7 +67,7 @@ impl SelectedRegexHandle {
     }
 
     pub(crate) fn program_in(&self, registry: &Arc<RegexRegistry>) -> Option<&CompiledRegex> {
-        Weak::ptr_eq(&self.registry, &Arc::downgrade(registry)).then_some(&self.program)
+        std::ptr::eq(self.registry.as_ptr(), Arc::as_ptr(registry)).then_some(&self.program)
     }
 }
 
