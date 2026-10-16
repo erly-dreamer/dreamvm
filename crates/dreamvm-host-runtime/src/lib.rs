@@ -889,5 +889,21 @@ pub use dreamvm_node_substrate::SelectedNativeExitSource;
 #[cfg(feature = "beam")]
 pub use erly_io_host_core::{IoRequest, IoSink};
 
+#[cfg(all(
+    feature = "apply-restore-consumer-bench",
+    not(any(test, feature = "test-observability"))
+))]
+mod apply_restore_perf;
+
+/// Run the private fixed-work apply-restoration consumer.
+#[doc(hidden)]
+#[cfg(feature = "apply-restore-consumer-bench")]
+pub fn apply_restore_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("the apply-restoration consumer requires an ordinary library without observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    apply_restore_perf::run_from_env();
+}
+
 #[cfg(all(test, feature = "beam"))]
 mod tests;
