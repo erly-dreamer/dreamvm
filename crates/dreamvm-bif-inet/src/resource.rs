@@ -3812,13 +3812,23 @@ fn drain_active_frames(
     // therefore normally succeeds. The callback gate above can briefly wait
     // for synchronous SETOPTS; neither guard crosses an await. Buffer access
     // itself remains nonblocking.
-    let mut leftover = match inner.recv_buf.try_lock() {
-        Ok(g) => g,
-        Err(_) => {
-            // Unreachable in practice (reader-exclusive in active mode). Never
-            // block the reactor: if we hold delivery budget, ship the raw bytes
-            // so data is not lost; otherwise drop into the caller as no-op.
-            if budget == 0 {
+    // The only other holder is the scheduler's synchronous buffered-frame
+    // fast path, which keeps the lock for a few instructions; wait it out
+    // rather than stranding bytes this pass has already read.
+    let locked = (0..64).find_map(|_| {
+        inner.recv_buf.try_lock().ok().or_else(|| {
+            std::thread::yield_now();
+            None
+        })
+    });
+    let mut leftover = match locked {
+        Some(g) => g,
+        None => {
+            // Every passive receive takes the read half before `recv_buf`, so a
+            // reader with bytes to drain finds the buffer uncontended and this
+            // arm is reached only if the wait above gives out. Never block the
+            // reactor, and never drop bytes already read: ship them raw.
+            if budget == 0 && new_bytes.is_empty() {
                 return DrainOutcome {
                     alive: true,
                     delivered: false,
@@ -4438,12 +4448,12 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
 /// A receive timeout or a killed caller drops this future mid-read. Bytes
 /// already taken from the kernel stay in `recv_buf` for the next receive, as
 /// they stay in OTP's driver input buffer (`tcp_recv_timeout` only resets
-/// `i_remain`). `recv_buf` is locked before the read half, the order
-/// `socket_recv_framed` uses.
+/// `i_remain`). The read half is taken before `recv_buf`, as in every passive
+/// receive, so an active reader draining into the buffer never finds it locked.
 async fn socket_recv_exact(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut pending = inner.recv_buf.lock().await;
     let mut rh = passive_read_half(inner).await?;
+    let mut pending = inner.recv_buf.lock().await;
     let Some(s) = &mut *rh else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
@@ -5016,64 +5026,43 @@ pub async fn socket_recv_framed(
     mode: FrameMode,
 ) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    // Hold both the leftover buffer and the read half for the call's duration so
-    // a concurrent framed recv cannot interleave reads against the same buffer.
-    let mut leftover = inner.recv_buf.lock().await;
-    inner.preflight_io(IoDirection::Read)?;
-
     // Read the current line delimiter. Must be done before the lock guard is
     // held across awaits (atomic load is sync and instant).
     let delim = inner
         .line_delimiter
         .load(std::sync::atomic::Ordering::Relaxed);
-    let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
 
-    // Fast path: a complete frame is already buffered from a prior read.
-    match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
-        Ok(Some(frame)) => {
-            record_passive_port_body(inner, frame.len());
-            return Ok(frame);
-        }
-        Ok(None) => {}
-        Err(FrameError::PacketTooLarge) => {
-            leftover.clear();
-            let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
-            let mut rh = inner.read_half.lock().await;
-            *rh = None;
-            if inner
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0
-            {
-                let _ = inner.write_half.lock().await.take();
+    // Fast path: a complete frame is already buffered from a prior read. The
+    // buffer lock is released before waiting for the read half; see below.
+    {
+        let mut leftover = inner.recv_buf.lock().await;
+        inner.preflight_io(IoDirection::Read)?;
+        let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+        match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
+            Ok(Some(frame)) => {
+                record_passive_port_body(inner, frame.len());
+                return Ok(frame);
             }
-            return Err(error);
+            Ok(None) => {}
+            Err(FrameError::PacketTooLarge) => {
+                leftover.clear();
+                drop(leftover);
+                return Err(finish_oversized_passive_read(inner).await);
+            }
         }
     }
 
+    // Take the read half BEFORE the buffer: while this call waits for the half
+    // an active reader may own it, and a reader draining into a buffer this
+    // call held would find the lock taken. The half held, no reader runs.
     let mut rh = passive_read_half(inner).await?;
+    let mut leftover = inner.recv_buf.lock().await;
     let s = rh
         .as_mut()
         .expect("passive read-half handoff returned without ownership");
 
     let mut chunk = vec![0u8; 4096];
     loop {
-        let n = match s.read(&mut chunk).await {
-            Ok(n) => n,
-            Err(error) => {
-                return Err(inner
-                    .finish_io_error(IoDirection::Read, error, IoErrorDelivery::PassiveCurrent)
-                    .0);
-            }
-        };
-        if n == 0 {
-            // Peer closed. A partial frame is discarded (OTP returns {error,
-            // closed} rather than the trailing bytes).
-            leftover.clear();
-            return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
-        }
-        inner.stats.record_recv(n);
-        leftover.extend_from_slice(&chunk[..n]);
         let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
         match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
             Ok(Some(frame)) => {
@@ -5095,7 +5084,40 @@ pub async fn socket_recv_framed(
                 return Err(error);
             }
         }
+        let n = match s.read(&mut chunk).await {
+            Ok(n) => n,
+            Err(error) => {
+                return Err(inner
+                    .finish_io_error(IoDirection::Read, error, IoErrorDelivery::PassiveCurrent)
+                    .0);
+            }
+        };
+        if n == 0 {
+            // Peer closed. A partial frame is discarded (OTP returns {error,
+            // closed} rather than the trailing bytes).
+            leftover.clear();
+            return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
+        }
+        inner.stats.record_recv(n);
+        leftover.extend_from_slice(&chunk[..n]);
     }
+}
+
+/// Close the read side after an oversized or malformed frame was found while
+/// no read half is held, and return the `emsgsize` error for the caller.
+async fn finish_oversized_passive_read(inner: &SocketInner) -> std::io::Error {
+    let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
+    let mut rh = inner.read_half.lock().await;
+    *rh = None;
+    drop(rh);
+    if inner
+        .exit_on_close
+        .load(std::sync::atomic::Ordering::Relaxed)
+        != 0
+    {
+        let _ = inner.write_half.lock().await.take();
+    }
+    error
 }
 
 fn packet_too_large_error() -> std::io::Error {
@@ -5128,40 +5150,48 @@ pub(crate) async fn socket_recv_http(
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncReadExt;
 
-    let mut leftover = inner.recv_buf.lock().await;
-    inner.preflight_io(IoDirection::Read)?;
-
-    // Resolve one complete line, reading more bytes only if needed.
     // HTTP always splits on '\n' regardless of the socket's line_delimiter.
-    let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
-    let line = match try_extract_frame_limited(
-        &mut leftover,
-        &FrameMode::Http { binary: false },
-        b'\n',
-        packet_size,
-    ) {
-        Ok(Some(line)) => line,
-        Err(FrameError::PacketTooLarge) => {
-            leftover.clear();
-            let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
-            let mut rh = inner.read_half.lock().await;
-            *rh = None;
-            if inner
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0
-            {
-                let _ = inner.write_half.lock().await.take();
+    let http = FrameMode::Http { binary: false };
+
+    // Fast path: a complete line is already buffered. The buffer lock is
+    // released before waiting for the read half; see `socket_recv_framed`.
+    let buffered = {
+        let mut leftover = inner.recv_buf.lock().await;
+        inner.preflight_io(IoDirection::Read)?;
+        let packet_size = inner.packet_size.load(Ordering::Relaxed);
+        match try_extract_frame_limited(&mut leftover, &http, b'\n', packet_size) {
+            Ok(line) => line,
+            Err(FrameError::PacketTooLarge) => {
+                leftover.clear();
+                drop(leftover);
+                return Err(finish_oversized_passive_read(inner).await);
             }
-            return Err(error);
         }
-        Ok(None) => {
+    };
+    let line = match buffered {
+        Some(line) => line,
+        None => {
             let mut rh = passive_read_half(inner).await?;
+            let mut leftover = inner.recv_buf.lock().await;
             let s = rh
                 .as_mut()
                 .expect("passive HTTP read-half handoff returned without ownership");
             let mut chunk = vec![0u8; 4096];
             loop {
+                let packet_size = inner.packet_size.load(Ordering::Relaxed);
+                match try_extract_frame_limited(&mut leftover, &http, b'\n', packet_size) {
+                    Ok(Some(line)) => break line,
+                    Ok(None) => {}
+                    Err(FrameError::PacketTooLarge) => {
+                        leftover.clear();
+                        let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
+                        *rh = None;
+                        if inner.exit_on_close.load(Ordering::Relaxed) != 0 {
+                            let _ = inner.write_half.lock().await.take();
+                        }
+                        return Err(error);
+                    }
+                }
                 let n = match s.read(&mut chunk).await {
                     Ok(n) => n,
                     Err(error) => {
@@ -5181,29 +5211,6 @@ pub(crate) async fn socket_recv_http(
                 }
                 inner.stats.record_recv(n);
                 leftover.extend_from_slice(&chunk[..n]);
-                let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
-                match try_extract_frame_limited(
-                    &mut leftover,
-                    &FrameMode::Http { binary: false },
-                    b'\n',
-                    packet_size,
-                ) {
-                    Ok(Some(line)) => break line,
-                    Ok(None) => {}
-                    Err(FrameError::PacketTooLarge) => {
-                        leftover.clear();
-                        let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
-                        *rh = None;
-                        if inner
-                            .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            != 0
-                        {
-                            let _ = inner.write_half.lock().await.take();
-                        }
-                        return Err(error);
-                    }
-                }
             }
         }
     };
@@ -7073,6 +7080,33 @@ mod tests {
         let first = socket_recv(&inner, 0).await.unwrap();
         assert_eq!(first, [1, 2, 3], "buffered bytes precede newer kernel data");
         assert_eq!(socket_recv(&inner, 0).await.unwrap(), [4, 5]);
+    }
+
+    #[tokio::test]
+    async fn bytes_read_by_a_reader_are_kept_while_a_passive_recv_waits_for_the_half() {
+        // An active reader owns the read half (taken out of its slot) when a
+        // passive framed receive starts waiting for the handoff.
+        let (inner, _peer) = loopback_pair_inner().await;
+        let half = inner.read_half.lock().await.take();
+        let waiting = {
+            let inner = inner.clone();
+            tokio::spawn(async move { socket_recv_framed(&inner, FrameMode::Line).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        drain_active_frames(&inner, b"ab", &tx);
+        assert_eq!(
+            &*inner
+                .recv_buf
+                .try_lock()
+                .expect("buffer is free for the reader"),
+            b"ab",
+            "bytes the reader already took from the kernel must not be dropped"
+        );
+
+        waiting.abort();
+        drop(half);
     }
 
     #[tokio::test]
