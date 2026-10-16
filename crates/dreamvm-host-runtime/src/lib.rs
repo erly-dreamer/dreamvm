@@ -140,6 +140,7 @@ mod io_host;
 
 #[cfg(feature = "beam")]
 mod auth_host;
+#[cfg(feature = "beam")]
 mod compiled_native_child;
 #[cfg(feature = "beam")]
 mod native_validation;
