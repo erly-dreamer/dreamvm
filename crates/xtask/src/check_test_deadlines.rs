@@ -992,6 +992,13 @@ fn without_string_literals(text: &str) -> String {
     let mut result = text.as_bytes().to_vec();
     let mut at = 0;
     while at < result.len() {
+        if result[at] == b'/' {
+            let next = skip_trivia(text, at);
+            if next > at {
+                at = next;
+                continue;
+            }
+        }
         if result[at] == b'\'' && opens_a_char_literal(&text[at + 1..].char_indices()) {
             at += 1;
             while at < result.len() {
@@ -1399,7 +1406,8 @@ slow-timeout = { period = "60s", terminate-after = 6 }
     #[test]
     fn diagnostic_strings_do_not_spend_named_duration_budgets() {
         let consts = BTreeMap::from([("WALL".to_owned(), Duration::from_secs(120))]);
-        let body = r###"run(WALL); run(WALL);
+        let body = r###"// An unmatched quote must not hide executable code: "
+            run(WALL); run(WALL);
             assert!(done, "bound {WALL:?}, \"WALL\"");
             eprintln!(r##"raw "WALL" {WALL:?}"##);
             let quote = '"';
