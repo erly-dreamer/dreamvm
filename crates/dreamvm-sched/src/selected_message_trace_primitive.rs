@@ -18,7 +18,7 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
     pub(crate) terminal: &'a mut Option<Result<OwnedTerm, ()>>,
     pub(crate) observed_work: &'a mut usize,
     pub(crate) allocation_retry: &'a mut bool,
-    pub(crate) trace_change: &'a mut Option<super::selected_message_trace::MessageTraceChange>,
+    pub(crate) trace_action: &'a mut super::selected_message_trace::MessageTraceAction,
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {
@@ -38,6 +38,46 @@ impl MessageTracePrimitiveDestination<'_, '_> {
 }
 
 impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
+    fn admit_trace_transaction(
+        &mut self,
+    ) -> Result<dreamvm_error::YieldingTracerModuleQualification, Failure> {
+        use super::selected_message_trace::MessageTraceAdmission as Admission;
+        use dreamvm_error::YieldingTracerModuleQualification as Answer;
+        match &self.trace_action.admission {
+            Some(Admission::Ready(_)) => Ok(Answer::Qualified),
+            Some(Admission::Rejected) => Ok(Answer::Rejected),
+            Some(Admission::Needed(_)) => Ok(Answer::Pending),
+            None => {
+                self.trace_action.admission = Some(Admission::Needed(None));
+                Ok(Answer::Pending)
+            }
+        }
+    }
+
+    fn qualify_tracer_module(
+        &mut self,
+        module: &erly_symbols::Atom,
+    ) -> Result<dreamvm_error::YieldingTracerModuleQualification, Failure> {
+        use super::selected_message_trace::{
+            MessageTraceAdmission as Admission, MessageTraceQualification as Qualification,
+        };
+        use dreamvm_error::YieldingTracerModuleQualification as Answer;
+        if matches!(&self.trace_action.qualification, Some(Qualification::Rejected(rejected)) if rejected == module)
+        {
+            return Ok(Answer::Rejected);
+        }
+        let Some(Admission::Ready(admission)) = &self.trace_action.admission else {
+            return Err(Failure::BackendInvariant);
+        };
+        if (module.as_str() == "erl_tracer" && admission.module().is_none())
+            || admission.module() == Some(module)
+        {
+            return Ok(Answer::Qualified);
+        }
+        self.trace_action.qualification = Some(Qualification::Requested(module.clone()));
+        Ok(Answer::Pending)
+    }
+
     fn settle_trace4(
         &mut self,
         request: &dreamvm_error::YieldingTrace4Request,
@@ -47,17 +87,16 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         if !matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) {
             return Err(Failure::BackendInvariant);
         }
-        match self.trace_change.as_ref() {
+        match self.trace_action.change.as_ref() {
             None => {
-                *self.trace_change = Some(Change::Requested {
+                self.trace_action.change = Some(Change::Requested {
                     request: request.clone(),
-                    retry: None,
                 });
                 Ok(Settlement::Pending)
             }
             Some(Change::Ready(result)) => {
                 let result = *result;
-                *self.trace_change = None;
+                self.trace_action.change = None;
                 match result {
                     Ok(value) => {
                         self.complete(Ok(OwnedTerm::portable_atom(erly_symbols::Atom::known(

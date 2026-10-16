@@ -196,7 +196,6 @@ pub(crate) fn build_message_trace_result(
 pub(crate) enum MessageTraceChange {
     Requested {
         request: dreamvm_error::YieldingTrace4Request,
-        retry: Option<dreamvm_code_server::CodePermissionRetry>,
     },
     Waiting {
         continuation: dreamvm_process::SelectedTraceChangeContinuation,
@@ -212,28 +211,12 @@ impl MessageTraceChange {
         runtime: &crate::selected_tracer_event::SelectedTracerEventContext,
         services: &dreamvm_process::ProcessServices,
         atoms: &AtomTable,
+        admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
     ) -> Result<(), Failure> {
-        use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Admission;
         use dreamvm_error::{YieldingTrace4Purpose, YieldingTraceTarget};
-        let Self::Requested { request, retry } = self else {
+        let Self::Requested { request } = self else {
             return Ok(());
         };
-        if retry.as_ref().is_some_and(|retry| !retry.is_released()) {
-            return Ok(());
-        }
-        let admission = match runtime.admit_trace_transaction() {
-            Ok(Admission::Busy(blocked)) => {
-                *retry = Some(blocked);
-                return Ok(());
-            }
-            Ok(Admission::Rejected) => return Err(Failure::Resource),
-            Ok(Admission::Admitted(admission)) => admission,
-            Err(incident) => {
-                crate::host_attachment::retire_panic_contained(incident);
-                return Err(Failure::Resource);
-            }
-        };
-        let admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort> = admission;
         let target = match &request.target {
             YieldingTraceTarget::Process(pid) => services.canonical_local_pid(pid),
             YieldingTraceTarget::Registered(name) => atoms
@@ -339,6 +322,130 @@ impl MessageTraceChange {
     }
 }
 
+pub(crate) enum MessageTraceAdmission {
+    Needed(Option<dreamvm_code_server::CodePermissionRetry>),
+    Ready(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
+    Rejected,
+}
+
+pub(crate) enum MessageTraceQualification {
+    Requested(erly_symbols::Atom),
+    Rejected(erly_symbols::Atom),
+}
+
+/// The original parser's code permission and target operation stay together.
+/// Only its send owner advances or retires them, outside the lexical heap loan.
+#[derive(Default)]
+pub(crate) struct MessageTraceAction {
+    pub(crate) admission: Option<MessageTraceAdmission>,
+    pub(crate) qualification: Option<MessageTraceQualification>,
+    pub(crate) change: Option<MessageTraceChange>,
+}
+
+impl MessageTraceAction {
+    pub(crate) fn has_custody(&self) -> bool {
+        self.admission.is_some() || self.qualification.is_some() || self.change.is_some()
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        runtime: &crate::selected_tracer_event::SelectedTracerEventContext,
+        services: &dreamvm_process::ProcessServices,
+        atoms: &AtomTable,
+    ) -> Result<(), Failure> {
+        use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Progress;
+        use MessageTraceAdmission as Admission;
+        if matches!(self.change, Some(MessageTraceChange::Requested { .. }))
+            && self.admission.is_none()
+        {
+            self.admission = Some(Admission::Needed(None));
+        }
+        if let Some(Admission::Needed(retry)) = &mut self.admission {
+            if retry.as_ref().is_some_and(|retry| !retry.is_released()) {
+                return Ok(());
+            }
+            self.admission = Some(match runtime.admit_trace_transaction() {
+                Ok(Progress::Busy(retry)) => Admission::Needed(Some(retry)),
+                Ok(Progress::Admitted(admission)) => Admission::Ready(admission),
+                Ok(Progress::Rejected) => Admission::Rejected,
+                Err(incident) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return Err(Failure::Resource);
+                }
+            });
+        }
+        if let Some(MessageTraceQualification::Requested(module)) = &self.qualification {
+            let module = module.clone();
+            let Some(Admission::Ready(admission)) = self.admission.take() else {
+                return Err(Failure::Semantic);
+            };
+            let qualified = admission.qualify_old_module(&module);
+            if let Err(incident) = admission.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Resource);
+            }
+            match qualified {
+                Ok(Some(admission)) => {
+                    self.admission = Some(Admission::Ready(admission));
+                    self.qualification = None;
+                }
+                Ok(None) => {
+                    self.admission = Some(Admission::Rejected);
+                    self.qualification = Some(MessageTraceQualification::Rejected(module));
+                }
+                Err(_) => return Err(Failure::Resource),
+            }
+        }
+        if let Some(change @ MessageTraceChange::Requested { .. }) = &mut self.change {
+            match &self.admission {
+                Some(Admission::Ready(admission)) => {
+                    change.prepare(runtime, services, atoms, Arc::clone(admission))?;
+                }
+                Some(Admission::Rejected) => *change = MessageTraceChange::Ready(Err(())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        outcome: std::thread::Result<Option<dreamvm_error::SelectedTraceChangeOutcome>>,
+    ) -> Result<(), Failure> {
+        self.change
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .finish(outcome)?;
+        if matches!(self.change, Some(MessageTraceChange::Ready(_))) {
+            self.retire_admission()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_admission(&mut self) -> Result<(), Failure> {
+        self.qualification = None;
+        if let Some(MessageTraceAdmission::Ready(admission)) = self.admission.take()
+            && let Err(incident) = admission.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(Failure::Resource);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MessageTraceAction {
+    fn drop(&mut self) {
+        let change = self.change.take();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(change)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        let _ = self.retire_admission();
+    }
+}
+
 impl Drop for MessageTraceChange {
     fn drop(&mut self) {
         if let Self::Waiting { continuation, .. } = self
@@ -353,7 +460,7 @@ impl Drop for MessageTraceChange {
 pub(crate) struct PendingMessageTraceEvaluation {
     workspace: SelectedTraceMatchEvaluationWorkspace,
     pub(crate) process_dump: Vec<u8>,
-    pub(crate) trace_change: Option<MessageTraceChange>,
+    pub(crate) trace_action: MessageTraceAction,
     arguments: OwnedTerm,
     source: Option<SourceRequest>,
     cache: SourceCache,
@@ -402,7 +509,7 @@ impl PendingMessageTraceEvaluation {
         Self {
             workspace: SelectedTraceMatchEvaluationWorkspace::new(program),
             process_dump: Vec::new(),
-            trace_change: None,
+            trace_action: MessageTraceAction::default(),
             arguments,
             source: None,
             cache: SourceCache::default(),
@@ -578,7 +685,7 @@ impl PendingMessageTraceEvaluation {
             }
             if primitive.continuation.is_some() {
                 return primitive
-                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_change)
+                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_action)
                     .map(|work| Step::Pending {
                         work,
                         allocation_retry: primitive.allocation_retry,
@@ -1120,7 +1227,7 @@ impl PendingMessageTracePrimitive {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         atoms: &AtomTable,
-        trace_change: &mut Option<MessageTraceChange>,
+        trace_action: &mut MessageTraceAction,
     ) -> Result<usize, (dreamvm_error::YieldingResumeFailure, usize)> {
         let mut observed_work = 0;
         let continuation = self
@@ -1138,7 +1245,7 @@ impl PendingMessageTracePrimitive {
                 terminal: &mut self.ready,
                 observed_work: &mut observed_work,
                 allocation_retry: &mut self.allocation_retry,
-                trace_change,
+                trace_action,
             };
         let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
         match continuation

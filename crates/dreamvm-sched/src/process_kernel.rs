@@ -27699,18 +27699,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 evaluation: Some(evaluation),
                 ..
             } = trace
-            && let Some(change) = &mut evaluation.trace_change
+            && evaluation.trace_action.has_custody()
         {
             let runtime = self.tracer_runtime.ok_or((Failure::Resource, work))?;
-            change
+            evaluation
+                .trace_action
                 .prepare(&runtime, self.services(), self.context.state.atom_table())
                 .map_err(|failure| (failure, work))?;
-            if let crate::selected_message_trace::MessageTraceChange::Waiting {
-                continuation, ..
-            } = change
+            if let Some(crate::selected_message_trace::MessageTraceChange::Waiting {
+                continuation,
+                ..
+            }) = &mut evaluation.trace_action.change
             {
                 let answer = self.with_resident_ops(heap, |ops| continuation.step(ops));
-                change.finish(answer).map_err(|failure| (failure, work))?;
+                evaluation
+                    .trace_action
+                    .finish(answer)
+                    .map_err(|failure| (failure, work))?;
+            }
+            if evaluation.primitive.as_ref().is_some_and(|primitive| {
+                primitive.ready.is_some() && primitive.continuation.is_none()
+            }) {
+                evaluation
+                    .trace_action
+                    .retire_admission()
+                    .map_err(|failure| (failure, work))?;
             }
         }
         task.interp
@@ -88114,17 +88127,30 @@ impl ProcessKernel {
                 evaluation: Some(evaluation),
                 ..
             } = &mut ordinary[index]
-            && let Some(change) = &mut evaluation.trace_change
+            && evaluation.trace_action.has_custody()
         {
-            change
+            evaluation
+                .trace_action
                 .prepare(&runtime, &self.services, self.state.atom_table())
                 .map_err(|_| Failure::Publication)?;
-            if let crate::selected_message_trace::MessageTraceChange::Waiting {
-                continuation, ..
-            } = change
+            if let Some(crate::selected_message_trace::MessageTraceChange::Waiting {
+                continuation,
+                ..
+            }) = &mut evaluation.trace_action.change
             {
                 let answer = self.with_resident_ops(|ops| continuation.step(ops));
-                change.finish(answer).map_err(|_| Failure::Publication)?;
+                evaluation
+                    .trace_action
+                    .finish(answer)
+                    .map_err(|_| Failure::Publication)?;
+            }
+            if evaluation.primitive.as_ref().is_some_and(|primitive| {
+                primitive.ready.is_some() && primitive.continuation.is_none()
+            }) {
+                evaluation
+                    .trace_action
+                    .retire_admission()
+                    .map_err(|_| Failure::Publication)?;
             }
         }
         match outcome {
