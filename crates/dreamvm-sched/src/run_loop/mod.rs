@@ -13421,89 +13421,99 @@ mod suspended_signal_service_tests {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "accounted_gc_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
-        let route = sched
-            .kernel
-            .state()
-            .prepare_resident_delivery_route(&target)
-            .expect("the current target route reserves")
-            .expect("the parked target remains live");
-        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
-            .expect("the request identifier role reserves");
-        roles.push(dreamvm_term::OwnedTerm::portable_small(42).unwrap());
-        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
-            .expect("the exact request role is sealed");
-        let delivery = route
-            .prepare_system_task(
-                roles,
-                requester.clone(),
-                SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-                None,
-            )
-            .expect("the current producer binds the task to its target");
-        let queued = sched
-            .kernel
-            .with_resident_owner(|owner| {
-                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-            })
-            .expect("the task publishes without a retirement incident");
-        assert!(queued, "a live parked target accepts the system task");
 
-        let _ = sched.kernel.drain_selected_signals_with_progress(
-            &target,
-            &mut sched.io.port_table,
-            &sched.env.socket_delivery_registry,
-            &mut false,
-        );
-        assert!(
-            sched
-                .kernel
-                .with_resident(&target, |process| {
-                    process.has_pending_system_gc()
-                        && process.flags.gc_request == Some(GcRequest::Major)
-                })
-                .unwrap()
-        );
         let before = sched.env.vm_registries.gc_accounting.totals().0;
-        let outcome = sched
-            .kernel
-            .collect_parked_beam_process(&target, GcRequest::Major)
-            .expect("the original parked BEAM owner admits collection")
-            .expect("the accepted system GC completes");
-        assert!(!outcome.2, "this collection must not kill its target");
-        assert!(
-            outcome.3.is_none(),
-            "collection and reply have no retirement incident"
-        );
-        assert_eq!(
-            sched.env.vm_registries.gc_accounting.totals().0,
-            before + 1,
-            "the reply-publishing owner records its completed collection"
-        );
-        let reply = take_mailbox(&mut sched, &requester)
-            .expect("the original requester receives the completed GC reply");
-        assert_eq!(
-            dreamvm_etf::owned_to_etf(reply).unwrap(),
-            erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(Atom::known("garbage_collect")),
-                erly_etf::Term::SmallInteger(42),
-                erly_etf::Term::Atom(Atom::known("true")),
-            ])
-        );
-        assert!(
-            sched
+        for (phase, ids) in [&[42, 43][..], &[44][..]].into_iter().enumerate() {
+            for id in ids {
+                let route = sched
+                    .kernel
+                    .state()
+                    .prepare_resident_delivery_route(&target)
+                    .expect("the current target route reserves")
+                    .expect("the parked target remains live");
+                let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+                    .expect("the request identifier role reserves");
+                roles.push(dreamvm_term::OwnedTerm::portable_small(*id).unwrap());
+                let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
+                    .expect("the exact request role is sealed");
+                let delivery = route
+                    .prepare_system_task(
+                        roles,
+                        requester.clone(),
+                        SystemTaskKind::GarbageCollect {
+                            mode: GcRequest::Major,
+                        },
+                        None,
+                    )
+                    .expect("the current producer binds the task to its target");
+                let queued = sched
+                    .kernel
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                    .expect("the task publishes without a retirement incident");
+                assert!(queued, "a live parked target accepts the system task");
+            }
+            // Import the original arrival before folding its system-task signal.
+            // Keep the parked task itself stopped at its receive continuation.
+            for _ in 0..4 {
+                let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+                let _ = sched.kernel.drain_selected_signals_with_progress(
+                    &target,
+                    &mut sched.io.port_table,
+                    &sched.env.socket_delivery_registry,
+                    &mut false,
+                );
+            }
+            assert_eq!(
+                sched.kernel.with_resident(&target, |process| {
+                    assert_eq!(process.flags.gc_request, Some(GcRequest::Major));
+                    process.prepare_selected_pending_system_gc().unwrap().len()
+                }),
+                Some(ids.len())
+            );
+            let outcome = sched
                 .kernel
                 .collect_parked_beam_process(&target, GcRequest::Major)
-                .expect("the parked owner remains available")
-                .is_none()
-        );
-        assert_eq!(
-            sched.env.vm_registries.gc_accounting.totals().0,
-            before + 1,
-            "a consumed collection must not be counted twice"
-        );
-        assert!(take_mailbox(&mut sched, &requester).is_none());
+                .expect("the original parked BEAM owner admits collection")
+                .expect("the accepted system GC completes");
+            assert!(!outcome.2, "this collection must not kill its target");
+            assert!(
+                outcome.3.is_none(),
+                "collection and reply have no retirement incident"
+            );
+            let expected_count = before + phase as u64 + 1;
+            assert_eq!(
+                sched.env.vm_registries.gc_accounting.totals().0,
+                expected_count,
+                "the owner records one completed collection, independent of reply count"
+            );
+            for id in ids {
+                let reply = take_mailbox(&mut sched, &requester)
+                    .expect("the original requester receives each completed GC reply");
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(reply).unwrap(),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                        erly_etf::Term::SmallInteger(*id as i64),
+                        erly_etf::Term::Atom(Atom::known("true")),
+                    ])
+                );
+            }
+            assert!(
+                sched
+                    .kernel
+                    .collect_parked_beam_process(&target, GcRequest::Major)
+                    .expect("the parked owner remains available")
+                    .is_none()
+            );
+            assert_eq!(
+                sched.env.vm_registries.gc_accounting.totals().0,
+                expected_count,
+                "a consumed collection must not be counted twice"
+            );
+            assert!(take_mailbox(&mut sched, &requester).is_none());
+        }
     }
 
     /// An untrappable exit reaching a suspended parked process tears it down
