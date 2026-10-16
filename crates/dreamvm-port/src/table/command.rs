@@ -26,6 +26,9 @@ impl PreparedPortBusySuspend<'_> {
     /// Append to the existing monitor FIFO after the exact park is published.
     pub fn commit(self) {
         self.table.record_busy_suspend(self.caller, self.port);
+        // The caller can be the last runnable body. Arm the existing Port
+        // activity source so the next scheduler entry drains this same FIFO.
+        self.table.data_notify.notify_one();
     }
 }
 
