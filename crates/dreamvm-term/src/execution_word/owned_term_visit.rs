@@ -435,13 +435,6 @@ pub struct DeferredMagicReferenceSave {
     payload: MagicPayload,
 }
 
-/// Maximum irreversible MagicRef publications retained by one bounded encode.
-///
-/// The complete batch publishes only after destination admission. This hard
-/// cap keeps that final no-yield publication step a correctness bound.
-#[doc(hidden)]
-pub const MAX_DEFERRED_MAGIC_REFERENCE_SAVES: usize = 64;
-
 impl DeferredMagicReferenceSave {
     /// Publish the weak recovery association exactly once.
     ///
@@ -1448,9 +1441,6 @@ impl OwnedTermVisitCursor {
                                 // An observation does not publish this identity
                                 // into another owner, so no recovery edge is due.
                             } else if let Some(deferred) = self.deferred_magic.as_mut() {
-                                if deferred.len() == MAX_DEFERRED_MAGIC_REFERENCE_SAVES {
-                                    fail!(OwnedTermVisitCursorRejection::Storage, work_charged);
-                                }
                                 if deferred.try_reserve(1).is_err() {
                                     fail!(OwnedTermVisitCursorRejection::Storage, work_charged);
                                 }
@@ -2824,6 +2814,107 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert_eq!(manifest_domain.conservation().acquired.resource, 1);
         assert_eq!(manifest_domain.conservation().released.resource, 1);
+    }
+
+    #[test]
+    fn serialization_defers_more_magic_references_than_any_fixed_batch() {
+        use crate::external_manifest::ExternalManifestVmOwner;
+        use crate::{
+            FragmentReferenceKind, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
+            VmIdentityDomain, WordCount, WordOffset, execution_word_proof,
+        };
+        use std::num::NonZeroU32;
+
+        struct Ignore;
+        impl OwnedTermBoundedVisitor for Ignore {
+            type Error = ();
+            fn visit(&mut self, _: OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+        const REFS: u64 = 80;
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) = FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
+        let segment = SegmentId::new(1).unwrap();
+        let mut manifest = domain.begin_manifest().unwrap();
+        let proof = execution_word_proof();
+        let tuple_words = 1 + REFS;
+        let mut words = vec![proof.fragment_header(ObjectKind::Tuple, REFS).unwrap()];
+        let mut starts = vec![
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+        ];
+        for index in 0..REFS {
+            let offset = tuple_words + 2 * index;
+            words.push(proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(offset).unwrap(),
+            ));
+            let magic = domain
+                .begin_magic_source(
+                    vm.mint_ref_words(&[7, 8, index as u32 + 1]).unwrap(),
+                    MagicPayload::with_save_hook(Arc::new(()), |_, _| Ok(())),
+                )
+                .unwrap_or_else(|_| panic!("magic source capture"));
+            manifest
+                .acquire_magic(&magic, segment, WordOffset::new(offset + 1).unwrap())
+                .unwrap();
+        }
+        for index in 0..REFS {
+            words.push(proof.fragment_header(ObjectKind::MagicRef, 1).unwrap());
+            words.push(
+                proof
+                    .fragment_magic_lease_id(NonZeroU32::new(index as u32 + 1).unwrap())
+                    .unwrap(),
+            );
+            starts.push(proof.fragment_object_start(
+                WordOffset::new(tuple_words + 2 * index).unwrap(),
+                FragmentObjectShape::MagicRef,
+            ));
+        }
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(tuple_words + 2 * REFS).unwrap(),
+            words,
+            starts,
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let (storage, _) = proof
+            .fragment_storage_seal_candidate(vec![structural], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts();
+        let source = domain
+            .begin_local(storage, manifest.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+
+        let mut cursor = OwnedTermVisitCursor::new_with_deferred_magic(source);
+        loop {
+            match cursor.resume(&mut Ignore, 1_000_000).unwrap() {
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    cursor.reserve_work_capacity(required).unwrap();
+                }
+                OwnedTermVisitCursorProgress::Pending { .. } => {}
+                OwnedTermVisitCursorProgress::Ready { .. } => break,
+            }
+        }
+        let (_, deferred) = cursor.into_source_and_deferred_magic();
+        assert_eq!(deferred.len(), REFS as usize);
+        for save in deferred {
+            save.publish().unwrap();
+        }
     }
 
     #[test]

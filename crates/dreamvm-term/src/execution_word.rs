@@ -157,13 +157,13 @@ pub use fragment_storage::{
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
 };
 pub use owned_term_visit::{
-    DeferredMagicReferenceSave, MAX_DEFERRED_MAGIC_REFERENCE_SAVES, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermNativeRecordHeader,
-    OwnedTermNodePublicationRejection, OwnedTermNodeSource, OwnedTermRolePath,
-    OwnedTermRolePathRejection, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
-    OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitCursorFailure, OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
-    OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
+    DeferredMagicReferenceSave, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
+    OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermNodePublicationRejection,
+    OwnedTermNodeSource, OwnedTermRolePath, OwnedTermRolePathRejection, OwnedTermRoleSelection,
+    OwnedTermRoleSelectionFailure, OwnedTermRoleSelectionRejection, OwnedTermVisitCursor,
+    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorFailure,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, OwnedTermVisitEvent,
+    OwnedTermVisitFailure, OwnedTermVisitor,
 };
 pub use persistent_map::{
     PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
