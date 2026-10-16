@@ -119,6 +119,21 @@ same ceremony across further type pairs. Proposed shape: one small
 is a cross-crate seam change, so land it with the `dreamvm-term` copies as one
 coherent chunk and check cohort allocation behavior is unchanged.
 
+### Declare the terminal-cleanup field list once in `dreamvm-sched`
+
+`PreparedResidentTerminalCleanup` (19 fields) and `PendingSelectedResidentTerminal`
+(5 variants) each exist twice in `process_kernel.rs`: a resident shape and an
+owner-transfer flight twin (`PreparedTerminalCleanupFlight`,
+`PendingTerminalFlight`), with 1:1 maps in both directions and an 11-method
+`assert_detached_terminal_field_contract` family pinning the field lists.
+Only 4 of the 19 fields change type between twins (`nif_init_retirement`,
+`ets_clear_retirement`, `trace_callback_retirement`, `active_completion`). Shape:
+one `macro_rules!` declaring the field list that generates both structs,
+`empty()`, both conversions, and the assert destructures, keeping explicit code
+only for the 4 transferred fields. Do it with or after the `process_kernel.rs`
+module split so the macro lands in the owner-exit module; the detached-root
+authority (`retain_beam_terminal_detached_roots`) must stay unchanged.
+
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure
