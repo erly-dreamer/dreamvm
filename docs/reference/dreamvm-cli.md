@@ -275,9 +275,14 @@ example, a configuration file can bound optional peer discovery:
 Later configuration files and command-line `-kernel` values replace earlier
 values, including empty node lists and `infinity`. Without a timeout,
 synchronization is disabled and node lists are not validated. Explicit
-`infinity` enables an unbounded wait. Use positive budgets at most
-`4294967295` milliseconds; larger budgets do not reproduce OTP's timer-worker
-failure lifecycle. Malformed list elements also remain unsupported.
+`infinity` waits for every mandatory and optional peer. With a finite timeout,
+missing optional peers permit startup; missing mandatory peers fail kernel
+startup. These values are consumed by the original OTP `kernel_config`
+process, including malformed-list errors and the linked timer worker's
+`timeout_value` failure for budgets above `4294967295` milliseconds. That
+worker failure does not complete the trapping synchronization process.
+A bare daemon with a configured timeout starts the kernel application before
+publishing readiness.
 
 `kernel.epmd_module` can select a registrar from a configuration file or
 command-line application environment. Its effective value must be an atom;

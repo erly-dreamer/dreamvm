@@ -838,11 +838,15 @@ and `register_node/3` in `net_kernel`; the native on-demand custom path
 explicitly refuses transport rather than using an isolated apply caller or
 silently selecting the default registrar.
 
-Registrar selection and the native synchronization barrier consume the same
-final application-environment stream used to seed `ac_tab`. This includes
-file overrides and command-line kernel values; selecting the final value
-precedes validation. Missing synchronization timeout disables the barrier,
-while explicit infinity enables an unbounded wait.
+Registrar selection and application startup consume the final merged
+environment, including file overrides and command-line kernel values.
+Both boot-script and synthetic application startup seed synchronization terms
+unchanged into `ac_tab`. A bare daemon with an explicit timeout admits the
+original kernel application before readiness and deferred distributed apps.
+Its `kernel_config` child owns validation, peer discovery, linked timeout
+workers and receive waits. Missing timeout keeps the original bypass;
+explicit infinity waits for mandatory and optional peers. There is no native
+synchronization projection or parallel wait loop.
 
 This early static path supports ordinary `erl_epmd` discovery and
 `ERL_DIST_PORT`. A custom BEAM `epmd_module` is rejected clearly unless fixed

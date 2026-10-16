@@ -15,7 +15,7 @@
 //!
 //! The fix defers the distributed-path shim MFAs to a concurrent spawn AFTER the
 //! dist bring-up (qualify name -> install the native `net_kernel` host ->
-//! `seed_node_alive(true)` -> bind the dist listener -> `wait_sync_nodes`), so
+//! `seed_node_alive(true)` -> bind the dist listener -> kernel startup), so
 //! they run concurrently with the daemon serve loop -- matching OTP.
 //!
 //! # What this proves (when green)

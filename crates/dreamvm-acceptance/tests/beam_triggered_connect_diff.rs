@@ -6,7 +6,7 @@
 //! establish the dist link, not just ride one the Rust-side seed dial already
 //! formed. Before this landed, a BEAM process referencing a remote node got
 //! `pang` / `{error, unsupported}` -- DREAM's native `DreamNode::connect` only
-//! fired from the seed dial (`wait_sync_nodes`) or the reconnect sweep.
+//! fired from the seed dial or the reconnect sweep.
 //!
 //! # What this proves (when green)
 //!

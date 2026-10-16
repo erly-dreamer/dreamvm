@@ -57,7 +57,7 @@ use dreamvm_atom_table::{AtomLimit, AtomTable};
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
-    EpmdMode, NodeNameMode, SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
+    EpmdMode, NodeNameMode, VmConfig, VmFlags, collect_env_tuples_from_app,
     collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
@@ -4677,7 +4677,7 @@ async fn run_node(
     // R5b: distributed apps (those named in `kernel:distributed`) are NOT
     // started here -- `run_start_apps` returns them so the daemon can start them
     // AFTER the `sync_nodes` barrier connects the mandatory peers (see the
-    // post-`wait_sync_nodes` call below). On a non-distributed node this list is
+    // deferred application pass below). On a non-distributed node this list is
     // always empty and boot is byte-identical to the pre-R5b path.
     let deferred_distributed_apps = run_start_apps(
         &mut scheduler,
@@ -5059,24 +5059,9 @@ async fn run_node(
         daemon_note!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
     }
 
-    // kernel sync_nodes (#co-3): block until mandatory peers are connected (or
-    // timeout fires). This mirrors `kernel_config:sync_nodes/0` in OTP
-    // (`lib/kernel/src/kernel_config.erl`, lines 96-158, OTP 27): the kernel
-    // application reads `sync_nodes_mandatory` + `sync_nodes_optional` +
-    // `sync_nodes_timeout` from its env and blocks `kernel_config:init/1`
-    // until the mandatory peers are visible or the timeout fires with
-    // `{error, {mandatory_nodes_down, Nodes}}`. DREAM mirrors this in Rust
-    // at the daemon boot path, after the dist listener is bound so the node
-    // is reachable (peers dialling us can connect during the wait).
-    let sync =
-        dreamvm_config::extract_kernel_sync_nodes_from_env(&env_tuples).map_err(|error| {
-            DaemonError::usage(format!("invalid kernel sync_nodes configuration: {error}"))
-        })?;
-    wait_sync_nodes(distribution.node_mut(), &mut scheduler, &sync).await?;
-
     // R5b: post-barrier distributed-application placement.
     //
-    // The `sync_nodes` barrier above has connected the mandatory peers, so
+    // Original kernel startup has connected the mandatory peers, so
     // `nodes()` now reflects the agreed cluster membership. Start the deferred
     // distributed apps NOW: dist_ac (already running, controlling each app via
     // `control_application` at boot) sees the start request, runs
@@ -8078,7 +8063,7 @@ fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa
 /// (`erts/preloaded/src/init.erl::do_boot/3` runs the boot script, then
 /// `start_em/1` runs the shim entries). DREAM brings native distribution up in
 /// `run_node`'s dist block (qualify name -> `install_native_net_kernel_host` ->
-/// `seed_node_alive(true)` -> bind the dist listener -> `wait_sync_nodes`); the
+/// `seed_node_alive(true)` -> bind the dist listener -> kernel startup); the
 /// synchronous shim ([`run_erl_shim_flags`]) runs only on the non-distributed
 /// path. On the distributed path the MFAs are dispatched HERE -- after that whole
 /// block -- so an MFA observes `is_alive() = true`, `whereis(net_kernel) =/=
@@ -8989,9 +8974,8 @@ fn host_locale_codeset_is_utf8() -> bool {
 /// it. Without this, an embedded Elixir release sees no `sys.config` env
 /// (notably the `elixir` `config_provider_init` map), so `Config.Provider`
 /// finds no providers and the `config/runtime.exs` runtime config is never
-/// applied. The `kernel:sync_nodes_*` keys are skipped (DREAM's Rust
-/// `wait_sync_nodes` barrier owns them; seeding them would make an
-/// eagerly-started `kernel` run a second, crashing barrier).
+/// applied. Kernel synchronization settings remain original application
+/// environment values consumed by `kernel_config` under `kernel_sup`.
 fn env_seed_instructions(
     env_tuples: &[EnvTuple],
 ) -> Result<Vec<dreamvm_code_server::BootInstruction>, DaemonError> {
@@ -8999,18 +8983,8 @@ fn env_seed_instructions(
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
-    let is_kernel_sync_node = |app_name: &str, key: &EtfTerm| {
-        app_name == "kernel"
-            && matches!(key, EtfTerm::Atom(a)
-                if matches!(a.as_str(),
-                    "sync_nodes_mandatory" | "sync_nodes_optional" | "sync_nodes_timeout"))
-    };
-
     let mut out = Vec::new();
     for (app_name, key_etf, val_etf) in env_tuples {
-        if is_kernel_sync_node(app_name, key_etf) {
-            continue;
-        }
         let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
         let env_tuple = EtfTerm::Tuple(vec![
             EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
@@ -9373,7 +9347,7 @@ fn run_start_apps(
     // connected the mandatory peers, so every node would see only itself as
     // reachable and elect itself the primary (two primaries, not one). Instead
     // the distributed apps are returned to the caller and started AFTER
-    // `wait_sync_nodes` connects the peers, so dist_ac's `find_start_node` reads
+    // kernel startup connects the peers, so dist_ac's `find_start_node` reads
     // the real cluster `nodes()` set and exactly the first-reachable node starts
     // the app. Non-distributed apps keep their EXACT pre-barrier start order.
     //
@@ -9394,19 +9368,14 @@ fn run_start_apps(
         .collect();
     apps.retain(|a| !distributed.contains(a));
 
-    // R5b: kernel is the universal OTP base -- it is always the first app
-    // started (OTP's default `.boot` starts it before anything else). When the
-    // only configured start_apps are distributed (so the eager `apps` list is
-    // now empty), kernel still must be brought fully up in THIS pre-barrier pass
-    // so the daemon is a live, kernel-running node by the time it dials peers:
-    // the deferred distributed app's `ensure_all_started` would otherwise pull
-    // kernel in post-barrier, racing the native `file_server_2` install
-    // (`{already_started, file_server_2}` crashes kernel). Adding kernel here is
-    // idempotent on every other path (it is already first when listed, and
-    // `ensure_all_started(kernel)` is a no-op once kernel is running). It is
-    // gated on having deferred distributed apps so a plain non-distributed boot
-    // with no start_apps stays byte-identical (no synthetic kernel start).
-    if !deferred.is_empty() && !apps.iter().any(|a| a == "kernel") {
+    // Start the original kernel before deferred application placement. A
+    // bare daemon with an explicit synchronization policy also needs that
+    // application to consume it. Presence alone selects admission: the real
+    // kernel_config validates the raw value, including malformed timeouts.
+    // ensure_all_started remains idempotent when a boot script started kernel.
+    let sync_configured =
+        dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some();
+    if (!deferred.is_empty() || sync_configured) && !apps.iter().any(|a| a == "kernel") {
         apps.insert(0, "kernel".to_string());
     }
 
@@ -9487,20 +9456,6 @@ fn run_start_apps(
     let is_kernel_distributed = |app_name: &str, key: &EtfTerm| {
         app_name == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed")
     };
-    // DREAM implements the `sync_nodes` barrier in Rust (`wait_sync_nodes`,
-    // driven from `extract_sync_nodes_config`), NOT via OTP's `kernel_config`
-    // child. If these keys were seeded into the env an eagerly-started kernel
-    // reads, `kernel_config:init/1` would run a SECOND barrier at kernel-start
-    // time -- before DREAM's listener + dial loop are up -- and crash with
-    // `{mandatory_nodes_down, _}`. So they are never seeded into ac_tab; the
-    // daemon's Rust barrier is the single source of truth.
-    // OTP refs: `lib/kernel/src/kernel_config.erl` (the barrier we replace).
-    let is_kernel_sync_node = |app_name: &str, key: &EtfTerm| {
-        app_name == "kernel"
-            && matches!(key, EtfTerm::Atom(a)
-                if matches!(a.as_str(),
-                    "sync_nodes_mandatory" | "sync_nodes_optional" | "sync_nodes_timeout"))
-    };
     let emit_env_insert = |instructions: &mut Vec<BootInstruction>,
                            app_name: &str,
                            key_etf: &EtfTerm,
@@ -9528,15 +9483,9 @@ fn run_start_apps(
             .iter()
             .any(|(app, key, _)| is_kernel_distributed(app, key));
 
-    // Seed all NON-distributed env up-front, EXCEPT: the `kernel:distributed`
-    // key is held back (when we control the dist_ac start ordering) and the
-    // `kernel:sync_nodes_*` keys are NEVER seeded (DREAM's Rust barrier owns
-    // them -- seeding them would make an eagerly-started kernel run a second,
-    // crashing barrier).
+    // Seed application environment before application startup. Hold back
+    // only `kernel:distributed` while arranging the dist_ac start order.
     for (app_name, key_etf, val_etf) in env_tuples {
-        if is_kernel_sync_node(app_name, key_etf) {
-            continue;
-        }
         if has_distributed && is_kernel_distributed(app_name, key_etf) {
             continue;
         }
@@ -10488,39 +10437,12 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     );
 }
 
-/// Extract the `sync_nodes_*` configuration from the effective `sys.config`
-/// sources (same precedence as `collect_daemon_env_tuples` -- last source wins for
-/// overlapping keys).
-///
-/// Returns an empty [`SyncNodesConfig`] when no sys.config files are
-/// configured or none contain a `kernel` section with the three keys.
-///
-/// Called from `run_node` after the env table is seeded so the same file
-/// sources are used for both seeding and sync-node extraction.
-///
-/// An invalid `sync_nodes_timeout` (non-integer / `<= 0`) or a non-list
-/// `sync_nodes_mandatory` / `sync_nodes_optional` fails the daemon loud with
-/// a `badopt` error, mirroring OTP's `kernel_config` throw when the kernel
-/// application starts (`lib/kernel/src/kernel_config.erl::get_sync_timeout/0`
-/// and friends). DREAM surfaces it here -- the boot-time consumption point --
-/// rather than silently coercing the bad value to infinity / an empty list.
-#[cfg(test)]
-fn extract_sync_nodes_config(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<SyncNodesConfig, DaemonError> {
-    let env = collect_daemon_env_tuples(args, release_layout)?;
-    dreamvm_config::extract_kernel_sync_nodes_from_env(&env).map_err(|error| {
-        DaemonError::usage(format!("invalid kernel sync_nodes configuration: {error}"))
-    })
-}
-
 /// Extract the `kernel` `error_logger_format_depth` value from the effective
 /// `sys.config` sources and push it into the `dreamvm-logging` backend so the
 /// `error_logger:get_format_depth/0` BIF reports the configured depth.
 ///
 /// Uses the same sys.config source precedence as `collect_daemon_env_tuples`
-/// and `extract_sync_nodes_config` (release-discovered first, then explicit
+/// (release-discovered first, then explicit
 /// `--sys-config`, then `-config` entries from vm.args / erl_flags), so the
 /// depth seen by the BIF matches the env the application controller seeds.
 /// Last-wins: a later file's `error_logger_format_depth` overrides earlier ones.
@@ -10706,36 +10628,8 @@ where
     }
 }
 
-/// Wrap an outbound-dial future in [`pump_scheduler_until`] WHEN the node
-/// resolves peers through a custom `epmd_module`'s BEAM callbacks
-/// ([`DreamNode::dials_via_epmd_module`]); otherwise await it directly.
-///
-/// A custom-`epmd_module` dial applies `address_please/3` / `port_please/2` as
-/// real BEAM processes across the native-callback boundary, and those replies
-/// only land while the scheduler runs. The boot listen path already pumps
-/// around its `node.listen` future; every outbound dial that happens AFTER boot
-/// -- inside the serve loop (`run_until_signal`) or the `sync_nodes` barrier
-/// (`wait_sync_nodes`) -- needs the same wrapper, because the awaiting call site
-/// is itself what would otherwise drive the scheduler, so a bare `.await`
-/// deadlocks (the dial waits on a callback reply that waits on the scheduler
-/// that waits on the dial to return). The default `erl_epmd` / `ERL_DIST_PORT`
-/// dial is pure Rust I/O and takes the unchanged direct-await path (zero
-/// behaviour change). `pump` is [`DreamNode::dials_via_epmd_module`], evaluated
-/// by the caller BEFORE the dial future borrows the node.
-async fn maybe_pump_dial<F: std::future::Future>(
-    pump: bool,
-    scheduler: &mut Scheduler,
-    fut: F,
-) -> F::Output {
-    if pump {
-        pump_scheduler_until(scheduler, fut).await
-    } else {
-        fut.await
-    }
-}
-
-/// Serve-loop variant of [`maybe_pump_dial`] that cannot swallow a tracked
-/// startup runner's exit or a VM-wide halt while executing BEAM EPMD callbacks.
+/// Pump custom BEAM EPMD callbacks during an outbound dial without losing
+/// the original startup runner exit or VM-wide halt.
 async fn maybe_pump_dial_tracked<F: std::future::Future>(
     pump: bool,
     scheduler: &mut Scheduler,
@@ -10746,169 +10640,6 @@ async fn maybe_pump_dial_tracked<F: std::future::Future>(
         pump_scheduler_until_tracked(scheduler, shim_runner, fut).await
     } else {
         Ok(fut.await)
-    }
-}
-
-async fn wait_sync_nodes(
-    node: &mut DreamNode,
-    scheduler: &mut Scheduler,
-    sync: &SyncNodesConfig,
-) -> Result<(), DaemonError> {
-    use std::time::{Duration, Instant};
-
-    // Nothing to do when both lists are empty (the common case).
-    if sync.timeout == dreamvm_config::SyncNodesTimeout::Disabled
-        || (sync.mandatory.is_empty() && sync.optional.is_empty())
-    {
-        return Ok(());
-    }
-
-    let mandatory = sync
-        .mandatory
-        .iter()
-        .map(|name| {
-            NodeName::parse(name)
-                .map_err(|e| DaemonError::usage(format!("invalid mandatory node {name:?}: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let optional = sync
-        .optional
-        .iter()
-        .map(|name| {
-            NodeName::parse(name)
-                .map_err(|e| DaemonError::usage(format!("invalid optional node {name:?}: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let timeout = sync.timeout.milliseconds().map(Duration::from_millis);
-
-    // Log the wait so operators know why the node is not entering the
-    // serve loop immediately.
-    tracing::info!(
-        mandatory = ?sync.mandatory,
-        optional = ?sync.optional,
-        timeout_ms = ?sync.timeout.milliseconds(),
-        "sync_nodes: waiting for cluster peers before entering serve loop \
-         (OTP kernel_config:wait_nodes/2 equivalent)"
-    );
-    if !sync.mandatory.is_empty() {
-        daemon_note!(
-            "dreamvm daemon: sync_nodes: waiting for mandatory peers {:?} (timeout: {}ms)",
-            sync.mandatory,
-            sync.timeout
-                .milliseconds()
-                .map(|ms| ms.to_string())
-                .unwrap_or_else(|| "infinity".to_owned()),
-        );
-    }
-    if !sync.optional.is_empty() {
-        daemon_note!(
-            "dreamvm daemon: sync_nodes: attempting optional peers {:?} (best-effort)",
-            sync.optional,
-        );
-    }
-
-    // Attempt to connect to all nodes (mandatory + optional) up-front.
-    // OTP's `wait_nodes` calls `net_adm:ping` for each; failures are expected
-    // at this point (the peer may not be up yet). We ignore errors here and
-    // rely on the poll loop to observe when connections succeed.
-    for peer in mandatory.iter().chain(optional.iter()) {
-        // A custom-`epmd_module` node resolves the peer's port through BEAM
-        // callbacks; pump the scheduler around the dial so those applies resolve
-        // (the barrier runs before the serve loop, so nothing else drives them).
-        let pump = node.dials_via_epmd_module();
-        if let Err(e) = maybe_pump_dial(pump, scheduler, node.connect(peer)).await {
-            tracing::debug!(peer = %peer, err = %e, "sync_nodes: initial connect attempt failed (will retry)");
-        }
-    }
-
-    let poll_interval = Duration::from_millis(250);
-    let deadline = timeout.map(|t| Instant::now() + t);
-
-    // Bounded inbound-accept budget per poll iteration. The barrier runs BEFORE
-    // `run_until_signal` starts driving the node, so nothing else is running the
-    // acceptor: when two daemons each list the other as a mandatory peer, both
-    // sit in this loop dialing outbound. Without draining inbound handshakes
-    // here, neither node's responder side ever runs and both time out
-    // (mandatory_nodes_down) even though the peer is up and reachable. Accepting
-    // inbound peers each iteration lets the mutual dist handshake complete.
-    //
-    // OTP analogue: `net_kernel`'s acceptor (`inet_tcp_dist:accept/1`) is already
-    // alive when `kernel_config:sync_nodes/0` runs, so inbound connects complete
-    // throughout the barrier wait. DREAM brings the acceptor up lazily in the
-    // serve loop, so the barrier must pump it explicitly.
-    let accept_idle = Duration::from_millis(50);
-
-    loop {
-        // Drain any inbound dist handshakes that arrived (the peer dialing us).
-        // Bounded by `accept_idle` so the loop stays responsive; errors are
-        // best-effort (a half-open dial is retried by the peer).
-        if node.is_listening()
-            && let Err(e) = node.accept_loop(None, Some(accept_idle)).await
-        {
-            tracing::debug!(err = %e, "sync_nodes: inbound accept attempt failed (will retry)");
-        }
-
-        // Check which mandatory nodes are now in the pool.
-        let connected = node.nodes_connected();
-        let missing_mandatory: Vec<&NodeName> = mandatory
-            .iter()
-            .filter(|m| !connected.contains(m))
-            .collect();
-
-        if missing_mandatory.is_empty() {
-            // All mandatory nodes are visible -- report optionals and return.
-            let missing_optional: Vec<&NodeName> =
-                optional.iter().filter(|o| !connected.contains(o)).collect();
-            if !missing_optional.is_empty() {
-                tracing::info!(
-                    missing = ?missing_optional,
-                    "sync_nodes: optional peers not connected (continuing anyway)"
-                );
-                daemon_note!(
-                    "dreamvm daemon: sync_nodes: optional peers not connected (continuing): \
-                     {missing_optional:?}"
-                );
-            }
-            tracing::info!("sync_nodes: mandatory nodes satisfied; entering serve loop");
-            daemon_note!(
-                "dreamvm daemon: sync_nodes: mandatory peers connected; entering serve loop"
-            );
-            return Ok(());
-        }
-
-        // Check for timeout expiry.
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            // Timeout with mandatory nodes still missing: sync_error.
-            // OTP: `{error, {mandatory_nodes_down, Mandatory}}` propagates
-            // to kernel_config:init/1 which stops the kernel application.
-            eprintln!(
-                "dreamvm daemon: sync_nodes: timeout waiting for mandatory peers \
-                 {missing_mandatory:?} -- aborting boot (sync_error)"
-            );
-            tracing::error!(
-                missing = ?missing_mandatory,
-                "sync_nodes: timeout -- mandatory nodes unreachable; boot aborted \
-                 (OTP: {{error, {{mandatory_nodes_down, Nodes}}}})"
-            );
-            return Err(DaemonError::load(format!(
-                "sync_nodes timeout: mandatory peers {:?} did not connect within {}ms",
-                missing_mandatory,
-                sync.timeout.milliseconds().unwrap_or(0),
-            )));
-        }
-
-        // Retry connect for still-missing nodes (OTP's ping loop retries once
-        // per nodeup event; we poll on a fixed interval instead).
-        for peer in &missing_mandatory {
-            if let Err(e) = node.connect(peer).await {
-                tracing::debug!(peer = %peer, err = %e, "sync_nodes: retry connect (peer not yet reachable)");
-            }
-        }
-
-        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -11834,7 +11565,7 @@ async fn run_until_signal(
     // those still unavailable. The periodic sweep retries them quietly.
     if !seeds.is_empty() {
         // Custom-`epmd_module` seeds resolve via BEAM callbacks; pump the
-        // scheduler around the dial (see `maybe_pump_dial`). Default dials await
+        // scheduler around the dial (see `maybe_pump_dial_tracked`). Default dials await
         // directly, unchanged.
         let pump = distribution.node().dials_via_epmd_module();
         match maybe_pump_dial_tracked(
@@ -11964,7 +11695,7 @@ async fn run_until_signal(
         //    unreachable peer during bring-up retries on the next sweep).
         if Instant::now() >= next_reconnect {
             // Custom-`epmd_module` re-dials resolve via BEAM callbacks; pump the
-            // scheduler around them (see `maybe_pump_dial`). Default dials await
+            // scheduler around them (see `maybe_pump_dial_tracked`). Default dials await
             // directly, unchanged.
             let pump = distribution.node().dials_via_epmd_module();
             let quarantined: Vec<_> = scheduler
@@ -19316,261 +19047,10 @@ mod tests {
         }
     }
 
-    // -- extract_sync_nodes_config + wait_sync_nodes (#co-3) -----------------
-    //
-    // OTP reference: `lib/kernel/src/kernel_config.erl::sync_nodes/0` and
-    // `wait_nodes/2` (OTP 27, lines 96-158).
-
-    /// `extract_sync_nodes_config` returns all-empty when no sys.config files
-    /// are configured (the common case for a standalone node).
-    #[test]
-    fn extract_sync_nodes_config_empty_when_no_sys_config() {
-        let args = bare_daemon_args();
-        let result = extract_sync_nodes_config(&args, None).expect("no sys.config is valid");
-        assert!(
-            result.optional.is_empty(),
-            "optional must be empty with no sys.config"
-        );
-        assert!(
-            result.mandatory.is_empty(),
-            "mandatory must be empty with no sys.config"
-        );
-        assert_eq!(
-            result.timeout.milliseconds(),
-            None,
-            "timeout_ms must be None with no sys.config"
-        );
-    }
-
-    /// `extract_sync_nodes_config` reads `sync_nodes_optional` and
-    /// `sync_nodes_timeout` from a `sys.config` file when provided.
-    #[test]
-    fn extract_sync_nodes_config_reads_optional_and_timeout_from_sys_config() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(
-            &mut f,
-            b"[{kernel, [{sync_nodes_optional, ['n1@host', 'n2@host']}, \
-               {sync_nodes_timeout, 5000}]}].",
-        )
-        .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let result = extract_sync_nodes_config(&args, None).expect("valid sync_nodes config");
-        assert_eq!(
-            result.optional,
-            vec!["n1@host", "n2@host"],
-            "optional nodes must be read from sys.config"
-        );
-        assert!(
-            result.mandatory.is_empty(),
-            "mandatory must be empty when only optional is set"
-        );
-        assert_eq!(
-            result.timeout.milliseconds(),
-            Some(5000),
-            "timeout_ms must be read from sys.config"
-        );
-    }
-
-    /// `extract_sync_nodes_config` reads `sync_nodes_mandatory` from a
-    /// sys.config file.
-    #[test]
-    fn extract_sync_nodes_config_reads_mandatory_from_sys_config() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(
-            &mut f,
-            b"[{kernel, [{sync_nodes_mandatory, ['peer@cluster']}, \
-               {sync_nodes_timeout, 30000}]}].",
-        )
-        .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let result = extract_sync_nodes_config(&args, None).expect("valid sync_nodes config");
-        assert_eq!(
-            result.mandatory,
-            vec!["peer@cluster"],
-            "mandatory nodes must be read from sys.config"
-        );
-        assert!(
-            result.optional.is_empty(),
-            "optional must be empty when only mandatory is set"
-        );
-        assert_eq!(result.timeout.milliseconds(), Some(30000));
-    }
-
-    /// A `sync_nodes_timeout` of `0` must fail the daemon loud at the boot
-    /// consumption point, mirroring OTP `kernel_config:get_sync_timeout/0`
-    /// which requires `is_integer(T), T > 0` and otherwise throws
-    /// `{error, {badopt, {sync_nodes_timeout, 0}}}` when the kernel app starts.
-    /// DREAM previously coerced `0` to a no-wait timeout silently.
-    #[test]
-    fn extract_sync_nodes_config_zero_timeout_is_loud_badopt() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_timeout, 0}]}].")
-            .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let err = extract_sync_nodes_config(&args, None)
-            .expect_err("a zero sync_nodes_timeout must be a loud badopt, not a silent coercion");
-        assert!(
-            err.message.contains("badopt") && err.message.contains("sync_nodes_timeout"),
-            "diagnostic must name the badopt and the offending key, got: {}",
-            err.message
-        );
-    }
-
-    /// A non-integer, non-`infinity` `sync_nodes_timeout` is a badopt at boot.
-    /// OTP ref: `kernel_config:get_sync_timeout/0` final clause.
-    #[test]
-    fn extract_sync_nodes_config_non_integer_timeout_is_loud_badopt() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_timeout, soon}]}].")
-            .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let err = extract_sync_nodes_config(&args, None)
-            .expect_err("a non-integer sync_nodes_timeout must be a loud badopt");
-        assert!(
-            err.message.contains("badopt") && err.message.contains("sync_nodes_timeout"),
-            "diagnostic must name the badopt and key, got: {}",
-            err.message
-        );
-    }
-
-    /// A non-list `sync_nodes_mandatory` is a badopt at boot. OTP ref:
-    /// `kernel_config:get_sync_mandatory_nodes/0` (`is_list/1` guard).
-    #[test]
-    fn extract_sync_nodes_config_non_list_mandatory_is_loud_badopt() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(
-            &mut f,
-            b"[{kernel, [{sync_nodes_timeout, infinity}, {sync_nodes_mandatory, 'n1@host'}]}].",
-        )
-        .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let err = extract_sync_nodes_config(&args, None)
-            .expect_err("a non-list sync_nodes_mandatory must be a loud badopt");
-        assert!(
-            err.message.contains("badopt") && err.message.contains("sync_nodes_mandatory"),
-            "diagnostic must name the badopt and key, got: {}",
-            err.message
-        );
-    }
-
-    /// A valid `infinity` timeout + a list mandatory set passes cleanly --
-    /// the validation must not reject well-formed config.
-    #[test]
-    fn extract_sync_nodes_config_infinity_and_list_are_valid() {
-        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
-        std::io::Write::write_all(
-            &mut f,
-            b"[{kernel, [{sync_nodes_timeout, infinity}, \
-               {sync_nodes_mandatory, ['n1@host']}]}].",
-        )
-        .expect("write sys.config");
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![f.path().to_path_buf()];
-
-        let result =
-            extract_sync_nodes_config(&args, None).expect("infinity + list config is valid");
-        assert_eq!(result.timeout.milliseconds(), None, "infinity maps to None");
-        assert_eq!(result.mandatory, vec!["n1@host"]);
-    }
-
-    /// `wait_sync_nodes` is a no-op and returns `Ok(())` when both lists are
-    /// empty (the common case -- no sync_nodes configured).
-    ///
-    /// This is the fast-path guard in `wait_sync_nodes`; verifying it does not
-    /// panic or hang is the baseline correctness check.
-    #[tokio::test]
-    async fn wait_sync_nodes_noop_when_both_lists_empty() {
-        use std::sync::Arc;
-        let at = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut node = dreamvm_node::DreamNode::start(
-            NodeName::parse("test@localhost").unwrap(),
-            "cookie",
-            at,
-        )
-        .expect("DreamNode::start");
-        let mut scheduler = dreamvm_sched::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        )
-        .expect("qualified test VM clock");
-
-        let sync = dreamvm_config::SyncNodesConfig::default();
-        let result = wait_sync_nodes(&mut node, &mut scheduler, &sync).await;
-        assert!(
-            result.is_ok(),
-            "wait_sync_nodes must return Ok(()) when both lists are empty"
-        );
-    }
-
-    /// `wait_sync_nodes` returns `Ok(())` immediately when the mandatory and
-    /// optional lists are both empty -- no polling loop is entered.
-    #[tokio::test]
-    async fn wait_sync_nodes_returns_ok_immediately_for_empty_config() {
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
-
-        let at = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut node = dreamvm_node::DreamNode::start(
-            NodeName::parse("test2@localhost").unwrap(),
-            "cookie",
-            at,
-        )
-        .expect("DreamNode::start");
-        let mut scheduler = dreamvm_sched::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        )
-        .expect("qualified test VM clock");
-
-        let sync = dreamvm_config::SyncNodesConfig::default();
-        let start = Instant::now();
-        let result = wait_sync_nodes(&mut node, &mut scheduler, &sync).await;
-        let elapsed = start.elapsed();
-
-        assert!(result.is_ok(), "must return Ok for empty config");
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "empty sync_nodes must return in <100 ms (no sleep), took {elapsed:?}"
-        );
-    }
-
-    /// A custom-`epmd_module` node dials a mandatory peer THROUGH the daemon's
-    /// `wait_sync_nodes` barrier, a POST-boot outbound dial, and connects with
-    /// NO `epmd` contacted. This is the regression guard for the serve-loop /
-    /// sync-barrier pump wiring: `wait_sync_nodes` resolves the peer's port by
-    /// applying `address_please/3` + `port_please/2` on the VM across the
-    /// native-callback boundary, and those replies only land while the scheduler
-    /// is pumped. Before the fix nothing drove the scheduler during the barrier's
-    /// `node.connect`, so the dial deadlocked and the barrier timed out with
-    /// `mandatory_nodes_down`. With `maybe_pump_dial` wrapping the dial it
-    /// resolves and the barrier returns `Ok`.
-    ///
-    /// The nodes carry a BOGUS `epmd` address (`127.0.0.1:1`, nothing listening);
-    /// any stray `epmd` dial would fail against it, so a clean connect is the
-    /// proof `epmd` was bypassed. Mirrors the node crate's
-    /// `custom_epmd_module_dispatch` fixture but drives the ACTUAL daemon
-    /// `wait_sync_nodes` code path rather than a hand-rolled pump.
-    ///
-    /// Skips when the pinned `erlc` is absent (matches the repo's erlc-gated
-    /// tests). `multi_thread` flavor is required: the pump uses `block_in_place`.
+    /// An ordinary custom-EPMD dial completes through the existing scheduler
+    /// pump while the peer accepts. A bogus EPMD address rejects fallback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn wait_sync_nodes_dials_custom_epmd_peer_through_barrier() {
+    async fn custom_epmd_dial_pumps_original_scheduler_callbacks() {
         use std::net::{SocketAddr, TcpListener};
         use std::path::{Path, PathBuf};
         use std::process::Command;
@@ -19678,32 +19158,25 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
         .expect("A.listen via my_epmd");
         assert_eq!(bound, port, "listen_port_please must fix the bind port");
 
-        // B dials A THROUGH the daemon barrier: A is a mandatory sync peer. The
-        // barrier's outbound `node.connect` now pumps sched_b so the custom-epmd
-        // callbacks resolve. A accepts the inbound handshake concurrently (inbound
-        // needs no pump). Without the pump wiring this join would time out.
-        let sync = dreamvm_config::SyncNodesConfig {
-            mandatory: vec!["sa3@127.0.0.1".to_owned()],
-            optional: Vec::new(),
-            timeout: dreamvm_config::SyncNodesTimeout::Milliseconds(10_000),
-        };
+        // Ordinary outbound callbacks use the same pump as boot and serve.
+        let peer = NodeName::parse("sa3@127.0.0.1").unwrap();
         let (b_res, a_acc) = tokio::join!(
-            wait_sync_nodes(&mut node_b, &mut sched_b, &sync),
+            pump_scheduler_until(&mut sched_b, node_b.connect(&peer)),
             node_a.accept_loop(Some(1), Some(Duration::from_secs(10))),
         );
 
-        b_res.expect("wait_sync_nodes must connect B to the mandatory custom-epmd peer");
+        b_res.expect("ordinary custom-EPMD dial connects B to A");
         let accepted = a_acc.expect("A.accept_loop");
         assert_eq!(
             accepted,
             vec![NodeName::parse("sb3@127.0.0.1").unwrap()],
-            "A must accept B's inbound dial routed through the barrier"
+            "A must accept B's original outbound dial"
         );
         assert!(
             node_b
                 .nodes_connected()
                 .contains(&NodeName::parse("sa3@127.0.0.1").unwrap()),
-            "B's pool must hold the mandatory peer after the barrier returns"
+            "B's pool must hold the peer after the original dial returns"
         );
     }
 

@@ -839,7 +839,7 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
 
 // No -eval or -boot: this exercises the daemon startup owner rather than
 // implicitly starting kernel through the erl launcher's boot script.
-fn bare_sync_readiness(config: &str, expect_ready: bool) -> Output {
+fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::unix::process::CommandExt;
@@ -918,26 +918,43 @@ fn bare_sync_readiness(config: &str, expect_ready: bool) -> Output {
         }
         // Once the original probe is serving, retain an observation window
         // for a prematurely completed optional-only barrier.
-        if !expect_ready && observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+        if expect_ready == Some(false)
+            && observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let exited = child.try_wait().expect("final daemon status").is_some();
     let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     let output = child.wait_with_output().expect("retire bare daemon");
-    assert!(
-        observed.is_some(),
-        "health listener never answered: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        ready,
-        expect_ready,
-        "bare daemon readiness differs: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if let Some(expected) = expect_ready {
+        assert!(
+            observed.is_some(),
+            "health listener never answered: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !exited,
+            "daemon exited during synchronization: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            ready,
+            expected,
+            "bare daemon readiness differs: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        assert!(
+            exited && !output.status.success() && !ready,
+            "invalid startup must fail without readiness: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     output
 }
 
@@ -945,20 +962,20 @@ fn bare_sync_readiness(config: &str, expect_ready: bool) -> Output {
 fn bare_daemon_optional_infinity_retains_original_kernel_wait() {
     bare_sync_readiness(
         "[{kernel,[{sync_nodes_timeout,infinity},{sync_nodes_optional,[missing@localhost]}]}].",
-        false,
+        Some(false),
     );
 }
 
 #[test]
 fn bare_daemon_absent_sync_timeout_bypasses_unused_configuration() {
-    bare_sync_readiness("[{kernel,[{sync_nodes_optional,[7]}]}].", true);
+    bare_sync_readiness("[{kernel,[{sync_nodes_optional,[7]}]}].", Some(true));
 }
 
 #[test]
 fn bare_daemon_oversized_timer_retains_original_worker_failure() {
     let output = bare_sync_readiness(
         "[{kernel,[{sync_nodes_timeout,4294967296},{sync_nodes_mandatory,[missing@localhost]}]}].",
-        false,
+        Some(false),
     );
     let text = format!(
         "{}{}",
@@ -968,5 +985,85 @@ fn bare_daemon_oversized_timer_retains_original_worker_failure() {
     assert!(
         text.contains("timeout_value") && text.contains("send_timeout"),
         "{text}"
+    );
+}
+
+#[test]
+fn original_kernel_child_preserves_structured_sync_failures() {
+    // Use the real supervisor's child admission, so kernel_config reads the
+    // original kernel application environment and returns structured causes.
+    let expression = r#"
+        Check = fun(Kind,Value,Expected,M,F) ->
+            ok=application:set_env(kernel,sync_nodes_timeout,50),
+            ok=application:set_env(kernel,sync_nodes_mandatory,[]),
+            ok=application:set_env(kernel,sync_nodes_optional,[]),
+            ok=application:set_env(kernel,Kind,Value),
+            {error,{{Expected,Stack},_}}=supervisor:start_child(kernel_sup,
+                #{id=>sync_probe,start=>{kernel_config,start_link,[]},restart=>temporary}),
+            true=lists:any(fun({Mod,Fun,_,_})-> Mod=:=M andalso Fun=:=F end,Stack),
+            true=lists:any(fun({Mod,_,_,_})-> Mod=:=kernel_config end,Stack)
+        end,
+        Check(sync_nodes_mandatory,[7],function_clause,net_adm,ping),
+        Check(sync_nodes_optional,[7],function_clause,net_adm,ping),
+        Check(sync_nodes_mandatory,[missing@localhost|bad_tail],badarg,erlang,'++'),
+        Check(sync_nodes_optional,[missing@localhost|bad_tail],function_clause,lists,foreach_1),
+        ok=application:set_env(kernel,sync_nodes_optional,[]),
+        ok=application:set_env(kernel,sync_nodes_mandatory,[missing@localhost]),
+        {error,{{mandatory_nodes_down,[missing@localhost]},_}}=
+            supervisor:start_child(kernel_sup,
+                #{id=>sync_probe,start=>{kernel_config,start_link,[]},restart=>temporary}),
+        io:format("SYNC_CAUSES=true~n"),erlang:halt().
+    "#;
+    for (binary, prefix) in [
+        (mise_otp_erl().expect("pinned OTP child oracle"), &[][..]),
+        (dream_bin(), &["erl"][..]),
+    ] {
+        let directory = support::tempdir("kernel-sync-child");
+        let output = Command::new("timeout")
+            .args(["--signal=KILL", "15s"])
+            .arg(&binary)
+            .args(prefix)
+            .args(["+S", "2:2", "-noshell", "-eval", expression])
+            .current_dir(directory)
+            .env("RUST_LOG", "off")
+            .env("DREAM_LOG", "off")
+            .output()
+            .expect("run original supervised kernel child");
+        assert!(
+            output.status.success(),
+            "{} failed: stdout={} stderr={}",
+            binary.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "SYNC_CAUSES=true")
+        );
+    }
+}
+
+#[test]
+fn bare_daemon_sync_failure_is_consumed_by_original_kernel_child() {
+    for (kind, value) in [
+        ("mandatory", "[7]"),
+        ("optional", "[7]"),
+        ("mandatory", "[missing@localhost|bad_tail]"),
+        ("optional", "[missing@localhost|bad_tail]"),
+        ("mandatory", "[missing@localhost]"),
+    ] {
+        bare_sync_readiness(
+            &format!("[{{kernel,[{{sync_nodes_timeout,100}},{{sync_nodes_{kind},{value}}}]}}]."),
+            None,
+        );
+    }
+}
+
+#[test]
+fn bare_daemon_finite_optional_timeout_reaches_readiness() {
+    bare_sync_readiness(
+        "[{kernel,[{sync_nodes_timeout,100},{sync_nodes_optional,[missing@localhost]}]}].",
+        Some(true),
     );
 }

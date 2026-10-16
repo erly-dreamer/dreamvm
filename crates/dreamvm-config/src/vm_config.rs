@@ -435,8 +435,6 @@ pub struct VmConfig {
     /// Hostnames read from the standard `.hosts.erlang` search path at resolve
     /// time.
     pub erlang_hosts: Vec<String>,
-    /// Kernel `sync_nodes_*` settings carried for boot-time coordination.
-    pub sync_nodes: SyncNodesConfig,
     /// HTTP health probe configuration (`[health]` table + `DREAM_HEALTH_BIND`
     /// env var). When `enabled = true`, the daemon binds a minimal HTTP listener
     /// that serves:
@@ -916,73 +914,6 @@ pub struct BootConfig {
     /// Parsed from the `-mode` flag in the `erl_flags` / `vm.args` input at the
     /// CLI rung.
     pub boot_mode: BootMode,
-}
-
-/// `kernel` application `sync_nodes_*` configuration.
-///
-/// OTP's `kernel` application reads three env keys at start to implement
-/// the cluster-join-wait mechanism used in production release scripts:
-///
-/// - `sync_nodes_optional`: a list of node names DREAM will attempt to
-///   connect to. If any node fails to connect within the timeout, boot
-///   continues.
-/// - `sync_nodes_mandatory`: a list of node names DREAM must connect to.
-///   If any fails to connect within the timeout, DREAM aborts boot.
-/// - `sync_nodes_timeout`: a positive millisecond budget or `infinity`.
-///   An absent value disables synchronization, including node-list validation.
-///   Native budgets above `u32::MAX` still differ from OTP's linked timer
-///   worker, which raises `timeout_value` while the barrier can remain waiting.
-///
-/// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
-/// callbacks but are OTP-native and synchronous. DREAM reads them from
-/// the `kernel` app env that `sys.config` seeds into `ac_tab` and stores
-/// them here so the boot path can implement the wait loop in Rust.
-///
-/// OTP's `kernel_config` validates the three options when the kernel
-/// application starts (`get_sync_timeout/0`, `get_sync_mandatory_nodes/0`,
-/// `get_sync_optional_nodes/0`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SyncNodesConfig {
-    /// Nodes that DREAM should attempt to connect to; failures are tolerated
-    /// (boot continues whether or not they respond within the timeout).
-    ///
-    /// Corresponds to `-kernel sync_nodes_optional [Node, ...]` or
-    /// `{kernel, [{sync_nodes_optional, [Node]}]}` in `sys.config`.
-    pub optional: Vec<String>,
-
-    /// Nodes that DREAM must connect to; boot aborts if any fail to respond
-    /// within the timeout.
-    ///
-    /// Corresponds to `-kernel sync_nodes_mandatory [Node, ...]` or
-    /// `{kernel, [{sync_nodes_mandatory, [Node]}]}` in `sys.config`.
-    pub mandatory: Vec<String>,
-
-    /// Whether synchronization is disabled, infinite, or finitely bounded.
-    ///
-    /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
-    pub timeout: SyncNodesTimeout,
-}
-
-/// Whether kernel startup synchronization is enabled and how long it waits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SyncNodesTimeout {
-    /// No configured timeout: skip synchronization and node-list validation.
-    #[default]
-    Disabled,
-    /// Explicit `infinity`: wait without a deadline.
-    Infinity,
-    /// A positive millisecond budget.
-    Milliseconds(u64),
-}
-
-impl SyncNodesTimeout {
-    /// Return a finite budget, or `None` for disabled or infinite waiting.
-    pub fn milliseconds(self) -> Option<u64> {
-        match self {
-            Self::Milliseconds(value) => Some(value),
-            Self::Disabled | Self::Infinity => None,
-        }
-    }
 }
 
 /// Release metadata exported by Mix and relx launchers.
@@ -2676,7 +2607,6 @@ pub fn resolve(
         boot,
         heart_command: env.heart_command.clone(),
         erlang_hosts,
-        sync_nodes: SyncNodesConfig::default(),
         health,
         security: SecurityConfig { cookie_mode },
         tls: TlsConfig {
@@ -2815,7 +2745,6 @@ mod tests {
         assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
         assert_eq!(cfg.heart_command, None);
         assert!(cfg.erlang_hosts.is_empty());
-        assert_eq!(cfg.sync_nodes, SyncNodesConfig::default());
         // Health probe is disabled by default.
         assert!(!cfg.health.enabled);
         assert_eq!(cfg.health.bind, None);

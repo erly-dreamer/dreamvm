@@ -180,13 +180,12 @@ consumers select their final values from that same stream before validation.
 Registrar selection requires an atom-valued `epmd_module` and then rejects a
 simultaneous init argument, matching `net_kernel:epmd_module/0`.
 
-Synchronization distinguishes an absent timeout, which disables the barrier
-without validating node lists, from explicit `infinity` and a positive budget.
-Enabled synchronization validates the timeout, mandatory list, then optional
-list. Explicit empty lists and infinity replace earlier file values. Native
-budgets above `u32::MAX` still differ from OTP's linked timer-worker failure,
-and malformed list elements retain a separate consuming-barrier gap. The
-[parity register](../reference/otp-parity-gaps.md) owns these limits.
+Synchronization settings remain raw environment terms. The original
+`kernel_config` child validates and consumes them when the kernel application
+starts. This crate provides neither a typed synchronization projection nor a
+second wait policy; absence, infinity, malformed lists and linked timer
+failures belong to the running OTP application.
+
 `parse_hosts_erlang` and `read_hosts_erlang` support OTP's host-file format;
 `resolve` also caches that list in `VmConfig` for Rust-side boot tooling.
 
