@@ -2532,6 +2532,7 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
 /// belongs to this existing move-only owner so retries and owner transfers
 /// preserve progress with the trace sources themselves.
 #[cfg(feature = "prepared-send-trace-cursor")]
+#[derive(Default)]
 pub(crate) struct PreparedResidentSendTraces {
     events: Vec<PendingResidentOrdinarySendTrace>,
     next_to_advance: usize,

@@ -6041,6 +6041,17 @@ outside resident and table loans. Rust-host sends use the same prefix while
 their original host FIFO holder is withdrawn. No final disposition or idle
 retirement field is added, and a completed trace never returns to publication.
 
+The default prepared-send path restarts ordinary trace preparation at the first
+route after a later trace retries. A private, default-off scheduler candidate
+stores the next route index in the move-only Prepared-send trace owner and
+advances it only when a route becomes Ready; a retry keeps that index with its
+unfinished route. The candidate still owns the complete Vec and retains the
+existing completion validation, final scans, callback indices, root inventory,
+and publication order. It trades one scalar plus transfer/rollback
+bookkeeping for skipping already completed prefix visits, so it must be
+qualified against ordinary zero- and one-route sends as well as a later-route
+retry before adoption.
+
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a
 prior candidate query is never a publication fence. The head requalifies the
