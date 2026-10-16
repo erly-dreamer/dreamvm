@@ -4,10 +4,10 @@ use erly_symbols::Mfa;
 
 use crate::{BsStartMode, DreamModule, Instruction, Label};
 
-use super::visitors::{bs_match_live, timeout_can_raise};
-use super::{
+use super::types::{
     CallTarget, FloatRegisterClobber, FrameTransfer, LogicalRegisterTransfer, XRegisterClobber,
 };
+use super::visitors::{bs_match_live, timeout_can_raise};
 
 pub(super) fn success_transfer(instruction: &Instruction) -> LogicalRegisterTransfer {
     let mut term_definitions = Vec::new();

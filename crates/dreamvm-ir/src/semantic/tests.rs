@@ -12,6 +12,11 @@ use super::collector_safety::{
 };
 use super::subsites::internal_subsite_facts;
 use super::transfers::{empty_transfer, success_transfer};
+use super::types::{
+    AnalysisError, ControlFlowEdge, ControlFlowEdgeKind, FloatRegisterClobber, FrameRestore,
+    FrameTransfer, HandlerKind, InstructionOffset, InstructionSite, InstructionSubsite,
+    InternalSiteProofGap, LogicalRegisterTransfer, UnresolvedOutcomeProof, XRegisterClobber,
+};
 use super::visitors::{TimeoutOutcomes, timeout_can_raise, timeout_outcomes};
 
 fn literal_int(value: i64) -> Operand {

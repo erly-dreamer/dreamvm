@@ -2,7 +2,7 @@
 
 use crate::{BsMatchCommand, BsStartMode, DreamModule, Instruction, Label, Operand, Register};
 
-use super::{
+use super::types::{
     FrameEffect, HandlerEffect, HandlerKind, HeapEffect, HeapValueKind, InstructionSubsite,
     LivenessInput, MailboxEffect, RaiseEffect, ReceiveMarkerEffect, RuntimeCallKind,
     SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots,

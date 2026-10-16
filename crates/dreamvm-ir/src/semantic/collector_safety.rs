@@ -7,9 +7,9 @@ use std::ops::Range;
 
 use crate::{DreamModule, FunctionIr, Instruction, Operand, Register};
 
-use super::{
-    AnalysisError, CompletedStructuralAnalysis, ControlFlowEdge, ControlFlowEdgeKind,
-    FrameTransfer, XRegisterClobber,
+use super::CompletedStructuralAnalysis;
+use super::types::{
+    AnalysisError, ControlFlowEdge, ControlFlowEdgeKind, FrameTransfer, XRegisterClobber,
 };
 
 const COLLECTOR_SAFETY_WORDS: usize = 16;

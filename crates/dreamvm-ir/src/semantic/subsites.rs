@@ -5,13 +5,15 @@ use std::ops::Range;
 use crate::{BsMatchCommand, DreamModule, Instruction, Operand, Register};
 
 use super::collector_safety::{CollectorSafetyAnalysis, ExceptionMarker};
+use super::types::{
+    AnalysisError, BsMatchProofGap, BsMatchRemainingProof, ControlFlowEdge, ControlFlowEdgeKind,
+    ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSite, InstructionSource,
+    InstructionState, InstructionSubsite, InstructionSubsiteFacts, InternalSiteProofGap,
+    UnresolvedOutcomeProof,
+};
 use super::visitors::bs_match_live;
 use super::{
-    AnalysisError, BsMatchProofGap, BsMatchRemainingProof, CompletedStructuralAnalysis,
-    ControlFlowEdge, ControlFlowEdgeKind, ExecutionAction, FunctionSourceIdentity,
-    InstructionOffset, InstructionSite, InstructionSource, InstructionState, InstructionSubsite,
-    InstructionSubsiteFacts, InternalSiteProofGap, InternalSubsiteAnalysis, StructuralState,
-    UnresolvedOutcomeProof, require_open_frame,
+    CompletedStructuralAnalysis, InternalSubsiteAnalysis, StructuralState, require_open_frame,
 };
 
 pub(super) fn internal_subsite_facts(
