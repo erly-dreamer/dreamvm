@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROBE_SRC: &str = r#"-module(dream_hibernate_bif_probe).
--export([main/0, park/2]).
+-export([main/0, ets_entries/0, park/2]).
 
 %% Announce, then hibernate into the requested MFA. The process must survive
 %% the call: hibernate/3 parks, it does not run the target.
@@ -152,6 +152,16 @@ main() ->
     fold_probe(spawn, lists, error, "spawn_lists_error"),
     fold_probe(hibernate, lists, error, "hibernate_lists_error"),
     halt(0).
+
+ets_entries() ->
+    {module, erlang} = code:ensure_loaded(erlang),
+    {module, lists} = code:ensure_loaded(lists),
+    {module, ets} = code:ensure_loaded(ets),
+    fold_probe(spawn, ets, normal, "spawn_ets_fold"),
+    fold_probe(hibernate, ets, normal, "hibernate_ets_fold"),
+    fold_probe(spawn, ets, error, "spawn_ets_error"),
+    fold_probe(hibernate, ets, error, "hibernate_ets_error"),
+    halt(0).
 "#;
 
 fn run(mut command: Command) -> String {
@@ -171,7 +181,7 @@ fn verdicts(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
+fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry: &str) -> Command {
     let mut command = Command::new(binary);
     if dream {
         command.arg("erl");
@@ -179,22 +189,16 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
         .args(["-noshell", "-pa"])
         .arg(dir)
-        .args(["-eval", "dream_hibernate_bif_probe:main()."])
+        .arg("-eval")
+        .arg(format!("dream_hibernate_bif_probe:{entry}()."))
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }
 
-/// Both engines must PARK the hibernating process and then exit it with the
-/// BIF's own reason. Before the fix DREAM answered `died_before_wake` plus an
-/// `undefined` / `undef` exit on the `erlang:error/1` and `erlang:self/0`
-/// shapes, which is what killed `ets_SUITE:evil_rename`'s 15 000 fixers.
-#[test]
-fn dream_hibernates_into_a_bif_like_otp() {
-    let Some(otp_root) = otp_root() else {
-        return;
-    };
+fn run_probe(entry: &str) -> Option<(String, String)> {
+    let otp_root = otp_root()?;
     let dir = tempdir("hibernate-into-bif");
     let path = dir.join("dream_hibernate_bif_probe.erl");
     std::fs::write(&path, PROBE_SRC).expect("write probe source");
@@ -211,9 +215,25 @@ fn dream_hibernates_into_a_bif_like_otp() {
         false,
         &otp_root,
         &dir,
+        entry,
     ));
-    let observed = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let observed = run(erl_command(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        entry,
+    ));
+    Some((oracle, observed))
+}
 
+/// Native root entries preserve exact errors, failing-BIF frames and normal
+/// exit. Loaded lists callbacks retain their own yield, collection and unwind.
+#[test]
+fn dream_hibernates_into_a_bif_like_otp() {
+    let Some((oracle, observed)) = run_probe("main") else {
+        return;
+    };
     let expected = verdicts(&oracle);
     assert_eq!(
         expected[..6],
@@ -231,5 +251,33 @@ fn dream_hibernates_into_a_bif_like_otp() {
         verdicts(&observed),
         expected,
         "DREAM diverged from the pinned OTP oracle.\nDREAM:\n{observed}\nOTP:\n{oracle}"
+    );
+}
+
+/// The original loaded ETS fold must reach and return through every callback,
+/// rather than fail in an unimplemented combined navigation primitive.
+#[test]
+fn ets_folds_from_process_entries_match_otp() {
+    let Some((oracle, observed)) = run_probe("ets_entries") else {
+        return;
+    };
+    let expected = verdicts(&oracle);
+    assert_eq!(
+        expected.len(),
+        4,
+        "complete pinned OTP callback controls: {oracle}"
+    );
+    assert_eq!(
+        expected[..2],
+        [
+            "spawn_ets_fold -> {normal,[{a,0},{b,1},{c,2}]}",
+            "hibernate_ets_fold -> {normal,[{a,0},{b,1},{c,2}]}",
+        ],
+        "pinned OTP callback returns: {oracle}",
+    );
+    assert_eq!(
+        verdicts(&observed),
+        expected,
+        "DREAM ETS callback terminals differ.\nDREAM:\n{observed}\nOTP:\n{oracle}"
     );
 }
