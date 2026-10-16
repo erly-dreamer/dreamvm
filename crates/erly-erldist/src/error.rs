@@ -6,6 +6,28 @@ use erly_symbols::NodeName;
 
 use crate::{DFlag, DFlags};
 
+/// Why a runtime cookie source cannot authenticate a selected peer.
+///
+/// No cookie material is retained in this error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieResolverError {
+    /// The selected runtime value is not an authentication cookie.
+    InvalidCookie,
+    /// The runtime cookie authority cannot serve the lookup.
+    Unavailable,
+}
+
+impl fmt::Display for CookieResolverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCookie => "runtime selected an invalid authentication cookie",
+            Self::Unavailable => "runtime cookie authority is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for CookieResolverError {}
+
 /// Errors returned by the distribution handshake and connection state
 /// machines.
 ///
@@ -14,6 +36,11 @@ use crate::{DFlag, DFlags};
 /// machine.
 #[derive(Debug)]
 pub enum DistError {
+    /// The runtime cookie authority rejected this handshake before its challenge.
+    CookieResolution {
+        /// The typed selection failure, without cookie material.
+        source: CookieResolverError,
+    },
     /// The buffer was shorter than the framing required.
     ///
     /// The state machine retains the partial bytes and waits for more;
@@ -360,6 +387,7 @@ pub enum CloseReason {
 impl fmt::Display for DistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CookieResolution { source } => write!(f, "cookie selection failed: {source}"),
             Self::Truncated { needed, got } => {
                 write!(f, "frame truncated: needed {needed} bytes, got {got}")
             }
@@ -503,6 +531,7 @@ impl fmt::Display for DistError {
 impl std::error::Error for DistError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::CookieResolution { source } => Some(source),
             Self::EtfDecode { source } => Some(source),
             Self::AtomCache { source } => Some(source),
             _ => None,

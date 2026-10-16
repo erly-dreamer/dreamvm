@@ -137,7 +137,7 @@ pub use connection::{Adapter, AdapterWaker, Connection, DistEvent, FRAGMENT_SIZE
 pub use dflags::{DFlag, DFlags};
 #[doc(hidden)]
 pub use erly_etf::EncodedEtfChunk;
-pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
+pub use error::{AuthStage, CloseReason, CookieResolverError, DistError, IdentityKind};
 pub use handshake::{
     AcceptCookieResolver, DFLAG_DIST_MANDATORY, Framing, Handshake, HandshakeEvent, HandshakeState,
     MAX_HANDSHAKE_FRAME_LEN, NAMED_MANDATORY_FLAGS, expand_mandatory_25_flag, gen_challenge,

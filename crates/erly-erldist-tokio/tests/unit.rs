@@ -1447,7 +1447,7 @@ async fn accepted_handshake_resolves_cookie_after_tcp_accept() {
     let options = AcceptOptions {
         cookie_resolver: Some(Arc::new(move |peer| {
             callback_peers.lock().unwrap().push(peer.clone());
-            callback_selected.lock().unwrap().clone()
+            Ok(callback_selected.lock().unwrap().clone())
         })),
         ..Default::default()
     };

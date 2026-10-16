@@ -221,12 +221,15 @@ post-handshake state machine.
   big-endian, `Framing::Packet4` = 4-byte big-endian) is
   consumed inside this method. The post-handshake framing is
   always 32-bit regardless of which `Framing` was selected.
-- `pub type AcceptCookieResolver = Arc<dyn Fn(&NodeName) -> Option<String> + Send + Sync>`
+- `pub type AcceptCookieResolver = Arc<dyn Fn(&NodeName) -> Result<Option<String>, CookieResolverError> + Send + Sync>`
 - `pub fn Handshake::with_accept_cookie_resolver(self, resolver: AcceptCookieResolver) -> Self`
   selects the inbound cookie once at the original challenge boundary, after
   validation or dynamic assignment supplies the final peer name. An `alive`
   exchange resolves only after acceptance. `None` retains the construction
-  cookie; `Some("")` selects empty-cookie authentication. Reply and ack use
+  cookie; `Some("")` selects empty-cookie authentication. `CookieResolverError`
+  distinguishes an invalid selected cookie from an unavailable source. Either
+  failure closes through `DistError::CookieResolution { source }` before
+  publishing a challenge, without construction-cookie fallback. Reply and ack use
   that same selection even if the source changes afterward. This follows
   `dist_util.erl` `handshake_other_started/1`, which reads `auth:get_cookie(Node)`
   after `mark_pending/1` and before sending its challenge. Debug output omits
@@ -1272,6 +1275,9 @@ bytes; no `unwrap` outside tests.
 - `EtfDecode { source: erly_etf::DecodeError }` -- a
   `Term`-shaped field of a control tuple was malformed
   ETF.
+- `CookieResolution { source: CookieResolverError }`: the runtime source
+  cannot supply an authentication cookie. The copyable source distinguishes
+  `InvalidCookie` and `Unavailable` without retaining cookie material.
 - `BadCookieDigest` -- the MD5 digest in
   `recv_challenge_reply` or `recv_challenge_ack` did not
   match. Reference: `dist_util.erl`'s `gen_digest` and the

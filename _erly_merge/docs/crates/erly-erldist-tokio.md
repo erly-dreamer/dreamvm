@@ -377,6 +377,8 @@ Inbound options can supply a cookie resolver. The original sans-io handshake
 calls it once with the final validated or assigned peer name immediately before
 its challenge, including simultaneous and accepted `alive` paths. `None` keeps
 the bind-time cookie; an explicit empty result retains ordinary authentication.
+A typed `CookieResolverError` rejects that handshake before challenge
+publication and never selects the bind-time cookie as a substitute.
 All TCP listener and generic stream paths pass through that same owner. Debug
 output reports only whether a resolver is configured.
 

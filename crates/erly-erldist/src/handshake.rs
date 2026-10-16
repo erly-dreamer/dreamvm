@@ -24,15 +24,18 @@ use md5::{Digest, Md5};
 use std::{fmt, sync::Arc};
 
 use crate::{
-    AuthStage, CloseReason, Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
-    PeerInfo,
+    AuthStage, CloseReason, Connection, CookieResolverError, DFlag, DFlags, DistError,
+    HandshakeIdentity, HandshakeRole, PeerInfo,
 };
 
 /// Select the cookie for an inbound peer immediately before its challenge.
 ///
 /// `None` retains the construction cookie. `Some("")` selects the empty
-/// cookie and still performs ordinary challenge authentication.
-pub type AcceptCookieResolver = Arc<dyn Fn(&NodeName) -> Option<String> + Send + Sync>;
+/// cookie and still performs ordinary challenge authentication. A typed failure
+/// closes the handshake before challenge publication, without construction-cookie
+/// fallback.
+pub type AcceptCookieResolver =
+    Arc<dyn Fn(&NodeName) -> Result<Option<String>, CookieResolverError> + Send + Sync>;
 
 /// Correctness-bound cap on the declared body length of a handshake frame.
 ///
@@ -1683,7 +1686,9 @@ impl Handshake {
             return events;
         }
 
-        self.select_accept_cookie();
+        if let Err(source) = self.select_accept_cookie() {
+            return self.fail_closed(|| DistError::CookieResolution { source });
+        }
 
         let status_body = if dynamic_peer {
             encode_send_named_status_body(&peer_node, creation)
@@ -1832,7 +1837,9 @@ impl Handshake {
                 // Initiator accepted: continue with send_challenge.
                 // Reference: dist_util.erl do_alive/1 ~388: `true -> true`
                 // -> handshake resumes from send_challenge.
-                self.select_accept_cookie();
+                if let Err(source) = self.select_accept_cookie() {
+                    return self.fail_closed(|| DistError::CookieResolution { source });
+                }
                 let our_challenge = self
                     .challenge_sent
                     .expect("challenge_sent set in accept_with_challenge");
@@ -1858,16 +1865,17 @@ impl Handshake {
         }
     }
 
-    fn select_accept_cookie(&mut self) {
+    fn select_accept_cookie(&mut self) -> Result<(), CookieResolverError> {
         if let Some(resolver) = self.accept_cookie_resolver.take() {
             let peer = self
                 .peer_name
                 .as_ref()
                 .expect("challenge follows a validated peer name");
-            if let Some(cookie) = resolver(peer) {
+            if let Some(cookie) = resolver(peer)? {
                 self.cookie = cookie;
             }
         }
+        Ok(())
     }
 }
 

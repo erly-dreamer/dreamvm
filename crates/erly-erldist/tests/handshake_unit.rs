@@ -3651,7 +3651,7 @@ fn accept_cookie_resolution_uses_final_peer_once_at_challenge() {
             let mut hs = Handshake::with_accept_challenge(local, "fallback_cookie_secret", 77)
                 .with_accept_cookie_resolver(Arc::new(move |peer| {
                     callback_calls.lock().unwrap().push(peer.clone());
-                    callback_selection.lock().unwrap().clone()
+                    Ok(callback_selection.lock().unwrap().clone())
                 }));
             match mode {
                 Admission::Simultaneous => hs.mark_allow_simultaneous(),
@@ -3713,6 +3713,63 @@ fn accept_cookie_resolution_uses_final_peer_once_at_challenge() {
                 .expect("accepted handshake ack");
             assert_eq!(*ack, build_challenge_ack(&test_digest(cookie, 55)));
             assert_eq!(calls.lock().unwrap().len(), 1);
+            assert!(hs.feed_bytes(&[]).is_empty());
+            assert_eq!(calls.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn accept_cookie_resolution_failure_closes_before_challenge() {
+    use erly_erldist::CookieResolverError;
+    use std::sync::{Arc, Mutex};
+
+    for mode in ["ordinary", "simultaneous", "alive", "dynamic"] {
+        for failure in [
+            CookieResolverError::InvalidCookie,
+            CookieResolverError::Unavailable,
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let callback_calls = Arc::clone(&calls);
+            let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+            let mut hs = Handshake::with_accept_challenge(local, "must_not_fallback", 77)
+                .with_accept_cookie_resolver(Arc::new(move |peer| {
+                    callback_calls.lock().unwrap().push(peer.clone());
+                    Err(failure)
+                }));
+            if mode == "simultaneous" {
+                hs.mark_allow_simultaneous();
+            } else if mode == "alive" {
+                hs.mark_up_pending();
+            }
+            let dynamic = mode == "dynamic";
+            let flags = if dynamic {
+                default_flags().set(DFlag::NameMe)
+            } else {
+                default_flags()
+            };
+            let name = if dynamic { "host" } else { "initiator@host" };
+            let mut events = hs.feed_bytes(&build_send_name(flags.bits(), 9, name));
+            let expected_peer = if dynamic {
+                assert!(calls.lock().unwrap().is_empty());
+                events = hs.assign_dynamic_peer(node("assigned@host"), 44);
+                node("assigned@host")
+            } else {
+                if mode == "alive" {
+                    assert!(calls.lock().unwrap().is_empty());
+                    events = hs.feed_bytes(&build_status(b"true"));
+                }
+                node("initiator@host")
+            };
+            assert_eq!(*calls.lock().unwrap(), [expected_peer]);
+            assert!(
+                matches!(hs.state(), HandshakeState::Failed(DistError::CookieResolution { source }) if *source == failure)
+            );
+            assert!(
+                matches!(events.as_slice(), [HandshakeEvent::Closed { reason: CloseReason::ProtocolError(error) }] if matches!(error.as_ref(), DistError::CookieResolution { source } if *source == failure)),
+                "{mode}: {events:?}"
+            );
+            assert!(!format!("{hs:?}").contains("must_not_fallback"));
             assert!(hs.feed_bytes(&[]).is_empty());
             assert_eq!(calls.lock().unwrap().len(), 1);
         }

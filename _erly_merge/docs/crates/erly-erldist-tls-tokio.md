@@ -260,7 +260,7 @@ impl TlsDistListenerNoEpmd {
 }
 
 pub struct TlsAcceptOptions {
-    pub cookie_resolver: Option<AcceptCookieResolver>,
+    pub cookie_resolver: Option<AcceptCookieResolver>, // typed rejection closes before challenge
     pub epmd_address: SocketAddr,
     pub handshake_timeout: Duration,
     pub net_ticktime: Duration,
