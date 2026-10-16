@@ -281,8 +281,7 @@ fn main() {
     let work_digest = ack_digest as u64 + process_digest as u64 + port_digest as u64;
 
     println!(
-        "mode={mode} sends={sends} payload_bytes={payload_bytes} candidate={} process_events={process_count} port_frames={port_count} ack_digest={ack_digest} process_digest={process_digest} port_digest={port_digest}",
-        cfg!(feature = "prepared-send-trace-cursor")
+        "mode={mode} sends={sends} payload_bytes={payload_bytes} process_events={process_count} port_frames={port_count} ack_digest={ack_digest} process_digest={process_digest} port_digest={port_digest}"
     );
     println!("work_digest={work_digest}");
 }

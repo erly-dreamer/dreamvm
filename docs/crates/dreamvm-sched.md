@@ -6063,11 +6063,14 @@ controls; the fixed timed workload is N=2048 with the same payload size in all
 four modes and both peers. Process tracing uses the default Process route,
 Port tracing uses the explicit session route, and mixed tracing checks the
 Process prefix followed by the Port suffix. Every send result and every trace
-payload is checked, and Port output is flushed, closed, decoded one frame at a
-time, and required to end exactly at EOF. The workload retains only bounded
-counts and digests for comparison; it is a complete fixed-work Scheduler
-consumer, not isolated retry latency or application throughput. Regenerate the
-registered fixture bytes from its edited source before running the bench.
+payload is checked at the receiver and in each enabled trace stream. Port
+output is flushed, closed, decoded one frame at a time, and required to end
+exactly at EOF. The workload retains only bounded counts and digests for
+comparison. It runs through the standard `dreamvm-test-harness::Harness` and
+public `Vm` composition, including preloads, fixture loading, runtime setup,
+validation, and teardown; it does not measure isolated retry latency or
+application throughput. Regenerate the registered fixture bytes from its
+edited source before running the bench.
 
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a
