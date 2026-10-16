@@ -628,6 +628,13 @@ services; return and exception routes retain their exact session marks through
 once-only publication. The ETS workspace remains the sole match evaluator and
 also supplies table-predicate evaluation for selected ETS deletion.
 
+Call and message trace programs share the same logical stack capture over the
+original dispatch owner and continuation frames. A running send captures its
+process dump before program evaluation and retains the bytes with that event
+through source, primitive and publication retries. The capture does not admit
+a replacement module or retain resident words. Taskless Rust senders have no
+BEAM continuation stack to project.
+
 ## Process state
 
 Runtime-state calls use registered selected providers and purpose-bound

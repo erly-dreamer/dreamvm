@@ -193,6 +193,7 @@ pub(crate) fn build_message_trace_result(
 
 pub(crate) struct PendingMessageTraceEvaluation {
     workspace: SelectedTraceMatchEvaluationWorkspace,
+    pub(crate) process_dump: Vec<u8>,
     arguments: OwnedTerm,
     source: Option<SourceRequest>,
     cache: SourceCache,
@@ -240,6 +241,7 @@ impl PendingMessageTraceEvaluation {
     pub(crate) fn new(program: Arc<SelectedTraceMatchProgram>, arguments: OwnedTerm) -> Self {
         Self {
             workspace: SelectedTraceMatchEvaluationWorkspace::new(program),
+            process_dump: Vec::new(),
             arguments,
             source: None,
             cache: SourceCache::default(),

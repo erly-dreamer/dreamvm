@@ -9131,7 +9131,8 @@ fn service_selected_message_trace_evaluation(
 > {
     use crate::selected_message_trace::{MessageTraceHeapBuild, MessageTraceServiceStep as Step};
     use dreamvm_interp::selected_trace_expression::Failure;
-    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &[])? {
+    let dump = std::mem::take(&mut evaluation.process_dump);
+    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &dump)? {
         Step::Pending {
             work,
             allocation_retry,
@@ -9265,6 +9266,7 @@ fn service_selected_message_trace_evaluation(
         }
         ready @ Step::Ready { .. } => Ok(ready),
     })();
+    evaluation.process_dump = dump;
     if let Err((_, work)) = &outcome
         && let Err(failure) = evaluation.retire_primitive_roots(process)
     {
@@ -9282,6 +9284,7 @@ fn advance_selected_send_trace_filter(
     atoms: &AtomTable,
     bifs: &dreamvm_bif_erlang::BifTable,
     vm: &dreamvm_bif_erlang::VmRegistries,
+    process_dump: Vec<u8>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -9326,7 +9329,9 @@ fn advance_selected_send_trace_filter(
             }
             _ => return Err((Failure::Resource, 1)),
         };
-        *evaluation = Some(PendingMessageTraceEvaluation::new(program, arguments));
+        let mut admitted = PendingMessageTraceEvaluation::new(program, arguments);
+        admitted.process_dump = process_dump;
+        *evaluation = Some(admitted);
         return Ok((false, 1, false));
     }
     let evaluation = evaluation
@@ -27566,6 +27571,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .clone()
             .ok_or((Failure::Resource, 0))?;
         let vm = self.vm_registries.ok_or((Failure::Resource, 0))?;
+        let process_dump = if matches!(
+            trace,
+            crate::task::PendingResidentOrdinarySendTrace::Filter {
+                evaluation: None,
+                ..
+            }
+        ) {
+            match task.interp.selected_message_trace_dump() {
+                Ok(dump) => dump,
+                Err(dreamvm_interp::InterpError::SelectedTraceSemanticService {
+                    allocation_retry: true,
+                    ..
+                }) => return Ok((false, 0, true)),
+                Err(_) => return Err((Failure::Resource, 0)),
+            }
+        } else {
+            Vec::new()
+        };
         let ResidentAccess::Current(resident) = &mut self.context.residents else {
             unreachable!("the original running send owns its resident");
         };
@@ -27588,6 +27611,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             state.atom_table(),
             &bifs,
             vm,
+            process_dump,
             |process, heap, operation| {
                 let (x, y) = task.interp.suspended_execution_root_extents();
                 let plan =
@@ -87984,6 +88008,7 @@ impl ProcessKernel {
                 state.atom_table(),
                 runtime.bifs(),
                 runtime.registries(),
+                Vec::new(),
                 |process, heap, operation| {
                     let plan = RootCountPlan::rust_host(process);
                     let scope = RootScope::split_rust_host(

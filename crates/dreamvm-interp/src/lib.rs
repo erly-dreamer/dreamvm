@@ -58363,6 +58363,123 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Capture the original sending process stack before its event program runs.
+    ///
+    /// # Errors
+    /// Returns an existing semantic-service retry on dump allocation refusal,
+    /// or a semantic-service failure when no original dispatch module is retained.
+    #[doc(hidden)]
+    pub fn selected_message_trace_dump(&self) -> Result<Vec<u8>, InterpError> {
+        let owner =
+            self.dispatch_module
+                .as_ref()
+                .ok_or(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.ip,
+                    allocation_retry: false,
+                })?;
+        self.capture_selected_context(&owner.dispatch_borrow(), false)
+            .map(|(_, dump)| dump)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn capture_selected_context(
+        &self,
+        current: &ExecutionModuleDispatchBorrow,
+        tail_call: bool,
+    ) -> Result<(Option<(Atom, Atom, u32)>, Vec<u8>), InterpError> {
+        let mfa = |module: &ExecutionModuleDispatchBorrow, ip| {
+            module.function_at_ip(ip).map(|function| {
+                (
+                    module.atom(module.name).atom().clone(),
+                    module.atom(function.name).atom().clone(),
+                    function.arity,
+                )
+            })
+        };
+        let mut caller = if tail_call {
+            None
+        } else {
+            mfa(current, self.ip)
+        };
+        let mut dump = Vec::new();
+        let mut written = 0;
+        let mut append = |frame: Option<(Atom, Atom, u32)>| -> Result<(), InterpError> {
+            if written == dreamvm_error::DEFAULT_BACKTRACE_SIZE {
+                return Ok(());
+            }
+            if let Some((module, function, arity)) = frame {
+                let capacity = module
+                    .as_str()
+                    .len()
+                    .checked_add(function.as_str().len())
+                    .and_then(|length| length.checked_add(13))
+                    .ok_or(SelectedCallTraceEmissionFailure::Publication)?;
+                dump.try_reserve(capacity).map_err(|_| {
+                    InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.ip,
+                        allocation_retry: true,
+                    }
+                })?;
+                use std::io::Write;
+                writeln!(
+                    &mut dump,
+                    "{}:{}/{}",
+                    module.as_str(),
+                    function.as_str(),
+                    arity
+                )
+                .map_err(|_| InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.ip,
+                    allocation_retry: true,
+                })?;
+                written += 1;
+            }
+            Ok(())
+        };
+        append(mfa(current, self.ip))?;
+        let mut active = None;
+        for frame in self.call_stack.iter().rev() {
+            if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                || frame
+                    .return_trace
+                    .as_ref()
+                    .is_some_and(|mark| mark.native_origin.is_some())
+            {
+                continue;
+            }
+
+            let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                // The root termination sentinel is not a BEAM continuation.
+                // ETS callbacks retain their actual caller in the parked fold.
+                let parent = frame.resident_ets_fold.and_then(|sentinel| {
+                    self.parked_resident_ets_folds
+                        .iter()
+                        .rev()
+                        .find(|holder| holder.generation == sentinel.generation)
+                });
+                let Some(parent) = parent else {
+                    break;
+                };
+                (&parent.owner, parent.resume_ip.saturating_add(1))
+            } else {
+                let module = match &frame.return_module {
+                    Some(owner) => {
+                        active = Some(owner.dispatch_borrow());
+                        active.as_ref().expect("a return owner was installed")
+                    }
+                    None => active.as_ref().unwrap_or(current),
+                };
+                (module, frame.return_ip)
+            };
+            let frame = mfa(module, cp);
+            if tail_call && caller.is_none() {
+                caller = frame.clone();
+            }
+            append(frame)?;
+        }
+        Ok((caller, dump))
+    }
+
     pub(crate) fn debugger_entry_pending(&self) -> bool {
         self.call_stack.last().is_some_and(|frame| {
             frame
@@ -64470,108 +64587,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         (result.0, result.1, allocation_retry)
     }
 
-    /// Capture the caller CP and live dump once, before callee entry changes
-    /// the stack. The selected call holder retains only canonical identities
-    /// and bytes; allocation refusal precedes event publication.
-    // Return the captured caller MFA and dump bytes together to their holder.
+    /// Capture caller metadata from the same original process stack.
     #[allow(clippy::type_complexity)]
     fn capture_selected_call_context(
         &self,
         tail_call: bool,
     ) -> Result<(Option<(Atom, Atom, u32)>, Vec<u8>), InterpError> {
-        let current = self.cur_module.owner().dispatch_borrow();
-        let mfa = |module: &ExecutionModuleDispatchBorrow, ip| {
-            module.function_at_ip(ip).map(|function| {
-                (
-                    module.atom(module.name).atom().clone(),
-                    module.atom(function.name).atom().clone(),
-                    function.arity,
-                )
-            })
-        };
-        let mut caller = if tail_call {
-            None
-        } else {
-            mfa(&current, self.process.ip)
-        };
-        let mut dump = Vec::new();
-        let mut written = 0;
-        let mut append = |frame: Option<(Atom, Atom, u32)>| -> Result<(), InterpError> {
-            if written == dreamvm_error::DEFAULT_BACKTRACE_SIZE {
-                return Ok(());
-            }
-            if let Some((module, function, arity)) = frame {
-                let capacity = module
-                    .as_str()
-                    .len()
-                    .checked_add(function.as_str().len())
-                    .and_then(|length| length.checked_add(13))
-                    .ok_or(SelectedCallTraceEmissionFailure::Publication)?;
-                dump.try_reserve(capacity).map_err(|_| {
-                    InterpError::SelectedTraceSemanticService {
-                        resume_ip: self.process.ip,
-                        allocation_retry: true,
-                    }
-                })?;
-                use std::io::Write;
-                writeln!(
-                    &mut dump,
-                    "{}:{}/{}",
-                    module.as_str(),
-                    function.as_str(),
-                    arity
-                )
-                .map_err(|_| InterpError::SelectedTraceSemanticService {
-                    resume_ip: self.process.ip,
-                    allocation_retry: true,
-                })?;
-                written += 1;
-            }
-            Ok(())
-        };
-        append(mfa(&current, self.process.ip))?;
-        let mut active = None;
-        for frame in self.process.call_stack.iter().rev() {
-            if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
-                || frame
-                    .return_trace
-                    .as_ref()
-                    .is_some_and(|mark| mark.native_origin.is_some())
-            {
-                continue;
-            }
-
-            let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                // The root termination sentinel is not a BEAM continuation.
-                // ETS callbacks retain their actual caller in the parked fold.
-                let parent = frame.resident_ets_fold.and_then(|sentinel| {
-                    self.process
-                        .parked_resident_ets_folds
-                        .iter()
-                        .rev()
-                        .find(|holder| holder.generation == sentinel.generation)
-                });
-                let Some(parent) = parent else {
-                    break;
-                };
-                (&parent.owner, parent.resume_ip.saturating_add(1))
-            } else {
-                let module = match &frame.return_module {
-                    Some(owner) => {
-                        active = Some(owner.dispatch_borrow());
-                        active.as_ref().expect("a return owner was installed")
-                    }
-                    None => active.as_ref().unwrap_or(&current),
-                };
-                (module, frame.return_ip)
-            };
-            let frame = mfa(module, cp);
-            if tail_call && caller.is_none() {
-                caller = frame.clone();
-            }
-            append(frame)?;
-        }
-        Ok((caller, dump))
+        self.process
+            .capture_selected_context(&self.cur_module.owner().dispatch_borrow(), tail_call)
     }
 
     /// Capture logical continuation metadata before the trace body executes.
