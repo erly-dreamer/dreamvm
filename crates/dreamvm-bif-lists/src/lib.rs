@@ -13,6 +13,17 @@ mod construction;
 mod search;
 mod sequence;
 
+use dreamvm_bif_traits::{ExceptionSpec, NativeCall, NativeOutcome};
+
+/// Raises `exception` as the admission's only terminal outcome.
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("selected list admission has not installed another terminal")
+}
+
 /// Retain lexical list providers in the final binary.
 #[doc(hidden)]
 #[must_use]

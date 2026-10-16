@@ -19,7 +19,6 @@ Which context you get depends on where the code runs:
 - An async process body receives an `AsyncCtx`.
 - A thread process body receives a `ThreadCtx`.
 - A fiber body receives `&mut Fiber<'_>`.
-- A `#[bif]` can request `&mut dyn EnvOps` with `wants_env = true`.
 
 ## `ServiceContext`
 
@@ -92,8 +91,7 @@ suspends.
 ## What to read next
 
 - [Process homes](process-homes.md) — choosing between the three homes.
-- [Native functions](native-functions.md) — `wants_env` and dirty scheduling
-  for BIFs.
+- [Native functions](native-functions.md) — dirty scheduling for BIFs.
 - [Performance and scheduling](performance.md) — reductions and fairness.
 - [Process homes example](../../examples/process-homes/) — one protocol across
   all three.

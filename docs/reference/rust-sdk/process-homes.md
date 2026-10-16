@@ -377,9 +377,7 @@ A normal BIF accepts `Decode` values and returns an `Encode` value or
 until the BIF returns. Decode failures become BEAM's ordinary `badarg` before
 the body runs.
 
-Add `wants_env = true` and an `&mut dyn EnvOps` argument for non-suspending
-effects such as sending a message, reading the caller's pid, or arming a timer.
-The environment cannot wait. Do not perform blocking I/O, wait on a lock or
+A BIF body cannot wait. Do not perform blocking I/O, wait on a lock or
 condition variable, or call `Handle::block_on` from a normal BIF.
 
 Use `schedule = "dirty_cpu"` or `schedule = "dirty_io"` for bounded native work

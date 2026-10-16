@@ -54,8 +54,7 @@ defaults, and read at runtime.
 
 The important property is that it is *live*: a value changed while the node
 runs is visible to the next read. DREAM's `#[app_env]` generates typed readers
-over exactly this, which is why a BIF using it must take `wants_env = true` —
-it is reading VM state, not a compile-time constant.
+over exactly this: it is reading VM state, not a compile-time constant.
 
 ```rust
 #[app_env("my_app")]

@@ -16,6 +16,38 @@ mod from_list;
 mod iteration;
 mod next;
 
+use dreamvm_bif_traits::{ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome};
+use dreamvm_term::RegionSetTermBuildRejection;
+
+/// Raises `exception` as the admission's terminal outcome.
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected map terminal leaves the exception slot available")
+}
+
+/// Maps a failed terminal install to `system_limit` for resource exhaustion
+/// and to the internal-error exception for everything else.
+fn selected_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_raise(call, exception)
+}
+
 /// Retain lexical map providers in the final binary.
 #[doc(hidden)]
 #[must_use]

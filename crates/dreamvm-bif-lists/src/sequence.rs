@@ -1,5 +1,6 @@
 //! Sequence BIFs: `seq/2`, `seq/3`.
 
+use crate::selected_raise;
 use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermNumber};
 
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
@@ -107,12 +108,22 @@ fn selected_integer_arg(
     }
 }
 
-fn selected_raise<'call>(
-    call: &mut NativeCall<'call>,
-    exception: ExceptionSpec,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(exception)
-        .expect("selected sequence admission has not installed another terminal")
+/// Evaluates to the BigInt argument at `$index`, or returns from the calling
+/// BIF with `$invalid` (a non-integer operand) or the allocation/invariant
+/// exception.
+macro_rules! integer_argument {
+    ($call:expr, $args:expr, $index:expr, $invalid:expr) => {
+        match selected_integer_arg($args, $index) {
+            Ok(value) => value,
+            Err(SelectedSequenceFailure::Invalid) => return selected_raise($call, $invalid),
+            Err(SelectedSequenceFailure::Allocation) => {
+                return selected_raise($call, ExceptionSpec::SystemLimit);
+            }
+            Err(SelectedSequenceFailure::Invariant) => {
+                return selected_raise($call, ExceptionSpec::RustPanic);
+            }
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -154,30 +165,8 @@ pub fn bif_seq_2_selected<'call>(
         }
         Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
     }
-    let f = match selected_integer_arg(args, 0) {
-        Ok(value) => value,
-        Err(SelectedSequenceFailure::Invalid) => {
-            return selected_raise(call, ExceptionSpec::FunctionClause);
-        }
-        Err(SelectedSequenceFailure::Allocation) => {
-            return selected_raise(call, ExceptionSpec::SystemLimit);
-        }
-        Err(SelectedSequenceFailure::Invariant) => {
-            return selected_raise(call, ExceptionSpec::RustPanic);
-        }
-    };
-    let l = match selected_integer_arg(args, 1) {
-        Ok(value) => value,
-        Err(SelectedSequenceFailure::Invalid) => {
-            return selected_raise(call, ExceptionSpec::FunctionClause);
-        }
-        Err(SelectedSequenceFailure::Allocation) => {
-            return selected_raise(call, ExceptionSpec::SystemLimit);
-        }
-        Err(SelectedSequenceFailure::Invariant) => {
-            return selected_raise(call, ExceptionSpec::RustPanic);
-        }
-    };
+    let f = integer_argument!(call, args, 0, ExceptionSpec::FunctionClause);
+    let l = integer_argument!(call, args, 1, ExceptionSpec::FunctionClause);
     if &f - 1u32 > l {
         return selected_raise(call, ExceptionSpec::FunctionClause);
     }
@@ -237,25 +226,9 @@ pub fn bif_seq_3_selected<'call>(
         }
         Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
     }
-    macro_rules! integer_argument {
-        ($index:expr) => {
-            match selected_integer_arg(args, $index) {
-                Ok(value) => value,
-                Err(SelectedSequenceFailure::Invalid) => {
-                    return selected_raise(call, ExceptionSpec::Badarg);
-                }
-                Err(SelectedSequenceFailure::Allocation) => {
-                    return selected_raise(call, ExceptionSpec::SystemLimit);
-                }
-                Err(SelectedSequenceFailure::Invariant) => {
-                    return selected_raise(call, ExceptionSpec::RustPanic);
-                }
-            }
-        };
-    }
-    let f = integer_argument!(0);
-    let l = integer_argument!(1);
-    let i = integer_argument!(2);
+    let f = integer_argument!(call, args, 0, ExceptionSpec::Badarg);
+    let l = integer_argument!(call, args, 1, ExceptionSpec::Badarg);
+    let i = integer_argument!(call, args, 2, ExceptionSpec::Badarg);
     if i.is_zero() {
         if f != l {
             return selected_raise(call, ExceptionSpec::Badarg);

@@ -30,10 +30,7 @@ An explicit cost is authoritative. Declaring one for a function that does
 proportional work is what keeps it from starving the scheduler; leaving it off
 for a genuinely constant function is correct.
 
-When the cost is only knowable at runtime, a BIF that takes `wants_env = true`
-can charge explicitly with `EnvOps::charge(reductions)`.
-
-Neither mechanism is preemption — both are the body cooperating. Work that
+Declared cost is not preemption — it is the body cooperating. Work that
 cannot be bounded at all should leave the scheduler instead: a dirty BIF
 (`#[bif(schedule = "dirty_cpu")]`) or a thread process. See
 [Environment and suspension](env-and-suspend.md).

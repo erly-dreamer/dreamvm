@@ -12,6 +12,7 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/missing_module.rs");
     t.compile_fail("tests/compile_fail/owning_signature.rs");
     t.compile_fail("tests/compile_fail/unknown_key.rs");
+    t.compile_fail("tests/compile_fail/wants_env.rs");
     t.compile_fail("tests/compile_fail/duplicate_charge_owner.rs");
     t.compile_fail("tests/compile_fail/invalid_charge_owner.rs");
     t.compile_fail("tests/compile_fail/cost_arg0.rs");

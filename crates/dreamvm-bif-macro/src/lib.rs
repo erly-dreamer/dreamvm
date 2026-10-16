@@ -449,19 +449,6 @@ struct BifArgs {
     /// registry shim passes both through to the inner function.
     wants_process: bool,
     rustler_callback: Option<syn::Path>,
-    /// When `true`, the user function's first parameter is
-    /// `env: &mut dyn dreamvm_bif_traits::EnvOps`. The remaining `arity`
-    /// parameters are the Erlang-level arguments. The body reaches messaging,
-    /// monitoring, timers, and registration through this handle instead of
-    /// receiving resident-store authority.
-    ///
-    /// The pole is `NoSuspend` by construction: `EnvOps` carries no suspend
-    /// verb, so a `#[bif]` body cannot park (`03-env-and-suspend.md`).
-    /// Mutually exclusive with `wants_process` (that form's call-scoped
-    /// resident operations are the same effects the `Env` already holds) and
-    /// with `dirty` (a dirty
-    /// body crosses a thread boundary and can borrow neither).
-    wants_env: bool,
     /// Dirty-scheduler class. `Normal` is the default in-scheduler BIF;
     /// `DirtyCpu` / `DirtyIo` offload the body behind a trap. DREAM-native
     /// bodies retain cooperative cancellation; generated Rustler companions
@@ -474,8 +461,7 @@ struct BifArgs {
     /// Optional capability tag. `Some(tag)` gates this BIF's presence on `tag`
     /// being in the VM's construction-time capability set, so the BIF is absent,
     /// not merely erroring, on a VM without it. `None` (the default) is an
-    /// unconditional BIF. Only supported on the plain form (no `wants_env` /
-    /// `wants_process`).
+    /// unconditional BIF. Only supported on the plain form (no `wants_process`).
     capability: Option<String>,
     /// Whether BEAM may resolve this registration through ordinary external
     /// MFA lookup or only from the declaring module's local NIF stub.
@@ -564,7 +550,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut authoring_surface = AuthoringSurface::DreamBif;
     let mut wants_process: bool = false;
     let mut rustler_callback: Option<syn::Path> = None;
-    let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
     let mut charge_owner: Option<ChargeOwner> = None;
     let mut capability: Option<String> = None;
@@ -670,16 +655,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             return Err(syn::Error::new_spanned(
                                 lit,
                                 "wants_process must be a bool literal (`true` or `false`)",
-                            ));
-                        }
-                    }
-                    "wants_env" => {
-                        if let Lit::Bool(b) = lit {
-                            wants_env = b.value();
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                lit,
-                                "wants_env must be a bool literal (`true` or `false`)",
                             ));
                         }
                     }
@@ -844,7 +819,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         authoring_surface,
         wants_process,
         rustler_callback,
-        wants_env,
         schedule,
         charge_owner: charge_owner.unwrap_or(ChargeOwner::Descriptor),
         capability,
@@ -858,12 +832,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
-    if args.wants_env {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig,
-            "#[bif] requires NativeCall/BifArgs; environment-shaped callbacks are retired",
-        ));
-    }
     let selected_process_signature = args.wants_process && has_selected_process_signature(&user_fn);
     let selected_native_signature = !args.wants_process && has_selected_native_signature(&user_fn);
     if !selected_process_signature && !selected_native_signature {

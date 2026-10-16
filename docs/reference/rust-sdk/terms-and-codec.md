@@ -420,8 +420,7 @@ it does not create an atom from a string or binary.
 For construction, use `atom("tag")` from the prelude when the name is fixed in
 the program. The function accepts only static names and returns the canonical
 `Atom` identity. A host task creates a runtime-selected name with
-`Node::intern_atom`; a `#[bif]` body uses `EnvOps::intern_atom`. Both dynamic
-paths apply the owning VM's atom limit. The host path returns
+`Node::intern_atom`, which applies the owning VM's atom limit. It returns
 `AtomInternError::VmStopped` when a retained node no longer has a running VM;
 `AtomInternError::Rejected` keeps the underlying `AtomTableError` inspectable.
 

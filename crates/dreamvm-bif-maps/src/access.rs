@@ -1,11 +1,7 @@
 //! Selected lexical `maps:get/2` and resident map point transaction rows.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-};
-use dreamvm_term::{
-    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
+use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
 
 /// Selected `maps:get/2` admission and non-map fallback.
 ///
@@ -18,28 +14,6 @@ pub fn maps_get_2_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_map_value_admission(call, args)
-}
-
-fn selected_get_install_failure<'call>(
-    call: &mut NativeCall<'call>,
-    failure: NativeCallInstallRejection,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let exception = match failure {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => ExceptionSpec::SystemLimit,
-        _ => ExceptionSpec::RustPanic,
-    };
-    selected_get_exception(call, exception)
-}
-
-fn selected_get_exception<'call>(
-    call: &mut NativeCall<'call>,
-    exception: ExceptionSpec,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(exception)
-        .expect("a rejected maps:get/2 terminal leaves the exception terminal available")
 }
 
 /// Inventory row for the selected resident `maps:put/3` transaction.
@@ -107,10 +81,10 @@ fn selected_map_value_admission<'call>(
     });
     match terminal {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(failure)) => selected_get_install_failure(call, failure),
+        Ok(Err(failure)) => crate::selected_install_failure(call, failure),
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            selected_get_exception(call, ExceptionSpec::SystemLimit)
+            crate::selected_raise(call, ExceptionSpec::SystemLimit)
         }
-        Err(_) => selected_get_exception(call, ExceptionSpec::RustPanic),
+        Err(_) => crate::selected_raise(call, ExceptionSpec::RustPanic),
     }
 }

@@ -6233,7 +6233,7 @@ struct ProcessBifSlot {
 /// without making the hot `cost`/`dispatch` slot carry identity strings.
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessBifEntryView {
-    /// Registration pole (`wants_process` or `wants_env`).
+    /// Registration pole (`wants_process`).
     pub pole: BifCostPole,
     /// BEAM module name.
     pub module: &'static str,

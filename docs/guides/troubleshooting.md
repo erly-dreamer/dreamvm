@@ -62,18 +62,12 @@ The function has no BEAM module. Either name one for the whole crate with
 `bif_module!("my_module");`, or set it on the individual function with a
 `module = "my_module"` key in its `#[bif(...)]` attribute.
 
-### A BIF taking `&mut dyn EnvOps` does not compile
+### A `#[bif]` rejects `wants_env`
 
-Add `wants_env = true` to the attribute. The environment parameter is opt-in,
-and it does not count toward the BEAM arity:
-
-```rust
-#[bif(module = "my_module", name = "add", arity = 2, wants_env = true)]
-fn add(env: &mut dyn EnvOps, a: u64, b: u64) -> u64 { /* ... */ }
-```
-
-A dirty BIF cannot take `wants_env` or `wants_process` — it does not run where
-those contexts are valid.
+`wants_env` is not an attribute key. A `#[bif]` takes `NativeCall` and `BifArgs`
+(or the `wants_process` form), and a function with an environment-shaped
+signature does not compile. A dirty BIF cannot take `wants_process` -- it does
+not run where that context is valid.
 
 ### A type will not encode or decode
 

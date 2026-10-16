@@ -14,6 +14,7 @@
 //! the owner's numeric-equivalent equality relation. Verified against OTP 28.3:
 //! `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
+use crate::selected_raise;
 use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall};
 
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
@@ -386,14 +387,6 @@ fn selected_key_admission<'call>(
         Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
     };
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_key(position, outcome))
-}
-
-fn selected_raise<'call>(
-    call: &mut NativeCall<'call>,
-    exception: ExceptionSpec,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(exception)
-        .expect("selected key admission has not installed another terminal")
 }
 
 // ---------------------------------------------------------------------------
