@@ -65,18 +65,6 @@ impl InstructionOffset {
     }
 }
 
-impl From<usize> for InstructionOffset {
-    fn from(value: usize) -> Self {
-        Self(value)
-    }
-}
-
-impl From<InstructionOffset> for usize {
-    fn from(value: InstructionOffset) -> Self {
-        value.0
-    }
-}
-
 impl fmt::Display for InstructionOffset {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
@@ -1122,7 +1110,7 @@ impl Instruction {
     ///
     /// Effects describe BEAM semantics and remain independent of physical term
     /// storage, root placement, compiler actions, and statepoint layouts.
-    pub fn visit_semantic_effects(
+    pub(crate) fn visit_semantic_effects(
         &self,
         module: &DreamModule,
         visit: &mut impl FnMut(SemanticEffect),
@@ -1483,7 +1471,7 @@ impl Instruction {
     }
 
     /// Visit every exact GC or statepoint liveness input for this instruction.
-    pub fn visit_liveness_inputs(&self, visit: &mut impl FnMut(LivenessInput)) {
+    pub(crate) fn visit_liveness_inputs(&self, visit: &mut impl FnMut(LivenessInput)) {
         match self {
             Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
                 visit(whole_instruction_input(
@@ -2079,16 +2067,11 @@ struct CollectorSafetyAnalysis {
 struct CollectorSafetyWorkspace {
     limit: usize,
     retained: usize,
-    peak: usize,
 }
 
 impl CollectorSafetyWorkspace {
     const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            retained: 0,
-            peak: 0,
-        }
+        Self { limit, retained: 0 }
     }
 
     fn replace(&mut self, previous: usize, next: usize) -> Result<(), AnalysisError> {
@@ -2101,7 +2084,6 @@ impl CollectorSafetyWorkspace {
             return Err(AnalysisError::CollectorSafetyResourceLimit);
         }
         self.retained = retained;
-        self.peak = self.peak.max(retained);
         Ok(())
     }
 
@@ -2426,20 +2408,6 @@ fn analyze_collector_safety(
         };
         canonical.push(state);
     }
-
-    let queue_bytes = collector_safety_capacity_bytes::<usize>(queue.capacity())?;
-    workspace.replace(queue_bytes, 0)?;
-    drop(queue);
-    let queued_bytes = collector_safety_capacity_bytes::<bool>(queued.capacity())?;
-    workspace.replace(queued_bytes, 0)?;
-    drop(queued);
-    let known_locals_bytes = collector_safety_capacity_bytes::<usize>(known_locals.capacity())?;
-    workspace.replace(known_locals_bytes, 0)?;
-    drop(known_locals);
-    let states_bytes =
-        collector_safety_capacity_bytes::<RawCollectorSafetyState>(states.capacity())?;
-    workspace.replace(states_bytes, 0)?;
-    drop(states);
 
     Ok(CollectorSafetyAnalysis {
         states: canonical,
@@ -4929,7 +4897,6 @@ mod tests {
             .replace(0, 12)
             .expect("canonicalization peak includes old and new buffers");
         assert_eq!(workspace.retained, 28);
-        assert_eq!(workspace.peak, 28);
         workspace
             .replace(16, 0)
             .expect("old raw buffer is released");

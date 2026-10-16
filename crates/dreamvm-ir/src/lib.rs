@@ -826,7 +826,7 @@ impl ExtFunc {
     ///
     /// The interpreter will run the full dispatch chain (intercepts, static
     /// BIF table, process-BIF table, HO tables, ETS, runtime BIF) on every
-    /// call. Use [`Self::with_bif_ref`] or [`Self::with_process_bif`] to
+    /// call. Use [`Self::with_bif_ref`] or [`Self::set_process_bif`] to
     /// cache a lower-time resolution that skips the per-call table probes.
     pub fn new(module: ModuleAtomIndex, function: ModuleAtomIndex, arity: u32) -> Self {
         Self {
@@ -895,12 +895,6 @@ impl ExtFunc {
     /// Builder: consume `self`, set a static-BIF resolution, return the result.
     pub fn with_bif_ref(mut self, bif: BifRef) -> Self {
         self.set_bif_ref(bif);
-        self
-    }
-
-    /// Builder: consume `self`, set a process-BIF resolution, return the result.
-    pub fn with_process_bif(mut self, index: u32) -> Self {
-        self.set_process_bif(index);
         self
     }
 }
@@ -3605,12 +3599,6 @@ impl SyntheticModuleGeneration {
     }
 }
 
-impl Default for SyntheticModuleGeneration {
-    fn default() -> Self {
-        Self::fresh()
-    }
-}
-
 /// Per-module cold provenance and reflection metadata.
 ///
 /// Carries the data that `erlang:get_module_info(M, Key)` returns and that
@@ -5143,163 +5131,6 @@ pub enum LocalFunDeclarationError {
 }
 
 // ---------------------------------------------------------------------------
-// Opcode name lookup
-// ---------------------------------------------------------------------------
-
-/// Return the canonical name for a BEAM genop number.
-///
-/// Names cover the opcodes DREAM's interpreter raises
-/// `UnsupportedInstruction` for (genops 1-191); unrecognised numbers return
-/// `"<unknown>"`.
-///
-/// Opcode 0 is not a valid BEAM instruction (the table is 1-based). DREAM
-/// uses 0 as a sentinel for interpreter-internal errors that are not tied to
-/// a specific BEAM opcode (dispatch edge-cases, runtime invariant violations).
-/// Those return `"<internal>"`.
-pub fn opcode_name(opcode: u32) -> &'static str {
-    // genop.tab 1-191: OTP lib/compiler/src/genop.tab
-    match opcode {
-        0 => "<internal>",
-        1 => "label",
-        2 => "func_info",
-        3 => "int_code_end",
-        4 => "call",
-        5 => "call_last",
-        6 => "call_only",
-        7 => "call_ext",
-        8 => "call_ext_last",
-        9 => "bif0",
-        10 => "bif1",
-        11 => "bif2",
-        12 => "allocate",
-        13 => "allocate_heap",
-        14 => "allocate_zero",
-        15 => "allocate_heap_zero",
-        16 => "test_heap",
-        17 => "init",
-        18 => "deallocate",
-        19 => "return",
-        20 => "send",
-        21 => "remove_message",
-        22 => "timeout",
-        23 => "loop_rec",
-        24 => "loop_rec_end",
-        25 => "wait",
-        26 => "wait_timeout",
-        39 => "is_lt",
-        40 => "is_ge",
-        41 => "is_eq",
-        42 => "is_ne",
-        43 => "is_eq_exact",
-        44 => "is_ne_exact",
-        45 => "is_integer",
-        46 => "is_float",
-        47 => "is_number",
-        48 => "is_atom",
-        49 => "is_pid",
-        50 => "is_reference",
-        51 => "is_port",
-        52 => "is_nil",
-        53 => "is_binary",
-        55 => "is_list",
-        56 => "is_nonempty_list",
-        57 => "is_tuple",
-        58 => "test_arity",
-        59 => "select_val",
-        60 => "select_tuple_arity",
-        61 => "jump",
-        62 => "catch",
-        63 => "catch_end",
-        64 => "move",
-        65 => "get_list",
-        66 => "get_tuple_element",
-        67 => "set_tuple_element",
-        69 => "put_list",
-        72 => "badmatch",
-        73 => "if_end",
-        74 => "case_end",
-        75 => "call_fun",
-        77 => "is_function",
-        78 => "call_ext_only",
-        96 => "fmove",
-        97 => "fconv",
-        98 => "fadd",
-        99 => "fsub",
-        100 => "fmul",
-        101 => "fdiv",
-        102 => "fnegate",
-        104 => "try",
-        105 => "try_end",
-        106 => "try_case",
-        107 => "try_case_end",
-        108 => "raise",
-        112 => "apply",
-        113 => "apply_last",
-        114 => "is_boolean",
-        115 => "is_function2",
-        117 => "bs_get_integer2",
-        118 => "bs_get_float2",
-        119 => "bs_get_binary2",
-        120 => "bs_skip_bits2",
-        121 => "bs_test_tail2",
-        124 => "gc_bif1",
-        125 => "gc_bif2",
-        129 => "is_bitstr",
-        132 => "bs_match_string",
-        133 => "bs_init_writable",
-        136 => "trim",
-        138 => "bs_get_utf8",
-        139 => "bs_skip_utf8",
-        140 => "bs_get_utf16",
-        141 => "bs_skip_utf16",
-        142 => "bs_get_utf32",
-        143 => "bs_skip_utf32",
-        149 => "on_load",
-        152 => "gc_bif3",
-        153 => "line",
-        154 => "put_map_assoc",
-        155 => "put_map_exact",
-        156 => "is_map",
-        157 => "has_map_fields",
-        158 => "get_map_elements",
-        159 => "is_tagged_tuple",
-        160 => "build_stacktrace",
-        161 => "raw_raise",
-        162 => "get_hd",
-        163 => "get_tl",
-        164 => "put_tuple2",
-        165 => "bs_get_tail",
-        166 => "bs_start_match3",
-        167 => "bs_get_position",
-        168 => "bs_set_position",
-        169 => "swap",
-        170 => "bs_start_match4",
-        171 => "make_fun3",
-        172 => "init_yregs",
-        173 => "recv_marker_bind",
-        174 => "recv_marker_clear",
-        175 => "recv_marker_reserve",
-        176 => "recv_marker_use",
-        177 => "bs_create_bin",
-        178 => "call_fun2",
-        179 => "nif_start",
-        180 => "badrecord",
-        181 => "update_record",
-        182 => "bs_match",
-        183 => "executable_line",
-        184 => "debug_line",
-        185 => "bif3",
-        186 => "is_any_native_record",
-        187 => "is_native_record",
-        188 => "get_record_elements",
-        189 => "put_record",
-        190 => "is_record_accessible",
-        191 => "get_record_field",
-        _ => "<unknown>",
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -5553,20 +5384,6 @@ mod tests {
         assert_eq!(module.select_val_index_lookup(1, 3), None);
     }
 
-    #[test]
-    fn dense_select_val_lookup_source_has_no_owning_term_boundary() {
-        let source = include_str!("lib.rs");
-        let signature = source
-            .split("pub fn select_val_index_lookup")
-            .nth(1)
-            .and_then(|tail| tail.split('{').next())
-            .expect("the dense select lookup remains present");
-        let owning_term = ["value: &", "Term"].concat();
-
-        assert!(signature.contains("value: i64"));
-        assert!(!signature.contains(&owning_term));
-    }
-
     fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {
         let _ = index;
         let atom: Atom = name.parse().expect("valid atom");
@@ -5686,7 +5503,7 @@ mod instruction_size {
 
     /// Every loaded module is a `Vec<Instruction>`, walked on the hot dispatch
     /// path, so `size_of::<Instruction>()` is the per-opcode cache footprint:
-    /// the enum is the max over 592 variants, so one fat COLD variant taxes the
+    /// the enum is the max over its ~130 variants, so one fat COLD variant taxes the
     /// density of the whole stream. Boxing the cold `MakeFun3` payload keeps
     /// its atom loci and environment vector from setting that width. The next tier is the hot
     /// `ExtFunc`-bearing `CallExt`/`CallExtOnly` (an external call target;
@@ -5711,13 +5528,6 @@ mod instruction_size {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn local_fun_declarations_add_only_the_bounded_cold_header_delta() {
-        type RemovedLambdaIndex =
-            std::sync::OnceLock<rustc_hash::FxHashMap<(u32, u32), (ModuleAtomIndex, u32)>>;
-        assert_eq!(
-            std::mem::size_of::<RemovedLambdaIndex>(),
-            40,
-            "the base module's removed lazy resolver footprint is explicit"
-        );
         assert_eq!(
             std::mem::size_of::<LocalFunDeclarations>(),
             48,

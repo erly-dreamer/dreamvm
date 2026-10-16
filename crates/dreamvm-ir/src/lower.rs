@@ -125,10 +125,6 @@ impl<'a> ModuleLoweringContext<'a> {
         Ok(())
     }
 
-    fn resolve_atom(&self, index: ModuleAtomIndex) -> Atom {
-        self.atoms.resolve(index)
-    }
-
     fn finish(self) -> (PortableModuleAtomImage, PortableModuleTermImage) {
         (
             self.atoms.finish(),
@@ -391,7 +387,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         let root = lowering_context.append_portable_term(PortableModuleTerm::LocalFun(
             PortableLocalFun {
                 module: lambda.module.clone(),
-                function: lowering_context.resolve_atom(declaration.function),
+                function: lowering_context.atoms.resolve(declaration.function),
                 arity: declaration.callable_arity,
                 fun_label: declaration.fun_label,
                 index: declaration.index,
@@ -4128,7 +4124,6 @@ fn portable_inline_etf(
         erly_etf::Term::Integer(value) => portable_integer(atom_table, i64::from(*value)),
         erly_etf::Term::Atom(atom) => portable_atom_value(atom_table, atom),
         erly_etf::Term::Nil => Ok(ModuleValue::Nil),
-        erly_etf::Term::BigInt(_) => append_etf_value(atom_table, value.clone()),
         _ => append_etf_value(atom_table, value.clone()),
     }
 }
