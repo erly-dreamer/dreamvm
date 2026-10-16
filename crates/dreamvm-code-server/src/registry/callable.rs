@@ -579,3 +579,585 @@ impl CallableOldGeneration {
         }
     }
 }
+
+impl CodeServer {
+    // -----------------------------------------------------------------------
+    // Purge operations
+    // -----------------------------------------------------------------------
+
+    /// Close entry to one old callable generation before process-code scan.
+    ///
+    /// The returned token is the sole authority to abort or complete this
+    /// attempt. A local fun resolution that reaches the old logical identity
+    /// while this state is pending receives a wakeable retry instead of a
+    /// lease, matching OTP's pending-purger suspension protocol.
+    #[doc(hidden)]
+    pub fn prepare_old_callable_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        name: &Atom,
+    ) -> Result<PrepareCallablePurge, crate::CodePermissionRejection> {
+        self.require_mutation_permission(permission)?;
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return Ok(PrepareCallablePurge::ActivationReserved(retry));
+        }
+        self.reconcile_abandoned_hard_purge(name);
+        let Some(entry) = self.modules.get(name) else {
+            return Ok(PrepareCallablePurge::NoOldGeneration);
+        };
+        let Some(old) = entry.callable_old.as_ref() else {
+            return Ok(PrepareCallablePurge::NoOldGeneration);
+        };
+        match old {
+            CallableOldGeneration::PurgeKilling { control, .. } => {
+                return Ok(PrepareCallablePurge::AlreadyKilling(
+                    CallableGenerationRetry {
+                        resolution: control.resolution.subscribe(),
+                        control: Arc::clone(control),
+                    },
+                ));
+            }
+            CallableOldGeneration::PurgePending { control, .. } if control.current().is_none() => {
+                return Ok(PrepareCallablePurge::AlreadyPending(
+                    CallableGenerationRetry {
+                        resolution: control.resolution.subscribe(),
+                        control: Arc::clone(control),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        let Some(attempt) = self.callable_purge_attempt.issue() else {
+            return Ok(PrepareCallablePurge::AttemptIdentityExhausted);
+        };
+        let code_server = self.code_server_identity();
+        let entry = self
+            .modules
+            .get_mut(name)
+            .expect("the observed old callable generation remains installed");
+        let old = entry
+            .callable_old
+            .take()
+            .expect("the observed old callable generation remains installed");
+        let record = match old {
+            CallableOldGeneration::Old(record) => record,
+            CallableOldGeneration::PurgePending {
+                record, control, ..
+            } if control.current() == Some(CallablePurgeResolution::Aborted) => record,
+            other => {
+                let pending = match &other {
+                    CallableOldGeneration::PurgePending { control, .. } => {
+                        PrepareCallablePurge::AlreadyPending(CallableGenerationRetry {
+                            resolution: control.resolution.subscribe(),
+                            control: Arc::clone(control),
+                        })
+                    }
+                    CallableOldGeneration::PurgeKilling { control, .. } => {
+                        PrepareCallablePurge::AlreadyKilling(CallableGenerationRetry {
+                            resolution: control.resolution.subscribe(),
+                            control: Arc::clone(control),
+                        })
+                    }
+                    CallableOldGeneration::Old(_) => {
+                        unreachable!("an observed old generation matched above")
+                    }
+                };
+                entry.callable_old = Some(other);
+                return Ok(pending);
+            }
+        };
+        let generation = record.identity.generation;
+        let control = Arc::new(CallablePurgeControl::new());
+        if let Some(record) = &entry.native_generation_record_old {
+            record.invalidate_binding_admission();
+        }
+        entry.callable_old = Some(CallableOldGeneration::PurgePending {
+            record,
+            attempt,
+            control: Arc::clone(&control),
+        });
+        Ok(PrepareCallablePurge::Prepared(CallablePurgeToken {
+            module: name.clone(),
+            code_server,
+            generation,
+            attempt,
+            control,
+        }))
+    }
+
+    /// Move one rejected on-load candidate into the hard-purge old lane.
+    ///
+    /// This is OTP's `purge_module(Mod, prepare_on_load)` registry transition.
+    /// The exact pending owner becomes the visible old generation only after
+    /// every precondition and the nonwrapping attempt identity have succeeded.
+    /// Any ordinary old generation is retained privately and restored when the
+    /// rejected candidate leaves the purge protocol.
+    #[doc(hidden)]
+    pub fn prepare_failed_on_load_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        name: &Atom,
+    ) -> Result<CallablePurgeToken, PrepareFailedOnLoadPurgeError> {
+        self.require_mutation_permission(permission)?;
+        if self.closed {
+            return Err(PrepareFailedOnLoadPurgeError::CodeServerClosed);
+        }
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return Err(PrepareFailedOnLoadPurgeError::ActivationReserved {
+                module: name.clone(),
+                retry,
+            });
+        }
+        // Token abandonment is terminal immediately in the shared control but
+        // physical lane restoration is serialized by the next CodeServer
+        // mutation. Reconcile it before resolving the module-keyed retry.
+        self.reconcile_abandoned_hard_purge(name);
+        if !self.is_registered(name) && !self.is_preloaded(name) {
+            return Err(PrepareFailedOnLoadPurgeError::NoModule {
+                module: name.clone(),
+            });
+        }
+        let entry =
+            self.modules
+                .get(name)
+                .ok_or_else(|| PrepareFailedOnLoadPurgeError::NoCandidate {
+                    module: name.clone(),
+                })?;
+        if entry.saved_old_during_on_load_purge.is_some() {
+            return Err(PrepareFailedOnLoadPurgeError::PurgeInProgress {
+                module: name.clone(),
+            });
+        }
+        let pending =
+            entry
+                .pending
+                .as_ref()
+                .ok_or_else(|| PrepareFailedOnLoadPurgeError::NoCandidate {
+                    module: name.clone(),
+                })?;
+        match pending.on_load {
+            None => {
+                return Err(PrepareFailedOnLoadPurgeError::NoOnLoad {
+                    module: name.clone(),
+                });
+            }
+            Some(PendingOnLoadState::AwaitingResult) => {
+                return Err(PrepareFailedOnLoadPurgeError::NotFailed {
+                    module: name.clone(),
+                });
+            }
+            Some(PendingOnLoadState::FailedAwaitingPurge) => {}
+        }
+        if pending
+            .nif
+            .as_ref()
+            .is_some_and(ModuleNifBinding::is_loading)
+        {
+            return Err(PrepareFailedOnLoadPurgeError::NifLoadInFlight {
+                module: name.clone(),
+            });
+        }
+        if entry
+            .callable_old
+            .as_ref()
+            .is_some_and(|old| !matches!(old, CallableOldGeneration::Old(_)) || old.is_retiring())
+        {
+            return Err(PrepareFailedOnLoadPurgeError::PurgeInProgress {
+                module: name.clone(),
+            });
+        }
+        let Some(attempt) = self.callable_purge_attempt.issue() else {
+            return Err(PrepareFailedOnLoadPurgeError::AttemptIdentityExhausted);
+        };
+        let code_server = self.code_server_identity();
+        let control = Arc::new(CallablePurgeControl::new());
+        let entry = self
+            .modules
+            .get_mut(name)
+            .expect("the validated failed on-load candidate remains registered");
+        let pending = entry
+            .pending
+            .take()
+            .expect("the validated failed on-load candidate remains pending");
+        let generation = pending.generation;
+        if let Some(record) = &entry.native_generation_record_old {
+            record.invalidate_binding_admission();
+        }
+        let saved_old = entry.take_old_lane();
+        let record = pending.callable;
+        debug_assert_eq!(record.identity.code_server, code_server);
+        debug_assert_eq!(record.identity.generation, generation);
+        debug_assert!(Arc::ptr_eq(&record.module, &pending.module));
+        entry.old = Some(pending.module);
+        entry.info_old = Some(pending.info);
+        entry.source_path_old = pending.source_path;
+        entry.nif_old = pending.nif;
+        entry.native_generation_record_old = None;
+        entry.native_generation_old = None;
+        entry.callable_old = Some(CallableOldGeneration::PurgePending {
+            record,
+            attempt,
+            control: Arc::clone(&control),
+        });
+        entry.saved_old_during_on_load_purge = Some(saved_old);
+        entry.debug_assert_callable_pairing();
+        Ok(CallablePurgeToken {
+            module: name.clone(),
+            code_server,
+            generation,
+            attempt,
+            control,
+        })
+    }
+
+    /// Reopen an exact pending old generation after a false process-code scan.
+    /// Permission refusal preserves the token; admitted validation consumes it.
+    #[doc(hidden)]
+    pub fn abort_old_callable_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        token: &mut Option<CallablePurgeToken>,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
+        let token = token.take().ok_or(CallablePurgeTokenError::MissingToken)?;
+        self.validate_callable_purge_server(&token)?;
+        let entry = self
+            .modules
+            .get_mut(&token.module)
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        let pending = entry
+            .callable_old
+            .take()
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        match pending {
+            CallableOldGeneration::PurgePending {
+                record,
+                attempt,
+                control,
+            } if record.identity.generation == token.generation && attempt == token.attempt => {
+                if !Arc::ptr_eq(&control, &token.control) {
+                    entry.callable_old = Some(CallableOldGeneration::PurgePending {
+                        record,
+                        attempt,
+                        control,
+                    });
+                    return Err(CallablePurgeTokenError::Stale);
+                }
+                control.resolve(CallablePurgeResolution::Aborted);
+                if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                    entry.restore_failed_on_load_candidate(record, saved_old);
+                } else {
+                    entry.callable_old = Some(CallableOldGeneration::Old(record));
+                }
+                Ok(())
+            }
+            other => {
+                entry.callable_old = Some(other);
+                Err(CallablePurgeTokenError::Stale)
+            }
+        }
+    }
+
+    /// Retire an exact pending old generation after process-code scan.
+    /// Permission refusal preserves the token; admitted validation consumes it.
+    #[doc(hidden)]
+    pub fn complete_old_callable_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        token: &mut Option<CallablePurgeToken>,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
+        let token = token.take().ok_or(CallablePurgeTokenError::MissingToken)?;
+        self.validate_callable_purge_server(&token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| match old {
+                CallableOldGeneration::PurgePending {
+                    record,
+                    attempt,
+                    control,
+                }
+                | CallableOldGeneration::PurgeKilling {
+                    record,
+                    attempt,
+                    control,
+                } => {
+                    record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                }
+                CallableOldGeneration::Old(_) => false,
+            });
+        if !matches {
+            return Err(CallablePurgeTokenError::Stale);
+        }
+        self.clear_old_generation(&token.module, CallablePurgeResolution::Completed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_old_callable_purge_for_test(&mut self, name: &Atom) {
+        let permission = match self.try_code_permission(crate::CodePermissionPurpose::Mutation) {
+            crate::CodePermissionAdmission::Acquired(permission) => permission,
+            crate::CodePermissionAdmission::Busy(_) => panic!("isolated test purge is uncontended"),
+            crate::CodePermissionAdmission::Closed => panic!("test purge code server remains open"),
+        };
+        let result = match self
+            .prepare_old_callable_purge(&permission, name)
+            .expect("exact test mutation permission admits purge preparation")
+        {
+            PrepareCallablePurge::Prepared(token) => {
+                self.complete_old_callable_purge(&permission, &mut Some(token))
+            }
+            PrepareCallablePurge::NoOldGeneration => Ok(()),
+            other => panic!("a test purge must prepare or find no old slot: {other:?}"),
+        };
+        permission
+            .release()
+            .unwrap_or_else(|_| panic!("test purge permission cleanup must not panic"));
+        result.expect("a test purge completes its exact prepared attempt");
+    }
+
+    /// Claim an exact pending attempt before the first hard-purge kill.
+    ///
+    /// The claim is serialized with rollback and publication under the code
+    /// server mutex. Once claimed, dropping the token cannot reopen admission.
+    #[doc(hidden)]
+    pub fn claim_hard_callable_purge(
+        &mut self,
+        permission: &crate::CodePermission,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.require_mutation_permission(permission)?;
+        self.validate_callable_purge_server(token)?;
+        let entry = self
+            .modules
+            .get_mut(&token.module)
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        let old = entry
+            .callable_old
+            .take()
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        match old {
+            CallableOldGeneration::PurgePending {
+                record,
+                attempt,
+                control,
+            } if record.identity.generation == token.generation
+                && attempt == token.attempt
+                && Arc::ptr_eq(&control, &token.control)
+                && control.claim_killing() =>
+            {
+                entry.callable_old = Some(CallableOldGeneration::PurgeKilling {
+                    record,
+                    attempt,
+                    control,
+                });
+                Ok(())
+            }
+            other => {
+                entry.callable_old = Some(other);
+                Err(CallablePurgeTokenError::Stale)
+            }
+        }
+    }
+
+    /// Verify that a parked scan still belongs to the exact pending attempt.
+    ///
+    /// This is a non-consuming observation for purge orchestration. It does not
+    /// grant terminal authority and cannot reopen or retire the old slot.
+    #[doc(hidden)]
+    pub fn validate_pending_callable_purge(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgePending {
+                        record,
+                        attempt,
+                        control,
+                    } if record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                )
+            });
+        if matches {
+            Ok(())
+        } else {
+            Err(CallablePurgeTokenError::Stale)
+        }
+    }
+
+    /// Verify that the exact hard-purge claim still owns the old slot.
+    #[doc(hidden)]
+    pub fn validate_killing_callable_purge(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgeKilling {
+                        record,
+                        attempt,
+                        control,
+                    } if record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                )
+            });
+        if matches {
+            Ok(())
+        } else {
+            Err(CallablePurgeTokenError::Stale)
+        }
+    }
+
+    fn validate_callable_purge_server(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        if token.code_server != self.code_server_identity() {
+            return Err(CallablePurgeTokenError::ForeignCodeServer);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_abandoned_hard_purge(&mut self, name: &Atom) {
+        let aborted_pending = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgePending { control, .. }
+                        if control.current() == Some(CallablePurgeResolution::Aborted)
+                )
+            });
+        if aborted_pending {
+            let entry = self
+                .modules
+                .get_mut(name)
+                .expect("the observed aborted purge remains registered");
+            let old = entry
+                .callable_old
+                .take()
+                .expect("the observed aborted purge retains old callable code");
+            let CallableOldGeneration::PurgePending {
+                record, control, ..
+            } = old
+            else {
+                unreachable!("the observed aborted purge remains pending")
+            };
+            if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                entry.restore_failed_on_load_candidate(record, saved_old);
+            } else {
+                debug_assert_eq!(control.current(), Some(CallablePurgeResolution::Aborted));
+                entry.callable_old = Some(CallableOldGeneration::Old(record));
+            }
+        }
+
+        let completed = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgeKilling { control, .. }
+                        if control.current() == Some(CallablePurgeResolution::Completed)
+                ) && !old.has_live_leases()
+            });
+        if completed {
+            self.clear_old_generation(name, CallablePurgeResolution::Completed);
+        }
+    }
+
+    pub(super) fn reconcile_module_activation(&mut self, name: &Atom) {
+        let resolved = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .is_some_and(|reservation| reservation.control.resolution().is_some());
+        if !resolved {
+            return;
+        }
+        let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
+            entry.activation_reservation = None;
+            !entry.has_generation()
+        });
+        if remove_entry {
+            self.modules.remove(name);
+        }
+    }
+
+    pub(super) fn module_activation_is_reserved(&mut self, name: &Atom) -> bool {
+        self.reconcile_module_activation(name);
+        self.modules
+            .get(name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .is_some_and(|reservation| reservation.control.resolution().is_none())
+    }
+
+    fn clear_old_generation(&mut self, name: &Atom, resolution: CallablePurgeResolution) {
+        let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
+            entry.old = None;
+            entry.info_old = None;
+            entry.source_path_old = None;
+            if let Some(old) = entry.callable_old.take() {
+                match old {
+                    CallableOldGeneration::PurgePending { control, .. }
+                    | CallableOldGeneration::PurgeKilling { control, .. } => {
+                        control.resolve(resolution);
+                    }
+                    CallableOldGeneration::Old(_) => {}
+                }
+            }
+            if let Some(nif) = &mut entry.nif_old {
+                nif.unlink_resource_types();
+            }
+            entry.nif_old = None;
+            if entry.native_generation_old.is_none()
+                && let Some(record) = &entry.native_generation_record_old
+            {
+                record.abandon_prepared();
+            }
+            if let Some(seal) = entry.native_generation_old.take()
+                && seal
+                    .record
+                    .transition(CommittedGenerationLifecycle::Purging)
+            {
+                let _ = seal
+                    .record
+                    .transition(CommittedGenerationLifecycle::Retired);
+            }
+            entry.native_generation_record_old = None;
+            if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                entry.restore_old_lane(saved_old);
+            }
+            entry.debug_assert_callable_pairing();
+            !entry.has_generation()
+        });
+        if remove_entry {
+            self.modules.remove(name);
+        }
+    }
+}

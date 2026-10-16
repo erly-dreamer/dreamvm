@@ -579,3 +579,333 @@ impl std::fmt::Debug for ModuleNifLoadAttempt {
             .finish_non_exhaustive()
     }
 }
+
+impl CodeServer {
+    /// Attach a linked module-keyed Rustler registration to the exact calling
+    /// code generation.
+    ///
+    /// OTP implements `load_nif/2` as an instruction because the caller's
+    /// program counter identifies current, old, or the `on_load` candidate.
+    /// DREAM uses `DreamModule` object identity for the same purpose. The
+    /// immutable registration inventory only declares availability; this
+    /// per-code-server state records whether one VM loaded it.
+    ///
+    /// Rustler compatibility seam. DREAM-native extensions should use the
+    /// basename-keyed interception and ordinary code-loading path.
+    /// Only a started attempt takes the exact mutation permission. Refusal and
+    /// nonstarted outcomes retain the caller's permission unchanged.
+    #[doc(hidden)]
+    pub fn begin_module_nif_load(
+        &mut self,
+        permission: &mut Option<crate::CodePermission>,
+        caller: &ActivatedExecutionModule,
+    ) -> Result<ModuleNifLoadResult, crate::CodePermissionRejection> {
+        self.require_mutation_permission(
+            permission
+                .as_ref()
+                .ok_or(crate::CodePermissionRejection::ForeignPermission)?,
+        )?;
+        use crate::nif_interception::{module_has_owned_native_surface, module_interception};
+
+        let caller_module = caller.module().module_name();
+        // Permission admission permits physical retirement before selecting
+        // a predecessor NIF binding or opening new same-key resource types.
+        self.reconcile_abandoned_hard_purge(caller_module);
+        if let Some(retry) = self.probe_module_activation_retry(caller_module) {
+            return Ok(ModuleNifLoadResult::ActivationReserved(retry));
+        }
+        let module = caller_module.as_str();
+        let Some(interception) = module_interception(module) else {
+            return Ok(ModuleNifLoadResult::NotIntercepted);
+        };
+        if !module_has_owned_native_surface(interception) {
+            return Ok(ModuleNifLoadResult::UnsupportedEmptyRegistration);
+        }
+
+        let attempt_id = self.next_module_nif_attempt;
+        self.next_module_nif_attempt = self
+            .next_module_nif_attempt
+            .checked_add(1)
+            .expect("one code server cannot begin u64::MAX module NIF loads");
+
+        let Some(entry) = self.modules.get_mut(caller.module().module_name()) else {
+            return Ok(ModuleNifLoadResult::UnknownGeneration);
+        };
+
+        if entry
+            .old
+            .as_deref()
+            .is_some_and(|old| std::ptr::eq(old, caller))
+        {
+            return Ok(ModuleNifLoadResult::OldCode);
+        }
+
+        let caller_is_pending = entry
+            .pending
+            .as_ref()
+            .is_some_and(|pending| std::ptr::eq(pending.module.as_ref(), caller));
+        let caller_is_current = entry
+            .curr
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, caller));
+        if !caller_is_pending && !caller_is_current {
+            return Ok(ModuleNifLoadResult::UnknownGeneration);
+        }
+
+        // While an on_load candidate exists, OTP targets that candidate even
+        // if the direct instruction happened to run from the current code.
+        // Caller identity still rejects old/foreign code; module on_load state
+        // selects `this_mi` (`erl_nif.c::erts_load_nif`).
+        if let Some(pending) = entry.pending.as_mut() {
+            let predecessor_has_nif = if entry.curr.is_some() {
+                entry.nif.is_some()
+            } else {
+                entry.nif_old.is_some()
+            };
+            if pending.nif.is_some() {
+                return Ok(ModuleNifLoadResult::Reload);
+            }
+            if predecessor_has_nif {
+                return Ok(ModuleNifLoadResult::Upgrade);
+            }
+            let generation = pending.generation;
+            pending.nif = Some(ModuleNifBinding::Loading { attempt_id });
+            return Ok(ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+                module: caller.module().module_name().clone(),
+                code_server_id: self.code_server_id,
+                attempt_id,
+                target: Some(ModuleNifLoadTarget::Pending { generation }),
+                permission: permission.take(),
+                cleanup_resources: None,
+                cleanup_bound_resources: None,
+                interception,
+            }));
+        }
+
+        if caller_is_current {
+            if entry.nif.is_some() {
+                return Ok(ModuleNifLoadResult::Reload);
+            }
+            if entry.nif_old.is_some() {
+                return Ok(ModuleNifLoadResult::Upgrade);
+            }
+            entry.nif = Some(ModuleNifBinding::Loading { attempt_id });
+            return Ok(ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+                module: caller.module().module_name().clone(),
+                code_server_id: self.code_server_id,
+                attempt_id,
+                target: Some(ModuleNifLoadTarget::Current {
+                    module: entry
+                        .curr
+                        .as_ref()
+                        .expect("caller was identified as current")
+                        .clone(),
+                }),
+                permission: permission.take(),
+                cleanup_resources: None,
+                cleanup_bound_resources: None,
+                interception,
+            }));
+        }
+
+        // A pending caller cannot reach this branch because its slot was
+        // observed above; keep the fallback loud if a transition invariant is
+        // ever broken.
+        Ok(ModuleNifLoadResult::UnknownGeneration)
+    }
+
+    /// Commit or roll back a callback result against its exact load attempt.
+    ///
+    /// The returned completion retains the attempt, permission and cleanup
+    /// resources. Extract and retire its owner after releasing the registry guard.
+    /// Closed or invalid permission refuses publication without consuming resources.
+    ///
+    /// `resources = None` is a veto (automatic registration failure, callback
+    /// `false`, or panic) and clears only this attempt's staging marker. A
+    /// successful set becomes immutable generation-owned state. Any intervening
+    /// abort, replacement, or retry makes the token stale and publishes nothing.
+    ///
+    /// Rustler compatibility seam. Only the interpreter's Rustler load adapter
+    /// should finalize this token; native extensions use ordinary assembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleNifFinalizeError::Stale`] when the attempt no longer
+    /// owns the generation slot it began against, and
+    /// [`ModuleNifFinalizeError::ResourceType`] when a resource type in
+    /// `resources` is still searchable in this VM.
+    #[doc(hidden)]
+    pub fn finalize_module_nif_load(
+        &mut self,
+        attempt: ModuleNifLoadAttempt,
+        resources: Option<dreamvm_resources::NativeResourceSet>,
+    ) -> ModuleNifLoadCompletion {
+        let mut attempt = attempt;
+        attempt.cleanup_resources = resources;
+        let result = self.finalize_module_nif_load_inner(&mut attempt);
+        ModuleNifLoadCompletion { result, attempt }
+    }
+
+    fn finalize_module_nif_load_inner(
+        &mut self,
+        attempt: &mut ModuleNifLoadAttempt,
+    ) -> Result<(), ModuleNifFinalizeError> {
+        self.require_mutation_permission(
+            attempt
+                .permission
+                .as_ref()
+                .ok_or(crate::CodePermissionRejection::ForeignPermission)?,
+        )?;
+        let resource_domain = Arc::clone(&self.native_resource_domain);
+        let module = attempt.module.clone();
+        let code_server_id = attempt.code_server_id;
+        let attempt_id = attempt.attempt_id;
+        let interception = attempt.interception;
+        if code_server_id != self.code_server_id {
+            return Err(ModuleNifFinalizeError::Stale { module });
+        }
+        let Some(entry) = self.modules.get_mut(&module) else {
+            return Err(ModuleNifFinalizeError::Stale { module });
+        };
+
+        let (binding, publish_now) = match attempt
+            .target
+            .as_ref()
+            .expect("load attempt retains its target")
+        {
+            ModuleNifLoadTarget::Pending { generation } => {
+                let Some(pending) = entry.pending.as_mut() else {
+                    return Err(ModuleNifFinalizeError::Stale { module });
+                };
+                if pending.generation != *generation {
+                    return Err(ModuleNifFinalizeError::Stale { module });
+                }
+                (&mut pending.nif, false)
+            }
+            ModuleNifLoadTarget::Current { module: target } => {
+                if !entry
+                    .curr
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, target))
+                {
+                    return Err(ModuleNifFinalizeError::Stale { module });
+                }
+                (&mut entry.nif, true)
+            }
+        };
+        if !matches!(
+            binding,
+            Some(ModuleNifBinding::Loading {
+                attempt_id: active
+            }) if *active == attempt_id
+        ) {
+            return Err(ModuleNifFinalizeError::Stale { module });
+        }
+
+        let finalized_binding = match attempt.cleanup_resources.take() {
+            Some(resources) => {
+                let resources =
+                    Arc::new(resources.bind_to_domain(resource_domain, interception.module));
+                attempt.cleanup_bound_resources = Some(Arc::clone(&resources));
+                let opened = if publish_now {
+                    resources.open_resource_types()
+                } else {
+                    resources.preflight_resource_types()
+                };
+                if let Err(source) = opened {
+                    *binding = None;
+                    return Err(ModuleNifFinalizeError::ResourceType { module, source });
+                }
+                Some(ModuleNifBinding::Loaded {
+                    resources,
+                    searchable: publish_now,
+                })
+            }
+            None => None,
+        };
+        *binding = finalized_binding;
+        Ok(())
+    }
+
+    /// Resolve native resource registrations for one exact owned generation.
+    ///
+    /// Pointer identity is deliberate: a same-named `DreamModule` constructed
+    /// elsewhere cannot borrow the current generation's native state. The
+    /// returned `Arc` is also the generation lease retained by future resource
+    /// allocations after delete/purge removes the code-server binding.
+    ///
+    /// Rustler compatibility seam. DREAM-native resources should carry
+    /// `dreamvm_resources::Resource<T>` or `ResourceRef` explicitly rather
+    /// than resolve a module-keyed generation.
+    #[doc(hidden)]
+    pub fn module_nif_resources(
+        &self,
+        module: &ActivatedExecutionModule,
+    ) -> Option<Arc<dreamvm_resources::NativeResourceSet>> {
+        match self.module_nif_binding(module)? {
+            ModuleNifBinding::Loaded { resources, .. } => Some(Arc::clone(resources)),
+            ModuleNifBinding::Loading { .. } => None,
+        }
+    }
+
+    /// Whether a linked module-keyed NIF interception has completed for its
+    /// exact current code generation.
+    ///
+    /// `Some(false)` distinguishes a loaded bytecode wrapper from one whose
+    /// native callback initialization committed. It does not make the wrapper's
+    /// ordinary bytecode unavailable. `None` means the module has no linked
+    /// interception and needs no module-keyed callback binding.
+    ///
+    /// Rustler compatibility seam. DREAM-native extensions use basename-keyed
+    /// interception and ordinary module readiness.
+    #[doc(hidden)]
+    pub fn module_nif_interception_ready(&self, module: &Atom) -> Option<bool> {
+        crate::nif_interception::module_interception(module.as_str())?;
+        Some(
+            self.current_module(module)
+                .is_some_and(|current| self.module_nif_resources(current).is_some()),
+        )
+    }
+
+    /// Number of native resource types committed for an exact owned generation.
+    ///
+    /// Returns `None` for an unregistered, foreign, or in-flight generation.
+    /// This is Rustler compatibility introspection; DREAM-native resources use
+    /// their explicit resource handles and registries.
+    #[doc(hidden)]
+    pub fn module_nif_resource_count(&self, module: &ActivatedExecutionModule) -> Option<usize> {
+        match self.module_nif_binding(module)? {
+            ModuleNifBinding::Loaded { resources, .. } => Some(resources.len()),
+            ModuleNifBinding::Loading { .. } => None,
+        }
+    }
+
+    /// Native binding attached to one exact current, old, or pending module.
+    fn module_nif_binding(&self, module: &ActivatedExecutionModule) -> Option<&ModuleNifBinding> {
+        let entry = self.modules.get(module.module().module_name())?;
+        if entry
+            .curr
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, module))
+        {
+            entry.nif.as_ref()
+        } else if entry
+            .old
+            .as_deref()
+            .is_some_and(|old| std::ptr::eq(old, module))
+        {
+            entry.nif_old.as_ref()
+        } else if entry
+            .pending
+            .as_ref()
+            .is_some_and(|pending| std::ptr::eq(pending.module.as_ref(), module))
+        {
+            entry
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.nif.as_ref())
+        } else {
+            None
+        }
+    }
+}

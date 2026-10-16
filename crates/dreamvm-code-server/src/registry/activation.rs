@@ -606,3 +606,699 @@ impl ActivatedModuleBatchClaim {
         }
     }
 }
+
+impl CodeServer {
+    // -----------------------------------------------------------------------
+    // Module loading
+    // -----------------------------------------------------------------------
+
+    /// Reserve one module's mutation lane for out-of-lock VM activation.
+    #[doc(hidden)]
+    pub fn reserve_module_activation(
+        &mut self,
+        module: Arc<DreamModule>,
+        info: LoadedModuleInfo,
+        source_path: Option<LoadedFilename>,
+    ) -> Result<ModuleActivationClaim, StageModuleError> {
+        let mut batch = self
+            .reserve_module_activation_batch(vec![(module, info, source_path)])
+            .map_err(ModuleActivationBatchReservationRejection::into_single_error)?;
+        batch
+            .claims
+            .pop()
+            .ok_or(StageModuleError::ActivationStorage)
+    }
+
+    /// Validate and reserve a complete all-or-none activation batch.
+    ///
+    /// Validation scans the complete request in stable input order and
+    /// reports every prepublication conflict before reserving any member.
+    /// Generation planning mutates only a local cursor until every result,
+    /// control, token, and final candidate container is allocated.
+    ///
+    /// No portable module owner enters registry state. Each affected
+    /// `ModuleEntry` retains only a shared scalar control and the generation
+    /// already burned from the nonwrapping clock.
+    #[doc(hidden)]
+    pub fn reserve_module_activation_batch(
+        &mut self,
+        candidates: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
+    ) -> Result<ModuleActivationBatchClaim, ModuleActivationBatchReservationRejection> {
+        if self.closed {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::CodeServerClosed,
+                requested: candidates,
+            });
+        }
+
+        let Some(max_failures) = candidates.len().checked_mul(9) else {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        };
+        let mut failures = Vec::new();
+        if failures.try_reserve_exact(max_failures).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+
+        for (position, (_, info, _)) in candidates.iter().enumerate() {
+            if candidates[..position]
+                .iter()
+                .any(|(_, earlier, _)| earlier.name == info.name)
+            {
+                continue;
+            }
+            self.reconcile_module_activation(&info.name);
+        }
+
+        let generation_space_available = self.candidate_generation.can_issue(candidates.len());
+        for (position, (module, info, _)) in candidates.iter().enumerate() {
+            let name = &info.name;
+            let actual = module.module_name();
+            if actual != name {
+                failures.push(StageModuleError::ModuleNameMismatch {
+                    expected: name.clone(),
+                    actual: actual.clone(),
+                });
+            }
+            if candidates
+                .iter()
+                .enumerate()
+                .any(|(other_position, (_, other, _))| {
+                    other_position != position && other.name == *name
+                })
+            {
+                failures.push(StageModuleError::DuplicateModule {
+                    module: name.clone(),
+                });
+            }
+            let activates_preloaded_wrapper =
+                self.preloaded_set.contains(name) && !self.is_curr_loaded(name);
+            if self.is_sticky(name) && !activates_preloaded_wrapper {
+                failures.push(StageModuleError::StickyDirectory {
+                    module: name.clone(),
+                });
+            }
+            if let Some(entry) = self.modules.get(name) {
+                if entry.activation_reservation.is_some() {
+                    failures.push(StageModuleError::ActivationReserved {
+                        module: name.clone(),
+                    });
+                }
+                if entry.effective_pending_present() {
+                    failures.push(StageModuleError::PendingCandidate {
+                        module: name.clone(),
+                    });
+                }
+                if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading)
+                    || entry
+                        .nif_old
+                        .as_ref()
+                        .is_some_and(ModuleNifBinding::is_loading)
+                {
+                    failures.push(StageModuleError::NifLoadInFlight {
+                        module: name.clone(),
+                    });
+                }
+                if entry
+                    .native_generation_record
+                    .as_ref()
+                    .is_some_and(|record| record.is_prepared())
+                    || entry
+                        .native_generation_record_old
+                        .as_ref()
+                        .is_some_and(|record| record.is_prepared())
+                {
+                    failures.push(StageModuleError::PublicationInFlight {
+                        module: name.clone(),
+                    });
+                }
+                if entry.effective_purge_blocks_activation()
+                    || entry.curr.is_some() && entry.effective_old_present()
+                {
+                    failures.push(StageModuleError::NotPurged {
+                        module: name.clone(),
+                    });
+                }
+            }
+            if !generation_space_available {
+                failures.push(StageModuleError::GenerationExhausted {
+                    module: name.clone(),
+                });
+            }
+        }
+        if !failures.is_empty() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::Rejected(failures),
+                requested: candidates,
+            });
+        }
+
+        let mut claims = Vec::new();
+        if claims.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut prepared = Vec::new();
+        if prepared.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut tokens = Vec::new();
+        if tokens.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut generations = Vec::new();
+        if generations.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut planned_generation = self.candidate_generation;
+        for _ in &candidates {
+            let Some(generation) = planned_generation.issue() else {
+                for (_, info, _) in &candidates {
+                    failures.push(StageModuleError::GenerationExhausted {
+                        module: info.name.clone(),
+                    });
+                }
+                return Err(ModuleActivationBatchReservationRejection {
+                    failure: ModuleActivationBatchReservationFailure::Rejected(failures),
+                    requested: candidates,
+                });
+            };
+            generations.push(generation);
+        }
+        if self.modules.try_reserve(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+
+        let code_server_id = self.code_server_identity();
+        for ((module, info, source_path), generation) in candidates.into_iter().zip(generations) {
+            let name = info.name.clone();
+            let control = Arc::new(ModuleActivationControl::new());
+            tokens.push(StagedModuleToken {
+                module: name.clone(),
+                code_server_id: self.code_server_id,
+                generation,
+            });
+            claims.push(ModuleActivationClaim {
+                module_name: name,
+                domain: self.domain.clone(),
+                code_server_id,
+                generation,
+                control,
+                payload: Some(ModuleActivationClaimPayload {
+                    module,
+                    info,
+                    source_path,
+                }),
+                activated: None,
+                owns_reservation: true,
+            });
+        }
+
+        self.candidate_generation = planned_generation;
+        for claim in &claims {
+            let entry = self
+                .modules
+                .entry(claim.module_name.clone())
+                .or_insert_with(|| ModuleEntry::new(claim.module_name.clone()));
+            debug_assert!(entry.activation_reservation.is_none());
+            entry.activation_reservation = Some(ModuleActivationReservation {
+                generation: claim.generation,
+                control: Arc::clone(&claim.control),
+            });
+        }
+        Ok(ModuleActivationBatchClaim {
+            claims,
+            prepared,
+            tokens,
+        })
+    }
+
+    /// Observe the exact reservation currently blocking a module mutation.
+    #[doc(hidden)]
+    pub fn module_activation_retry(&self, name: &Atom) -> Option<ModuleActivationRetry> {
+        let reservation = self.modules.get(name)?.activation_reservation.as_ref()?;
+        (reservation.control.resolution().is_none()).then(|| ModuleActivationRetry {
+            control: Arc::clone(&reservation.control),
+            resolution: reservation.control.resolved.subscribe(),
+        })
+    }
+
+    /// Classify and retain the exact reservation blocking one locked mutation.
+    ///
+    /// The control is cloned from the occupied entry before a receiver is
+    /// created. If its out-of-lock owner resolves between that classification
+    /// and receiver creation, `watch::subscribe` observes the already-published
+    /// terminal and the rejected mutator wakes immediately.
+    pub(super) fn probe_module_activation_retry(
+        &mut self,
+        name: &Atom,
+    ) -> Option<ModuleActivationRetry> {
+        use std::collections::hash_map::Entry;
+
+        let control = match self.modules.entry(name.clone()) {
+            Entry::Vacant(_) => return None,
+            Entry::Occupied(mut occupied) => {
+                let reservation = occupied.get().activation_reservation.as_ref()?;
+                let control = Arc::clone(&reservation.control);
+                if control.resolution().is_some() {
+                    let remove_entry = {
+                        let entry = occupied.get_mut();
+                        entry.activation_reservation = None;
+                        !entry.has_generation()
+                    };
+                    if remove_entry {
+                        occupied.remove();
+                    }
+                    return None;
+                }
+                control
+            }
+        };
+
+        #[cfg(test)]
+        MODULE_ACTIVATION_RETRY_PROBE_RESOLUTION.with(|armed| {
+            if let Some(resolution) = armed.take() {
+                assert!(
+                    control.resolve(resolution),
+                    "the armed retry probe resolves the classified reservation"
+                );
+            }
+        });
+
+        let resolution = control.resolved.subscribe();
+        Some(ModuleActivationRetry {
+            control,
+            resolution,
+        })
+    }
+
+    fn validate_prepared_activation(
+        &self,
+        candidate: &PreparedActivatedModuleCandidate,
+    ) -> Result<(), StageModuleInvariantError> {
+        if candidate.code_server_id.get() != self.code_server_id {
+            return Err(StageModuleInvariantError::ForeignCodeServer);
+        }
+        let reservation = self
+            .modules
+            .get(&candidate.module_name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .ok_or(StageModuleInvariantError::StaleReservation)?;
+        if reservation.generation != candidate.generation
+            || !Arc::ptr_eq(&reservation.control, &candidate.control)
+        {
+            return Err(StageModuleInvariantError::StaleReservation);
+        }
+        if candidate.control.resolution().is_some() {
+            return Err(StageModuleInvariantError::TerminalReservation);
+        }
+        let activated = candidate
+            .activated
+            .as_ref()
+            .expect("a prepared candidate retains its activated owner");
+        let info = candidate
+            .info
+            .as_ref()
+            .expect("a prepared candidate retains its metadata");
+        assert!(
+            activated.belongs_to_vm(self.domain.identity()),
+            "a prepared candidate must belong to its CodeServer VM"
+        );
+        assert_eq!(
+            activated.module().module_name(),
+            &candidate.module_name,
+            "a prepared candidate must retain its reserved module"
+        );
+        assert_eq!(
+            &info.name, &candidate.module_name,
+            "a prepared candidate's metadata must retain its reserved module"
+        );
+        Ok(())
+    }
+
+    /// Install one allocation-complete activated generation as non-callable
+    /// pending code.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn stage_activated(
+        &mut self,
+        mut candidate: PreparedActivatedModuleCandidate,
+    ) -> Result<StagedModuleToken, StageActivatedRejection> {
+        if let Err(error) = self.validate_prepared_activation(&candidate) {
+            return Err(StageActivatedRejection {
+                error,
+                _candidate: candidate,
+            });
+        }
+        let module = ActivatedExecutionModule::bind_candidate(&mut candidate);
+        let callable = Arc::new(CallableGenerationRecord {
+            identity: CallableGenerationIdentity {
+                code_server: self.code_server_identity(),
+                generation: candidate.generation,
+            },
+            module: Arc::clone(&module),
+        });
+        let info = candidate
+            .info
+            .take()
+            .expect("a validated candidate retains metadata");
+        let on_load = info
+            .on_load
+            .as_ref()
+            .map(|_| PendingOnLoadState::AwaitingResult);
+        let source_path = candidate
+            .source_path
+            .take()
+            .expect("a validated candidate retains loaded-filename state");
+        let entry = self
+            .modules
+            .get_mut(&candidate.module_name)
+            .expect("a validated candidate retains its reserved entry");
+        assert!(
+            entry.pending.is_none(),
+            "a reservation excludes pending code"
+        );
+        entry.pending = Some(PendingModule {
+            module,
+            callable,
+            info,
+            source_path,
+            nif: None,
+            generation: candidate.generation,
+            on_load,
+        });
+        let reservation = entry
+            .activation_reservation
+            .take()
+            .expect("a validated candidate retains its reservation");
+        assert!(
+            reservation
+                .control
+                .resolve(ModuleActivationResolution::Completed),
+            "a validated reservation completes exactly once"
+        );
+        candidate.owns_reservation = false;
+        Ok(StagedModuleToken {
+            module: candidate.module_name.clone(),
+            code_server_id: self.code_server_id,
+            generation: candidate.generation,
+        })
+    }
+
+    /// Complete one VM-internal activated owner without publishing code.
+    ///
+    /// The exact reservation, VM, code-server identity, and generation are
+    /// validated before the prepared owner is moved. Success removes the
+    /// invisible reservation and leaves any previously committed generation
+    /// for the same name unchanged. The returned owner is not pending,
+    /// current, old, callable, native-capable, NIF-associated, source-backed,
+    /// or visible to ordinary code queries.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn complete_activated_direct(
+        &mut self,
+        mut candidate: PreparedActivatedModuleCandidate,
+    ) -> Result<Arc<ActivatedExecutionModule>, CompleteActivatedDirectRejection> {
+        if let Err(error) = self.validate_prepared_activation(&candidate) {
+            return Err(CompleteActivatedDirectRejection {
+                error,
+                _candidate: candidate,
+            });
+        }
+
+        let activated = ActivatedExecutionModule::bind_candidate(&mut candidate);
+        let remove_entry = {
+            let entry = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .expect("a validated candidate retains its reserved entry");
+            let reservation = entry
+                .activation_reservation
+                .take()
+                .expect("a validated candidate retains its reservation");
+            assert!(
+                reservation
+                    .control
+                    .resolve(ModuleActivationResolution::Completed),
+                "a validated reservation completes exactly once"
+            );
+            !entry.has_generation()
+        };
+        if remove_entry {
+            self.modules.remove(&candidate.module_name);
+        }
+        candidate.owns_reservation = false;
+        Ok(activated)
+    }
+
+    /// Install a complete prepared batch without exposing a partial pending
+    /// subset.
+    #[doc(hidden)]
+    pub fn stage_activated_batch(
+        &mut self,
+        mut batch: PreparedActivatedModuleBatchCandidate,
+    ) -> Result<Vec<StagedModuleToken>, StageActivatedBatchRejection> {
+        let validation_error =
+            batch
+                .candidates
+                .iter()
+                .enumerate()
+                .find_map(|(position, candidate)| {
+                    if batch.candidates[..position]
+                        .iter()
+                        .any(|earlier| earlier.module_name == candidate.module_name)
+                    {
+                        return Some(StageModuleInvariantError::DuplicateModule {
+                            module: candidate.module_name.clone(),
+                        });
+                    }
+                    self.validate_prepared_activation(candidate).err()
+                });
+        if let Some(error) = validation_error {
+            return Err(StageActivatedBatchRejection {
+                error,
+                _batch: batch,
+            });
+        }
+
+        for (position, candidate) in batch.candidates.iter().enumerate() {
+            let token = &batch.tokens[position];
+            assert_eq!(token.module, candidate.module_name);
+            assert_eq!(token.code_server_id, self.code_server_id);
+            assert_eq!(token.generation, candidate.generation);
+        }
+
+        let code_server = self.code_server_identity();
+        for candidate in &mut batch.candidates {
+            let module = ActivatedExecutionModule::bind_candidate(candidate);
+            let callable = Arc::new(CallableGenerationRecord {
+                identity: CallableGenerationIdentity {
+                    code_server,
+                    generation: candidate.generation,
+                },
+                module: Arc::clone(&module),
+            });
+            let info = candidate
+                .info
+                .take()
+                .expect("a validated candidate retains metadata");
+            let on_load = info
+                .on_load
+                .as_ref()
+                .map(|_| PendingOnLoadState::AwaitingResult);
+            let source_path = candidate
+                .source_path
+                .take()
+                .expect("a validated candidate retains loaded-filename state");
+            let entry = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .expect("a validated candidate retains its reserved entry");
+            assert!(
+                entry.pending.is_none(),
+                "a reservation excludes pending code"
+            );
+            entry.pending = Some(PendingModule {
+                module,
+                callable,
+                info,
+                source_path,
+                nif: None,
+                generation: candidate.generation,
+                on_load,
+            });
+        }
+        for candidate in &mut batch.candidates {
+            let reservation = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .and_then(|entry| entry.activation_reservation.take())
+                .expect("a validated candidate retains its reservation");
+            assert!(
+                reservation
+                    .control
+                    .resolve(ModuleActivationResolution::Completed),
+                "a validated reservation completes exactly once"
+            );
+            candidate.owns_reservation = false;
+        }
+        Ok(std::mem::take(&mut batch.tokens))
+    }
+
+    /// Abort one exact live claim without dropping its portable owner while
+    /// the registry lock is held. The caller drops `claim` after releasing the
+    /// CodeServer lock.
+    #[doc(hidden)]
+    pub fn abort_module_activation(
+        &mut self,
+        claim: &mut ModuleActivationClaim,
+    ) -> Result<(), StageModuleInvariantError> {
+        if claim.code_server_id.get() != self.code_server_id {
+            return Err(StageModuleInvariantError::ForeignCodeServer);
+        }
+        let reservation = self
+            .modules
+            .get(&claim.module_name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .ok_or(StageModuleInvariantError::StaleReservation)?;
+        if reservation.generation != claim.generation
+            || !Arc::ptr_eq(&reservation.control, &claim.control)
+        {
+            return Err(StageModuleInvariantError::StaleReservation);
+        }
+        match claim.control.resolution() {
+            None => {
+                assert!(claim.control.resolve(ModuleActivationResolution::Aborted));
+            }
+            Some(ModuleActivationResolution::Aborted) => {}
+            Some(ModuleActivationResolution::Completed) => {
+                return Err(StageModuleInvariantError::TerminalReservation);
+            }
+        }
+        claim.owns_reservation = false;
+        self.reconcile_module_activation(&claim.module_name);
+        Ok(())
+    }
+
+    /// Abort every still-live reservation in one exact activation batch.
+    ///
+    /// Validation completes for the whole batch before any control reaches a
+    /// terminal state. The caller may therefore release the CodeServer lock
+    /// before dropping the portable module owners retained by `batch`.
+    #[doc(hidden)]
+    pub fn abort_module_activation_batch(
+        &mut self,
+        batch: &mut ModuleActivationBatchClaim,
+    ) -> Result<(), StageModuleInvariantError> {
+        for (position, claim) in batch.claims.iter().enumerate() {
+            if batch.claims[..position]
+                .iter()
+                .any(|earlier| earlier.module_name == claim.module_name)
+            {
+                return Err(StageModuleInvariantError::DuplicateModule {
+                    module: claim.module_name.clone(),
+                });
+            }
+            if claim.code_server_id.get() != self.code_server_id {
+                return Err(StageModuleInvariantError::ForeignCodeServer);
+            }
+            let reservation = self
+                .modules
+                .get(&claim.module_name)
+                .and_then(|entry| entry.activation_reservation.as_ref())
+                .ok_or(StageModuleInvariantError::StaleReservation)?;
+            if reservation.generation != claim.generation
+                || !Arc::ptr_eq(&reservation.control, &claim.control)
+            {
+                return Err(StageModuleInvariantError::StaleReservation);
+            }
+            if claim.control.resolution() == Some(ModuleActivationResolution::Completed) {
+                return Err(StageModuleInvariantError::TerminalReservation);
+            }
+        }
+        for (position, candidate) in batch.prepared.iter().enumerate() {
+            if batch.prepared[..position]
+                .iter()
+                .any(|earlier| earlier.module_name == candidate.module_name)
+                || batch
+                    .claims
+                    .iter()
+                    .any(|claim| claim.module_name == candidate.module_name)
+            {
+                return Err(StageModuleInvariantError::DuplicateModule {
+                    module: candidate.module_name.clone(),
+                });
+            }
+            if candidate.code_server_id.get() != self.code_server_id {
+                return Err(StageModuleInvariantError::ForeignCodeServer);
+            }
+            let reservation = self
+                .modules
+                .get(&candidate.module_name)
+                .and_then(|entry| entry.activation_reservation.as_ref())
+                .ok_or(StageModuleInvariantError::StaleReservation)?;
+            if reservation.generation != candidate.generation
+                || !Arc::ptr_eq(&reservation.control, &candidate.control)
+            {
+                return Err(StageModuleInvariantError::StaleReservation);
+            }
+            if candidate.control.resolution() == Some(ModuleActivationResolution::Completed) {
+                return Err(StageModuleInvariantError::TerminalReservation);
+            }
+        }
+
+        for claim in &mut batch.claims {
+            match claim.control.resolution() {
+                None => {
+                    if !claim.control.resolve(ModuleActivationResolution::Aborted) {
+                        return Err(StageModuleInvariantError::TerminalReservation);
+                    }
+                }
+                Some(ModuleActivationResolution::Aborted) => {}
+                Some(ModuleActivationResolution::Completed) => {
+                    return Err(StageModuleInvariantError::TerminalReservation);
+                }
+            }
+            claim.owns_reservation = false;
+            self.reconcile_module_activation(&claim.module_name);
+        }
+        for candidate in &mut batch.prepared {
+            match candidate.control.resolution() {
+                None => {
+                    if !candidate
+                        .control
+                        .resolve(ModuleActivationResolution::Aborted)
+                    {
+                        return Err(StageModuleInvariantError::TerminalReservation);
+                    }
+                }
+                Some(ModuleActivationResolution::Aborted) => {}
+                Some(ModuleActivationResolution::Completed) => {
+                    return Err(StageModuleInvariantError::TerminalReservation);
+                }
+            }
+            candidate.owns_reservation = false;
+            self.reconcile_module_activation(&candidate.module_name);
+        }
+        Ok(())
+    }
+}

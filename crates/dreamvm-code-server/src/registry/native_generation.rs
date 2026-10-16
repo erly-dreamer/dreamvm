@@ -464,3 +464,565 @@ pub enum GenerationCommitError {
         module: Atom,
     },
 }
+
+impl CodeServer {
+    pub(super) fn prepare_staged_module_metadata(
+        &self,
+        token: &StagedModuleToken,
+    ) -> PreparedStagedCommit {
+        let pending = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.pending.as_ref())
+            .expect("a validated publication token retains its candidate");
+        debug_assert_eq!(pending.generation, token.generation);
+        let interception_module = pending.info.name.as_str().to_owned();
+        let vsn = crate::nif_interception::vsn_from_module(pending.module.module());
+        PreparedStagedCommit {
+            interception_module,
+            vsn,
+            opened_pending_resource_types: false,
+        }
+    }
+
+    pub(super) fn publish_staged_module_resource_types(
+        &mut self,
+        token: &StagedModuleToken,
+        prepared: &mut PreparedStagedCommit,
+    ) -> Result<(), PendingModuleError> {
+        let pending = self
+            .modules
+            .get_mut(&token.module)
+            .and_then(|entry| entry.pending.as_mut())
+            .expect("prepared publication metadata retains its candidate");
+        debug_assert_eq!(pending.generation, token.generation);
+        prepared.opened_pending_resource_types = match pending.nif.as_mut() {
+            Some(nif) => {
+                nif.publish_resource_types()
+                    .map_err(|source| PendingModuleError::ResourceType {
+                        module: token.module.clone(),
+                        source,
+                    })?
+            }
+            None => false,
+        };
+        Ok(())
+    }
+
+    fn roll_back_staged_commit_preparation(
+        &mut self,
+        token: &StagedModuleToken,
+        prepared: &PreparedStagedCommit,
+    ) {
+        if !prepared.opened_pending_resource_types {
+            return;
+        }
+        let Some(pending) = self
+            .modules
+            .get_mut(&token.module)
+            .and_then(|entry| entry.pending.as_mut())
+            .filter(|pending| pending.generation == token.generation)
+        else {
+            return;
+        };
+        if let Some(nif) = &mut pending.nif {
+            nif.unlink_resource_types();
+        }
+    }
+
+    pub(super) fn abort_staged_module_ref(
+        &mut self,
+        token: &StagedModuleToken,
+    ) -> Result<(), PendingModuleError> {
+        let name = &token.module;
+        if token.code_server_id != self.code_server_id {
+            return Err(PendingModuleError::StaleCandidate {
+                module: name.clone(),
+            });
+        }
+        let remove_entry = {
+            let entry =
+                self.modules
+                    .get_mut(name)
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            let pending =
+                entry
+                    .pending
+                    .as_ref()
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            if pending.generation != token.generation {
+                return Err(PendingModuleError::StaleCandidate {
+                    module: name.clone(),
+                });
+            }
+            let mut candidate = entry.pending.take().expect("candidate was just observed");
+            if let Some(nif) = &mut candidate.nif {
+                nif.unlink_resource_types();
+            }
+            !entry.has_generation()
+        };
+        if remove_entry {
+            self.modules.remove(name);
+        }
+        Ok(())
+    }
+
+    fn terminalize_failed_publication_batch(&mut self, tokens: &[StagedModuleToken]) {
+        for token in tokens {
+            // An exact offered candidate has lost its sole token and therefore
+            // must not remain pending. Foreign or stale tokens cannot remove a
+            // newer candidate and are deliberately ignored here.
+            let _ = self.abort_staged_module_ref(token);
+        }
+    }
+
+    pub(super) fn commit_prepared_staged_module(
+        &mut self,
+        token: StagedModuleToken,
+        prepared: PreparedStagedCommit,
+        native_record: Option<&Arc<GenerationRecord>>,
+        started: Option<std::time::Instant>,
+    ) -> LoadResult {
+        let name = token.module;
+        // The candidate ordinal this transaction consumed is also the exact
+        // committed generation's ordinal: staging issues it once from a
+        // nonwrapping cursor and never reuses it, so two loads of identical
+        // bytes carry distinct callable identities.
+        let generation = token.generation;
+        let code_server = self.code_server_identity();
+        let result = {
+            let entry = self
+                .modules
+                .get_mut(&name)
+                .expect("a prepared staged commit retains its module entry");
+            let pending = entry
+                .pending
+                .as_ref()
+                .expect("a prepared staged commit retains its candidate");
+            assert_eq!(
+                pending.generation, token.generation,
+                "a prepared staged commit retains its exact candidate"
+            );
+            let candidate = entry.pending.take().expect("candidate was just observed");
+
+            let result = if entry.curr.is_some() {
+                debug_assert!(entry.old.is_none(), "stage rejects an occupied old slot");
+                if entry.native_generation.is_none()
+                    && let Some(record) = &entry.native_generation_record
+                {
+                    record.abandon_prepared();
+                }
+                if let Some(callable) = entry.callable.take() {
+                    entry.callable_old = Some(CallableOldGeneration::Old(callable));
+                }
+                entry.old = entry.curr.take();
+                entry.info_old = entry.info.take();
+                entry.source_path_old = entry.source_path.take();
+                entry.nif_old = entry.nif.take();
+                entry.native_generation_record_old = entry.native_generation_record.take();
+                entry.native_generation_old = entry.native_generation.take().and_then(|seal| {
+                    seal.record
+                        .transition(CommittedGenerationLifecycle::Old)
+                        .then_some(seal)
+                });
+                LoadResult::Upgraded
+            } else {
+                LoadResult::Loaded
+            };
+            debug_assert_eq!(candidate.callable.identity.code_server, code_server);
+            debug_assert_eq!(candidate.callable.identity.generation, generation);
+            debug_assert!(Arc::ptr_eq(&candidate.callable.module, &candidate.module));
+            entry.callable = Some(candidate.callable);
+            entry.curr = Some(candidate.module);
+            entry.info = Some(candidate.info);
+            entry.source_path = candidate.source_path;
+            entry.nif = candidate.nif;
+            entry.native_generation_record = native_record.map(Arc::clone);
+            debug_assert!(
+                entry.native_generation.is_none(),
+                "a newly committed current generation is unsealed until postcommit"
+            );
+            entry.debug_assert_callable_pairing();
+            result
+        };
+
+        self.note_nif_interception(&prepared.interception_module, prepared.vsn.as_deref());
+        if let Some(started) = started {
+            let outcome = match &result {
+                LoadResult::Loaded => "loaded",
+                LoadResult::Upgraded => "upgraded",
+                LoadResult::NotPurged => "not_purged",
+            };
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module = prepared.interception_module,
+                outcome,
+                publish_us = started.elapsed().as_micros(),
+                "module generation published"
+            );
+        }
+        result
+    }
+
+    fn reserve_generation_records(
+        &mut self,
+        modules: Vec<(Atom, Arc<ActivatedExecutionModule>)>,
+    ) -> (Vec<ReservedGenerationRecord>, GenerationCommitReceipt) {
+        let Some(authority) = self.native_generation_authority.as_ref().map(Arc::clone) else {
+            return (
+                Vec::new(),
+                GenerationCommitReceipt {
+                    code_server_id: self.code_server_id,
+                    state: GenerationReservationState::NativeServiceDisabled,
+                    records: Vec::new(),
+                },
+            );
+        };
+        let Ok(count) = u64::try_from(modules.len()) else {
+            return (
+                Vec::new(),
+                GenerationCommitReceipt {
+                    code_server_id: self.code_server_id,
+                    state: GenerationReservationState::GenerationExhausted,
+                    records: Vec::new(),
+                },
+            );
+        };
+        let Some(next_native_generation) = self.next_native_generation.checked_add(count) else {
+            return (
+                Vec::new(),
+                GenerationCommitReceipt {
+                    code_server_id: self.code_server_id,
+                    state: GenerationReservationState::GenerationExhausted,
+                    records: Vec::new(),
+                },
+            );
+        };
+
+        // Allocate every record and the complete receipt vector before the
+        // caller mutates any interpreter generation. `Arc::new` is the only
+        // owner allocation; postcommit sealing only moves these values.
+        let mut records = Vec::with_capacity(modules.len());
+        let mut receipt_records = Vec::with_capacity(modules.len());
+        for (offset, (module, exact_owner)) in modules.into_iter().enumerate() {
+            let offset = u64::try_from(offset).expect("offset is bounded by the converted count");
+            let generation = NonZeroU64::new(
+                self.next_native_generation
+                    .checked_add(offset)
+                    .expect("the complete identity range was checked"),
+            )
+            .expect("native generation identities start at one");
+            let record = Arc::new(GenerationRecord::prepared(
+                Arc::clone(&authority),
+                generation,
+                exact_owner,
+            ));
+            receipt_records.push(GenerationReceiptRecord {
+                module: module.clone(),
+                record: Arc::downgrade(&record),
+            });
+            records.push(ReservedGenerationRecord { module, record });
+        }
+        self.next_native_generation = next_native_generation;
+        (
+            records,
+            GenerationCommitReceipt {
+                code_server_id: self.code_server_id,
+                state: GenerationReservationState::Reserved,
+                records: receipt_records,
+            },
+        )
+    }
+
+    /// Prepare staged modules while retaining the sole CodeServer mutation.
+    ///
+    /// Every token and native identity is validated and reserved before the
+    /// first interpreter generation changes. NIF resource publication,
+    /// interception metadata, and result/container capacity are prepared in
+    /// that same precommit interval. A validation or preparation failure
+    /// reverses resource publication already performed for earlier batch
+    /// members and terminal-aborts every exact offered candidate because its
+    /// token has been consumed. Foreign and stale tokens cannot remove a newer
+    /// candidate. Once preparation completes, the whole code-server commit
+    /// only moves preallocated values. The returned owner retains the exact
+    /// postcommit receipt and the sole CodeServer borrow. Ordinary callers may
+    /// commit it and later consume the receipt through
+    /// [`Self::finish_generation_publication`]. A joined scheduler publication
+    /// instead seals through its infallible commit before exposing dispatch.
+    /// Dropping the prepared owner aborts the still-pending cohort. The exact
+    /// mutation permission remains borrowed through preparation and commit.
+    /// Permission refusal preserves the caller's token vector unchanged;
+    /// admitted preparation withdraws it before ordinary validation.
+    #[doc(hidden)]
+    pub fn prepare_staged_modules_for_publication<'a>(
+        &'a mut self,
+        permission: &'a crate::CodePermission,
+        tokens: &mut Vec<StagedModuleToken>,
+    ) -> Result<PreparedGenerationPublication<'a>, GenerationCommitError> {
+        self.require_mutation_permission(permission)?;
+        let tokens = std::mem::take(tokens);
+        for token in &tokens {
+            self.reconcile_abandoned_hard_purge(&token.module);
+        }
+        let mut names = HashSet::with_capacity(tokens.len());
+        let mut modules = Vec::with_capacity(tokens.len());
+        for token in &tokens {
+            if !names.insert(token.module.clone()) {
+                let error = GenerationCommitError::DuplicateModule {
+                    module: token.module.clone(),
+                };
+                self.terminalize_failed_publication_batch(&tokens);
+                return Err(error);
+            }
+            let module = match self.validate_staged_publication_token(token) {
+                Ok(module) => module,
+                Err(error) => {
+                    self.terminalize_failed_publication_batch(&tokens);
+                    return Err(error.into());
+                }
+            };
+            modules.push((token.module.clone(), module));
+        }
+        let (generation_records, receipt) = self.reserve_generation_records(modules);
+        self.observed_nif_interceptions.reserve(tokens.len());
+        let mut prepared_commits = Vec::with_capacity(tokens.len());
+        let results = Vec::with_capacity(tokens.len());
+        for token in &tokens {
+            prepared_commits.push(self.prepare_staged_module_metadata(token));
+        }
+        for index in 0..tokens.len() {
+            if let Err(error) = self
+                .publish_staged_module_resource_types(&tokens[index], &mut prepared_commits[index])
+            {
+                for (prepared_token, prepared) in
+                    tokens[..index].iter().zip(&prepared_commits[..index])
+                {
+                    self.roll_back_staged_commit_preparation(prepared_token, prepared);
+                }
+                self.terminalize_failed_publication_batch(&tokens);
+                return Err(error.into());
+            }
+        }
+        Ok(PreparedGenerationPublication {
+            server: self,
+            _permission: permission,
+            tokens: Some(tokens),
+            prepared_commits: Some(prepared_commits),
+            generation_records: Some(generation_records),
+            receipt: Some(receipt),
+            results: Some(results),
+        })
+    }
+
+    /// Commit staged modules while retaining exact native postcommit receipts.
+    ///
+    /// This convenience boundary prepares the whole transaction first, then
+    /// consumes its allocation-free commit. Joined scheduler publication uses
+    /// [`Self::prepare_staged_modules_for_publication`] directly so its other
+    /// registry leg can be prepared before either current owner is visible.
+    #[doc(hidden)]
+    pub fn commit_staged_modules_for_publication(
+        &mut self,
+        permission: &crate::CodePermission,
+        tokens: &mut Vec<StagedModuleToken>,
+    ) -> Result<(Vec<LoadResult>, GenerationCommitReceipt), GenerationCommitError> {
+        Ok(self
+            .prepare_staged_modules_for_publication(permission, tokens)?
+            .commit())
+    }
+
+    fn finish_prevalidated_generation_publication(
+        &mut self,
+        mut receipt: GenerationCommitReceipt,
+    ) -> GenerationSealCompletion {
+        debug_assert_eq!(receipt.code_server_id, self.code_server_id);
+        match receipt.state {
+            GenerationReservationState::NativeServiceDisabled => {
+                return GenerationSealCompletion::NativeServiceDisabled;
+            }
+            GenerationReservationState::GenerationExhausted => {
+                return GenerationSealCompletion::GenerationExhausted;
+            }
+            GenerationReservationState::Reserved => {}
+        }
+
+        let generations = receipt.records.len();
+        let records = std::mem::take(&mut receipt.records);
+        for prepared in records {
+            let record = prepared
+                .record
+                .upgrade()
+                .expect("the prevalidated record remains owned by its committed entry");
+            debug_assert!(record.is_prepared());
+            record.seal_current();
+            let entry = self
+                .modules
+                .get_mut(&prepared.module)
+                .expect("the prevalidated generation retains its module entry");
+            debug_assert!(
+                entry
+                    .native_generation_record
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record))
+            );
+            debug_assert!(
+                entry
+                    .curr
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record.module))
+            );
+            entry.native_generation = Some(CommittedGenerationSeal {
+                record,
+                binding_open_issued: false,
+            });
+        }
+        GenerationSealCompletion::Sealed { generations }
+    }
+
+    /// Consume an exact receipt after the complete scheduler publication.
+    ///
+    /// The method validates the whole batch before installing any seal. Once
+    /// validation succeeds, sealing is allocation-free and infallible because
+    /// every record and identity was reserved before interpreter mutation.
+    #[doc(hidden)]
+    pub fn finish_generation_publication(
+        &mut self,
+        mut receipt: GenerationCommitReceipt,
+    ) -> Result<GenerationSealCompletion, GenerationSealError> {
+        if receipt.code_server_id != self.code_server_id {
+            return Err(GenerationSealError::ForeignReceipt);
+        }
+        match receipt.state {
+            GenerationReservationState::NativeServiceDisabled => {
+                return Ok(GenerationSealCompletion::NativeServiceDisabled);
+            }
+            GenerationReservationState::GenerationExhausted => {
+                return Ok(GenerationSealCompletion::GenerationExhausted);
+            }
+            GenerationReservationState::Reserved => {}
+        }
+
+        for (index, prepared) in receipt.records.iter().enumerate() {
+            if receipt.records[..index]
+                .iter()
+                .any(|earlier| earlier.module == prepared.module)
+            {
+                return Err(GenerationSealError::DuplicateModule {
+                    module: prepared.module.clone(),
+                });
+            }
+            if self.module_activation_is_reserved(&prepared.module) {
+                return Err(GenerationSealError::ActivationReserved {
+                    module: prepared.module.clone(),
+                });
+            }
+            let Some(entry) = self.modules.get(&prepared.module) else {
+                return Err(GenerationSealError::StaleGeneration {
+                    module: prepared.module.clone(),
+                });
+            };
+            let Some(record) = prepared.record.upgrade() else {
+                return Err(GenerationSealError::StaleGeneration {
+                    module: prepared.module.clone(),
+                });
+            };
+            if entry.native_generation.is_some()
+                || !entry
+                    .native_generation_record
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record))
+                || !entry
+                    .curr
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record.module))
+                || !self
+                    .native_generation_authority
+                    .as_ref()
+                    .is_some_and(|authority| Arc::ptr_eq(authority, &record.authority))
+                || !record.is_prepared()
+            {
+                return Err(GenerationSealError::StaleGeneration {
+                    module: prepared.module.clone(),
+                });
+            }
+        }
+
+        let generations = receipt.records.len();
+        let records = std::mem::take(&mut receipt.records);
+        for prepared in records {
+            let record = prepared
+                .record
+                .upgrade()
+                .expect("the validated code-server record remains owned by its entry");
+            record.seal_current();
+            let entry = self
+                .modules
+                .get_mut(&prepared.module)
+                .expect("the complete receipt batch was validated");
+            debug_assert!(
+                entry
+                    .native_generation_record
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record))
+            );
+            entry.native_generation = Some(CommittedGenerationSeal {
+                record,
+                binding_open_issued: false,
+            });
+        }
+        Ok(GenerationSealCompletion::Sealed { generations })
+    }
+
+    /// Observe lifecycle only; this grants no seal or generation identity.
+    #[doc(hidden)]
+    pub fn committed_generation_snapshot(
+        &self,
+        name: &Atom,
+        generation: ModuleGeneration,
+    ) -> Option<CommittedGenerationSnapshot> {
+        let entry = self.modules.get(name)?;
+        match generation {
+            ModuleGeneration::Current => entry.native_generation.as_ref(),
+            ModuleGeneration::Old => entry.native_generation_old.as_ref(),
+        }
+        .map(|seal| seal.record.snapshot())
+    }
+
+    /// The exact callable identity this server stamped onto one of `name`'s
+    /// generations: `(code server, generation ordinal)`.
+    ///
+    /// Maintainer evidence for the generation lifecycle. `None` means the slot
+    /// holds no published generation. Unlike the native seal this exists in
+    /// every VM, because interpreter execution is what the authority admits.
+    #[doc(hidden)]
+    pub fn callable_generation_snapshot(
+        &self,
+        name: &Atom,
+        generation: ModuleGeneration,
+    ) -> Option<CallableGenerationSnapshot> {
+        let entry = self.modules.get(name)?;
+        let (record, lifecycle) = match generation {
+            ModuleGeneration::Current => (
+                entry.callable.as_ref()?,
+                CallableGenerationLifecycle::Current,
+            ),
+            ModuleGeneration::Old => {
+                let generation = entry.callable_old.as_ref()?;
+                if !generation.is_logically_resident() {
+                    return None;
+                }
+                (generation.record(), generation.lifecycle())
+            }
+        };
+        Some(CallableGenerationSnapshot {
+            code_server: record.identity.code_server,
+            generation: record.identity.generation,
+            lifecycle,
+            live_leases: Arc::strong_count(record).saturating_sub(1),
+        })
+    }
+}
