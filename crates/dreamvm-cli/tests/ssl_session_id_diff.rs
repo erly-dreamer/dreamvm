@@ -6,21 +6,11 @@
 //! `legacy_session_id/0` is `crypto:strong_rand_bytes(32)` and
 //! `ssl_gen_statem:connection_info/1` reports that 32-byte value as
 //! `{session_id, SessionId}` -- on TLS 1.3 as well, which keeps the legacy id
-//! for middlebox compatibility (RFC 8446 appendix D.4). Only
-//! `middlebox_comp_mode => false` produces an empty id.
+//! for middlebox compatibility (RFC 8446 appendix D.4).
 //!
-//! rustls 0.23 keeps the negotiated legacy session id in private handshake
-//! state and exposes no public accessor, so DREAM cannot report the real value.
-//! The one thing DREAM must NOT do is answer `<<>>`: a zero-length binary is a
-//! fabricated value dressed as a real one, and a caller comparing session ids
-//! across connections would see every DREAM connection as identical to every
-//! other. DREAM therefore omits the key entirely -- the same shape `peer_cert`
-//! already uses -- so `connection_information(S, [session_id])` returns
-//! `{ok, []}` and the `/1` list simply has no `session_id` tuple.
-//!
-//! This test pins both halves: the OTP oracle must produce 32 bytes (proving
-//! the probe really does reach a middlebox-compat handshake), and DREAM must
-//! report the key as absent rather than present-and-empty.
+//! DREAM runs OTP's own `ssl` application bytecode, so the id is the same
+//! kind of value OTP reports. The probe compares only its shape
+//! (`{present, ByteSize}`), since the bytes are random per connection.
 
 mod support;
 
@@ -240,58 +230,35 @@ fn run_probe(
     }
 }
 
-/// DREAM must never report a zero-length `session_id`. OTP (default
-/// `middlebox_comp_mode = true`) answers a 32-byte binary on both TLS 1.3 and
-/// TLS 1.2; DREAM cannot read the real id out of rustls, so it must omit the
-/// key rather than fabricate `<<>>`.
+/// DREAM must report the same `session_id` shape as OTP: a 32-byte binary on
+/// both TLS 1.3 and TLS 1.2 under the default `middlebox_comp_mode = true`.
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
-fn session_id_is_omitted_by_dream_never_reported_as_an_empty_binary() {
+fn session_id_matches_otp_shape() {
     let Some(otp_root) = otp_root() else {
-        eprintln!(
-            "skip: session_id_is_omitted_by_dream_never_reported_as_an_empty_binary requires mise OTP"
-        );
+        eprintln!("skip: session_id_matches_otp_shape requires mise OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
     let script = executable_tempfile("ssl-sid-probe", ".escript", SID_PROBE);
 
     for version in ["tlsv1.3", "tlsv1.2"] {
-        // Oracle: an OTP client against an OTP server must see 32 bytes. This
-        // proves the probe reaches a real middlebox-compat handshake, so a
-        // DREAM `absent` below is DREAM's choice and not an artefact of the
-        // probe never negotiating a session id at all.
-        let base = run_probe(&otp_root, &script, &cert, &key, Vm::Otp, Vm::Otp, version);
+        let otp = run_probe(&otp_root, &script, &cert, &key, Vm::Otp, Vm::Otp, version);
+        let dream = run_probe(&otp_root, &script, &cert, &key, Vm::Otp, Vm::Dream, version);
         assert_eq!(
-            base.all, "{present,32}",
+            otp.all, "{present,32}",
             "OTP/OTP baseline ({version}): connection_information/1 must carry a \
              32-byte session_id under the default middlebox_comp_mode=true"
         );
         assert_eq!(
-            base.selected, "{present,32}",
+            otp.selected, "{present,32}",
             "OTP/OTP baseline ({version}): connection_information/2 with \
              [session_id] must carry the same 32-byte value"
         );
-
-        // The real assertion: a DREAM client against an OTP server.
-        let dream = run_probe(&otp_root, &script, &cert, &key, Vm::Otp, Vm::Dream, version);
-        for (label, got) in [
-            ("connection_information/1", &dream.all),
-            ("connection_information/2", &dream.selected),
-        ] {
-            assert_ne!(
-                got, "{present,0}",
-                "DREAM {label} ({version}) reported a zero-length session_id. \
-                 An empty binary is a fabricated value: OTP answers 32 random \
-                 bytes here, so a caller comparing session ids would see every \
-                 DREAM connection as identical."
-            );
-            assert_eq!(
-                got, "absent",
-                "DREAM {label} ({version}) must omit session_id entirely \
-                 (rustls exposes no accessor for the negotiated legacy session \
-                 id), the same shape peer_cert already uses"
-            );
-        }
+        assert_eq!(dream.all, otp.all, "connection_information/1 ({version})");
+        assert_eq!(
+            dream.selected, otp.selected,
+            "connection_information/2 ({version})"
+        );
     }
 }
