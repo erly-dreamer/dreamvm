@@ -64,6 +64,84 @@ main(_) ->
     prim_inet:close(S),gen_udp:close(U).
 "#;
 
+const NUMERIC_ACTIVE_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    lists:foreach(fun({Protocol,Type,Tag}) ->
+        {ok,S} = prim_inet:open(Protocol,inet,Type,[{mode,binary},{active,2}]),
+        Initial = prim_inet:getopts(S,[active,mode]),
+        ok = prim_inet:setopts(S,[{active,-1}]),
+        Reduced = prim_inet:getopts(S,[active]),
+        ok = prim_inet:setopts(S,[{active,-2}]),
+        Notice = receive {Tag,S} -> exact after 3000 -> missing end,
+        Passive = prim_inet:getopts(S,[active]),
+        ok = prim_inet:setopts(S,[{active,32767}]),
+        Overflow = prim_inet:setopts(S,[{active,1}]),
+        Preserved = prim_inet:getopts(S,[active]),
+        io:format("NUMERIC_~p=~0p~n",[Protocol,{Initial,Reduced,Notice,Passive,Overflow,Preserved}]),
+        prim_inet:close(S)
+    end,[{tcp,stream,tcp_passive},{udp,dgram,udp_passive}]),
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false},{packet,2}]),
+    {ok,P} = inet:port(L),
+    {ok,C} = prim_inet:open(tcp,inet,stream,[{mode,binary},{packet,2},{active,2}]),
+    ok = prim_inet:connect(C,{127,0,0,1},P,3000),
+    {ok,A} = gen_tcp:accept(L,3000),
+    ok = gen_tcp:send(A,<<"one">>), ok = gen_tcp:send(A,<<"two">>),
+    One = receive {tcp,C,<<"one">>} -> exact after 3000 -> missing end,
+    Two = receive {tcp,C,<<"two">>} -> exact after 3000 -> missing end,
+    End = receive {tcp_passive,C} -> exact after 3000 -> missing end,
+    io:format("ACTIVE_CONNECT=~0p~n",[{One,Two,End,prim_inet:getopts(C,[active])}]),
+    prim_inet:close(C), gen_tcp:close(A), gen_tcp:close(L).
+"#;
+
+const RAW_RECEIVE_LIFECYCLE_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,P} = inet:port(L),
+    {ok,S} = prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
+    ok = prim_inet:connect(S,{127,0,0,1},P,3000),
+    {ok,A} = gen_tcp:accept(L,3000),
+    exercise(tcp,S,fun(T) -> prim_inet:recv(S,0,T) end,fun(B) -> gen_tcp:send(A,B) end),
+    gen_tcp:close(A), gen_tcp:close(L),
+    {ok,U} = prim_inet:open(udp,inet,dgram,[{mode,binary},{active,false}]),
+    {ok,UP} = prim_inet:bind(U,{127,0,0,1},0),
+    {ok,Peer} = gen_udp:open(0,[binary,{active,false}]),
+    exercise(udp,U,fun(T) -> case prim_inet:recvfrom(U,0,T) of
+        {ok,{_,_,B}} -> {ok,B}; Other -> Other end end,
+        fun(B) -> gen_udp:send(Peer,{127,0,0,1},UP,B) end),
+    gen_udp:close(Peer).
+parked(P,0) -> error({not_parked,P});
+parked(P,N) -> case process_info(P,status) of
+    {status,waiting} -> ok;
+    _ -> timer:sleep(1),parked(P,N-1)
+end.
+exercise(Tag,S,Recv,Send) ->
+    Parent = self(),
+    First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
+    parked(First,1000), Busy = Recv(100),
+    ok = Send(<<"first">>),
+    Original = receive {first,V} -> V after 3000 -> missing end,
+    Timeout = Recv(0), ok = Send(<<"next">>), Reuse = Recv(3000),
+    io:format("RAW_~p_SLOT=~0p~n",[Tag,{Busy,Original,Timeout,Reuse}]),
+    Dead = spawn(fun() -> Recv(infinity) end), parked(Dead,1000),
+    Ref = monitor(process,Dead), exit(Dead,kill),
+    receive {'DOWN',Ref,process,Dead,killed} -> ok after 3000 -> error(no_down) end,
+    OrphanBusy = Recv(100), ok = Send(<<"orphan">>), timer:sleep(100),
+    Discarded = Recv(100),
+    io:format("RAW_~p_ORPHAN=~0p~n",[Tag,{OrphanBusy,Discarded}]),
+    Owner = spawn(fun() -> receive {attach,Socket} ->
+        ok = prim_inet:attach(Socket), Parent ! {owned,self()}, receive stop -> ok end
+    end end),
+    OwnerRef = monitor(process,Owner), ok = prim_inet:detach(S), Owner ! {attach,S},
+    receive {owned,Owner} -> ok after 3000 -> error(no_transfer) end,
+    Last = spawn(fun() -> Parent ! {last,Recv(infinity)} end), parked(Last,1000),
+    exit(Owner,kill),
+    receive {'DOWN',OwnerRef,process,Owner,killed} -> ok after 3000 -> error(no_owner_down) end,
+    Closed = receive {last,V2} -> V2 after 3000 -> missing end,
+    io:format("RAW_~p_OWNER_CLOSE=~0p~n",[Tag,Closed]).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -125,4 +203,41 @@ fn linked_prim_inet_datagram_commands_use_original_descriptor() {
     let stock = verdict(&run_probe(DATAGRAM_PROBE, false));
     assert_eq!(stock, "SENDTO=ok\nRECVFROM=exact");
     assert_eq!(verdict(&run_probe(DATAGRAM_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_numeric_active_survives_backing_transition() {
+    let stock = verdict(&run_probe(NUMERIC_ACTIVE_PROBE, false));
+    for protocol in ["tcp", "udp"] {
+        assert!(stock.contains(&format!(
+            "NUMERIC_{protocol}={{{{ok,[{{active,2}},{{mode,binary}}]}},{{ok,[{{active,1}}]}},exact,{{ok,[{{active,false}}]}},{{error,einval}},{{ok,[{{active,32767}}]}}}}"
+        )), "{stock}");
+    }
+    assert!(
+        stock.contains("ACTIVE_CONNECT={exact,exact,exact,{ok,[{active,false}]}}"),
+        "{stock}"
+    );
+    assert_eq!(verdict(&run_probe(NUMERIC_ACTIVE_PROBE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_receive_preserves_caller_death_and_owner_close() {
+    let stock = verdict(&run_probe(RAW_RECEIVE_LIFECYCLE_PROBE, false));
+    for protocol in ["tcp", "udp"] {
+        assert!(stock.contains(&format!("RAW_{protocol}_SLOT={{{{error,ealready}},{{ok,<<\"first\">>}},{{error,timeout}},{{ok,<<\"next\">>}}}}")), "{stock}");
+        assert!(
+            stock.contains(&format!(
+                "RAW_{protocol}_ORPHAN={{{{error,ealready}},{{error,timeout}}}}"
+            )),
+            "{stock}"
+        );
+        assert!(
+            stock.contains(&format!("RAW_{protocol}_OWNER_CLOSE={{error,closed}}")),
+            "{stock}"
+        );
+    }
+    assert_eq!(
+        verdict(&run_probe(RAW_RECEIVE_LIFECYCLE_PROBE, true)),
+        stock
+    );
 }
