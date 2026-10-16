@@ -39796,8 +39796,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             match invocation {
-                ResidentStatelessBifInvocation::NotHandled
-                | ResidentStatelessBifInvocation::ExitBuild(_) => {
+                ResidentStatelessBifInvocation::NotHandled => task
+                    .interp
+                    .finish_resident_stateless_local_fallback(&request),
+                ResidentStatelessBifInvocation::ExitBuild(_) => {
                     Err(ResidentStatelessBifFailure::Dispatch)
                 }
                 ResidentStatelessBifInvocation::MailboxAwait(start) => {

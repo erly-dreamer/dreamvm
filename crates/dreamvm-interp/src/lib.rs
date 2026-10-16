@@ -45831,6 +45831,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled_extra);
         let asynchronous = match dispatch {
+            Ok(SelectedNativeOutcome::NotHandled)
+                if site == ResidentStatelessBifSite::NifStartBifIntercept =>
+            {
+                Some(ResidentStatelessBifInvocation::NotHandled)
+            }
             Ok(SelectedNativeOutcome::NotHandled) => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
@@ -45853,6 +45858,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         #[allow(clippy::drop_non_drop)]
         drop(call);
         let invocation = match asynchronous {
+            Some(ResidentStatelessBifInvocation::NotHandled) => {
+                // Only a refusal before terminal/effect admission can enter the
+                // original loaded body. Published callback work is never replayed.
+                if call_backend.terminal.is_some()
+                    || !call_backend.retained_pins.is_empty()
+                    || call_backend
+                        .trace_session_retirement
+                        .as_deref()
+                        .is_some_and(|sources| !sources.is_empty())
+                    || call_backend
+                        .retirement_incident
+                        .as_deref()
+                        .is_some_and(Option::is_some)
+                {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                ResidentStatelessBifInvocation::NotHandled
+            }
             Some(invocation) => invocation,
             None => {
                 let terminal = call_backend
@@ -48518,6 +48541,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 None => self.terminate_on_resume = true,
             }
         }
+    }
+
+    /// Decline only an original local replacement before terminal or effect.
+    /// Keep its activated BEAM body and caller frame, skipping the entry marker.
+    #[doc(hidden)]
+    pub fn finish_resident_stateless_local_fallback(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_request(request)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if request.site != ResidentStatelessBifSite::NifStartBifIntercept
+            || !matches!(request.target, ResidentBifTarget::Stateless(_))
+            || !request.tail
+            || self.ip != request.resume_ip
+            || self
+                .dispatch_module
+                .as_ref()
+                .is_none_or(|owner| !owner.dispatch_borrow().same_dispatch_owner(&request.owner))
+            || holder.once_terminal.is_some()
+            || !holder.trace_session_retirement.is_empty()
+            || holder.retirement_incident.is_some()
+            || !matches!(
+                request.owner.module().instructions.get(self.ip),
+                Some(Instruction::Label { .. } | Instruction::NifStartBifIntercept { .. })
+            )
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let successor = self
+            .ip
+            .checked_add(1)
+            .filter(|ip| *ip < request.owner.module().instructions.len())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        self.clear_resident_stateless_bif();
+        self.ip = successor;
+        Ok(())
     }
 
     /// Retire an exact unpublished stateless-BIF request after failure.
