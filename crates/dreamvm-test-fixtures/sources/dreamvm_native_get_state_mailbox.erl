@@ -14,6 +14,7 @@
     collect1/0,
     collect2/0,
     kill/1,
+    kill_monitored/1,
     gc_requester/1,
     otp_sys/2
 ]).
@@ -158,6 +159,13 @@ send_reply({Pid, Tag}, Payload) ->
 
 kill(Pid) ->
     exit(Pid, kill).
+
+kill_monitored(Pid) ->
+    Ref = monitor(process, Pid),
+    true = exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, killed} -> true
+    end.
 
 gc_requester(Pid) ->
     ok = erts_internal:request_system_task(
