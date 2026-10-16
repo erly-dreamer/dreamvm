@@ -191,6 +191,15 @@ Broader generation coverage follows measured need, not an opcode checklist.
 Run the complete historical basket and the mixed-language release operation at
 one integrated candidate. Account for startup, command CPU, latency tails,
 throughput, scaling, compiler work, code size, and retained memory separately.
+
+At integrated acceptance, retain representative 10K and 100K Rust-only and
+mixed populations for density slopes and post-peak shrink. Cover idle,
+receiving, queued, linked, monitored and supervised states where ownership
+differs, without requiring a full Cartesian benchmark matrix. Exercise Thread
+homes at their admitted pool bound rather than spawning 100K OS threads.
+These resource and scaling qualifications remain open shipping obligations;
+functional interop completion does not establish them.
+
 Required online-scheduler behavior and consuming resident movement are closed
 when needed for supported runtime semantics; speculative balancing is not a
 substitute for fixing owner-local cost.
