@@ -1228,11 +1228,9 @@ pub fn bif_make_tuple3_selected<'call>(
     };
 
     let mut pins: Vec<NativePinned<'call>> = Vec::new();
-    let mut positions = Vec::new();
-    if positions.try_reserve_exact(arity).is_err() {
-        return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
-    }
-    positions.resize(arity, None);
+    // Replace each last source ordinal with its pin ordinal when reached.
+    // The pin ordinal is at most the current source ordinal, so it cannot
+    // match a later visit to the same position.
     let mut ordinal = 0usize;
     let mut pin_failure = None;
     let second = args.with_term_ref(2, |list| {
@@ -1256,7 +1254,7 @@ pub fn bif_make_tuple3_selected<'call>(
                     }
                     match pair.with_tuple_element(1, |value| call.pin(value)) {
                         Ok(Some(Ok(pin))) => {
-                            positions[position] = Some(pins.len());
+                            last[position] = Some(pins.len());
                             pins.push(pin);
                         }
                         Ok(Some(Err(error))) => pin_failure = Some(error),
@@ -1296,7 +1294,7 @@ pub fn bif_make_tuple3_selected<'call>(
         fields
             .try_reserve_exact(arity)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for position in positions {
+        for position in last {
             fields.push(match position {
                 Some(ordinal) => builder.pinned(ordinal)?,
                 None => default,
