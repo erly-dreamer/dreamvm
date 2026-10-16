@@ -3682,32 +3682,6 @@ impl DreamNode {
             .collect()
     }
 
-    /// Connected peer node names for hidden nodes only
-    /// (`nodes(hidden)` semantics): peers that did NOT negotiate `DFLAG_PUBLISHED`.
-    ///
-    /// A hidden peer is one that negotiated without the `Published` capability:
-    /// it will not appear in `nodes/0` (= `nodes(visible)`) on other nodes, but
-    /// is still reachable. Build tools like `rebar3 ct` and `ExUnit distributed`
-    /// attach as hidden nodes to avoid polluting `nodes/0` on the cluster.
-    ///
-    /// # OTP citation
-    ///
-    /// `dist_util`'s `publish_type/1`: a peer that did NOT negotiate
-    /// `?DFLAG_PUBLISHED` is typed `hidden`; `nodes(hidden)` enumerates them.
-    /// `net_kernel`'s `nodes(hidden)` is the conn_type=hidden filter on the
-    /// `connections` ETS table.
-    pub fn nodes_hidden(&self) -> Vec<NodeName> {
-        self.pool
-            .iter()
-            .filter(|(_, p)| {
-                !p.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
     /// All connected peer node names regardless of visibility
     /// (`nodes(connected)` semantics): visible + hidden.
     ///
@@ -3717,74 +3691,6 @@ impl DreamNode {
     /// the `connections` table, visible and hidden alike.
     pub fn nodes_connected(&self) -> Vec<NodeName> {
         self.pool.keys().cloned().collect()
-    }
-
-    /// Visible peers with their `connection_id`s.
-    ///
-    /// Returns `(node_name, connection_id)` pairs for every visible peer
-    /// (same filter as [`nodes`](Self::nodes)). Each identifier comes from the
-    /// canonical directory controller retained by that physical connection.
-    pub fn nodes_with_ids(&self) -> Vec<(NodeName, u64)> {
-        self.pool
-            .iter()
-            .filter(|(_, p)| {
-                p.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .map(|(name, p)| (name.clone(), p.connection_id()))
-            .collect()
-    }
-
-    /// Visible peers with connection IDs and their exact advertised creation.
-    ///
-    /// The creation is read directly from the successful distribution
-    /// handshake retained by the current pool entry. The separate
-    /// `peer_creations` history remains restart-comparison state, not the
-    /// authority for the live entry.
-    pub fn nodes_with_ids_and_creations(&self) -> Vec<(NodeName, u64, u32)> {
-        self.pool
-            .iter()
-            .filter(|(_, peer)| {
-                peer.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .map(|(name, peer)| (name.clone(), peer.connection_id(), peer.conn.peer_creation))
-            .collect()
-    }
-
-    /// Hidden peers with their `connection_id`s.
-    ///
-    /// Returns `(node_name, connection_id)` pairs for hidden peers
-    /// (same filter as [`nodes_hidden`](Self::nodes_hidden)).
-    pub fn nodes_hidden_with_ids(&self) -> Vec<(NodeName, u64)> {
-        self.pool
-            .iter()
-            .filter(|(_, p)| {
-                !p.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .map(|(name, p)| (name.clone(), p.connection_id()))
-            .collect()
-    }
-
-    /// Hidden peers with connection IDs and their exact advertised creation.
-    ///
-    /// As with [`Self::nodes_with_ids_and_creations`], this projects the
-    /// creation directly from the current successful handshake.
-    pub fn nodes_hidden_with_ids_and_creations(&self) -> Vec<(NodeName, u64, u32)> {
-        self.pool
-            .iter()
-            .filter(|(_, peer)| {
-                !peer
-                    .conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .map(|(name, peer)| (name.clone(), peer.connection_id(), peer.conn.peer_creation))
-            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -5248,7 +5154,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            node.pool[&peer].conn.dist_links.links_on_nodedown().len(),
+            node.pool[&peer]
+                .conn
+                .dist_links
+                .links_on_nodedown_borrowed()
+                .len(),
             1
         );
 

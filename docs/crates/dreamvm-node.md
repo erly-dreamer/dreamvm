@@ -770,12 +770,10 @@ immediate `nodes(known)` sets match OTP across naming and stop; the directory's
 existing collection policy does not promise identical OTP collection timing.
 
 Visible peers are those that negotiated `DFLAG_PUBLISHED`. `nodes()` returns
-visible peers, `nodes_hidden()` returns hidden peers, and `nodes_connected()`
-returns both. Every pooled connection retains a controller lease in the VM's canonical
+visible peers and `nodes_connected()` returns visible and hidden peers. Every pooled connection retains a controller lease in the VM's canonical
 node-entry directory. Connection IDs advance per node entry through OTP's
 24-bit mask when setup enters pending, including replacement of a physical
-connection; zero is valid. The `*_with_ids` accessors project that exact
-controller's metadata. Outbound setup retains a pending lease across address
+connection; zero is valid. Outbound setup retains a pending lease across address
 resolution, handshake, and cancellation. Peer removal drops only its own
 controller, so a displaced connection cannot clear a replacement. Existing
 poll cycles retire a bounded batch of idle entries; retained external
